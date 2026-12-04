@@ -5,7 +5,8 @@
 //! brings in (alias or source name) is loaded in place, as before. One its
 //! importer never names is not flattened, lowered or compiled (an entry-level
 //! one is not even parsed), unless its unloaded tree has an effect no name
-//! shows (a foreign `impl`, ...) or another kept item names one of its names
+//! shows (a root function, a foreign `impl` the guard cannot follow, ...) or
+//! another kept item names one of its names
 //! (source and sibling names included), which reloads the closure eagerly. HIR
 //! import loading still reads a NESTED module's lazy target for signature
 //! types, and ignores a failure there, as it did before.
@@ -218,10 +219,10 @@ fn jit_lazy_foreign_impl_behind_comma_import_or_package_sibling_is_loaded() {
     assert_eq!(run_jit(&pkg_lazy), Ok(8), "a foreign impl in a lazy package's sibling is loaded");
 }
 
-/// A foreign impl is reached only through its methods' names, the rule the
-/// JIT prune itself keeps methods by. When nothing names them, the lazy
-/// module stays deferred: it eagerly imports a module that does not parse,
-/// so any load of it fails the run.
+/// A foreign impl is reached only through its methods' names (the guard's
+/// assumption). When nothing names them, the lazy module stays deferred: it
+/// eagerly imports a module that does not parse, so any load of it fails the
+/// run.
 #[test]
 fn jit_lazy_foreign_impl_nobody_calls_stays_deferred() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,4 +239,35 @@ fn jit_lazy_foreign_impl_nobody_calls_stays_deferred() {
         "use pt.{pt_make}\nuse lazy qx_ext.{qx_marker}\n\nfn main() -> i64:\n    pt_make(4).x\n",
     );
     assert_eq!(run_jit(&entry), Ok(4), "an uncalled foreign impl does not force the load");
+}
+
+/// A trait the lazy module declares gives a foreign type its default
+/// methods: `main` calls `Pt.twice`, which only the trait body declares.
+#[test]
+fn jit_lazy_trait_default_method_on_foreign_type_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pt.spl", PT);
+    write(
+        dir.path(),
+        "pt_sized.spl",
+        "use pt.{Pt}\n\ntrait Sized2:\n    fn base(self) -> i64\n    fn twice(self) -> i64:\n        self.base() * 2\n\nimpl Sized2 for Pt:\n    fn base(self) -> i64:\n        self.x\n\npub fn sized_marker() -> i64:\n    0\n",
+    );
+    let main = "\n\nfn main() -> i64:\n    pt_make(4).twice()\n";
+    let eager = write(dir.path(), "eager.spl", &format!("use pt.{{pt_make}}\nuse pt_sized.{{sized_marker}}{main}"));
+    let lazy = write(dir.path(), "lazy.spl", &format!("use pt.{{pt_make}}\nuse lazy pt_sized.{{sized_marker}}{main}"));
+    assert_eq!(run_jit(&eager), Ok(8), "the eager closure carries the default method");
+    assert_eq!(run_jit(&lazy), Ok(8), "a trait default method on a foreign type is loaded");
+}
+
+/// An unused lazy module whose column-0 text the scan cannot read (and that
+/// does not parse) must not fail the run: the scan asks for an eager reload,
+/// the reload fails, and the deferred closure is kept.
+#[test]
+fn jit_unused_lazy_module_with_unreadable_top_level_stays_deferred() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "brk.spl", "this is not ( valid simple\n");
+    let entry = write(dir.path(), "entry.spl", "use lazy brk.{broken}\n\nfn main() -> i64:\n    3\n");
+    assert_eq!(run_jit(&entry), Ok(3), "an unused broken lazy module must not fail the JIT");
+    let eager = write(dir.path(), "eager.spl", "use brk.{broken}\n\nfn main() -> i64:\n    3\n");
+    assert!(run_jit(&eager).is_err(), "eager import of the broken module fails the JIT load");
 }

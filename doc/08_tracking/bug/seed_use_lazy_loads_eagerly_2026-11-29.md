@@ -235,35 +235,55 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      imported name, the source name behind an alias, or a group's module
      name; any word match, comment and string included; a glob always counts)
      is loaded in place, so the AST, order and cost are those of the eager
-     load. One its importer never names is left unloaded; its names and its
-     resolved target are logged, nested modules included (a nested bare
+     load. One its importer never names is left unloaded; its names and the
+     `use` itself are logged, nested modules included (a nested bare
      `UseStmt` does not survive flattening). Its top-level initializers do
      not run, matching the interpreter lane (base JIT printed a deferred
      module's `val` initializer; the interpreter never did).
-  2. After the load, the part of each logged target's import tree that the
-     closure does not hold is read as text, never parsed
-     (`scan_deferred_lazy_trees`; comma imports and the package siblings a
-     lazy `__init__.spl` pulls in are followed as the eager load does; a
-     deprecated `std.ffi` path is not resolved, since resolving it prints and
-     may exit). Its column-0 declared names join the log, and so do the
-     method names of every `impl`, trait impl or `extend` of a type its module
-     does not declare: such a method is reached only by its bare name, the
-     rule the JIT prune keeps methods by (Fable review of #13923: an
-     impl-only module returned `Function 'Pt.dbl' not found`; forcing the
-     eager load on every foreign impl instead was measured and rejected: the
-     unused probe's tree has `impl AbstractChar for char` in
+  2. After the load -- only when the deferral can stand (a `main`, prune
+     on) -- the part of each logged import's tree that the closure does not
+     hold is read as text, never parsed
+     (`DeferredLazyLoad::deferred_names` -> `scan_deferred_lazy_trees`;
+     comma imports and the package siblings a lazy `__init__.spl` pulls in
+     are followed as the eager load does; a deprecated `std.ffi` path is not
+     resolved, since resolving it prints and may exit). Its column-0 declared
+     names join the log, and so do the method names of every `impl`, trait
+     impl or `extend` of a type its module does not declare, with the
+     default methods of a trait its module declares (Fable re-review:
+     `Pt.twice` from `trait Sized2` was missed). The guard assumes such a
+     method is reached only by its bare name; the JIT prune itself keeps
+     every trait-impl method (Fable review of #13923: an impl-only module
+     returned `Function 'Pt.dbl' not found`; forcing the eager load on every
+     foreign impl instead was measured and rejected: the unused probe's tree
+     has `impl AbstractChar for char` in
      `src/lib/common/encoding/external_text.spl`, and it went back to
-     234-240 MB / 2.7-4.2 s CPU). A foreign impl of a trait its module does
-     not declare or with a method the runtime calls by convention (`__*`,
-     `IMPLICIT_METHODS`; allowed for a module-declared trait on a builtin
-     type -- primitive, `Option`, `Result`, array, tuple --
-     e.g. `impl Hash for text` in `src/lib/nogc_sync_mut/src/hash.spl`), a
-     decorated method or non-method member, an inline `mod x:` body, a
-     `literal fn`, a top-level statement, a global initializer that calls a
-     function, a column-0 line the scan does not recognise, an unreadable
-     file, `use` lines that do not parse, or a `std.ffi` path has an effect
-     no name shows or cannot be followed, so the closure is reloaded eagerly.
-     Each case is pinned by
+     234-240 MB / 2.7-4.2 s CPU). The closure is reloaded eagerly when the
+     tree has a function body (not an `extern fn`) named like a
+     `RUNTIME_FUNCS` entry: codegen-emitted calls bind to it (measured: an
+     eagerly imported, never-named `fn rt_string_concat` body made
+     `"ab" + "cd"` return its value). The other roots of
+     `ast_reachability::is_root` show no effect on the JIT lane and are
+     skipped (Fable re-review asked to mirror all of them): measured on an
+     eagerly imported, never-named module, neither a decorator body
+     (`@my_hook`) nor an `@init` / `@constructor` / `@export` / `@entry` /
+     `__module_init*` function runs; mirroring them would also force the
+     unused probe eager (`@noalloc fn fnv1a_hash_bytes` in
+     `src/lib/nogc_async_mut_noalloc/hash/mod.spl`). It is also reloaded for a
+     foreign impl of a trait
+     its module does not declare or with a method the runtime calls by
+     convention (`__*`, `IMPLICIT_METHODS`; allowed for a module-declared
+     trait on a builtin type -- primitive, `Option`, `Result`, array, tuple
+     -- e.g. `impl Hash for text` in `src/lib/nogc_sync_mut/src/hash.spl`), a
+     decorated method or non-method member (in a trait: a decorated
+     method), an inline `mod x:` body, a `literal fn`, a global initializer
+     that calls a function, a column-0 line the scan does not recognise, an
+     unreadable file, `use` lines that do not parse, or a `std.ffi` path. A
+     top-level statement is skipped: the JIT lane never runs one, deferred or
+     not (an eagerly imported module's top-level `print` does not run). If
+     the scan-forced reload fails (a deferred module that does not parse),
+     the deferred closure is kept, so an unused broken `use lazy` does not
+     fail the run (Fable re-review: `this is not ( valid simple` demoted the
+     JIT). Each case is pinned by
      `module_loader::tests::lazy_tree_scan_flags_unnamed_effects`.
   3. Guard, in the AST prune that already runs
      (`mir::retain_reachable_ast_functions_naming`, one scan): if a kept item

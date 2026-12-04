@@ -291,24 +291,30 @@ use lazy app.tools.heavy.*          # glob
   - code that `main` can reach names one of those names, a top-level name
     declared anywhere in the part of the lazy target's import tree the closure
     does not already hold, or a method of an `impl`, trait impl or `extend`
-    there of a type its module does not declare (the JIT keeps methods by the
-    same bare-name rule);
+    there of a type its module does not declare (with the default methods of
+    a trait its module declares). The guard assumes such a method is reached
+    only by its bare name; the JIT prune itself keeps every trait-impl method;
   - that part of the tree (read as text, never parsed; comma imports and
     the package siblings a lazy `__init__.spl` pulls in are followed as the
-    eager load does) has such a foreign impl of a trait its module does not
-    declare, or with a method the runtime calls by convention (`__*`, `iter`,
-    `eq`, `to_string`, ...; allowed for a trait its module declares on a
-    builtin type: a primitive such as `text`, `Option`, `Result`, an array
-    or a tuple), a decorated method or a
-    non-method member; a `literal fn`; an inline `mod x:` body; a top-level
-    statement; a global initializer that calls a function; a column-0 line
-    the scan does not recognise (a bodiless `mod a.b` only declares `b`); a
-    deprecated
-    `std.ffi` import; an unreadable file; or `use` lines that do not parse;
-  - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`.
+    eager load does) has a function body named like a runtime function
+    (`rt_string_len`, ...: codegen-emitted calls bind to it); a foreign impl
+    of a trait its module does not declare, or with a method the runtime calls by convention (`__*`,
+    `iter`, `eq`, `to_string`, ...; allowed for a trait its module declares
+    on a builtin type: a primitive such as `text`, `Option`, `Result`, an
+    array or a tuple), a decorated method or a non-method member; a decorated
+    default method in a trait its module declares; a `literal fn`; an inline
+    `mod x:` body; a global initializer that calls a function; a column-0
+    line the scan does not recognise (a bodiless `mod a.b` only declares `b`;
+    a top-level statement, a decorator and an attribute such as `@init` or
+    `@export` are skipped, since none of them runs at load on the JIT lane); a
+    deprecated `std.ffi` import; an unreadable file; or `use` lines that do
+    not parse. If that eager load fails (a deferred module that does not
+    parse), the deferred closure is kept;
+  - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0` (the tree is then not
+    scanned).
 
-  A nested module's lazy target is still read for signature types. A deferred
-  module's top-level initializers do not run, as on the interpreter lane.
+  A nested module's lazy target is still read for signature types. On the
+  JIT lane no module's top-level statements run, deferred or not.
 - Native and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.
 - Seed limits: the load is triggered by a failed name lookup, so a local or

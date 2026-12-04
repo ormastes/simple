@@ -2173,11 +2173,11 @@ thread_local! {
     /// survive flattening, so the JIT lane can only see it here). A glob adds
     /// none; the JIT lane never defers one.
     static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// JIT lane: the files the eager load of every `use lazy` left unloaded
-    /// would read (`None` for one the scan cannot follow). After the load,
-    /// the part of their trees the closure lacks is scanned for its top-level
-    /// names and for items with an effect no name shows.
-    static DEFERRED_LAZY_TARGETS: RefCell<Vec<Option<PathBuf>>> = const { RefCell::new(Vec::new()) };
+    /// JIT lane: every `use lazy` the current deferring load left unloaded,
+    /// with its importer's directory. On demand, the part of their trees the
+    /// closure lacks is scanned for its top-level names and for items with an
+    /// effect no name shows ([`DeferredLazyLoad::deferred_names`]).
+    static DEFERRED_LAZY_TARGETS: RefCell<Vec<(UseStmt, PathBuf)>> = const { RefCell::new(Vec::new()) };
     /// JIT lane: modules the current deferring load parsed.
     static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// Set during `load_module_with_imports_reusing_parses`: these modules
@@ -2243,11 +2243,20 @@ fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
 /// `closure` (the modules the load flattened) lacks, or `None` when some
 /// module there must be loaded although nothing names it (see
 /// [`scan_lazy_tree_file`]). Text only: a deferred module is never parsed.
-fn scan_deferred_lazy_trees(roots: &[PathBuf], closure: &HashSet<PathBuf>) -> Option<HashSet<String>> {
+fn scan_deferred_lazy_trees(imports: &[(UseStmt, PathBuf)], closure: &HashSet<PathBuf>) -> Option<HashSet<String>> {
+    // Files in one directory share most imports: resolve each once.
+    let _resolve_scope = ResolveUseCacheScope::enter();
+    let mut work = Vec::new();
+    for (use_stmt, dir) in imports {
+        work.extend(lazy_use_target_files(use_stmt, dir)?);
+    }
     let mut names = HashSet::new();
+    let mut seen_spelled: HashSet<PathBuf> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut work: Vec<PathBuf> = roots.to_vec();
     while let Some(path) = work.pop() {
+        if !seen_spelled.insert(path.clone()) {
+            continue;
+        }
         let path = path.canonicalize().unwrap_or(path);
         if closure.contains(&path) || !seen.insert(path.clone()) {
             continue;
@@ -2259,29 +2268,44 @@ fn scan_deferred_lazy_trees(roots: &[PathBuf], closure: &HashSet<PathBuf>) -> Op
     Some(names)
 }
 
-/// An `impl` / `extend` block read by [`scan_lazy_tree_file`].
-struct ScannedImpl {
-    target: String,
+/// The runtime SFFI function names (`runtime_sffi::spec_for`, as a set): a
+/// local body named like one is a root of the JIT prune.
+fn runtime_function_names() -> &'static HashSet<&'static str> {
+    static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| crate::codegen::runtime_sffi::RUNTIME_FUNCS.iter().map(|spec| spec.name).collect())
+}
+
+/// A `trait` / `impl` / `extend` block read by [`scan_lazy_tree_file`].
+struct ScannedBlock {
+    /// The implemented type; `None` for a `trait` declaration.
+    target: Option<String>,
+    /// The implemented trait, or the declared one.
     trait_name: Option<String>,
+    /// Its `fn` / `me` members (for a trait: required and default methods).
     methods: Vec<String>,
-    /// A member line that is not a plain `fn` / `me` method.
+    /// An impl member that is not a plain `fn` / `me` method, or a decorated
+    /// trait method.
     opaque: bool,
 }
 
 /// One module of a deferred `use lazy` tree, read as text: its column-0
 /// declared names, the method names of each `impl` / trait impl / `extend`
-/// of a type it does not declare, and the files its `use` / `export` /
-/// `common use` lines resolve to (package siblings included, as the eager
-/// load takes them). `None` (load eagerly) when the module has an item with
-/// an effect no name shows -- a foreign impl of a trait it does not declare
-/// or with a method the runtime calls by convention (`__*`, `iter`, `eq`,
+/// of a type it does not declare (with the default methods of a trait the
+/// module declares), and the files its `use` / `export` / `common use` lines
+/// resolve to (package siblings included, as the eager load takes them). A
+/// top-level statement, decorator or root attribute is skipped: on the JIT
+/// lane none of them runs at load. `None` (load eagerly) when the module has
+/// an item with an effect no name shows -- a function body named like a
+/// runtime function (codegen-emitted calls bind to it), a foreign impl of a
+/// trait it does not declare or with
+/// a method the runtime calls by convention (`__*`, `iter`, `eq`,
 /// `to_string`, ...; allowed for its own trait on a builtin type), a `literal
-/// fn`, a top-level statement, a global initializer that calls something --
-/// or when the scan cannot tell: an unreadable file, `use` lines that do not
-/// parse, a foreign impl member that is not a plain method, an inline `mod`
-/// body, or a column-0 line it does not recognise.
+/// fn`, a global initializer that calls something -- or when the scan cannot
+/// tell: an unreadable file, `use` lines that do not parse, a foreign impl
+/// member that is not a plain method, an inline `mod` body, or a column-0
+/// line it does not recognise.
 fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
-    let raw = fs::read_to_string(path).ok()?.replace('\r', "");
+    let raw = read_module_source_text_cached(path).ok()?;
     let source = if raw.contains("@when") {
         crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?
     } else {
@@ -2297,9 +2321,9 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         })
     };
     let mut names: Vec<String> = Vec::new();
-    let mut impls: Vec<ScannedImpl> = Vec::new();
-    // The `impl` / `extend` block being read, and its member indentation.
-    let mut in_impl = false;
+    let mut blocks: Vec<ScannedBlock> = Vec::new();
+    // The `trait` / `impl` / `extend` block being read, and its member indentation.
+    let mut block: Option<ScannedBlock> = None;
     let mut member_indent: Option<usize> = None;
     // The module's import lines, one statement per line, parsed at the end.
     let mut use_src = String::new();
@@ -2322,8 +2346,11 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     for raw_line in source.lines() {
         let was_in_docstring = in_docstring;
         let code = strip_comment_outside_quotes(raw_line, &mut in_docstring);
+        if was_in_docstring {
+            continue;
+        }
         let trimmed = code.trim();
-        if was_in_docstring || trimmed.is_empty() {
+        if trimmed.is_empty() {
             continue;
         }
         if in_use {
@@ -2332,9 +2359,9 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         }
         if raw_line.starts_with([' ', '\t']) || trimmed.starts_with([')', ']', '}']) {
             // A body or continuation line; under a global initializer it is
-            // part of the value; in an `impl` block, a member line declares a
-            // method (anything else there: load eagerly).
-            if in_impl && raw_line.starts_with([' ', '\t']) {
+            // part of the value; in a `trait` / `impl` block, a member line
+            // declares a method (anything else in an impl: load eagerly).
+            if let Some(current) = block.as_mut().filter(|_| raw_line.starts_with([' ', '\t'])) {
                 let indent = raw_line.len() - raw_line.trim_start().len();
                 if indent == *member_indent.get_or_insert(indent) && !trimmed.starts_with('"') {
                     let mut rest = trimmed;
@@ -2345,14 +2372,14 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                             _ => break,
                         }
                     }
-                    let current = impls.last_mut()?;
                     match next_word(rest) {
                         Some(("fn" | "me", after_kw)) => match next_word(after_kw) {
                             Some((name, _)) => current.methods.push(name.to_string()),
                             None => current.opaque = true,
                         },
-                        // A decorator, associated item, or unknown member.
-                        _ => current.opaque = true,
+                        // A decorator, associated item, or unknown member; in
+                        // a trait only a decorator counts.
+                        _ => current.opaque |= current.target.is_some() || rest.starts_with('@'),
                     }
                 }
             }
@@ -2362,19 +2389,34 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             continue;
         }
         in_global_init = false;
-        in_impl = false;
+        blocks.extend(block.take());
         member_indent = None;
-        if trimmed.starts_with(['@', '"']) {
-            // A decorator (its item is classified on its own line) or a
-            // module docstring.
+        if trimmed.starts_with('"') {
+            // A module docstring.
             continue;
         }
+        // Decorators and `@name` attributes, on their own line or before the
+        // item. The JIT prune keeps a decorated or root-attributed function
+        // as a root, but on the JIT lane neither the decorator nor an
+        // `@init` / `@constructor` / `@export` / `@entry` body runs at load
+        // (nor a `__module_init*` one), so it shows no effect.
         let mut rest = trimmed;
+        while let Some(after_at) = rest.strip_prefix('@') {
+            rest = skip_balanced_parens(next_word(after_at)?.1).trim_start();
+        }
+        if rest.is_empty() {
+            continue;
+        }
         let mut saw_export = false;
+        let mut saw_extern = false;
         while let Some((word, after)) = next_word(rest) {
             match word {
                 "pub" => rest = skip_balanced_parens(after),
-                "priv" | "internal" | "async" | "extern" | "unsafe" | "mut" => rest = after,
+                "extern" => {
+                    saw_extern = true;
+                    rest = after;
+                }
+                "priv" | "internal" | "async" | "unsafe" | "mut" => rest = after,
                 "export" => {
                     saw_export = true;
                     rest = after;
@@ -2389,8 +2431,23 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             return None;
         };
         match kw {
-            "fn" | "me" | "type" | "alias" | "class" | "struct" | "enum" | "trait" | "bitfield" | "actor" | "unit"
-            | "macro" | "mixin" | "newtype" => names.extend(next_word(after_kw).map(|(name, _)| name.to_string())),
+            "fn" | "me" => {
+                if let Some((name, _)) = next_word(after_kw) {
+                    // A body named like a runtime function takes the calls
+                    // codegen emits to it (a root of the JIT prune too).
+                    if !saw_extern && runtime_function_names().contains(name) {
+                        return None;
+                    }
+                    names.push(name.to_string());
+                }
+            }
+            "type" | "alias" | "class" | "struct" | "enum" | "bitfield" | "actor" | "unit" | "macro" | "mixin"
+            | "newtype" => names.extend(next_word(after_kw).map(|(name, _)| name.to_string())),
+            "trait" => {
+                let name = next_word(after_kw).map(|(name, _)| name.to_string());
+                names.extend(name.clone());
+                block = Some(ScannedBlock { target: None, trait_name: name, methods: Vec::new(), opaque: false });
+            }
             "let" | "val" | "var" | "const" | "static" => {
                 let (lhs, rhs) = after_kw.split_once('=').unwrap_or((after_kw, ""));
                 let lhs = lhs.split(':').next().unwrap_or(lhs);
@@ -2409,17 +2466,16 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                     Some((trait_part, target)) => (Some(next_word(trait_part)?.0.to_string()), target),
                     None => (None, header),
                 };
-                impls.push(ScannedImpl {
-                    target: match target.trim_start().chars().next() {
+                block = Some(ScannedBlock {
+                    target: Some(match target.trim_start().chars().next() {
                         Some('[') => "[]".to_string(),
                         Some('(') => "()".to_string(),
                         _ => next_word(target)?.0.to_string(),
-                    },
+                    }),
                     trait_name,
                     methods: Vec::new(),
                     opaque: false,
                 });
-                in_impl = true;
             }
             // `mod a.b` names a submodule the flattening load does not open;
             // an inline `mod a:` body is not read here.
@@ -2429,36 +2485,59 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             // `export a, b` / `export a from m` is a (re-)export, no declaration.
             "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
             _ if saw_export => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
-            // A top-level statement, a `literal fn`, or a form not known here.
+            // A top-level statement: the JIT lane never runs one.
+            "print" | "if" | "elif" | "else" | "for" | "while" | "match" | "loop" | "return" | "assert" | "pass" => {}
+            // (An assignment's target joins the names, in case it binds one.)
+            _ if after_kw.trim_start().starts_with(['(', '.', '[', '='])
+                || ["+=", "-=", "*=", "/="].iter().any(|op| after_kw.trim_start().starts_with(op)) =>
+            {
+                names.push(kw.to_string())
+            }
+            // A `literal fn`, or a form not known here.
             _ => return None,
         }
     }
+    blocks.extend(block);
     // An impl of a type this module declares is reached through that type's
-    // name. A foreign one is reached only through its methods' names -- the
-    // same rule the JIT prune keeps methods by. It is loaded eagerly when a
-    // member is not a plain method, when its trait is declared elsewhere (it
-    // may be a runtime protocol), or when the runtime may call a method
-    // without its name (`__*`, `iter`, `eq`, `to_string`, ...) -- except a
-    // module-declared trait on a builtin type (primitive, `Option`, `Result`,
-    // array, tuple), whose values the runtime handles natively.
+    // name. A foreign one is reached only through the names of its methods
+    // and, for a trait the module declares, the trait's default methods: the
+    // guard's assumption (the JIT prune itself keeps every trait-impl
+    // method). It is loaded eagerly when a member is not a plain method, when
+    // its trait is declared elsewhere (it may be a runtime protocol), or when
+    // the runtime may call a method without its name (`__*`, `iter`, `eq`,
+    // `to_string`, ...) -- except a module-declared trait on a builtin type
+    // (primitive, `Option`, `Result`, array, tuple), whose values the runtime
+    // handles natively.
     const BUILTINS: &[&str] = &[
         "text", "str", "char", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "isize",
         "usize", "Option", "Result", "[]", "()",
     ];
+    let declared_traits: HashMap<&str, &ScannedBlock> = blocks
+        .iter()
+        .filter(|scanned| scanned.target.is_none())
+        .filter_map(|scanned| Some((scanned.trait_name.as_deref()?, scanned)))
+        .collect();
     let mut method_names = Vec::new();
-    for scanned in impls.iter().filter(|scanned| !names.contains(&scanned.target)) {
+    for scanned in &blocks {
+        let Some(target) = scanned.target.as_ref().filter(|target| !names.contains(target)) else {
+            continue;
+        };
         let own_trait = scanned.trait_name.as_ref().map(|name| names.contains(name));
-        let convention_safe = own_trait == Some(true) && BUILTINS.contains(&scanned.target.as_str());
+        let trait_block = scanned.trait_name.as_deref().and_then(|name| declared_traits.get(name));
+        let methods: Vec<&String> =
+            scanned.methods.iter().chain(trait_block.into_iter().flat_map(|declared| &declared.methods)).collect();
+        let convention_safe = own_trait == Some(true) && BUILTINS.contains(&target.as_str());
         if scanned.opaque
+            || trait_block.is_some_and(|declared| declared.opaque)
             || own_trait == Some(false)
             || (!convention_safe
-                && scanned.methods.iter().any(|method| {
+                && methods.iter().any(|method| {
                     method.starts_with("__") || crate::mir::ast_reachability::IMPLICIT_METHODS.contains(&method.as_str())
                 }))
         {
             return None;
         }
-        method_names.extend(scanned.methods.iter().cloned());
+        method_names.extend(methods.into_iter().cloned());
     }
     names.extend(method_names);
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -2553,16 +2632,35 @@ pub fn load_module_with_imports_deferring_lazy(
 /// Result of [`load_module_with_imports_deferring_unnamed_lazy`].
 pub struct DeferredLazyLoad {
     pub module: Module,
-    /// Every name the `use lazy` imports left unloaded (entry and nested
-    /// modules) would have brought in: aliases, their source names, and each
-    /// top-level name of the part of their trees the closure lacks. `None`
-    /// when that part holds an item with an effect no name shows (a foreign
-    /// `impl`, a top-level statement, ...), or one the scan cannot read: the
-    /// caller must reload eagerly.
-    pub deferred_names: Option<HashSet<String>>,
+    /// The names bound by the `use lazy` imports left unloaded (entry and
+    /// nested modules): aliases and their source names.
+    pub binding_names: HashSet<String>,
+    /// Those imports, each with its importer's directory.
+    deferred: Vec<(UseStmt, PathBuf)>,
+    /// The modules the load flattened (only kept when `deferred` is not empty).
+    closure: HashSet<PathBuf>,
     /// Every module parsed; hand it to
     /// [`load_module_with_imports_reusing_parses`] for an eager reload.
     pub parsed: HashSet<PathBuf>,
+}
+
+impl DeferredLazyLoad {
+    /// Whether any `use lazy` was left unloaded.
+    pub fn defers_any(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// Every name the unloaded imports would have brought in: the binding
+    /// names and each top-level name of the part of their trees the closure
+    /// lacks (read as text). `None` when that part holds an item with an
+    /// effect no name shows (a foreign `impl` the guard cannot follow, a
+    /// root function, ...), or one the scan cannot read: the caller must
+    /// reload eagerly.
+    pub fn deferred_names(&self) -> Option<HashSet<String>> {
+        let mut names = scan_deferred_lazy_trees(&self.deferred, &self.closure)?;
+        names.extend(self.binding_names.iter().cloned());
+        Some(names)
+    }
 }
 
 /// JIT lane load. A `use lazy` whose importer names a name it binds is loaded
@@ -2581,7 +2679,7 @@ fn load_deferring_lazy(
     visited: &mut HashSet<PathBuf>,
     only_unnamed: bool,
 ) -> Result<DeferredLazyLoad, CompileError> {
-    struct Restore(bool, bool, HashSet<String>, Vec<Option<PathBuf>>, HashSet<PathBuf>);
+    struct Restore(bool, bool, HashSet<String>, Vec<(UseStmt, PathBuf)>, HashSet<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
@@ -2599,19 +2697,12 @@ fn load_deferring_lazy(
         DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     );
     let module = load_module_with_imports(path, visited)?;
-    let targets = DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut()));
-    let deferred_names = targets
-        .into_iter()
-        .collect::<Option<Vec<PathBuf>>>()
-        .and_then(|targets| scan_deferred_lazy_trees(&targets, visited))
-        .map(|tree_names| {
-            let mut names = DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut()));
-            names.extend(tree_names);
-            names
-        });
+    let deferred = DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut()));
     Ok(DeferredLazyLoad {
         module,
-        deferred_names,
+        binding_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        closure: if deferred.is_empty() { HashSet::new() } else { visited.clone() },
+        deferred,
         parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     })
 }
@@ -3491,6 +3582,14 @@ fn sibling_package_module_path(resolved: &Path) -> Option<PathBuf> {
     }
 }
 
+thread_local! {
+    /// [`collect_matching_package_sibling_paths`] per package `__init__.spl`
+    /// and requested names: the JIT lane's `use lazy` scan and the eager load
+    /// both ask, each listing the directory and reading every sibling. Per
+    /// process, dropped by [`clear_module_source_text_cache`].
+    static PACKAGE_SIBLING_PATHS: RefCell<HashMap<(PathBuf, Vec<String>), Vec<PathBuf>>> = RefCell::new(HashMap::new());
+}
+
 fn collect_matching_package_sibling_paths(
     package_init_path: &Path,
     use_stmt: &UseStmt,
@@ -3501,6 +3600,11 @@ fn collect_matching_package_sibling_paths(
 
     let mut requested_names = Vec::new();
     requested_import_names(&use_stmt.target, &mut requested_names);
+    let key = (package_init_path.to_path_buf(), requested_names);
+    if let Some(hit) = PACKAGE_SIBLING_PATHS.with(|c| c.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let requested_names = &key.1;
 
     let mut sibling_files: Vec<PathBuf> = match fs::read_dir(package_dir) {
         Ok(entries) => entries
@@ -3511,7 +3615,7 @@ fn collect_matching_package_sibling_paths(
                         .file_name()
                         .is_some_and(|name| name != "__init__.spl" && name != "mod_stub.spl")
                     && p_is_file(&path)
-                    && file_might_define_requested_symbol(path, &requested_names)
+                    && file_might_define_requested_symbol(path, requested_names)
             })
             .collect(),
         Err(e) => {
@@ -3523,6 +3627,7 @@ fn collect_matching_package_sibling_paths(
     };
 
     sibling_files.sort();
+    PACKAGE_SIBLING_PATHS.with(|c| c.borrow_mut().insert(key, sibling_files.clone()));
     Ok(sibling_files)
 }
 
@@ -3592,6 +3697,7 @@ thread_local! {
 pub fn clear_module_source_text_cache() {
     MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow_mut().clear());
     PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().clear());
+    PACKAGE_SIBLING_PATHS.with(|c| c.borrow_mut().clear());
 }
 
 /// Read `path` (already canonicalized by the caller) once per process,
@@ -3734,12 +3840,8 @@ fn load_module_with_imports_internal(
                     if let Some(names) = lazy_binding_names(use_stmt) {
                         DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
                     }
-                    // `None`: a target the scan cannot follow (it reloads eagerly).
-                    let files = lazy_use_target_files(use_stmt, path.parent().unwrap_or(Path::new(".")));
-                    DEFERRED_LAZY_TARGETS.with(|log| match files {
-                        Some(files) => log.borrow_mut().extend(files.into_iter().map(Some)),
-                        None => log.borrow_mut().push(None),
-                    });
+                    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    DEFERRED_LAZY_TARGETS.with(|log| log.borrow_mut().push((use_stmt.clone(), dir)));
                 }
                 items.push(item);
                 continue;
@@ -4408,9 +4510,9 @@ mod tests {
 
         let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new())
             .expect("a lazy target must not be parsed while deferring");
+        let mut names: Vec<_> = load.deferred_names().expect("the lazy target has no unnamed effect").into_iter().collect();
         let module = load.module;
         assert_eq!(load.parsed.len(), 2, "entry and mid were parsed, the lazy target was not");
-        let mut names: Vec<_> = load.deferred_names.expect("the lazy target has no unnamed effect").into_iter().collect();
         names.sort();
         assert_eq!(names, ["b2", "broken", "lazy_broken"], "entry and nested `use lazy` names are both logged");
         assert_eq!(
@@ -4421,7 +4523,7 @@ mod tests {
         let plain = temp.path().join("plain.spl");
         fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
         let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
-        assert!(again.deferred_names.is_some_and(|names| names.is_empty()), "each load starts from an empty log");
+        assert!(again.deferred_names().is_some_and(|names| names.is_empty()), "each load starts from an empty log");
     }
 
     /// The JIT `use lazy` tree scan: each form with an effect no name shows,
@@ -4445,13 +4547,26 @@ mod tests {
         // join the guard set.
         for (label, src, want) in [
             ("foreign impl", "impl Pt:\n    \"\"\"doc\"\"\"\n    fn dbl(self) -> i64:\n        self.x * 2\n\n    me bump():\n        pass\n", vec!["dbl", "bump"]),
-            ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n", vec!["Show", "show"]),
+            ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n", vec!["Show", "show", "show"]),
             ("foreign extend", "extend Pt:\n    pub static fn twice(v: i64) -> i64:\n        v * 2\n", vec!["twice"]),
-            ("own trait on a primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for text:\n    fn hash() -> i64:\n        0\n", vec!["Hash", "hash"]),
+            ("own trait on a primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for text:\n    fn hash() -> i64:\n        0\n", vec!["Hash", "hash", "hash"]),
             (
                 "own trait on builtin generics, arrays and tuples",
-                "trait Hash:\n    fn hash() -> i64\nimpl<T> Hash for Option<T> where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<T> Hash for [T] where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<A, B> Hash for (A, B) where A: Hash, B: Hash:\n    fn hash() -> i64:\n        0\n",
-                vec!["Hash", "hash", "hash", "hash"],
+                "trait Hash:\n    fn hash() -> i64\nimpl<T> Hash for Option<T> where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<T, E> Hash for Result<T, E> where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<T> Hash for [T] where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<A, B> Hash for (A, B) where A: Hash, B: Hash:\n    fn hash() -> i64:\n        0\n",
+                vec!["Hash", "hash", "hash", "hash", "hash", "hash", "hash", "hash", "hash"],
+            ),
+            (
+                "own trait's default methods on a foreign type",
+                "trait Sized2:\n    fn base(self) -> i64\n    fn twice(self) -> i64:\n        self.base() * 2\nimpl Sized2 for Pt:\n    fn base(self) -> i64:\n        self.x\n",
+                vec!["Sized2", "base", "base", "twice"],
+            ),
+            ("top-level statements (never run on the JIT)", "print \"loaded\"\nsetup()\n", vec!["setup"]),
+            ("effect decorator and plain attribute", "@unsafe\n@inline\nfn f() -> i64:\n    1\n", vec!["f"]),
+            ("decorated class", "@my_hook\nclass K:\n    x: i64\n", vec!["K"]),
+            (
+                "decorated, root-attributed and extern fns (none runs at load on the JIT)",
+                "@my_hook\nfn on_load():\n    pass\n@init\nfn setup():\n    pass\n#[export]\nfn exported() -> i64:\n    1\n@my_hook fn same_line():\n    pass\nfn __module_init_x():\n    pass\nextern fn rt_arena_new() -> i64\n",
+                vec!["on_load", "setup", "exported", "same_line", "__module_init_x", "rt_arena_new"],
             ),
             ("local impl with a decorated method", "class Pt:\n    x: i64\nimpl Pt:\n    @inline\n    fn close():\n        pass\n", vec!["Pt"]),
             ("submodule declaration", "mod math.special\n", vec!["special"]),
@@ -4467,7 +4582,10 @@ mod tests {
             ("foreign impl with a non-method member", "impl Pt:\n    val SCALE = 2\n"),
             ("own trait with a runtime-called method on a non-primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for Pt:\n    fn hash() -> i64:\n        0\n"),
             ("inline module body", "mod inner:\n    fn f() -> i64:\n        1\n"),
-            ("top-level statement", "print \"loaded\"\n"),
+            ("runtime SFFI name", "fn rt_arena_new() -> i64:\n    0\n"),
+            ("own trait with a decorated default on a foreign type", "trait T2:\n    @my_hook\n    fn go(self):\n        pass\nimpl T2 for Pt:\n    fn base(self) -> i64:\n        1\n"),
+            ("own trait whose default the runtime calls, on a foreign type", "trait T3:\n    fn to_string(self) -> text:\n        \"t\"\nimpl T3 for Pt:\n    fn base(self) -> i64:\n        1\n"),
+            ("a line that is not Simple", "this is not ( valid simple\n"),
             ("calling initializer", "val REG = register_all()\n"),
             ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
             ("literal fn", "literal fn _km(s: text) -> i64:\n    0\n"),
@@ -4501,7 +4619,7 @@ mod tests {
 
         let eager = load_module_with_imports(&entry, &mut HashSet::new()).expect("eager load");
         let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
-        let deferred = first.deferred_names.as_ref().map(HashSet::len);
+        let deferred = first.deferred_names().as_ref().map(HashSet::len);
         assert_eq!(deferred, Some(3), "`hv` and its source `heavy_value` + `heavy`; mid names heavy_value, so its tree is in the closure");
         let reloaded =
             load_module_with_imports_reusing_parses(&entry, &mut HashSet::new(), first.parsed).expect("reload");
@@ -4513,7 +4631,7 @@ mod tests {
         fs::write(&named, "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
         let eager = load_module_with_imports(&named, &mut HashSet::new()).expect("eager load");
         let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
-        assert!(split.deferred_names.is_some_and(|names| names.is_empty()));
+        assert!(split.deferred_names().is_some_and(|names| names.is_empty()));
         assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
     }
 
