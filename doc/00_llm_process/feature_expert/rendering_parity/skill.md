@@ -280,9 +280,35 @@ separators or `..` and equal comparisons are rejected without publishing.
   every other page at 1x and all 8 at 4x stay 0. Probe trap: Skia's own
   `drawString` LCD goes through FT_Render_Glyph (FreeType Harmony LCD) and
   does NOT match Chrome (crossbar 0e0e0e vs 000000); use the path route.
-  Probe trap 2: the abs-positioned fractional-left selects in the probe page
-  render at other pen phases than Chrome (1598 px over tol 8 on head; not
-  investigated, base not measured), a separate gap.
+- Form-control text at a fractional ABSOLUTE left (2026-12-05). Chrome
+  does not pixel-snap a select label / text input value / textarea value:
+  pen = LayoutUnit left (CSS length truncated onto 1/(64 k) CSS px) + frame
+  (+ inner start 4 for select), then the quarter glyph phase. Ruler proof
+  (an abs span at an on-grid left is pixel-identical to the select row):
+  1x select 99.12 == span 112.109375 / 112.12, not 112.125 (LU round); 4x
+  select 99.03 == span 112.02734375 (1/256 floor), not 112.03125. Simple
+  snapped the abs box (`box_x_snap`, halves up) and only recorded the
+  remainder as `box_line_start_err`, which the control text paths never read
+  (they read `pen_origin_milli`; the inline loop records it for in-flow
+  controls). Fix: `abs_control_pen_origin_record` (layout_engine) forwards
+  the snap remainder as the control's pen origin; `_decl_inset_exact_milli`
+  takes the device LayoutUnit grid like margins (px / em / rem / bare only;
+  other units keep the 1/64 floor). At k = 1 every abs `<input>` gets the
+  pen (a button-type label sized to its box reads it, as in-flow), at k > 1
+  only column-sized ones, matching the inline site
+  (form_control_text_fractional_left_chrome159_spec, red 0/8 -> 8/8). Probe
+  (4 abs selects at 99/99.25/99.5/99.75): 1x 1598 -> 0 px; it predates
+  #14284 (pre-#14284 base e0a759b533e: 2225 px). Residuals, separate gaps: (a) the
+  `examples/06_io/ui/web_render_page_ppm.spl` driver draws form-control
+  labels GRAY at 1x when the page has no plain text node (Chrome LCD); the
+  spec render API draws LCD on the same page; probe with a plain text node;
+  (b) `<button>` at any left incl. integer: 1x one border column at the
+  right edge (x 149, 46 px per button); 4x 45 px of border AA (144 vs 168,
+  max_delta 24), not a width error; (c) `right:100.25px` select at 4x is 1
+  CSS px off (4450 px, base too); (d) select label clip at k > 1 is CSS
+  floor, not Chrome's device edge: 99.13 `jAlpha` hook keeps 8 px at 4x.
+  Not probed: `position:fixed` controls, and flex / grid / float controls
+  placed by the other `box_x_snap` callers.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
