@@ -28,7 +28,7 @@
 # measured coverages (`_fcc_hairline_ring`). The Draw IR producer lowers a
 # span to one rect; the staging raster blends it.
 
-use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{e2d_disc_alpha_grid}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{e2d_disc_alpha_grid, engine2d_oval_fill_aaa_grid, engine2d_oval_fill_aaa_grid_quads, engine2d_convex_poly_fill_aaa_grid, engine2d_rrect_fill_aaa_corner_cells}
 
 val _FCC_ONE: i64 = 64
 val _FCC_SUB: i64 = 8
@@ -342,6 +342,170 @@ fn _fcc_remember(key: text, spans: ChromeSpans) -> ChromeSpans:
     g_fcc_cache_vals.push(spans)
     spans
 
+
+# ---- k > 1: Skia's analytic AA (SkScan_AAAPath) of Chrome's vector parts ----
+#
+# Blink's ThemePainterDefault scales the canvas by the zoom and NativeThemeBase
+# then draws in CSS px (ui/native_theme/native_theme_base.cc,
+# PaintCheckboxRadioCommon / PaintCheckbox / PaintRadio):
+# - background: rrect of the square inset 0.2 px, radius 2 (checkbox) or
+#   side / 2 (radio), white;
+# - border (unchecked checkbox, any radio): 1 px stroke of the square inset
+#   0.5 px, same radius, #767676 or the accent when checked;
+# - checked checkbox: accent rrect of the whole square, then the check, a
+#   0.16 x side wide butt / miter stroke through (0.2, 0.5) (0.4, 0.7)
+#   (0.8, 0.2) x side;
+# - checked radio: accent dot, the square inset 0.2 x side.
+# Skia fills every one of them as a device-space path with analytic AA: the
+# ovals and rrects through the convex AAA walk (`engine2d_oval_fill_aaa_grid`,
+# `engine2d_rrect_fill_aaa_corner_cells`), a stroked ring as its outer contour
+# minus its inner one, and the check mark polygon by exact area.
+
+# Grid cell (0 untouched, else alpha + 1) -> alpha 0..255.
+fn _fcc_cell_alpha(c: i32) -> i32:
+    if c <= 0: 0 elif c >= 256: 255 else: c - 1
+
+# Alpha grid (side x side) of a circle of diameter d whose box starts at (l, l),
+# filled in its own integer frame as Skia bounds the path. `level` < 0 cuts
+# each conic quarter the way a path FILL does (computeQuadPOW2); otherwise
+# into 2^level quads, as SkStroke emits a stroke contour.
+fn _fcc_oval_alphas(l: f64, d: f64, side: i32, level: i32) -> [i32]:
+    val g = l.floor() as i32
+    val fl = l - (g as f64)
+    var n = (fl + d).ceil() as i32
+    n = n + (n % 2)
+    val cells = if level < 0: engine2d_oval_fill_aaa_grid(fl, fl, d, n) else: engine2d_oval_fill_aaa_grid_quads(fl, fl, d, n, level)
+    var out: [i32] = [0; side * side]
+    var i = 0
+    # cpu-lane-loop-ok: the cells of one control's circle (side x side at most)
+    while i < n * n:
+        val x = g + i % n
+        val y = g + i / n
+        if x >= 0 and x < side and y >= 0 and y < side:
+            out[y * side + x] = _fcc_cell_alpha(cells[i])
+        i = i + 1
+    out
+
+# Halvings SkStroke applies to a quarter of a stroke contour of device radius
+# r: it accepts a quad (ends on the contour, control at the tangents' meet)
+# whose midpoint is within 1 / (4 resScale) local px, i.e. 1 / 4 device px,
+# of the contour (SkPathStroker::strokeCloseEnough, fInvResScale).
+fn _fcc_stroke_quad_level(r: f64) -> i32:
+    var level = 0
+    var half = 0.7853981633974483
+    # cpu-lane-loop-ok: at most 5 halvings of one quarter arc
+    while level < 5:
+        val c = half.cos()
+        if r * ((c + 1.0 / c) * 0.5 - 1.0) <= 0.25:
+            return level
+        half = half * 0.5
+        level = level + 1
+    level
+
+# Alpha grid (side x side) of the integer rrect [off, off + size)^2, radius r.
+fn _fcc_rrect_alphas(off: i32, size: i32, r: i32, side: i32) -> [i32]:
+    var out: [i32] = [0; side * side]
+    val cells = engine2d_rrect_fill_aaa_corner_cells(size, size, r, r, r, r)
+    val n = r * r
+    var y = 0
+    # cpu-lane-loop-ok: rows of one control's rrect (side at most)
+    while y < size:
+        var x = 0
+        # cpu-lane-loop-ok: columns of one row of the rrect
+        while x < size:
+            var a = 255
+            if y < r and x < r:
+                a = _fcc_cell_alpha(cells[y * r + x])
+            elif y < r and x >= size - r:
+                a = _fcc_cell_alpha(cells[n + y * r + (x - (size - r))])
+            elif y >= size - r and x >= size - r:
+                a = _fcc_cell_alpha(cells[2 * n + (y - (size - r)) * r + (x - (size - r))])
+            elif y >= size - r and x < r:
+                a = _fcc_cell_alpha(cells[3 * n + (y - (size - r)) * r + x])
+            val gx = off + x
+            val gy = off + y
+            if gx >= 0 and gx < side and gy >= 0 and gy < side:
+                out[gy * side + gx] = a
+            x = x + 1
+        y = y + 1
+    out
+
+fn _fcc_minus(a: [i32], b: [i32]) -> [i32]:
+    var out: [i32] = []
+    var i = 0
+    # cpu-lane-loop-ok: one control's alpha grid
+    while i < a.len():
+        val v = a[i] - b[i]
+        out.push(if v < 0: 0 else: v)
+        i = i + 1
+    out
+
+# Intersection of the lines (p + t u) and (q + s v).
+fn _fcc_meet(px: f64, py: f64, ux: f64, uy: f64, qx: f64, qy: f64, vx: f64, vy: f64) -> [f64]:
+    val den = ux * vy - uy * vx
+    val t = ((qx - px) * vy - (qy - py) * vx) / den
+    [px + ux * t, py + uy * t]
+
+# Alpha grid of the check mark: the outline of the butt-capped, miter-joined
+# stroke of (x0 y0) (x1 y1) (x2 y2), half width hw, by exact area.
+fn _fcc_mark_alphas(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, hw: f64, side: i32) -> [i32]:
+    val ax = x1 - x0
+    val ay = y1 - y0
+    val al = (ax * ax + ay * ay).sqrt()
+    val bx = x2 - x1
+    val by = y2 - y1
+    val bl = (bx * bx + by * by).sqrt()
+    val nax = 0.0 - ay / al * hw
+    val nay = ax / al * hw
+    val nbx = 0.0 - by / bl * hw
+    val nby = bx / bl * hw
+    val jp = _fcc_meet(x0 + nax, y0 + nay, ax, ay, x2 + nbx, y2 + nby, bx, by)
+    val jm = _fcc_meet(x0 - nax, y0 - nay, ax, ay, x2 - nbx, y2 - nby, bx, by)
+    # Two convex halves split along the join's inner-to-outer diagonal, each
+    # through the convex AAA walk; their seam lies inside the stroke.
+    val n = side + side % 2
+    val q1 = engine2d_convex_poly_fill_aaa_grid([x0 + nax, jp[0], jm[0], x0 - nax], [y0 + nay, jp[1], jm[1], y0 - nay], n)
+    val q2 = engine2d_convex_poly_fill_aaa_grid([jp[0], x2 + nbx, x2 - nbx, jm[0]], [jp[1], y2 + nby, y2 - nby, jm[1]], n)
+    var out: [i32] = []
+    var y = 0
+    # cpu-lane-loop-ok: rows of one control's check mark grid
+    while y < side:
+        var x = 0
+        # cpu-lane-loop-ok: columns of one row of the check mark grid
+        while x < side:
+            val a = _fcc_cell_alpha(q1[y * n + x]) + _fcc_cell_alpha(q2[y * n + x])
+            out.push(if a > 255: 255 else: a)
+            x = x + 1
+        y = y + 1
+    out
+
+# The enabled checkbox / radio at device scale k > 1 (side = side_css x k).
+fn _fcc_checkable_analytic(radio: bool, side: i32, k: i32, checked: bool, on: u32) -> ChromeSpans:
+    var out = ChromeSpans(xs: [], ys: [], ws: [], hs: [], colors: [])
+    val s = side as f64
+    val kf = k as f64
+    val ring = if checked: on else: _FCC_BORDER
+    if radio:
+        out = _fcc_append_grid(out, _fcc_oval_alphas(0.2 * kf, s - 0.4 * kf, side, -1), 0, 0, side, side, _FCC_FILL)
+        val outer = _fcc_oval_alphas(0.0, s, side, _fcc_stroke_quad_level(s * 0.5))
+        val inner = _fcc_oval_alphas(kf, s - 2.0 * kf, side, _fcc_stroke_quad_level(s * 0.5 - kf))
+        out = _fcc_append_grid(out, _fcc_minus(outer, inner), 0, 0, side, side, ring)
+        if checked:
+            out = _fcc_append_grid(out, _fcc_oval_alphas(0.2 * s, 0.6 * s, side, -1), 0, 0, side, side, on)
+        return out
+    val r = 2 * k
+    # Background inset 0.2 px: Skia's rrect of [0.2k, side - 0.2k], 1/64 px.
+    val full = (side as i64) * _FCC_ONE
+    val bg_inset = (k as i64) * _FCC_ONE / 5
+    out = _fcc_append(out, _fcc_rrect(0, bg_inset, bg_inset, full - bg_inset, full - bg_inset, (r as i64) * _FCC_ONE, 0), 0, 0, side, side, _FCC_FILL, false)
+    if not checked:
+        val outer = _fcc_rrect_alphas(0, side, r + k / 2, side)
+        val inner = _fcc_rrect_alphas(k, side - 2 * k, r - k / 2, side)
+        return _fcc_append_grid(out, _fcc_minus(outer, inner), 0, 0, side, side, ring)
+    out = _fcc_append_grid(out, _fcc_rrect_alphas(0, side, r, side), 0, 0, side, side, on)
+    val mark = _fcc_mark_alphas(0.2 * s, 0.5 * s, 0.4 * s, 0.7 * s, 0.8 * s, 0.2 * s, 0.08 * s, side)
+    _fcc_append_grid(out, mark, 0, 0, side, side, if _fcc_accent_needs_dark_mark(on): _FCC_DARK_MARK else: _FCC_FILL)
+
 # Checkbox or radio of `side_css` CSS px at device scale k, origin at the
 # square's top-left device px. `accent` 0 selects Chrome's #0075ff.
 # reason: side and k are a CSS px count and a dimensionless device ratio; accent is an ARGB word.
@@ -358,6 +522,8 @@ pub fn chrome_checkable_spans(radio: bool, side_css: i32, k: i32, checked: bool,
     val on = if accent != 0u32: accent else: _FCC_ACCENT
     val fill = if disabled: _FCC_DISABLED_FILL else: _FCC_FILL
     val ring_off = if disabled: _FCC_DISABLED_BORDER else: _FCC_BORDER
+    if k > 1 and not disabled and (radio or checked or k % 2 == 0):
+        return _fcc_remember(key, _fcc_checkable_analytic(radio, side, k, checked, on))
     var out = ChromeSpans(xs: [], ys: [], ws: [], hs: [], colors: [])
     # Chrome's measured checked parts at k == 1 (13 px, enabled).
     val measured_on = checked and not disabled and k == 1 and side == 13

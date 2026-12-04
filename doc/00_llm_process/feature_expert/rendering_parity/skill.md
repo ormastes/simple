@@ -87,6 +87,74 @@ separators or `..` and equal comparisons are rejected without publishing.
   (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
   (`shaders/font_atlas_batch.comp`, quad-level gate) still drops such quads to
   gray.
+- Gray glyphs (k=4 body text, 64 device px, above the LCD cutoff) must take
+  their quarter phase from whole font-unit pens, not milli pens: a unit is
+  31.25 milli there, so a pen on an exact quarter tie (`e` of
+  `<code>button</code> values`, 526.375 device px) read 526.374... and rounded
+  DOWN where Chrome (SkFixed + 1/8, floor) rounds up
+  (`font_renderer.spl` `_lcd_apply_pen_phases`, `gray_units`;
+  gray_glyph_unit_pen_tie_k4_chrome159_spec). 2026-12-04, seed f43f68c218e,
+  catalog 4x px: forms-media 4085 -> 2025, overview 581 -> 270, others and
+  all of 1x identical; Chrome-GPU column overview 695 -> 383, forms-media
+  4021 -> 1963 (vs 2026-12-03 GPU frames: no X display here for a fresh GPU
+  leg). Remaining forms-media 4x clusters (2025 px): checkbox/radio
+  edge AA and checkmark geometry (387 px; fixed 2026-12-04, see the
+  checkbox / radio bullet below), the `Exercise controls`
+  white-on-#4f46e5 label (986 px, same pen; fixed by the A8 preblend below:
+  Simple was LIGHTER than Chrome there, not heavier), other text.
+- Gray (A8) glyphs take Skia's SkMaskGamma preblend, chosen by the text
+  colour's luminance (`engine2d_gray_preblend`, `lcd_s32_tables.spl`; spec
+  gray_glyph_light_text_preblend_k4_chrome159_spec). Skia source
+  (`~/skia-n2/skia/src/core/SkScalerContext.cpp`): MakeRecAndEffects stores
+  CanonicalColor(paint) (3 bits/channel); PreprocessRec makes it gray
+  `(54r + 183g + 19b) >> 8` for kA8; the mask goes through
+  `applyLUTToA8Mask(mask, fPreBlend.fG)`, the same tables (gamma 76/64,
+  contrast 51/255) as LCD. White text is lifted (coverage^(64/76)); table 0
+  (dark) is near identity, but still moved high-coverage dark pixels 4-5
+  levels toward Chrome. A mask filter (blurred text-shadow) ignores the
+  preblend (`Engine2D.set_gray_preblend(false)` in draw_ir_adv). 2026-12-04,
+  seed f43f68c218e, catalog 4x px over tol 8 (base -> head): overview 270 ->
+  263, html 933 -> 230, css-layout 1372 -> 471, css-paint 614 -> 588,
+  forms-media 2025 -> 1025, animation 539 -> 488, evidence 61 -> 57, tab-bar
+  1116 -> 518; 1x identical; Chrome-GPU column (2026-12-03 frames) also
+  dropped on all 8 (e.g. forms-media 1963 -> 913, tab-bar 1048 -> 375). Vulkan / CUDA / Metal gray font kernels and the
+  common `font_atlas_subrect_pixels` used by GPU fallbacks do not apply it yet.
+- Probe trap: a headless window shorter than the browser-UI deficit leaves a
+  ~1 CSS px viewport (`--window-size=400,144` captured one blue row); use a
+  tall window (400x400) and crop.
+- Checkbox / radio at k>1 (`chrome_checkable_spans`, enabled states): Blink
+  scales the canvas by the zoom (`ThemePainterDefault::ApplyZoomToRect`) and
+  `NativeThemeBase::PaintCheckboxRadioCommon` draws in CSS px: white bg rrect
+  inset 0.2, 1 px ring stroke inset 0.5, radius 2 (checkbox) / side/2 (radio);
+  checked checkbox = accent rrect + 0.16 x side butt/miter check stroke;
+  checked radio = accent dot inset 0.2 x side. Skia fills all of them with AAA
+  (current Skia has no supersampling fallback). Two traps: (1) a STROKED
+  circle's contours come from SkStroke as quads, each quarter split while the
+  quad midpoint is > 1/(4 resScale) local px = 1/4 device px off
+  (`strokeCloseEnough`): at r=26 that is 2 quads/quarter, not the fill's
+  computeQuadPOW2 count (4) -- using the fill count left Chrome's ring 0.3 px
+  heavier on some arcs (radio 136 -> 17 misses with the stroke count,
+  `engine2d_oval_fill_aaa_grid_quads`). (2) The check mark through the convex
+  AAA walk (`engine2d_convex_poly_fill_aaa_grid`, two convex halves split at
+  the join) matches Chrome; exact polygon area was ~10 levels light on every
+  edge (62 -> 17 misses). k=1 keeps the measured tables. 2026-12-04, seed
+  f43f68c218e, Chrome 159 CPU: checked checkbox 105 -> 17 px off, checked
+  radio 282 -> 17, unchecked 79 -> 3 / 144 -> 6
+  (checkable_analytic_aa_4x_chrome159_spec). Catalog 4x (rebased on 83de86fea33, after the
+  A8 preblend): forms-media 1025 -> 672 px, 1x frame byte-identical (first
+  measurement on 080ff912181: 2025 -> 1672, other 7 frames byte-identical);
+  Chrome-GPU column forms-media 913 -> 1188 (three-way row raised with a
+  note, owner CPU-reference rule). Disabled parts still use the 8x8 supersampled shapes.
+  Chrome on this host needs `--no-sandbox` (`CHROME_NO_SANDBOX=1` for the
+  gate) or it aborts with "No usable sandbox".
+- Diagnosis recipe for a 4x page cluster: tile the diff (64 device px),
+  crop chrome|simple|diff panels to PNG (`common.image.png_encode`), then
+  bisect with a one-line HTML probe per variant (one row per 24 px line) at
+  `--force-device-scale-factor=4`. A whole-glyph outline pair one quarter px
+  apart is a pen-phase tie; compute the exact pen in font units to confirm.
+- Trap: never revert a source file to measure base while a gate runs in the
+  background from the same worktree; `src/lib` is read as source at every
+  process start, so pages rendered in that window mix base and head.
 - Mid-line pen origins are LayoutUnit sums; milli-px carries drift about half a
   milli per item unless snapped (inline_pen_origin_layout_unit_drift_chrome159_spec).
 

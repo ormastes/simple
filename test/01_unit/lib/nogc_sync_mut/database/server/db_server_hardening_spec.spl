@@ -128,3 +128,39 @@ describe "DB server tier — resource-bound hardening":
         assert_contains(server.handle_message("ROLLBACK session=1"), "OK")
         assert_contains(server.handle_message("BEGIN session=1"), "OK")
         assert_contains(server.handle_message("PUT session=1 tbl=users id=u1 name=ada"), "OK")
+
+    it "rejects SHA-256 hex digests differing only in a..f vs 0":
+        # @req REQ-SSPEC-LIB
+        step("rejects SHA-256 hex digests differing only in a..f vs 0")
+        var policy = CapabilityTable.new()
+        val capability = capability_with("alice", [grant_key("users", "read")])
+        policy.register_authenticated(capability, "alice-secret")
+        expect(policy.authenticate("alice", "alice-secret")).to_equal(true)
+
+        val stored = policy.credential_digests["alice"]
+        var tampered = ""
+        var changed = false
+        var idx = 0
+        while idx < stored.len():
+            val ch = stored[idx:idx + 1]
+            if not changed and (ch == "a" or ch == "b" or ch == "c" or ch == "d" or ch == "e" or ch == "f"):
+                tampered = tampered + "0"
+                changed = true
+            elif not changed and ch == "0":
+                tampered = tampered + "a"
+                changed = true
+            else:
+                tampered = tampered + ch
+            idx = idx + 1
+
+        expect(changed).to_equal(true)
+        expect(tampered).to_not_equal(stored)
+        var digests = policy.credential_digests
+        digests["alice"] = tampered
+        policy.credential_digests = digests
+        expect(policy.authenticate("alice", "alice-secret")).to_equal(false)
+
+        var db = SdnDatabase.new("/tmp/db_server_hardening_hex_spec.sdn")
+        db.set_table("users", SdnTable.new("users", ["id", "name", "valid"]))
+        var server = DbServerCapsule.new(db, policy)
+        assert_contains(server.handle_message("OPEN as=alice credential=alice-secret"), "ERR")
