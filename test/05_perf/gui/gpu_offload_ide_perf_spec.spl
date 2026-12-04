@@ -26,6 +26,7 @@ use app.editor.ide_gui_frame.{IdeGuiFrame, ide_render_gui_frame}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
 use std.io_runtime.{env_get}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_image_source_upload_total}
 use test.helpers.gpu_offload_perf_ratchet.{
     gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
     gpu_perf_count_mismatches, gpu_perf_judge, gpu_perf_budget_mode, gpu_perf_engine
@@ -87,3 +88,42 @@ describe "Simple IDE frame on GPU lanes":
         # A GPU host sets SIMPLE_GPU_REQUIRED=1 so an all-"not exercised" run fails.
         if env_get("SIMPLE_GPU_REQUIRED") == "1":
             expect(exercised > 0).to_equal(true)
+
+    it "uploads no image on a one-shot vulkan IDE frame that an earlier one-shot frame already uploaded":
+        # @req REQ-2D-OFFLOAD-002
+        # todo 800: every `ide_render_gui_frame` builds a fresh engine, and the
+        # fresh vulkan backend re-uploaded all 57 keyed text images per frame
+        # (3.0 ms of an 8.4 ms frame at 1120x720) that the previous engine had
+        # already uploaded. A key names the same pixels process-wide, so a later
+        # one-shot frame must reuse them: 0 uploads and 0 px against software.
+        # A frame with different text must still upload (no stale reuse).
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[perf] ide vulkan carry-over: not exercised (probe not initialized)"
+            if env_get("SIMPLE_GPU_REQUIRED") == "1":
+                expect("vulkan lane").to_equal("exercised")
+        else:
+            val session = ide_session()
+            val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+            step("One-shot vulkan IDE frame, then two more of the same frame")
+            val first = ide_render_gui_frame(session, "editor", W, H, "vulkan")
+            expect(first.resolved_backend).to_equal("vulkan")
+            val before_later = vulkan_image_source_upload_total()
+            val second = ide_render_gui_frame(session, "editor", W, H, "vulkan")
+            val third = ide_render_gui_frame(session, "editor", W, H, "vulkan")
+            val later_uploads = vulkan_image_source_upload_total() - before_later
+            expect(later_uploads).to_equal(0)
+            expect(second.cpu_fallback_used).to_equal(false)
+            expect(third.cpu_fallback_used).to_equal(false)
+            expect(gpu_perf_count_mismatches(first.pixels, oracle.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(second.pixels, oracle.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(third.pixels, oracle.pixels)).to_equal(0)
+            step("A frame with other text uploads its own images, at parity")
+            var other = EditSession.new()
+            other.open_file("src/app/editor/commands.spl")
+            val other_oracle = ide_render_gui_frame(other, "editor", W, H, "software")
+            val before_other = vulkan_image_source_upload_total()
+            val other_frame = ide_render_gui_frame(other, "editor", W, H, "vulkan")
+            val other_uploads = vulkan_image_source_upload_total() - before_other
+            print "[perf] ide vulkan carry-over: later_uploads={later_uploads} other_text_uploads={other_uploads}"
+            expect(other_uploads > 0).to_equal(true)
+            expect(gpu_perf_count_mismatches(other_frame.pixels, other_oracle.pixels)).to_equal(0)

@@ -113,6 +113,35 @@ GPU offload ratio ratchets over budget after the software lane got 2.3-6.8x fast
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
 
+2026-12-05, ide_vulkan_jit at 1120x720 (seed sha256 `1d9d1ae141b9cf55`, `vulkan,cuda`,
+GB10, NVIDIA ICD, JIT, host load 15-19):
+
+- Red: `gpu_offload_ide_perf_spec` ratio mode failed ide_vulkan_jit at 1101 and
+  1653 permille (budget 944).
+- Profile: not fixed GPU overhead. `SIMPLE_VK_TIMING=1`, 5 one-shot frames
+  against 5 frames on a retained engine: 8.4 ms vs 2.5 ms a frame. Engine
+  create 21 us and shutdown 9 us (the shared session survives). The gap was
+  57 keyed text-image uploads a frame (3.0 ms, 53 us each, only 366 KB in
+  total). Each fresh backend started with an empty per-surface image-source
+  pool. The retained engine hit every key and uploaded nothing. Text is
+  rasterised on the CPU and uploaded as image sources. The copy is a host
+  loop in the runtime into a host-visible buffer. The GPU only runs the
+  composite dispatch.
+- Fix: at `shutdown()`, after the frame fence, a backend parks its keyed
+  source buffers on the shared `VulkanSession`. The next backend on the same
+  session and generation adopts them. Parking is bounded by
+  `VK_IMAGE_SOURCE_POOL_CAPACITY`. Parked buffers are freed when the session
+  is reset or replaced. Keys name the same pixels process-wide.
+- After: the spec passes at 353 and 389 permille, with 0 px mismatches. On
+  the second and later one-shot frames, 57 uploads and 57 buffer
+  allocations a frame drop to 0. A frame with other text still uploads its
+  own images (26). In a 60-frame ABBA, the vulkan one-shot median went from
+  10.6/11.2/7.1/6.7 ms (base) to 5.9/5.8/4.0/4.0 ms (fix), and cuda_vulkan
+  from 18.0/16.1/9.7/9.6 ms to 10.0/10.4/6.5/6.5 ms. Peak RSS was the same
+  within noise, 2.24-2.29 GB on both sides; the todo 611 per-frame retention
+  dominates it. The parked set holds about 366 KB between engines. A cold
+  first frame is not helped.
+
 ## 801
 
 vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED after its 5 attempts while another session holds the shared device (66 of 388 cells); a caller naming vulkan then waits up to 12.7 s for its first frame or runs on the CPU. Owner lane: unassigned
