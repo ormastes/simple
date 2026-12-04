@@ -350,14 +350,15 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   +~0.2 s CPU / +6-12 MB is the price of reading the 148-file tree the
   deferral skips; it is dominated by import resolution.
 
-  Round 3 (2026-12-04, seed `simple-local-20261203-lazyjitfix.exe`, rev
-  `71087cfef37`). Import resolution was re-probing the same `std.*` path
-  from every importing directory: the resolve-use memo is keyed on the
-  importer's directory, and each importer's ancestor climb ends at the same
-  stdlib roots. `resolve_from_stdlib_root` is now memoised per
-  `(root, parts, target)` for the scan scope, and the numbered-layer walk
-  no longer clones each directory listing. Same three interleaved rounds,
-  CPU / peak RSS (base = #13923 seed):
+  Round 3 (2026-12-04, seed `simple-local-20261203-lazyjitfix.exe`). Import
+  resolution re-probed the same `std.*` path from every importing
+  directory: the resolve-use memo is keyed on the importer's directory, and
+  each importer's ancestor climb reaches the same stdlib roots.
+  `resolve_from_stdlib_root` is now memoised per `(root, parts)` for the
+  scan scope (the answer does not depend on the import target), and the
+  numbered-layer walk no longer clones each directory listing. Same three
+  interleaved rounds, CPU / peak RSS (base = #13923 seed; the round-3 build
+  before the last key change):
 
   | probe | base | round 3 |
   |---|---|---|
@@ -366,15 +367,26 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   | eager `use` of the same module | 2.03-2.33 s / 241-247 MB | 2.22-2.53 s / 233-244 MB |
   | `p7_mir_off.spl` | 36.7-40.9 s / 1367-1372 MB | 36.6-38.7 s / 1368-1370 MB |
 
-  `mir_hash=483848787` on all six p7 runs. Per phase
-  (`SIMPLE_RUN_PHASE_TRACE=1`, best of 3, round 2 vs round 3 seed,
-  interleaved): unused probe `load_module_with_imports` 1-69 ms vs 54-68 ms,
-  `use_lazy_tree_scan` 288 ms vs 354 ms; nested probe scan 288 ms vs 251 ms.
-  The host was heavily loaded (other rows of the same runs show `hir_lower`
-  swinging 0.5-11 s), so the wall-clock phases bound the scan only to
-  ~250-350 ms; the CPU column is the reliable figure. The unused probe stays
-  ~+0.15-0.25 s CPU above #13923: the per-run scan of the 148-file tree
-  still dominates. Todo 878 tracks a cross-run per-file scan summary.
+  `mir_hash=483848787` on all six p7 runs. Wall-clock phases were unusable
+  that day (other phases of the same runs swing 0.5-11 s), so the scan now
+  reports its own breakdown under `SIMPLE_NATIVE_BUILD_RUST_TRACE=1`
+  (`[rust-jit] use lazy scan ...`). Unused probe, 5 warm runs:
+
+  | part of the scan | value |
+  |---|---|
+  | files scanned | 148 |
+  | total | 193-274 ms |
+  | import resolution (419 `resolve_use_to_path` calls) | 132-153 ms |
+  | `canonicalize` | 7-17 ms |
+  | reading, the line scan and `use` parsing | 46-104 ms |
+  | stdlib-root calls / answered by the new memo | 1524 / 725 (48%) |
+  | first-time path probes (`fs_probe` cache misses) | 10093 |
+
+  The memo halves the stdlib-root calls, but the time is in the ~10k
+  first-time path probes needed to resolve the tree's distinct imports
+  (~14 us each), which the eager load pays too; repeated probes were already
+  free (`fs_probe` caches every path). So the unused probe stays ~+0.15-0.25
+  s CPU above #13923, and only a cross-run summary removes it: todo 878.
 
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
   target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
