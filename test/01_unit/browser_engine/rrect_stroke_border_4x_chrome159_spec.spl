@@ -1,0 +1,85 @@
+"""
+## Purpose and audience
+Purpose: Pin a uniform rounded border at device scale 4 to Chrome 159's CPU
+raster. Blink's `GraphicsContext::FillDRRect` paints a "simple" DRRect (one
+width on every side, isotropic corners, inner radius = outer - width) as ONE
+stroked rrect: the border box inset by width / 2, radius r - width / 2,
+stroke width = the border width. Skia's CPU raster offsets each conic corner
+into quads (SkPathStroker::conicStroke, tolerance 1/4 device px) and fills
+both contours in one non-convex nonzero analytic AA walk (SkScan_AAAPath).
+Simple filled an outer rrect and cut an inner one, so every corner pixel of
+the ring was up to 15 levels off (the `.unsupported` section corners: ~109 px
+of the animation page's 459 at 4x).
+Audience: engine2d border paint (`engine2d_draw_ir_render_stroked_rrect_border`,
+draw_ir_box_effects.spl) and the AAA path filler's part fill
+(`sfnt_aaa_fill_path_part_coverage`, quad edges).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new --disable-gpu
+--hide-scrollbars --force-device-scale-factor=4 --window-size=400,400
+--screenshot`, 2026-12-04), RGB at device px; Simple before the fix in each
+row's title. AC-3 pins the tile edge: Chrome rasters 256 x 256 tiles that
+overlap by one border texel (tile i clip [254 i, 254 i + 256)), and a corner
+crossing a tile edge has its quads chopped there (SkEdgeClipper).
+"""
+
+"""
+Traceability: REQ-WEB-BORDER-RRECT-STROKE-001 - a uniform rounded border is Blink's stroked rrect, filled by Skia analytic AA.
+"""
+# @tag: unit, browser_engine, border, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_BOX: text = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:4px;top:4px;width:50px;height:50px;box-sizing:border-box;border:1px solid #f59e0b;border-radius:12px;background:#fffbeb\"></div></body></html>"
+val PAGE_TILE: text = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:56px;top:56px;width:60px;height:60px;box-sizing:border-box;border:1px solid #f59e0b;border-radius:12px;background:#fffbeb\"></div></body></html>"
+val PAGE_PILL: text = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:200px;top:8px;width:100px;height:24px;box-sizing:border-box;border:1px solid #94a3b8;border-radius:999px;background:#fff\"></div><div style=\"position:absolute;left:200px;top:40px;width:80px;height:30px;box-sizing:border-box;border:2px solid #4f46e5;border-radius:6px\"></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# Each sample as "(x,y)=(r,g,b)", printing Chrome's value when every channel
+# is within `tol`, else the measured one (a readable failure).
+fn _sample_text(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > tol or d < 0 - tol:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Uniform rounded border as a Skia stroked rrect at 4x (Chrome 159)":
+    it "AC-1: 1px r12 ring, all four corners (before: 250,200,112-113 / 247,178,60)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_BOX, 100, 60, 4, "cpu_simd")
+        val pts: [[i32]] = [[46, 23], [31, 34], [185, 23], [197, 31], [31, 197], [197, 200], [55, 211], [176, 211]]
+        val chrome: [[i32]] = [[248, 187, 81], [248, 188, 83], [248, 186, 79], [248, 186, 80], [248, 188, 85], [248, 186, 80], [245, 163, 24], [245, 163, 24]]
+        expect(_sample_text(px, 400, pts, chrome, 3)).to_equal(_want_text(pts, chrome))
+
+    it "AC-2: 999px pill and 2px r6 ring (before: 197,205,216 / 171,183,199 / 176,172,243 x2)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_PILL, 320, 80, 4, "cpu_simd")
+        val pts: [[i32]] = [[1181, 47], [839, 123], [815, 170], [1104, 269]]
+        val chrome: [[i32]] = [[181, 191, 206], [154, 168, 188], [155, 149, 240], [149, 144, 239]]
+        expect(_sample_text(px, 1280, pts, chrome, 3)).to_equal(_want_text(pts, chrome))
+
+    it "AC-3: corner straddling a raster tile edge, clipped per tile (before: 247,176,54 / 247,178,61 / 246,168,34 / 248,187,82)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_TILE, 160, 120, 4, "cpu_simd")
+        val pts: [[i32]] = [[243, 238], [250, 233], [244, 237], [254, 231]]
+        val chrome: [[i32]] = [[252, 220, 160], [251, 215, 149], [250, 205, 125], [251, 213, 146]]
+        expect(_sample_text(px, 640, pts, chrome, 3)).to_equal(_want_text(pts, chrome))
