@@ -297,9 +297,12 @@ use lazy app.tools.heavy.*          # glob
     the package siblings a lazy `__init__.spl` pulls in are followed as the
     eager load does) has such a foreign impl of a trait its module does not
     declare, or with a method the runtime calls by convention (`__*`, `iter`,
-    `eq`, `to_string`, ...), a decorated method or a non-method member; a
-    `literal fn`; a top-level statement; a global initializer that calls a
-    function; a column-0 line the scan does not recognise; a deprecated
+    `eq`, `to_string`, ...; allowed for a trait its module declares on a
+    primitive type such as `text` or `i64`), a decorated method or a
+    non-method member; a `literal fn`; an inline `mod x:` body; a top-level
+    statement; a global initializer that calls a function; a column-0 line
+    the scan does not recognise (a bodiless `mod a.b` only declares `b`); a
+    deprecated
     `std.ffi` import; an unreadable file; or `use` lines that do not parse;
   - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`.
 

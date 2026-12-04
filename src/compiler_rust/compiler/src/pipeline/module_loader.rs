@@ -2264,6 +2264,8 @@ struct ScannedImpl {
     target: String,
     trait_name: Option<String>,
     methods: Vec<String>,
+    /// A member line that is not a plain `fn` / `me` method.
+    opaque: bool,
 }
 
 /// One module of a deferred `use lazy` tree, read as text: its column-0
@@ -2271,12 +2273,13 @@ struct ScannedImpl {
 /// of a type it does not declare, and the files its `use` / `export` /
 /// `common use` lines resolve to (package siblings included, as the eager
 /// load takes them). `None` (load eagerly) when the module has an item with
-/// an effect no name shows -- a foreign impl with a method the runtime calls
-/// by convention (`__*`, `iter`, `eq`, `to_string`, ...) or of a trait it
-/// does not declare, a `literal fn`, a top-level statement, a global
-/// initializer that calls something -- or when the scan cannot tell: an
-/// unreadable file, `use` lines that do not parse, an impl member that is not
-/// a method, or a column-0 line it does not recognise.
+/// an effect no name shows -- a foreign impl of a trait it does not declare
+/// or with a method the runtime calls by convention (`__*`, `iter`, `eq`,
+/// `to_string`, ...; allowed for its own trait on a primitive), a `literal
+/// fn`, a top-level statement, a global initializer that calls something --
+/// or when the scan cannot tell: an unreadable file, `use` lines that do not
+/// parse, a foreign impl member that is not a plain method, an inline `mod`
+/// body, or a column-0 line it does not recognise.
 fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     let raw = fs::read_to_string(path).ok()?.replace('\r', "");
     let source = if raw.contains("@when") {
@@ -2342,11 +2345,15 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                             _ => break,
                         }
                     }
-                    let (kw, after_kw) = next_word(rest)?;
-                    if !matches!(kw, "fn" | "me") {
-                        return None;
+                    let current = impls.last_mut()?;
+                    match next_word(rest) {
+                        Some(("fn" | "me", after_kw)) => match next_word(after_kw) {
+                            Some((name, _)) => current.methods.push(name.to_string()),
+                            None => current.opaque = true,
+                        },
+                        // A decorator, associated item, or unknown member.
+                        _ => current.opaque = true,
                     }
-                    impls.last_mut()?.methods.push(next_word(after_kw)?.0.to_string());
                 }
             }
             if in_global_init && calls_something(trimmed) {
@@ -2402,8 +2409,18 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                     Some((trait_part, target)) => (Some(next_word(trait_part)?.0.to_string()), target),
                     None => (None, header),
                 };
-                impls.push(ScannedImpl { target: next_word(target)?.0.to_string(), trait_name, methods: Vec::new() });
+                impls.push(ScannedImpl {
+                    target: next_word(target)?.0.to_string(),
+                    trait_name,
+                    methods: Vec::new(),
+                    opaque: false,
+                });
                 in_impl = true;
+            }
+            // `mod a.b` names a submodule the flattening load does not open;
+            // an inline `mod a:` body is not read here.
+            "mod" if !after_kw.trim_end().ends_with(':') => {
+                names.extend(after_kw.trim().rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string))
             }
             // `export a, b` / `export a from m` is a (re-)export, no declaration.
             "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
@@ -2414,15 +2431,26 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     }
     // An impl of a type this module declares is reached through that type's
     // name. A foreign one is reached only through its methods' names -- the
-    // same rule the JIT prune keeps methods by -- unless the runtime can call
-    // one without its name (an operator, `for`, interpolation, ...) or the
-    // trait is declared elsewhere (it may be such a protocol).
+    // same rule the JIT prune keeps methods by. It is loaded eagerly when a
+    // member is not a plain method, when its trait is declared elsewhere (it
+    // may be a runtime protocol), or when the runtime may call a method
+    // without its name (`__*`, `iter`, `eq`, `to_string`, ...) -- except a
+    // module-declared trait on a primitive, whose values the runtime handles
+    // natively.
+    const PRIMITIVES: &[&str] = &[
+        "text", "str", "char", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "isize",
+        "usize",
+    ];
     let mut method_names = Vec::new();
     for scanned in impls.iter().filter(|scanned| !names.contains(&scanned.target)) {
-        if scanned.trait_name.as_ref().is_some_and(|name| !names.contains(name))
-            || scanned.methods.iter().any(|method| {
-                method.starts_with("__") || crate::mir::ast_reachability::IMPLICIT_METHODS.contains(&method.as_str())
-            })
+        let own_trait = scanned.trait_name.as_ref().map(|name| names.contains(name));
+        let convention_safe = own_trait == Some(true) && PRIMITIVES.contains(&scanned.target.as_str());
+        if scanned.opaque
+            || own_trait == Some(false)
+            || (!convention_safe
+                && scanned.methods.iter().any(|method| {
+                    method.starts_with("__") || crate::mir::ast_reachability::IMPLICIT_METHODS.contains(&method.as_str())
+                }))
         {
             return None;
         }
@@ -4415,6 +4443,9 @@ mod tests {
             ("foreign impl", "impl Pt:\n    \"\"\"doc\"\"\"\n    fn dbl(self) -> i64:\n        self.x * 2\n\n    me bump():\n        pass\n", vec!["dbl", "bump"]),
             ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n", vec!["Show", "show"]),
             ("foreign extend", "extend Pt:\n    pub static fn twice(v: i64) -> i64:\n        v * 2\n", vec!["twice"]),
+            ("own trait on a primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for text:\n    fn hash() -> i64:\n        0\n", vec!["Hash", "hash"]),
+            ("local impl with a decorated method", "class Pt:\n    x: i64\nimpl Pt:\n    @inline\n    fn close():\n        pass\n", vec!["Pt"]),
+            ("submodule declaration", "mod math.special\n", vec!["special"]),
         ] {
             let (names, _) = scan(&format!("{}.spl", label.replace(' ', "_")), src).expect(label);
             assert_eq!(names, want, "{label}");
@@ -4425,6 +4456,8 @@ mod tests {
             ("foreign impl of a dunder method", "impl Pt:\n    fn __add__(self, o: Pt) -> Pt:\n        self\n"),
             ("foreign impl with a decorated method", "impl Pt:\n    @inline\n    fn dbl(self) -> i64:\n        2\n"),
             ("foreign impl with a non-method member", "impl Pt:\n    val SCALE = 2\n"),
+            ("own trait with a runtime-called method on a non-primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for Pt:\n    fn hash() -> i64:\n        0\n"),
+            ("inline module body", "mod inner:\n    fn f() -> i64:\n        1\n"),
             ("top-level statement", "print \"loaded\"\n"),
             ("calling initializer", "val REG = register_all()\n"),
             ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
