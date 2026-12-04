@@ -350,6 +350,32 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   +~0.2 s CPU / +6-12 MB is the price of reading the 148-file tree the
   deferral skips; it is dominated by import resolution.
 
+  Round 3 (2026-12-04, seed `simple-local-20261203-lazyjitfix.exe`, rev
+  `71087cfef37`). Import resolution was re-probing the same `std.*` path
+  from every importing directory: the resolve-use memo is keyed on the
+  importer's directory, and each importer's ancestor climb ends at the same
+  stdlib roots. `resolve_from_stdlib_root` is now memoised per
+  `(root, parts, target)` for the scan scope, and the numbered-layer walk
+  no longer clones each directory listing. Same three interleaved rounds,
+  CPU / peak RSS (base = #13923 seed):
+
+  | probe | base | round 3 |
+  |---|---|---|
+  | `jit_unused_lazy_probe.spl` | 62-125 ms / 15.7-21.9 MB | 219-359 ms / 21.4-26.4 MB |
+  | `jit_nested_lazy_probe.spl` (rc 5) | 625-734 ms / 79-82 MB | 719-859 ms / 88-91 MB |
+  | eager `use` of the same module | 2.03-2.33 s / 241-247 MB | 2.22-2.53 s / 233-244 MB |
+  | `p7_mir_off.spl` | 36.7-40.9 s / 1367-1372 MB | 36.6-38.7 s / 1368-1370 MB |
+
+  `mir_hash=483848787` on all six p7 runs. Per phase
+  (`SIMPLE_RUN_PHASE_TRACE=1`, best of 3, round 2 vs round 3 seed,
+  interleaved): unused probe `load_module_with_imports` 1-69 ms vs 54-68 ms,
+  `use_lazy_tree_scan` 288 ms vs 354 ms; nested probe scan 288 ms vs 251 ms.
+  The host was heavily loaded (other rows of the same runs show `hir_lower`
+  swinging 0.5-11 s), so the wall-clock phases bound the scan only to
+  ~250-350 ms; the CPU column is the reliable figure. The unused probe stays
+  ~+0.15-0.25 s CPU above #13923: the per-run scan of the 148-file tree
+  still dominates. Todo 878 tracks a cross-run per-file scan summary.
+
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
   target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
   identical to base when the import is loaded in place (8577 items / 7466
