@@ -65,6 +65,8 @@ class ObjectStore:
     shape_prop_offsets: [Dict<text, i64>]
     # Per shape id: property key -> next shape id.
     shape_transitions: [Dict<text, i64>]
+    # Cached shape id for shape 0 -> "__proto__" transition.
+    _proto_link_shape_id: i64
 
 fn _prop_slot_key(obj_id: i64, key: text) -> text:
     # obj_id is an integer, so the first ':' always ends it: unambiguous.
@@ -94,8 +96,8 @@ impl ObjectStore:
             free_object_ids: [],
             prop_slot_index: {},
             prop_slot_indexed: 0,
-            obj_slots_by_id: [],
-            obj_slot_counts: [],
+            obj_slots_by_id: [[]],
+            obj_slot_counts: [0],
             unlisted_slot_count: 0,
             scan_ops: 0,
             proto_epoch: 0,
@@ -103,7 +105,8 @@ impl ObjectStore:
             obj_is_proto: [false],
             obj_shape_ids: [-1],
             shape_prop_offsets: [{}],
-            shape_transitions: [{}]
+            shape_transitions: [{}],
+            _proto_link_shape_id: -1
         )
 
     fn clone() -> ObjectStore:
@@ -129,7 +132,8 @@ impl ObjectStore:
             obj_is_proto: self.obj_is_proto,
             obj_shape_ids: self.obj_shape_ids,
             shape_prop_offsets: self.shape_prop_offsets,
-            shape_transitions: self.shape_transitions
+            shape_transitions: self.shape_transitions,
+            _proto_link_shape_id: self._proto_link_shape_id
         )
 
     me reindex_prop_slots():
@@ -140,8 +144,8 @@ impl ObjectStore:
 
     me _clear_slot_index():
         self.prop_slot_index = {}
-        self.obj_slots_by_id = []
-        self.obj_slot_counts = []
+        self.obj_slots_by_id = [[]]
+        self.obj_slot_counts = [0]
         self.unlisted_slot_count = 0
         self.prop_slot_indexed = 0
         var si = 1
@@ -259,7 +263,7 @@ impl ObjectStore:
             if obj_id < 1 or obj_id >= self.obj_slot_counts.len():
                 return -1
             if self.obj_slot_counts[obj_id] <= OBJ_SHORT_SLOT_LIMIT:
-                var k = self.obj_slots_by_id[obj_id].len() - 1
+                var k = self.obj_slot_counts[obj_id] - 1
                 while k >= 0:
                     val s = self.obj_slots_by_id[obj_id][k]
                     if self.prop_keys[s] == key and self.prop_obj_ids[s] == obj_id:
@@ -297,15 +301,32 @@ impl ObjectStore:
                 self.proto_epoch = self.proto_epoch + 1
             self.obj_is_special[reused] = false
             self.obj_shape_ids[reused] = 0
+            if self.obj_slots_by_id.len() > reused and self.obj_slot_counts[reused] > 0:
+                self.obj_slots_by_id[reused] = []
+                self.obj_slot_counts[reused] = 0
             return reused
         val id = self.next_id
         self.next_id = self.next_id + 1
         self.obj_proto_ids.push(-1)
-        self._ensure_obj_meta(id)
-        self.obj_is_special[id] = false
-        self.obj_is_proto[id] = false
-        self.obj_shape_ids[id] = 0
+        if id == self.obj_shape_ids.len() and id == self.obj_is_special.len() and id == self.obj_is_proto.len():
+            self.obj_is_special.push(false)
+            self.obj_is_proto.push(false)
+            self.obj_shape_ids.push(0)
+        else:
+            self._ensure_obj_meta(id)
+            self.obj_is_special[id] = false
+            self.obj_is_proto[id] = false
+            self.obj_shape_ids[id] = 0
+        if self.obj_slots_by_id.len() == id and self.obj_slot_counts.len() == id:
+            self.obj_slots_by_id.push([])
+            self.obj_slot_counts.push(0)
         id
+
+    me alloc_shaped_object_with_proto(proto_id: i64) -> i64:
+        val obj_id = self.alloc_object()
+        if proto_id >= 0:
+            self.link_proto_hidden_slot(obj_id, proto_id)
+        obj_id
 
     me alloc_array() -> i64:
         self.alloc_object()
@@ -848,25 +869,28 @@ impl ObjectStore:
 
     me link_proto_hidden_slot(obj_id: i64, proto_id: i64):
         if proto_id >= 1:
-            self.mark_proto_object(proto_id)
+            if proto_id >= self.obj_is_proto.len() or not self.obj_is_proto[proto_id]:
+                self.mark_proto_object(proto_id)
         val proto_val = JsValue.Object(id: proto_id)
         val n = self.prop_obj_ids.len()
+        if self._proto_link_shape_id < 0:
+            if self.shape_transitions[0].contains_key("__proto__") or self.shape_prop_offsets.len() < OBJ_MAX_SHAPES:
+                self._proto_link_shape_id = self._transition_shape(0, "__proto__", 0)
         if (obj_id >= 1 and obj_id < self.obj_shape_ids.len() and self.obj_shape_ids[obj_id] == 0
                 and not self.obj_is_special[obj_id]
-                and (self.shape_transitions[0].contains_key("__proto__") or self.shape_prop_offsets.len() < OBJ_MAX_SHAPES)
+                and self._proto_link_shape_id >= 0
                 and n == self.prop_slot_indexed and n == self.prop_keys.len()
                 and self.unlisted_slot_count == 0 and obj_id <= self.obj_proto_ids.len()):
             while self.obj_slots_by_id.len() <= obj_id:
                 self.obj_slots_by_id.push([])
                 self.obj_slot_counts.push(0)
             if self.obj_slot_counts[obj_id] == 0:
-                val next_sid = self._transition_shape(0, "__proto__", 0)
                 self._push_slot(obj_id, "__proto__", proto_val, false)
                 self.obj_slots_by_id[obj_id].push(n)
                 self.obj_slot_counts[obj_id] = 1
                 self.prop_slot_indexed = n + 1
                 self.obj_proto_ids[obj_id - 1] = proto_id
-                self.obj_shape_ids[obj_id] = next_sid
+                self.obj_shape_ids[obj_id] = self._proto_link_shape_id
                 return
         self.append_hidden_slot(obj_id, "__proto__", proto_val)
         self.sync_prop_slots()

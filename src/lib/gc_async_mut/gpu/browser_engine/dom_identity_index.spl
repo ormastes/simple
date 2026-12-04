@@ -209,6 +209,13 @@ class DomIdentityIndex:
     _direct_child_entries: [[i32]] = []
     _next_node_id: i64 = 1
     _needs_doc_order_sort: bool = false
+    _dup_author_entries: Dict<text, [i32]> = {}
+    topology_rev: i64 = 0
+    attr_rev: i64 = 0
+    text_rev: i64 = 0
+    style_rev: i64 = 0
+    incremental_sync_count: i64 = 0
+    full_rebuild_count: i64 = 0
 
     fn _entry_index(route: DomNodeRoute) -> i32:
         if route.generation.value != self.generation.value:
@@ -360,13 +367,18 @@ class DomIdentityIndex:
         var out: [DomNodeRoute] = []
         var i = 0
         var prev_idx: i32 = -1
+        val check_dups = self.attr_rev > 0
+        var seen: Dict<i64, bool> = {}
         while i < bucket.len():
             val idx = bucket[i]
             if idx != prev_idx and self._is_entry_alive(idx):
-                val cls_str = self.entries[idx].class_attr
-                if be_dom_has_class_token(cls_str, class_name):
-                    out.push(self.entries[idx].route)
-                    prev_idx = idx
+                if not check_dups or not seen.contains_key(idx.to_i64()):
+                    val cls_str = self.entries[idx].class_attr
+                    if be_dom_has_class_token(cls_str, class_name):
+                        out.push(self.entries[idx].route)
+                        prev_idx = idx
+                        if check_dups:
+                            seen[idx.to_i64()] = true
             i = i + 1
         self._sort_routes_preorder(out)
 
@@ -397,11 +409,16 @@ class DomIdentityIndex:
         var out: [DomNodeRoute] = []
         var i = 0
         var prev_idx: i32 = -1
+        val check_dups = self.attr_rev > 0 or self.style_rev > 0
+        var seen: Dict<i64, bool> = {}
         while i < bucket.len():
             val idx = bucket[i]
             if idx != prev_idx and self._is_entry_alive(idx):
-                out.push(self.entries[idx].route)
-                prev_idx = idx
+                if not check_dups or not seen.contains_key(idx.to_i64()):
+                    out.push(self.entries[idx].route)
+                    prev_idx = idx
+                    if check_dups:
+                        seen[idx.to_i64()] = true
             i = i + 1
         self._sort_routes_preorder(out)
 
@@ -429,6 +446,161 @@ class DomIdentityIndex:
         self._next_node_id = self._next_node_id + 1
         nid
 
+    fn _is_entry_before(a_idx: i32, b_idx: i32) -> bool:
+        if a_idx == b_idx:
+            return false
+        if not self._needs_doc_order_sort:
+            return a_idx < b_idx
+        self._compare_entry_paths(self._entry_path(a_idx), self._entry_path(b_idx)) < 0
+
+    me _register_author_id(idx: i32, author_id: text):
+        if author_id == "":
+            return
+        if not self.author_route_indices.contains_key(author_id):
+            self.author_route_indices[author_id] = idx
+            return
+        val cur_owner = self.author_route_indices[author_id]
+        if cur_owner == idx:
+            return
+        self.counters.duplicate_author_id_count = self.counters.duplicate_author_id_count + 1
+        if self._dup_author_entries.contains_key(author_id):
+            var list = self._dup_author_entries[author_id]
+            var already = false
+            var i = 0
+            while i < list.len():
+                if list[i] == idx:
+                    already = true
+                    break
+                i = i + 1
+            if not already:
+                list.push(idx)
+                self._dup_author_entries[author_id] = list
+        else:
+            self._dup_author_entries[author_id] = [cur_owner, idx]
+        if not self._is_entry_alive(cur_owner) or self._is_entry_before(idx, cur_owner):
+            self.author_route_indices[author_id] = idx
+
+    me _unregister_author_id(idx: i32, author_id: text):
+        if author_id == "":
+            return
+        if not self._dup_author_entries.contains_key(author_id):
+            if self.author_route_indices.contains_key(author_id) and self.author_route_indices[author_id] == idx:
+                self.author_route_indices.remove(author_id)
+            return
+        var list = self._dup_author_entries[author_id]
+        var kept: [i32] = []
+        var best_idx: i32 = -1
+        var i = 0
+        while i < list.len():
+            val cand = list[i]
+            if cand != idx and self._is_entry_alive(cand) and self.entries[cand].author_id == author_id:
+                kept.push(cand)
+                if best_idx < 0 or self._is_entry_before(cand, best_idx):
+                    best_idx = cand
+            i = i + 1
+        if kept.len() == 0:
+            self._dup_author_entries.remove(author_id)
+            if self.author_route_indices.contains_key(author_id):
+                self.author_route_indices.remove(author_id)
+        elif kept.len() == 1:
+            self._dup_author_entries.remove(author_id)
+            self.author_route_indices[author_id] = best_idx
+        else:
+            self._dup_author_entries[author_id] = kept
+            self.author_route_indices[author_id] = best_idx
+
+    me _mark_text_mutated():
+        self.text_rev = self.text_rev + 1
+        self.incremental_sync_count = self.incremental_sync_count + 1
+
+    me _mark_style_mutated():
+        self.style_rev = self.style_rev + 1
+        self.incremental_sync_count = self.incremental_sync_count + 1
+
+    me _sync_node_style(route: DomNodeRoute, node: BeDomNode, prev_value: text):
+        val idx = self._entry_index(route)
+        if idx < 0:
+            return
+        var entry = self.entries[idx]
+        entry._attr_mask = node.attr_mask
+        self.entries[idx] = entry
+        if node.has_attr("style") and prev_value == "":
+            if _dom_idx_bucket_push(self._attr_bucket_indices, self._attr_entry_buckets, "style", idx):
+                self._needs_doc_order_sort = true
+        self._mark_style_mutated()
+
+    me _sync_text_children_only(parent_route: DomNodeRoute, next_parent: BeDomNode) -> bool:
+        val parent_idx = self._entry_index(parent_route)
+        if parent_idx < 0:
+            return false
+        if parent_idx < self._direct_child_entries.len():
+            val old_children = self._direct_child_entries[parent_idx]
+            var oi = 0
+            while oi < old_children.len():
+                val c_idx = old_children[oi]
+                if self._is_entry_alive(c_idx) and self.entries[c_idx].tag_name != "#text":
+                    return false
+                oi = oi + 1
+        var nci = 0
+        while nci < next_parent.children.len():
+            val ch = next_parent.children[nci]
+            if ch.tag_name != "#text" or ch.node_id <= 0:
+                return false
+            nci = nci + 1
+        if parent_idx < self._direct_child_entries.len():
+            val old_children = self._direct_child_entries[parent_idx]
+            var oi = 0
+            while oi < old_children.len():
+                val c_idx = old_children[oi]
+                if self._is_entry_alive(c_idx):
+                    if self._alive.len() == self.entries.len():
+                        self._alive[c_idx] = false
+                    val rkey = _dom_route_key(self.entries[c_idx].route)
+                    if self.route_indices.contains_key(rkey):
+                        self.route_indices.remove(rkey)
+                    self.counters.node_count = self.counters.node_count - 1
+                oi = oi + 1
+            self._direct_child_entries[parent_idx] = []
+        var new_direct: [i32] = []
+        val parent_entry = self.entries[parent_idx]
+        nci = 0
+        while nci < next_parent.children.len():
+            val ch = next_parent.children[nci]
+            val ch_route = DomNodeRoute(generation: self.generation, node_id: ch.node_id)
+            val ch_key = _dom_route_key(ch_route)
+            val e_idx = self.entries.len().to_i32()
+            if ch.node_id >= self._next_node_id:
+                self._next_node_id = ch.node_id + 1
+            self.entries.push(
+                _DomIdentityEntry(
+                    route: ch_route,
+                    parent_route: Some(parent_route),
+                    child_ordinal: nci.to_i32(),
+                    layout_parent_route: None,
+                    layout_ordinal: -1,
+                    tag_name: "#text",
+                    author_id: "",
+                    class_attr: "",
+                    _attr_mask: 0u32,
+                    form_reference: "",
+                    label_for: "",
+                    radio_name: "",
+                    input_type: "",
+                    nearest_form_route: parent_entry.nearest_form_route,
+                    nearest_label_route: parent_entry.nearest_label_route
+                )
+            )
+            self._alive.push(true)
+            self._direct_child_entries.push([])
+            self.route_indices[ch_key] = e_idx
+            self.counters.node_count = self.counters.node_count + 1
+            new_direct.push(e_idx)
+            nci = nci + 1
+        if parent_idx < self._direct_child_entries.len():
+            self._direct_child_entries[parent_idx] = new_direct
+        self._mark_text_mutated()
+        true
+
     me _sync_node_attr(route: DomNodeRoute, node: BeDomNode, attr_name: text, prev_value: text):
         val idx = self._entry_index(route)
         if idx < 0:
@@ -438,15 +610,23 @@ class DomIdentityIndex:
         val lower = attr_name.lower()
         val now_present = node.has_attr(attr_name)
         if lower == "id":
-            if prev_value != "" and self.author_route_indices.contains_key(prev_value) and self.author_route_indices[prev_value] == idx:
-                self.author_route_indices.remove(prev_value)
+            val old_id = entry.author_id
             val new_id = if now_present: node.get_attr("id") else: ""
             entry.author_id = new_id
-            if new_id != "" and not self.author_route_indices.contains_key(new_id):
-                self.author_route_indices[new_id] = idx
+            self.entries[idx] = entry
+            if old_id != new_id:
+                if old_id != "":
+                    self._unregister_author_id(idx, old_id)
+                if new_id != "":
+                    self._register_author_id(idx, new_id)
+            elif prev_value != "" and prev_value != new_id:
+                self._unregister_author_id(idx, prev_value)
+                if new_id != "":
+                    self._register_author_id(idx, new_id)
         elif lower == "class":
             val new_cls = if now_present: node.get_attr("class") else: ""
             entry.class_attr = new_cls
+            self.entries[idx] = entry
             if new_cls != "":
                 val tokens = _dom_idx_split_ws_tokens(new_cls)
                 var ti = 0
@@ -456,10 +636,15 @@ class DomIdentityIndex:
                         if _dom_idx_bucket_push(self._class_bucket_indices, self._class_entry_buckets, tok, idx):
                             self._needs_doc_order_sort = true
                     ti = ti + 1
+        else:
+            self.entries[idx] = entry
         if now_present and prev_value == "":
             if _dom_idx_bucket_push(self._attr_bucket_indices, self._attr_entry_buckets, lower, idx):
                 self._needs_doc_order_sort = true
-        self.entries[idx] = entry
+        self.attr_rev = self.attr_rev + 1
+        if lower == "style":
+            self.style_rev = self.style_rev + 1
+        self.incremental_sync_count = self.incremental_sync_count + 1
 
     me _remove_child_subtree(parent_route: DomNodeRoute, child_route: DomNodeRoute) -> bool:
         val parent_idx = self._entry_index(parent_route)
@@ -486,7 +671,9 @@ class DomIdentityIndex:
                     k = k + 1
                 val _pop = p_children.pop()
                 self._direct_child_entries[parent_idx] = p_children
-        # Deactivate entire child subtree iteratively
+        # Deactivate entire child subtree iteratively before resolving displaced duplicate IDs
+        var rem_author_idxs: [i32] = []
+        var rem_author_ids: [text] = []
         var stack: [i32] = [child_idx]
         while stack.len() > 0:
             val cur_idx = stack.pop()
@@ -500,9 +687,12 @@ class DomIdentityIndex:
             val rkey = _dom_route_key(e.route)
             if self.route_indices.contains_key(rkey):
                 self.route_indices.remove(rkey)
-            if e.author_id != "" and self.author_route_indices.contains_key(e.author_id):
-                if self.author_route_indices[e.author_id] == cur_idx:
-                    self.author_route_indices.remove(e.author_id)
+            if e.author_id != "":
+                rem_author_idxs.push(cur_idx)
+                rem_author_ids.push(e.author_id)
+            if val Some(br) = self.body_route:
+                if e.route.node_id == br.node_id:
+                    self.body_route = None
             if val Some(lp) = e.layout_parent_route:
                 val lkey = _dom_layout_key(lp, e.layout_ordinal)
                 if self.layout_route_indices.contains_key(lkey):
@@ -515,6 +705,12 @@ class DomIdentityIndex:
                     stack.push(sub[si])
                     si = si + 1
                 self._direct_child_entries[cur_idx] = []
+        var ri = 0
+        while ri < rem_author_idxs.len():
+            self._unregister_author_id(rem_author_idxs[ri], rem_author_ids[ri])
+            ri = ri + 1
+        self.topology_rev = self.topology_rev + 1
+        self.incremental_sync_count = self.incremental_sync_count + 1
         true
 
     me _insert_child_subtree(parent_route: DomNodeRoute, child_node: BeDomNode, ref_route: DomNodeRoute?) -> DomNodeRoute?:
@@ -554,6 +750,8 @@ class DomIdentityIndex:
             (self.body_route.is_some() and parent_entry.route.node_id == self.body_route.unwrap().node_id)
         )
         var root_child_entry_idx: i32 = -1
+        var ins_author_idxs: [i32] = []
+        var ins_author_ids: [text] = []
         var stack: [_DomIdentityBuildFrame] = [
             _DomIdentityBuildFrame(
                 node: child_node,
@@ -609,11 +807,11 @@ class DomIdentityIndex:
             self._direct_child_entries.push([])
             self.route_indices[rkey] = e_idx
             self.counters.node_count = self.counters.node_count + 1
+            if frame.node.tag_name == "body" and self.body_route.is_none():
+                self.body_route = Some(r)
             if author_id != "":
-                if self.author_route_indices.contains_key(author_id):
-                    self.counters.duplicate_author_id_count = self.counters.duplicate_author_id_count + 1
-                else:
-                    self.author_route_indices[author_id] = e_idx
+                ins_author_idxs.push(e_idx)
+                ins_author_ids.push(author_id)
             _dom_idx_record_node_buckets(
                 frame.node, frame.node.tag_name, author_id, cls_attr, e_idx,
                 self._tag_bucket_indices, self._tag_entry_buckets,
@@ -671,6 +869,12 @@ class DomIdentityIndex:
                 dc[insert_pos] = root_child_entry_idx
                 self._direct_child_entries[parent_idx] = dc
             self._needs_doc_order_sort = true
+            var ai = 0
+            while ai < ins_author_idxs.len():
+                self._register_author_id(ins_author_idxs[ai], ins_author_ids[ai])
+                ai = ai + 1
+            self.topology_rev = self.topology_rev + 1
+            self.incremental_sync_count = self.incremental_sync_count + 1
             return Some(self.entries[root_child_entry_idx].route)
         None
 
@@ -915,6 +1119,7 @@ fn dom_identity_index_build(
     var alive: [bool] = []
     var route_indices: Dict<text, i32> = {}
     var author_route_indices: Dict<text, i32> = {}
+    var dup_author_entries: Dict<text, [i32]> = {}
     var layout_route_indices: Dict<text, i32> = {}
     var tag_bucket_indices: Dict<text, i32> = {}
     var tag_entry_buckets: [[i32]] = []
@@ -1003,9 +1208,16 @@ fn dom_identity_index_build(
                 direct_child_entries[parent_idx] = dc
         if author_id != "":
             # contains_key keeps the stated first-wins binding: a duplicate
-            # author id only bumps the counter and never rebinds the route.
+            # author id only bumps the counter and never rebinds the route,
+            # while recording candidates for document-order fallback on removal.
             if author_route_indices.contains_key(author_id):
                 duplicate_author_id_count = duplicate_author_id_count + 1
+                if dup_author_entries.contains_key(author_id):
+                    var dl = dup_author_entries[author_id]
+                    dl.push(entry_index)
+                    dup_author_entries[author_id] = dl
+                else:
+                    dup_author_entries[author_id] = [author_route_indices[author_id], entry_index]
             else:
                 author_route_indices[author_id] = entry_index
         _dom_idx_record_node_buckets(
@@ -1175,7 +1387,14 @@ fn dom_identity_index_build(
         _attr_entry_buckets: attr_entry_buckets,
         _direct_child_entries: direct_child_entries,
         _next_node_id: max_node_id + 1,
-        _needs_doc_order_sort: false
+        _needs_doc_order_sort: false,
+        _dup_author_entries: dup_author_entries,
+        topology_rev: 0,
+        attr_rev: 0,
+        text_rev: 0,
+        style_rev: 0,
+        incremental_sync_count: 0,
+        full_rebuild_count: 1
     ))
 
 export DomDocumentGeneration, DomNodeRoute, DomRadioGroupKey

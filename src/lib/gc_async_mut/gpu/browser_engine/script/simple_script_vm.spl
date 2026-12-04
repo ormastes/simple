@@ -418,6 +418,8 @@ pub class SimpleScriptDomVm:
     dom_index: DomIdentityIndex?
     dom_index_valid: bool
     dom_index_gen: i64
+    dom_index_rebuild_count: i64
+    dom_index_incremental_count: i64
     # Name -> slot in var_names/var_values (global names are unique)
     var_index: Dict<text, i64>
     # Parse caches keyed by source text -> index into the plan lists
@@ -495,6 +497,8 @@ impl SimpleScriptDomVm:
             dom_index: None,
             dom_index_valid: false,
             dom_index_gen: 1,
+            dom_index_rebuild_count: 0,
+            dom_index_incremental_count: 0,
             var_index: {},
             expr_plan_ids: {},
             expr_plans: [],
@@ -863,11 +867,137 @@ impl SimpleScriptDomVm:
                         self.dom_index = Some(idx)
                         self.dom_index_valid = true
                         self.dom_index_gen = self.dom_index_gen + 1
+                        self.dom_index_rebuild_count = self.dom_index_rebuild_count + 1
                         return self.dom_index
                     Err(_):
                         return None
             Err(_):
                 return None
+
+    me _sync_dom_index_attr(node: BeDomNode, attr_name: text, prev_val: text):
+        if self.dom_index_valid:
+            if val Some(idx) = self.dom_index:
+                val route = DomNodeRoute(generation: idx.generation, node_id: node.node_id)
+                if idx.contains_route(route):
+                    idx._sync_node_attr(route, node, attr_name, prev_val)
+                    self.dom_index = Some(idx)
+                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+        if attr_name.lower() == "id":
+            if self.dom.node_id <= 0:
+                self.node_cache_valid = false
+            elif self.node_cache_valid:
+                val in_dom = self.in_dom_by_nid.contains_key(node.node_id) or node.node_id == self.dom.node_id
+                if in_dom:
+                    if prev_val != "" and self.id_to_node_id.contains_key(prev_val):
+                        if self.dom_index_valid:
+                            if val Some(idx) = self.dom_index:
+                                if val Some(r) = idx.route_for_author_id(prev_val):
+                                    self.id_to_node_id[prev_val] = r.node_id
+                                else:
+                                    self.id_to_node_id.remove(prev_val)
+                        elif self.id_to_node_id[prev_val] == node.node_id:
+                            self.id_to_node_id.remove(prev_val)
+                    val new_id = be_dom_get_attr(node, "id")
+                    if new_id != "":
+                        if self.dom_index_valid:
+                            if val Some(idx) = self.dom_index:
+                                if val Some(r) = idx.route_for_author_id(new_id):
+                                    self.id_to_node_id[new_id] = r.node_id
+                                else:
+                                    self.id_to_node_id[new_id] = node.node_id
+                        elif not self.id_to_node_id.contains_key(new_id):
+                            self.id_to_node_id[new_id] = node.node_id
+
+    me _sync_dom_index_style(node: BeDomNode, prev_style: text):
+        if self.dom_index_valid:
+            if val Some(idx) = self.dom_index:
+                val route = DomNodeRoute(generation: idx.generation, node_id: node.node_id)
+                if idx.contains_route(route):
+                    idx._sync_node_style(route, node, prev_style)
+                    self.dom_index = Some(idx)
+                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+
+    me _sync_dom_index_text():
+        if self.dom_index_valid:
+            if val Some(idx) = self.dom_index:
+                idx._mark_text_mutated()
+                self.dom_index = Some(idx)
+                self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+
+    me _sync_node_cache_subtree_detach(parent_node: BeDomNode, child_id: i64):
+        if not self.node_cache_valid:
+            return
+        if self.dom.node_id <= 0:
+            self.node_cache_valid = false
+            return
+        var ci: i64 = 0
+        while ci < parent_node.children.len():
+            val sib = parent_node.children[ci]
+            self.child_ord_by_nid[sib.node_id] = ci.to_i32()
+            ci = ci + 1
+        self.parent_by_nid[child_id] = -1
+        self.child_ord_by_nid[child_id] = -1
+        var stack: [i64] = [child_id]
+        while stack.len() > 0:
+            val cur_id = stack.pop()
+            if self.in_dom_by_nid.contains_key(cur_id):
+                self.in_dom_by_nid.remove(cur_id)
+            if self.nid_to_node.contains_key(cur_id):
+                val cur = self.nid_to_node[cur_id]
+                val cid_attr = be_dom_get_attr(cur, "id")
+                if cid_attr != "" and self.id_to_node_id.contains_key(cid_attr):
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            if val Some(r) = idx.route_for_author_id(cid_attr):
+                                self.id_to_node_id[cid_attr] = r.node_id
+                            else:
+                                self.id_to_node_id.remove(cid_attr)
+                    elif self.id_to_node_id[cid_attr] == cur_id:
+                        self.id_to_node_id.remove(cid_attr)
+                var si: i64 = 0
+                while si < cur.children.len():
+                    stack.push(cur.children[si].node_id)
+                    si = si + 1
+
+    me _sync_node_cache_subtree_attach(parent_node: BeDomNode, child_node: BeDomNode, insert_ord: i32):
+        if not self.node_cache_valid:
+            return
+        if self.dom.node_id <= 0:
+            self.node_cache_valid = false
+            return
+        var ci: i64 = 0
+        while ci < parent_node.children.len():
+            val sib = parent_node.children[ci]
+            self.child_ord_by_nid[sib.node_id] = ci.to_i32()
+            ci = ci + 1
+        val parent_in_dom = self.in_dom_by_nid.contains_key(parent_node.node_id) or parent_node.node_id == self.dom.node_id
+        self.parent_by_nid[child_node.node_id] = parent_node.node_id
+        self.child_ord_by_nid[child_node.node_id] = insert_ord
+        var stack: [BeDomNode] = [child_node]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            self.nid_to_node[cur.node_id] = cur
+            if parent_in_dom:
+                self.in_dom_by_nid[cur.node_id] = true
+                if self.body_node_id < 0 and cur.tag_name == "body":
+                    self.body_node_id = cur.node_id
+                val cid_attr = be_dom_get_attr(cur, "id")
+                if cid_attr != "":
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            if val Some(r) = idx.route_for_author_id(cid_attr):
+                                self.id_to_node_id[cid_attr] = r.node_id
+                            else:
+                                self.id_to_node_id[cid_attr] = cur.node_id
+                    elif not self.id_to_node_id.contains_key(cid_attr):
+                        self.id_to_node_id[cid_attr] = cur.node_id
+            var sci: i64 = cur.children.len() - 1
+            while sci >= 0:
+                val sc = cur.children[sci]
+                self.parent_by_nid[sc.node_id] = cur.node_id
+                self.child_ord_by_nid[sc.node_id] = sci.to_i32()
+                stack.push(sc)
+                sci = sci - 1
 
     me _ensure_node_cache():
         if self.node_cache_valid:
@@ -954,7 +1084,6 @@ impl SimpleScriptDomVm:
         if not self.dom_ctx.admit_mutation():
             val _ = self._dom_denied()
             return
-        self._invalidate_dom_index()
         if self.node_cache_valid and not self.nid_to_node.contains_key(node.node_id):
             return
         if self.node_cache_valid and self.parent_by_nid.contains_key(node.node_id):
@@ -1094,43 +1223,88 @@ impl SimpleScriptDomVm:
             for oc in node.children:
                 if oc.tag_name != "#text":
                     has_elem_child = true
-                    break
                 old_child_ids.push(oc.node_id)
             var new_text_id: i64 = -1
             if node.tag_name != "#text" and content != "":
-                new_text_id = self._alloc_id()
+                if not has_elem_child and old_child_ids.len() == 1 and old_child_ids[0] > 0:
+                    new_text_id = old_child_ids[0]
+                else:
+                    new_text_id = self._alloc_id()
             val before = self.dom_ctx.mutations.len()
             val next = self.dom_ctx.set_text(node, content, new_text_id)
             if self._dom_denied() or self.dom_ctx.mutations.len() == before:
                 return
             self._commit_node(next)
             if has_elem_child:
-                self._invalidate_dom_caches()
-            elif self.node_cache_valid and next.tag_name != "#text":
-                for ocid in old_child_ids:
-                    if self.nid_to_node.contains_key(ocid):
-                        self.nid_to_node.remove(ocid)
-                    if self.parent_by_nid.contains_key(ocid):
-                        self.parent_by_nid.remove(ocid)
-                    if self.child_ord_by_nid.contains_key(ocid):
-                        self.child_ord_by_nid.remove(ocid)
-                    if self.in_dom_by_nid.contains_key(ocid):
-                        self.in_dom_by_nid.remove(ocid)
-                val parent_in_dom = self.in_dom_by_nid.contains_key(next.node_id)
-                var nci: i64 = 0
-                for nc in next.children:
-                    self.nid_to_node[nc.node_id] = nc
-                    self.parent_by_nid[nc.node_id] = next.node_id
-                    self.child_ord_by_nid[nc.node_id] = nci.to_i32()
-                    if parent_in_dom:
-                        self.in_dom_by_nid[nc.node_id] = true
-                    nci = nci + 1
+                if self.dom.node_id <= 0:
+                    self._invalidate_dom_caches()
+                else:
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            val p_route = DomNodeRoute(generation: idx.generation, node_id: next.node_id)
+                            if idx.contains_route(p_route):
+                                var ok = true
+                                for ocid in old_child_ids:
+                                    val c_route = DomNodeRoute(generation: idx.generation, node_id: ocid)
+                                    if not idx._remove_child_subtree(p_route, c_route):
+                                        ok = false
+                                        break
+                                if ok and next.children.len() > 0:
+                                    if idx._insert_child_subtree(p_route, next.children[0], None).is_none():
+                                        ok = false
+                                if ok:
+                                    idx._mark_text_mutated()
+                                    self.dom_index = Some(idx)
+                                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                                else:
+                                    self._invalidate_dom_index()
+                    if self.node_cache_valid:
+                        for ocid in old_child_ids:
+                            self._sync_node_cache_subtree_detach(next, ocid)
+                        var nci: i64 = 0
+                        for nc in next.children:
+                            self._sync_node_cache_subtree_attach(next, nc, nci.to_i32())
+                            nci = nci + 1
+            else:
+                if self.node_cache_valid and next.tag_name != "#text":
+                    for ocid in old_child_ids:
+                        if self.nid_to_node.contains_key(ocid):
+                            self.nid_to_node.remove(ocid)
+                        if self.parent_by_nid.contains_key(ocid):
+                            self.parent_by_nid.remove(ocid)
+                        if self.child_ord_by_nid.contains_key(ocid):
+                            self.child_ord_by_nid.remove(ocid)
+                        if self.in_dom_by_nid.contains_key(ocid):
+                            self.in_dom_by_nid.remove(ocid)
+                    val parent_in_dom = self.in_dom_by_nid.contains_key(next.node_id)
+                    var nci: i64 = 0
+                    for nc in next.children:
+                        self.nid_to_node[nc.node_id] = nc
+                        self.parent_by_nid[nc.node_id] = next.node_id
+                        self.child_ord_by_nid[nc.node_id] = nci.to_i32()
+                        if parent_in_dom:
+                            self.in_dom_by_nid[nc.node_id] = true
+                        nci = nci + 1
+                if next.tag_name == "#text" or (old_child_ids.len() == 1 and next.children.len() == 1 and old_child_ids[0] == next.children[0].node_id):
+                    self._sync_dom_index_text()
+                elif self.dom_index_valid:
+                    if val Some(idx) = self.dom_index:
+                        val p_route = DomNodeRoute(generation: idx.generation, node_id: next.node_id)
+                        if idx.contains_route(p_route):
+                            if idx._sync_text_children_only(p_route, next):
+                                self.dom_index = Some(idx)
+                                self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                            else:
+                                self._invalidate_dom_index()
 
     me _set_element_inner_html(node_id: i64, html_frag: text):
         if not self.dom_ctx.admit_mutation():
             val _ = self._dom_denied()
             return
         if val Some(node) = self._find_node(node_id):
+            var old_child_ids: [i64] = []
+            for oc in node.children:
+                old_child_ids.push(oc.node_id)
             val parsed = html_tree_builder_build("<html><body>" + html_frag + "</body></html>")
             val bodies = be_dom_find_by_tag(parsed, "body")
             var children: [BeDomNode] = []
@@ -1144,7 +1318,36 @@ impl SimpleScriptDomVm:
             val updated = be_dom_set_children(node, children)
             self._commit_node(updated)
             self.structural_dirty = true
-            self._invalidate_dom_caches()
+            if node_id == self.dom.node_id or self.dom.node_id <= 0:
+                self._invalidate_dom_caches()
+                return
+            if self.dom_index_valid:
+                if val Some(idx) = self.dom_index:
+                    val p_route = DomNodeRoute(generation: idx.generation, node_id: node_id)
+                    if idx.contains_route(p_route):
+                        var ok = true
+                        for ocid in old_child_ids:
+                            val c_route = DomNodeRoute(generation: idx.generation, node_id: ocid)
+                            if not idx._remove_child_subtree(p_route, c_route):
+                                ok = false
+                                break
+                        if ok:
+                            for nc in updated.children:
+                                if idx._insert_child_subtree(p_route, nc, None).is_none():
+                                    ok = false
+                                    break
+                        if ok:
+                            self.dom_index = Some(idx)
+                            self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                        else:
+                            self._invalidate_dom_index()
+            if self.node_cache_valid:
+                for ocid in old_child_ids:
+                    self._sync_node_cache_subtree_detach(updated, ocid)
+                var nci: i64 = 0
+                for nc in updated.children:
+                    self._sync_node_cache_subtree_attach(updated, nc, nci.to_i32())
+                    nci = nci + 1
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
         self._insert_child_op("appendChild", parent_id, child_id, -1)
@@ -1175,6 +1378,17 @@ impl SimpleScriptDomVm:
                         if self._dom_denied():
                             return SimpleScriptVal.none()
                         self._commit_node(detached)
+                        if self.dom_index_valid:
+                            if val Some(idx) = self.dom_index:
+                                val old_p_route = DomNodeRoute(generation: idx.generation, node_id: old_parent_id)
+                                if idx.contains_route(old_p_route):
+                                    val c_route = DomNodeRoute(generation: idx.generation, node_id: child_id)
+                                    if idx._remove_child_subtree(old_p_route, c_route):
+                                        self.dom_index = Some(idx)
+                                        self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                                    else:
+                                        self._invalidate_dom_index()
+                        self._sync_node_cache_subtree_detach(detached, child_id)
                 if val Some(fresh_parent) = self._find_node(parent_id):
                     val updated = self.dom_ctx.insert_child(fresh_parent, child, ref_id)
                     if self._dom_denied():
@@ -1184,7 +1398,24 @@ impl SimpleScriptDomVm:
                     self._remove_staged_root(child_id)
                     self._commit_node(updated)
                     self.structural_dirty = true
-                    self._invalidate_dom_caches()
+                    var insert_ord: i32 = (updated.children.len() - 1).to_i32()
+                    var oi: i64 = 0
+                    while oi < updated.children.len():
+                        if updated.children[oi].node_id == child_id:
+                            insert_ord = oi.to_i32()
+                            break
+                        oi = oi + 1
+                    if self.dom_index_valid:
+                        if val Some(idx) = self.dom_index:
+                            val p_route = DomNodeRoute(generation: idx.generation, node_id: parent_id)
+                            if idx.contains_route(p_route):
+                                val ref_route: DomNodeRoute? = if ref_id >= 0: Some(DomNodeRoute(generation: idx.generation, node_id: ref_id)) else: None
+                                if idx._insert_child_subtree(p_route, child, ref_route).is_some():
+                                    self.dom_index = Some(idx)
+                                    self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                                else:
+                                    self._invalidate_dom_index()
+                    self._sync_node_cache_subtree_attach(updated, child, insert_ord)
                     return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
@@ -1200,7 +1431,17 @@ impl SimpleScriptDomVm:
             if self.dom_ctx.mutations.len() > before:
                 self._commit_node(updated)
                 self.structural_dirty = true
-                self._invalidate_dom_caches()
+                if self.dom_index_valid:
+                    if val Some(idx) = self.dom_index:
+                        val p_route = DomNodeRoute(generation: idx.generation, node_id: parent_id)
+                        if idx.contains_route(p_route):
+                            val c_route = DomNodeRoute(generation: idx.generation, node_id: child_id)
+                            if idx._remove_child_subtree(p_route, c_route):
+                                self.dom_index = Some(idx)
+                                self.dom_index_incremental_count = self.dom_index_incremental_count + 1
+                            else:
+                                self._invalidate_dom_index()
+                self._sync_node_cache_subtree_detach(updated, child_id)
             return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
@@ -1369,33 +1610,37 @@ impl SimpleScriptDomVm:
         if recv.kind == "global_document":
             # Document lookups read the tree (and attribute values through
             # selectors), so they pass the same read gate as a node read.
-            if method == "getElementById" or method == "querySelector" or method == "querySelectorAll":
+            if (method == "getElementById" or method == "querySelector" or method == "querySelectorAll" or
+                method == "getElementsByTagName" or method == "getElementsByClassName"):
                 if not self._admit_dom_read():
                     return SimpleScriptVal.none()
             if method == "getElementById" and args.len() >= 1:
                 val target_id = args[0].as_text()
                 if target_id == "":
                     return SimpleScriptVal.none()
-                self._ensure_node_cache()
-                if self.id_to_node_id.contains_key(target_id):
-                    return SimpleScriptVal.dom(self.id_to_node_id[target_id])
                 if val Some(idx) = self._ensure_dom_index():
                     val r_opt = idx.route_for_author_id(target_id)
                     if val Some(route) = r_opt:
                         return SimpleScriptVal.dom(route.node_id)
                     return SimpleScriptVal.none()
+                self._ensure_node_cache()
+                if self.id_to_node_id.contains_key(target_id):
+                    return SimpleScriptVal.dom(self.id_to_node_id[target_id])
                 return SimpleScriptVal.none()
             if method == "querySelector" and args.len() >= 1:
                 val sel = args[0].as_text()
                 if sel.starts_with("#") and not sel.contains(" ") and not sel.contains(">") and not sel.contains(",") and not sel.contains("[") and not sel.contains(".") and not sel.contains(":"):
                     val target_id = sel.slice(1, sel.byte_len())
-                    if target_id != "" and not target_id.contains("#"):
-                        self._ensure_node_cache()
-                        if self.id_to_node_id.contains_key(target_id):
-                            return SimpleScriptVal.dom(self.id_to_node_id[target_id])
+                    if target_id == "" or target_id.contains("#"):
                         return SimpleScriptVal.none()
-                    if target_id == "":
+                    if val Some(idx) = self._ensure_dom_index():
+                        if val Some(route) = idx.route_for_author_id(target_id):
+                            return SimpleScriptVal.dom(route.node_id)
                         return SimpleScriptVal.none()
+                    self._ensure_node_cache()
+                    if self.id_to_node_id.contains_key(target_id):
+                        return SimpleScriptVal.dom(self.id_to_node_id[target_id])
+                    return SimpleScriptVal.none()
                 if val Some(idx) = self._ensure_dom_index():
                     if val Some(found) = be_dom_query_selector_indexed(self.dom, idx, sel):
                         return SimpleScriptVal.dom(found.node_id)
@@ -1413,6 +1658,43 @@ impl SimpleScriptDomVm:
                         out.push(SimpleScriptVal.dom(item.node_id))
                     return SimpleScriptVal.from_list(out)
                 val list = be_dom_query_selector_all(self.dom, sel)
+                var out: [SimpleScriptVal] = []
+                for item in list:
+                    out.push(SimpleScriptVal.dom(item.node_id))
+                return SimpleScriptVal.from_list(out)
+            if method == "getElementsByTagName" and args.len() >= 1:
+                val tag = args[0].as_text().lower()
+                if tag == "":
+                    return SimpleScriptVal.from_list([])
+                if tag != "*":
+                    if val Some(idx) = self._ensure_dom_index():
+                        val routes = idx.routes_for_tag(tag)
+                        var out: [SimpleScriptVal] = []
+                        for r in routes:
+                            out.push(SimpleScriptVal.dom(r.node_id))
+                        return SimpleScriptVal.from_list(out)
+                val list = be_dom_query_selector_all(self.dom, tag)
+                var out: [SimpleScriptVal] = []
+                for item in list:
+                    out.push(SimpleScriptVal.dom(item.node_id))
+                return SimpleScriptVal.from_list(out)
+            if method == "getElementsByClassName" and args.len() >= 1:
+                val cls = args[0].as_text().trim()
+                if cls == "":
+                    return SimpleScriptVal.from_list([])
+                if val Some(idx) = self._ensure_dom_index():
+                    if not cls.contains(" "):
+                        val routes = idx.routes_for_class(cls)
+                        var out: [SimpleScriptVal] = []
+                        for r in routes:
+                            out.push(SimpleScriptVal.dom(r.node_id))
+                        return SimpleScriptVal.from_list(out)
+                    val list = be_dom_query_selector_all_indexed(self.dom, idx, "." + cls.replace(" ", "."))
+                    var out: [SimpleScriptVal] = []
+                    for item in list:
+                        out.push(SimpleScriptVal.dom(item.node_id))
+                    return SimpleScriptVal.from_list(out)
+                val list = be_dom_query_selector_all(self.dom, "." + cls.replace(" ", "."))
                 var out: [SimpleScriptVal] = []
                 for item in list:
                     out.push(SimpleScriptVal.dom(item.node_id))
@@ -1561,30 +1843,26 @@ impl SimpleScriptDomVm:
             if method == "setAttribute" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
                     val attr_k = args[0].as_text()
+                    val prev_val = be_dom_get_attr(n, attr_k)
                     val before = self.dom_ctx.mutations.len()
                     val next = self.dom_ctx.set_attribute(n, attr_k, args[1].as_text())
                     if self._dom_denied():
                         return SimpleScriptVal.none()
                     if self.dom_ctx.mutations.len() > before:
                         self._commit_node(next)
-                        if attr_k == "id":
-                            self._invalidate_dom_caches()
-                        else:
-                            self._invalidate_dom_index()
+                        self._sync_dom_index_attr(next, attr_k, prev_val)
                 return SimpleScriptVal.none()
             if method == "removeAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
                     val attr_k = args[0].as_text()
+                    val prev_val = be_dom_get_attr(n, attr_k)
                     val before = self.dom_ctx.mutations.len()
                     val next = self.dom_ctx.remove_attribute(n, attr_k)
                     if self._dom_denied():
                         return SimpleScriptVal.none()
                     if self.dom_ctx.mutations.len() > before:
                         self._commit_node(next)
-                        if attr_k == "id":
-                            self._invalidate_dom_caches()
-                        else:
-                            self._invalidate_dom_index()
+                        self._sync_dom_index_attr(next, attr_k, prev_val)
                 return SimpleScriptVal.none()
             if method == "appendChild" and args.len() >= 1:
                 return self._append_child(nid, args[0].node_id)
@@ -1592,6 +1870,15 @@ impl SimpleScriptDomVm:
                 return self._insert_before(nid, args[0].node_id, args[1].node_id)
             if method == "removeChild" and args.len() >= 1:
                 return self._remove_child(nid, args[0].node_id)
+            if method == "replaceChild" and args.len() >= 2:
+                val new_cid = args[0].node_id
+                val old_cid = args[1].node_id
+                if new_cid == old_cid:
+                    return SimpleScriptVal.dom(old_cid)
+                val inserted = self._insert_before(nid, new_cid, old_cid)
+                if self.depth_exceeded or inserted.kind == "none":
+                    return SimpleScriptVal.none()
+                return self._remove_child(nid, old_cid)
             if method == "querySelector" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
                     val list = be_dom_query_selector_all(n, args[0].as_text())
@@ -1625,9 +1912,11 @@ impl SimpleScriptDomVm:
                 return SimpleScriptVal.none()
             if method == "focus":
                 if val Some(n) = self._find_node(nid):
+                    val prev_f = be_dom_get_attr(n, "data-focused")
                     var next = n
                     next = self.dom_ctx.set_attribute(next, "data-focused", "true")
                     self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-focused", prev_f)
                 return SimpleScriptVal.none()
             if method == "scrollTo" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
@@ -1639,10 +1928,14 @@ impl SimpleScriptDomVm:
                     if max_st >= 0 and cy > max_st: cy = max_st
                     self._set_scroll_left(nid, cx.to_i32())
                     self._set_scroll_top(nid, cy.to_i32())
+                    val prev_sl = be_dom_get_attr(n, "data-scroll-left")
+                    val prev_st = be_dom_get_attr(n, "data-scroll-top")
                     var next = n
                     next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
                     next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
                     self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-left", prev_sl)
+                    self._sync_dom_index_attr(next, "data-scroll-top", prev_st)
                 return SimpleScriptVal.none()
             if method == "scrollBy" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
@@ -1656,10 +1949,14 @@ impl SimpleScriptDomVm:
                     if max_st >= 0 and cy > max_st: cy = max_st
                     self._set_scroll_left(nid, cx.to_i32())
                     self._set_scroll_top(nid, cy.to_i32())
+                    val prev_sl = be_dom_get_attr(n, "data-scroll-left")
+                    val prev_st = be_dom_get_attr(n, "data-scroll-top")
                     var next = n
                     next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
                     next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
                     self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-left", prev_sl)
+                    self._sync_dom_index_attr(next, "data-scroll-top", prev_st)
                 return SimpleScriptVal.none()
             return SimpleScriptVal.none()
 
@@ -1679,6 +1976,7 @@ impl SimpleScriptDomVm:
                             return SimpleScriptVal.from_bool(true)
                     return SimpleScriptVal.from_bool(false)
                 if method == "add" and args.len() >= 1:
+                    val prev_cls = be_dom_get_attr(n, "class")
                     for a in args:
                         val target = a.as_text().trim()
                         if target != "":
@@ -1691,9 +1989,10 @@ impl SimpleScriptDomVm:
                     val joined = cls_list.join(" ")
                     next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
-                    self._invalidate_dom_index()
+                    self._sync_dom_index_attr(next, "class", prev_cls)
                     return SimpleScriptVal.none()
                 if method == "remove" and args.len() >= 1:
+                    val prev_cls = be_dom_get_attr(n, "class")
                     var kept: [text] = []
                     for c in cls_list:
                         var rm = false
@@ -1705,9 +2004,10 @@ impl SimpleScriptDomVm:
                     val joined = kept.join(" ")
                     next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
-                    self._invalidate_dom_index()
+                    self._sync_dom_index_attr(next, "class", prev_cls)
                     return SimpleScriptVal.none()
                 if method == "toggle" and args.len() >= 1:
+                    val prev_cls = be_dom_get_attr(n, "class")
                     val target = args[0].as_text().trim()
                     var exists = false
                     var kept: [text] = []
@@ -1724,7 +2024,7 @@ impl SimpleScriptDomVm:
                     val joined = kept.join(" ")
                     next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
-                    self._invalidate_dom_index()
+                    self._sync_dom_index_attr(next, "class", prev_cls)
                     return SimpleScriptVal.from_bool(added)
             return SimpleScriptVal.none()
 
@@ -1736,6 +2036,7 @@ impl SimpleScriptDomVm:
                     val updated = _ss_style_set(cur_style, args[0].as_text(), args[1].as_text())
                     next = self._set_or_remove_attr(next, "style", updated)
                     self._commit_node(next)
+                    self._sync_dom_index_style(next, cur_style)
                     return SimpleScriptVal.none()
                 if method == "getPropertyValue" and args.len() >= 1:
                     return SimpleScriptVal.from_text(_ss_style_get(cur_style, args[0].as_text()))
@@ -1745,6 +2046,7 @@ impl SimpleScriptDomVm:
                     val updated = _ss_style_set(cur_style, args[0].as_text(), "")
                     next = self._set_or_remove_attr(next, "style", updated)
                     self._commit_node(next)
+                    self._sync_dom_index_style(next, cur_style)
                     return SimpleScriptVal.from_text(old)
             return SimpleScriptVal.none()
 
@@ -1875,6 +2177,10 @@ impl SimpleScriptDomVm:
             if prop == "title":
                 return SimpleScriptVal.from_text(self.title)
             if prop == "body":
+                if self.dom_index_valid:
+                    if val Some(idx) = self.dom_index:
+                        if val Some(br) = idx.body_route:
+                            return SimpleScriptVal.dom(br.node_id)
                 self._ensure_node_cache()
                 if self.node_cache_valid:
                     if self.body_node_id >= 0:
@@ -1998,11 +2304,25 @@ impl SimpleScriptDomVm:
                     self._set_element_inner_html(n.node_id, value.as_text())
                     return
                 if prop == "selectedIndex" and n.tag_name == "select":
+                    val prev_val = be_dom_get_attr(n, "value")
+                    var before_sel: [bool] = []
+                    for oc in n.children:
+                        before_sel.push(be_dom_has_attr(oc, "selected"))
                     var next = self._select_by_index(n, value.as_int())
                     val next_val = browser_select_value(next)
                     if next_val != "":
                         next = self.dom_ctx.set_attribute(next, "value", next_val)
                     self._commit_node(next)
+                    if next_val != "":
+                        self._sync_dom_index_attr(next, "value", prev_val)
+                    var oi: i64 = 0
+                    while oi < next.children.len() and oi < before_sel.len():
+                        val oc = next.children[oi]
+                        if oc.tag_name == "option":
+                            val now_sel = be_dom_has_attr(oc, "selected")
+                            if now_sel != before_sel[oi]:
+                                self._sync_dom_index_attr(oc, "selected", if before_sel[oi]: "selected" else: "")
+                        oi = oi + 1
                     return
                 if prop == "scrollTop":
                     var st = value.as_int()
@@ -2010,19 +2330,24 @@ impl SimpleScriptDomVm:
                     val max_st = self._max_scroll_top(n)
                     if max_st >= 0 and st > max_st: st = max_st
                     self._set_scroll_top(n.node_id, st.to_i32())
+                    val prev_st = be_dom_get_attr(n, "data-scroll-top")
                     var next = n
                     next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{st}")
                     self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-top", prev_st)
                     return
                 if prop == "scrollLeft":
                     var sl = value.as_int()
                     if sl < 0: sl = 0
                     self._set_scroll_left(n.node_id, sl.to_i32())
+                    val prev_sl = be_dom_get_attr(n, "data-scroll-left")
                     var next = n
                     next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{sl}")
                     self._commit_node(next)
+                    self._sync_dom_index_attr(next, "data-scroll-left", prev_sl)
                     return
                 if prop == "value" and n.tag_name == "select":
+                    val prev_val = be_dom_get_attr(n, "value")
                     val options = _ss_select_options(n)
                     var before: [bool] = []
                     for o in options:
@@ -2033,41 +2358,70 @@ impl SimpleScriptDomVm:
                         var next_sel = upd.node
                         next_sel = self.dom_ctx.set_attribute(next_sel, "value", browser_select_value(next_sel))
                         self._commit_node(next_sel)
+                        self._sync_dom_index_attr(next_sel, "value", prev_val)
+                    var oi: i64 = 0
+                    while oi < options.len():
+                        val o = options[oi]
+                        val now = be_dom_has_attr(o, "selected")
+                        if now != before[oi]:
+                            self._sync_dom_index_attr(o, "selected", if before[oi]: "selected" else: "")
+                        oi = oi + 1
                     return
                 var next = n
                 if prop == "id":
+                    val prev_id = be_dom_get_attr(n, "id")
                     val s = value.as_text()
                     next = self._set_or_remove_attr(next, "id", s)
                     self._commit_node(next)
-                    self._invalidate_dom_caches()
+                    self._sync_dom_index_attr(next, "id", prev_id)
                     return
                 elif prop == "className":
+                    val prev_cls = be_dom_get_attr(n, "class")
                     val s = value.as_text()
                     next = self._set_or_remove_attr(next, "class", s)
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "class", prev_cls)
+                    return
                 elif prop == "value":
                     if next.tag_name == "textarea":
                         self._set_element_text(n.node_id, value.as_text())
                         return
+                    val prev_val = be_dom_get_attr(n, "value")
                     next = self.dom_ctx.set_attribute(next, "value", value.as_text())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "value", prev_val)
+                    return
                 elif prop == "checked":
+                    val prev_v = be_dom_get_attr(n, "checked")
                     next = self._set_bool_attr(next, "checked", value.is_truthy())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "checked", prev_v)
+                    return
                 elif prop == "disabled":
+                    val prev_v = be_dom_get_attr(n, "disabled")
                     next = self._set_bool_attr(next, "disabled", value.is_truthy())
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "disabled", prev_v)
+                    return
                 elif prop == "selected":
+                    val prev_v = be_dom_get_attr(n, "selected")
                     next = self._set_bool_attr(next, "selected", value.is_truthy())
-                self._commit_node(next)
-                self._invalidate_dom_index()
+                    self._commit_node(next)
+                    self._sync_dom_index_attr(next, "selected", prev_v)
+                    return
             return
         if recv.kind == "style":
             if val Some(n) = self._find_node(recv.node_id):
+                val prev_style = be_dom_get_attr(n, "style")
                 var next = n
                 if prop == "cssText":
                     val s = value.as_text().trim()
                     next = self._set_or_remove_attr(next, "style", s)
                 else:
-                    val updated = _ss_style_set(be_dom_get_attr(n, "style"), prop, value.as_text())
+                    val updated = _ss_style_set(prev_style, prop, value.as_text())
                     next = self._set_or_remove_attr(next, "style", updated)
                 self._commit_node(next)
+                self._sync_dom_index_style(next, prev_style)
             return
         if recv.kind == "map":
             self._map_set_key(recv.node_id, prop, value)

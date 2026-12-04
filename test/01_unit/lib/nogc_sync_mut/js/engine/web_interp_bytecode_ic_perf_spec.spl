@@ -106,14 +106,14 @@ function run() {
 }
 var r = run();
 """
-        expect(_eval_global_r(interp, src)).to_equal("3280")
+        expect(_eval_global_r(interp, src)).to_equal("1680")
         expect(interp.object_store.scan_ops).to_equal(0)
         var ic_hits = 0
         for kind in interp.bc_ic_kind:
             if kind > 0:
                 ic_hits = ic_hits + 1
         expect(ic_hits).to_be_greater_than(2)
-        expect(_both_tiers(src, false)).to_equal("3280")
+        expect(_both_tiers(src, false)).to_equal("1680")
 
     it "tracks shape transitions and handles shape divergence":
         val src = r"""
@@ -363,6 +363,148 @@ function run() {
 var r = run();
 """
         expect(_both_tiers(src, true)).to_equal("undefined:undefined:undefined:undefined:99:6")
+
+    it "caches 2-way and 4-way polymorphic shapes in PIC with zero store scans":
+        var interp2 = _make_interp(true, false)
+        val src2 = r"""
+function readX(o) { return o.x; }
+function writeX(o, v) { o.x = v; }
+function callM(o) { return o.m(); }
+function run() {
+    var a = { x: 1, a1: 10, m: function() { return this.x + 1; } };
+    var b = { b1: 20, x: 2, m: function() { return this.x + 2; } };
+    var s = 0;
+    for (var i = 0; i < 20; i++) {
+        var cur = (i % 2 === 0) ? a : b;
+        writeX(cur, i);
+        s = s + readX(cur) + callM(cur);
+    }
+    return s;
+}
+var r = run();
+"""
+        expect(_eval_global_r(interp2, src2)).to_equal("410")
+        expect(interp2.object_store.scan_ops).to_equal(0)
+        var poly2_entries = 0
+        for pk in interp2.bc_pic_kind:
+            if pk > 0:
+                poly2_entries = poly2_entries + 1
+        expect(poly2_entries).to_be_greater_than(2)
+        expect(_both_tiers(src2, false)).to_equal("410")
+
+        var interp4 = _make_interp(true, false)
+        val src4 = r"""
+function readX4(o) { return o.x; }
+function run4() {
+    var o0 = { x: 1 };
+    var o1 = { a: 1, x: 2 };
+    var o2 = { b: 1, c: 2, x: 3 };
+    var o3 = { d: 1, e: 2, f: 3, x: 4 };
+    var objs = [o0, o1, o2, o3];
+    var s = 0;
+    for (var i = 0; i < 40; i++) {
+        s = s + readX4(objs[i % 4]);
+    }
+    return s;
+}
+var r = run4();
+"""
+        expect(_eval_global_r(interp4, src4)).to_equal("100")
+        expect(interp4.object_store.scan_ops).to_equal(0)
+        var mega4 = 0
+        for kind in interp4.bc_ic_kind:
+            if kind == -1:
+                mega4 = mega4 + 1
+        expect(mega4).to_equal(0)
+        var poly4_entries = 0
+        for pk in interp4.bc_pic_kind:
+            if pk > 0:
+                poly4_entries = poly4_entries + 1
+        expect(poly4_entries).to_be_greater_than(2)
+        expect(_both_tiers(src4, false)).to_equal("100")
+
+    it "degrades cleanly to megamorphic beyond 4 shapes while preserving delete, proto, and accessor guards":
+        var interp6 = _make_interp(true, false)
+        val src6 = r"""
+function readX6(o) { return o.x; }
+function run6() {
+    var objs = [
+        { x: 1 },
+        { a: 1, x: 2 },
+        { b: 1, c: 1, x: 3 },
+        { d: 1, e: 1, f: 1, x: 4 },
+        { g: 1, h: 1, i: 1, j: 1, x: 5 },
+        { k: 1, l: 1, m: 1, n: 1, p: 1, x: 6 }
+    ];
+    var s = 0;
+    for (var i = 0; i < 60; i++) {
+        s = s + readX6(objs[i % 6]);
+    }
+    return s;
+}
+var r = run6();
+"""
+        expect(_eval_global_r(interp6, src6)).to_equal("210")
+        expect(interp6.object_store.scan_ops).to_equal(0)
+        var mega6 = 0
+        for kind in interp6.bc_ic_kind:
+            if kind == -1:
+                mega6 = mega6 + 1
+        expect(mega6).to_be_greater_than(0)
+        expect(_both_tiers(src6, false)).to_equal("210")
+
+        val guard_src = r"""
+function readP(o) { return o.x; }
+function writeP(o, v) { o.x = v; }
+function runG() {
+    var p1 = { x: 100 };
+    var p2 = { x: 200 };
+    var a = { x: 1 };
+    var b = { k: 1, x: 2 };
+    var c = Object.create(p1);
+    var s1 = readP(a) + readP(b) + readP(c);
+    c.__proto__ = p2;
+    var s2 = readP(c);
+    var d = { x: 5 };
+    Object.setPrototypeOf(d, p1);
+    delete d.x;
+    var s3 = readP(d);
+    var gval = 10;
+    var acc = { get x() { return gval; }, set x(v) { gval = v * 3; } };
+    writeP(a, 7);
+    writeP(acc, 9);
+    var s4 = readP(a) + ":" + readP(acc);
+    return s1 + ":" + s2 + ":" + s3 + ":" + s4;
+}
+var r = runG();
+"""
+        expect(_both_tiers(guard_src, false)).to_equal("103:200:100:7:27")
+
+    it "constructs shaped Pair instances in a loop with zero store scans and exact sum":
+        var interp = _make_interp(true, false)
+        val src = r"""
+function Pair(x, y) {
+    this.x = x;
+    this.y = y;
+}
+function runPairs() {
+    var s = 0;
+    for (var i = 0; i < 200; i++) {
+        var p = new Pair(i, i + 1);
+        s = s + p.x + p.y;
+    }
+    return s;
+}
+var r = runPairs();
+"""
+        expect(_eval_global_r(interp, src)).to_equal("40000")
+        expect(interp.object_store.scan_ops).to_equal(0)
+        var ic_hits = 0
+        for kind in interp.bc_ic_kind:
+            if kind > 0:
+                ic_hits = ic_hits + 1
+        expect(ic_hits).to_be_greater_than(2)
+        expect(_both_tiers(src, false)).to_equal("40000")
 
 describe "SimpleScriptDomVm SsShape and DomIdentityIndex fast paths":
     it "shares SsShape descriptors across maps and handles diverging transitions without aliasing":

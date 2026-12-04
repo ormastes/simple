@@ -49,6 +49,25 @@ fn _perf_route_for(session: BrowserSession, id_val: text) -> DomNodeRoute:
     val node = be_dom_find_by_id(session.current_dom, id_val).unwrap()
     DomNodeRoute(generation: gen, node_id: node.node_id)
 
+fn _run_ss_with_jit(source: text, allow_jit: bool) -> (bool, [text], i64, i64, i64, i64, i64):
+    val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(dom, true)
+    vm.budget.step_limit = 60000000
+    if not allow_jit:
+        var cfg = vm.store.jir_state.coordinator.hotspot.config
+        cfg.allow_jit = false
+        vm.store.jir_state.coordinator.hotspot.config = cfg
+    val ok = vm.execute(source)
+    val logs = vm.logs
+    val comp_cnt = vm.store.jir_state.coordinator.jit_compiled_count
+    val call_cnt = vm.store.jir_state.coordinator.jit_native_calls
+    val deopt_cnt = vm.store.jir_state.coordinator.jit_deopt_count
+    val cache_hits = vm.store.jir_state.analysis_cache_hits
+    val builds = vm.store.jir_state.analysis_builds
+    vm.close()
+    (ok, logs, comp_cnt, call_cnt, deopt_cnt, cache_hits, builds)
+
 describe "Web Script Engines Native AgentScript & Performance":
 
     it "executes <script type='text/agent'> and application/agent-script natively in BrowserSession":
@@ -216,3 +235,135 @@ describe "Web Script Engines Native AgentScript & Performance":
         expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["id200k"] * 2) > ss_pre_id and ss_pre_id > 0).to_equal(true)
         expect(dt_ss_warm < 2000000).to_equal(true)
         vm.close()
+
+    it "compiles float and bool sibling helpers natively in Page-Simple JIR and matches AST evaluation":
+        """Typed float/bool helpers and untyped float sibling calls execute natively via JIR with exact AST parity."""
+        # @req REQ-WEB-PERF-001
+        step("Run typed f64 and bool sibling helpers under AST-only and JIR modes")
+        val typed_src =
+            "fn scale(x: f64, k: f64) -> f64:\n" +
+            "    return x * k\n" +
+            "fn pick(flag: bool, a: i64, b: i64) -> i64:\n" +
+            "    if flag:\n" +
+            "        return a\n" +
+            "    return b\n" +
+            "fn run_typed(n):\n" +
+            "    var fsum = 0.0\n" +
+            "    var isum = 0\n" +
+            "    for i in 0..n:\n" +
+            "        fsum = fsum + scale(2.5, 1.5)\n" +
+            "        isum = isum + pick(i % 2 == 0, i, 1)\n" +
+            "    print(\"{{fsum}}:{{isum}}\")\n" +
+            "    return isum\n" +
+            "val r = run_typed(8)\n" +
+            "print(r)\n"
+        val ast_typed = _run_ss_with_jit(typed_src, false)
+        val jir_typed = _run_ss_with_jit(typed_src, true)
+        expect(ast_typed.0).to_equal(true)
+        expect(jir_typed.0).to_equal(true)
+        expect(jir_typed.1).to_equal(ast_typed.1)
+        expect(jir_typed.1).to_equal(["30:16", "16"])
+        expect(jir_typed.2).to_be_greater_than(0)
+        expect(jir_typed.3).to_be_greater_than(0)
+        expect(jir_typed.4).to_equal(0)
+
+        step("Run untyped sibling float helper inside a loop and verify IEEE-754 parity")
+        val untyped_src =
+            "fn mix(x, y):\n" +
+            "    return x * 1.5 + y / 2.0\n" +
+            "fn run_mix(n):\n" +
+            "    var acc = 0.0\n" +
+            "    for i in 0..n:\n" +
+            "        acc = acc + mix(2.25, 3.0)\n" +
+            "    return acc\n" +
+            "print(run_mix(4))\n"
+        val ast_mix = _run_ss_with_jit(untyped_src, false)
+        val jir_mix = _run_ss_with_jit(untyped_src, true)
+        expect(ast_mix.0).to_equal(true)
+        expect(jir_mix.0).to_equal(true)
+        expect(jir_mix.1).to_equal(ast_mix.1)
+        expect(jir_mix.1).to_equal(["19.5"])
+        expect(jir_mix.2).to_be_greater_than(0)
+        expect(jir_mix.3).to_be_greater_than(0)
+        expect(jir_mix.4).to_equal(0)
+
+    it "falls back safely to AST evaluation on conflicting or non-scalar sibling call-site types":
+        """Mixed int/float or string arguments across sibling call sites decline JIR compilation without miscompilation."""
+        # @req REQ-WEB-PERF-001
+        step("Execute a sibling helper called with both int and float arguments")
+        val mixed_num_src =
+            "fn helper(x):\n" +
+            "    return x + x\n" +
+            "fn run_mixed():\n" +
+            "    val a = helper(1)\n" +
+            "    val b = helper(1.5)\n" +
+            "    return b\n" +
+            "var k = 0\n" +
+            "while k < 5:\n" +
+            "    k += 1\n" +
+            "print(run_mixed())\n" +
+            "print(run_mixed())\n" +
+            "print(run_mixed())\n" +
+            "print(run_mixed())\n"
+        val ast_mixed = _run_ss_with_jit(mixed_num_src, false)
+        val jir_mixed = _run_ss_with_jit(mixed_num_src, true)
+        expect(ast_mixed.0).to_equal(true)
+        expect(jir_mixed.0).to_equal(true)
+        expect(jir_mixed.1).to_equal(ast_mixed.1)
+        expect(jir_mixed.1).to_equal(["3", "3", "3", "3"])
+
+        step("Execute a sibling helper called with a text argument")
+        val str_src =
+            "fn echo_id(x):\n" +
+            "    return x\n" +
+            "fn run_str():\n" +
+            "    return echo_id(\"ok\")\n" +
+            "print(run_str())\n" +
+            "print(run_str())\n" +
+            "print(run_str())\n" +
+            "print(run_str())\n"
+        val ast_str = _run_ss_with_jit(str_src, false)
+        val jir_str = _run_ss_with_jit(str_src, true)
+        expect(ast_str.0).to_equal(true)
+        expect(jir_str.0).to_equal(true)
+        expect(jir_str.1).to_equal(ast_str.1)
+        expect(jir_str.1).to_equal(["ok", "ok", "ok", "ok"])
+
+    it "caches per-function AST analyses across repeated lookups and preserves lazy float text formatting":
+        """Warmup/group lowering reuses cached SsJirFnAnalysis entries and lazy float as_text() strips trailing .0."""
+        # @req REQ-WEB-PERF-001
+        step("Warm up a multi-caller helper group to exercise SsJirFnAnalysis cache hits")
+        val cache_src =
+            "fn leaf(x):\n" +
+            "    return x + 1\n" +
+            "fn caller_a(n):\n" +
+            "    return leaf(n)\n" +
+            "fn caller_b(n):\n" +
+            "    return leaf(n) + 2\n" +
+            "print(caller_a(1))\n" +
+            "print(caller_a(2))\n" +
+            "print(caller_a(3))\n" +
+            "print(caller_a(4))\n" +
+            "print(caller_b(1))\n" +
+            "print(caller_b(2))\n" +
+            "print(caller_b(3))\n" +
+            "print(caller_b(4))\n"
+        val jir_cache = _run_ss_with_jit(cache_src, true)
+        expect(jir_cache.0).to_equal(true)
+        expect(jir_cache.1).to_equal(["2", "3", "4", "5", "4", "5", "6", "7"])
+        expect(jir_cache.6).to_be_greater_than(0)
+        expect(jir_cache.5).to_be_greater_than(0)
+
+        step("Verify lazy float formatting preserves 4.0 -> '4' and 3.5 -> '3.5' across print and interpolation")
+        val fmt_src =
+            "val whole = 4.0\n" +
+            "val frac = 3.5\n" +
+            "print(whole)\n" +
+            "print(frac)\n" +
+            "print(\"{{whole}}|{{frac}}\")\n"
+        val ast_fmt = _run_ss_with_jit(fmt_src, false)
+        val jir_fmt = _run_ss_with_jit(fmt_src, true)
+        expect(ast_fmt.0).to_equal(true)
+        expect(jir_fmt.0).to_equal(true)
+        expect(jir_fmt.1).to_equal(["4", "3.5", "4|3.5"])
+        expect(jir_fmt.1).to_equal(ast_fmt.1)

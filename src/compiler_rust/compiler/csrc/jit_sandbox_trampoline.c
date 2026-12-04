@@ -15,18 +15,29 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#if defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
-typedef void *spl_sandbox_jmp_buf[5];
-#define SPL_SANDBOX_SETJMP(buffer) __builtin_setjmp(buffer)
-#define SPL_SANDBOX_LONGJMP(buffer) __builtin_longjmp(buffer, 1)
-#elif defined(_WIN32)
+#if defined(_WIN32)
 #include <setjmp.h>
 typedef jmp_buf spl_sandbox_jmp_buf;
+/*
+ * On Windows x64/ARM64 UCRT, setjmp() stores the caller's frame pointer in
+ * _JUMP_BUFFER.Frame so longjmp() invokes RtlUnwindEx(). Cranelift JIT frames
+ * lack SEH .pdata tables, so RtlUnwindEx() faults. Zeroing Frame after
+ * setjmp() returns 0 makes UCRT longjmp() bypass SEH unwinding and directly
+ * restore all Win64 callee-saved integer + XMM registers, RSP, and RIP.
+ */
+static inline void spl_sandbox_disable_seh_unwind(jmp_buf buf) {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__)
+    ((_JUMP_BUFFER *)(void *)buf)->Frame = 0;
+#else
+    (void)buf;
+#endif
+}
 #define SPL_SANDBOX_SETJMP(buffer) setjmp(buffer)
 #define SPL_SANDBOX_LONGJMP(buffer) longjmp(buffer, 1)
 #else
 #include <setjmp.h>
 typedef jmp_buf spl_sandbox_jmp_buf;
+static inline void spl_sandbox_disable_seh_unwind(jmp_buf buf) { (void)buf; }
 #define SPL_SANDBOX_SETJMP(buffer) _setjmp(buffer)
 #define SPL_SANDBOX_LONGJMP(buffer) _longjmp(buffer, 1)
 #endif
@@ -61,6 +72,7 @@ __attribute__((noinline)) int64_t spl_jit_sandbox_enter(void *function, int64_t 
         *out = spl_sandbox_code;
         return 0;
     }
+    spl_sandbox_disable_seh_unwind(frame.jump_buffer);
     spl_sandbox_top = &frame;
     switch (argc) {
     case 0: result = ((spl_sandbox_fn0)function)(); break;

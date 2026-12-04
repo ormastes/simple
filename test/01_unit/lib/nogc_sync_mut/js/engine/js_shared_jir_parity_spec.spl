@@ -1,11 +1,20 @@
 # Differential parity, HotspotService native-entry proof, and fail-closed budget
 # verification for JS bytecode -> JIR v1 lowering (`js_jir_lower.spl`, TODO 575).
 
+"""
+## JS Bytecode to JIR v1 Parity and Analysis Cache Spec
+
+Verifies differential parity between JS bytecode and JIR v1 native execution,
+fail-closed step/stack budgets, full-body code hashing past 48 words, and
+single-pass `JsJirCodeAnalysis` memoization.
+"""
+
 use std.spec.*
 use std.js.engine.js_error.{JsLogger, LogLevel}
 use std.js.engine.parser.{JsParser}
 use std.js.types.js_types.{JsValue}
 use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.js_jir_lower.{js_jir_code_hash}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_exec.*
 use std.jit.web_jir_executor.{WEB_JIR_MAX_MODULES}
@@ -272,4 +281,77 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
                 expect("parse2: {e.message}").to_equal("")
         expect(interp.jir_state.coordinator.is_compiled(base_fid * 2)).to_equal(true)
         expect(interp.jir_state.coordinator.is_rejected(base_fid * 2)).to_equal(false)
+        interp.close()
+
+    it "hashes the entire bytecode stream past 48 words and avoids stale compiled code on tail rebind":
+        val logger = JsLogger.new("js-jir-full-hash", LogLevel.Error)
+        var interp = JsInterpreter.new(logger)
+        val tail1_src = r"""function big1(x) { var a0 = x + 1; var a1 = a0 + 1; var a2 = a1 + 1; var a3 = a2 + 1; var a4 = a3 + 1; var a5 = a4 + 1; var a6 = a5 + 1; var a7 = a6 + 1; var a8 = a7 + 1; var a9 = a8 + 1; var a10 = a9 + 1; var a11 = a10 + 1; return a11 + 1; } function big2(x) { var a0 = x + 1; var a1 = a0 + 1; var a2 = a1 + 1; var a3 = a2 + 1; var a4 = a3 + 1; var a5 = a4 + 1; var a6 = a5 + 1; var a7 = a6 + 1; var a8 = a7 + 1; var a9 = a8 + 1; var a10 = a9 + 1; var a11 = a10 + 1; return a11 + 2; } function run_big(n) { var s = 0; for (var i = 0; i < n; i++) { s = big1(i); } return s; } var r1 = 0; for (var k = 0; k < 10; k++) { r1 = run_big(4); }"""
+        match JsParser.new(tail1_src, logger).parse_program():
+            Ok(stmts):
+                expect(interp.execute(stmts).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r1").unwrap())).to_equal("16")
+            Err(e):
+                expect("parse1: {e.message}").to_equal("")
+        var big1_fid = -1
+        var big2_fid = -1
+        match interp.lookup_global_value("big1"):
+            Some(JsValue.Function(fid)): big1_fid = fid
+            _: big1_fid = -1
+        match interp.lookup_global_value("big2"):
+            Some(JsValue.Function(fid)): big2_fid = fid
+            _: big2_fid = -1
+        expect(big1_fid).to_be_greater_than(-1)
+        expect(big2_fid).to_be_greater_than(-1)
+
+        val rebind_src = r"""big1 = big2; var r2 = 0; for (var j = 0; j < 10; j++) { r2 = run_big(4); }"""
+        match JsParser.new(rebind_src, logger).parse_program():
+            Ok(stmts2):
+                expect(interp.execute(stmts2).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r2").unwrap())).to_equal("17")
+            Err(e):
+                expect("parse2: {e.message}").to_equal("")
+        val st1 = interp.bytecode.state_of(big1_fid)
+        val st2 = interp.bytecode.state_of(big2_fid)
+        expect(st1).to_be_greater_than(1)
+        expect(st2).to_be_greater_than(1)
+        val c1 = interp.bytecode.codes[st1 - 2]
+        val c2 = interp.bytecode.codes[st2 - 2]
+        expect(c1.ops.len()).to_be_greater_than(48)
+        expect(c2.ops.len()).to_be_greater_than(48)
+        expect(js_jir_code_hash(c1) != js_jir_code_hash(c2)).to_equal(true)
+        interp.close()
+
+    it "memoizes single-pass code analysis by (fn_id, code_hash) across calls and recompilation":
+        val logger = JsLogger.new("js-jir-analysis-memo", LogLevel.Error)
+        var interp = JsInterpreter.new(logger)
+        val src1 = r"""function inc(x) { return x + 1; } function sum_hot(n) { var s = 0; for (var i = 0; i < n; i++) { s = inc(s); } return s; } var r1 = 0; for (var k = 0; k < 10; k++) { r1 = sum_hot(5); }"""
+        match JsParser.new(src1, logger).parse_program():
+            Ok(stmts):
+                expect(interp.execute(stmts).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r1").unwrap())).to_equal("5")
+            Err(e):
+                expect("parse1: {e.message}").to_equal("")
+        val builds_first = interp.jir_state.analysis_builds
+        val hits_first = interp.jir_state.analysis_cache_hits
+        expect(builds_first).to_be_greater_than(0)
+        expect(hits_first).to_be_greater_than(0)
+
+        val src2 = r"""var r2 = 0; for (var k = 0; k < 20; k++) { r2 = sum_hot(5); }"""
+        match JsParser.new(src2, logger).parse_program():
+            Ok(stmts2):
+                expect(interp.execute(stmts2).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r2").unwrap())).to_equal("5")
+            Err(e):
+                expect("parse2: {e.message}").to_equal("")
+        expect(interp.jir_state.analysis_builds).to_equal(builds_first)
+
+        val src3 = r"""inc = function(x) { return x + 2; }; var r3 = 0; for (var k = 0; k < 10; k++) { r3 = sum_hot(5); }"""
+        match JsParser.new(src3, logger).parse_program():
+            Ok(stmts3):
+                expect(interp.execute(stmts3).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r3").unwrap())).to_equal("10")
+            Err(e):
+                expect("parse3: {e.message}").to_equal("")
+        expect(interp.jir_state.analysis_cache_hits).to_be_greater_than(hits_first)
         interp.close()

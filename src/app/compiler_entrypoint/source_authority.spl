@@ -37,14 +37,161 @@ struct CompilerSourceAuthorityV1:
     source_inventory_digest: text
     inventory_generation: i64
 
+val SOURCE_AUTHORITY_READ_CACHE_CAPACITY_V1: i64 = 16
+
+struct CompilerSourceAuthorityCacheStatsV1:
+    hits: i64
+    misses: i64
+    invalidations: i64
+    disk_reads: i64
+
+struct _SourceAuthorityReadCacheEntryV1:
+    root: text
+    snapshot_root: text
+    revision_id: text
+    inventory_digest: text
+    source_inventory_digest: text
+    inventory_generation: i64
+    inventory_count: i64
+    inventory: CompileSourceInventoryV1
+    rows: [text]
+
+var _source_authority_read_cache_v1: [_SourceAuthorityReadCacheEntryV1] = []
+var _source_authority_cache_hits_v1: i64 = 0
+var _source_authority_cache_misses_v1: i64 = 0
+var _source_authority_cache_invalidations_v1: i64 = 0
+var _source_authority_cache_disk_reads_v1: i64 = 0
+
+pub fn compiler_source_authority_cache_reset_v1():
+    _source_authority_read_cache_v1 = []
+    _source_authority_cache_hits_v1 = 0
+    _source_authority_cache_misses_v1 = 0
+    _source_authority_cache_invalidations_v1 = 0
+    _source_authority_cache_disk_reads_v1 = 0
+
+pub fn compiler_source_authority_cache_stats_v1() -> CompilerSourceAuthorityCacheStatsV1:
+    CompilerSourceAuthorityCacheStatsV1(
+        hits: _source_authority_cache_hits_v1,
+        misses: _source_authority_cache_misses_v1,
+        invalidations: _source_authority_cache_invalidations_v1,
+        disk_reads: _source_authority_cache_disk_reads_v1)
+
+fn _source_authority_cache_key_cacheable_v1(authority: CompilerSourceAuthorityV1) -> bool:
+    authority.valid and
+        authority.snapshot.valid and
+        authority.source_inventory_digest != "" and
+        authority.inventory_generation >= 0 and
+        authority.snapshot.inventory_digest != "" and
+        authority.snapshot.snapshot_root != "" and
+        authority.snapshot.revision_id != "" and
+        authority.snapshot.inventory_count >= 0
+
+fn _source_authority_cache_entry_matches_v1(
+    entry: _SourceAuthorityReadCacheEntryV1, root: text,
+    authority: CompilerSourceAuthorityV1
+) -> bool:
+    entry.root == root and
+        entry.snapshot_root == authority.snapshot.snapshot_root and
+        entry.revision_id == authority.snapshot.revision_id and
+        entry.inventory_digest == authority.snapshot.inventory_digest and
+        entry.source_inventory_digest == authority.source_inventory_digest and
+        entry.inventory_generation == authority.inventory_generation and
+        entry.inventory_count == authority.snapshot.inventory_count
+
+fn _source_authority_cache_entry_consistent_v1(
+    entry: _SourceAuthorityReadCacheEntryV1, authority: CompilerSourceAuthorityV1
+) -> bool:
+    entry.inventory.generation == authority.inventory_generation and
+        entry.rows.len() == authority.snapshot.inventory_count
+
+fn _source_authority_cache_lookup_v1(
+    root: text, authority: CompilerSourceAuthorityV1
+) -> _SourceAuthorityReadCacheEntryV1?:
+    var match_idx: i64 = -1
+    var idx = 0
+    while idx < _source_authority_read_cache_v1.len():
+        if _source_authority_cache_entry_matches_v1(
+                _source_authority_read_cache_v1[idx], root, authority):
+            match_idx = idx
+            break
+        idx = idx + 1
+    if match_idx < 0:
+        return None
+    val matched = _source_authority_read_cache_v1[match_idx]
+    var updated: [_SourceAuthorityReadCacheEntryV1] = []
+    idx = 0
+    while idx < _source_authority_read_cache_v1.len():
+        if idx != match_idx:
+            updated.push(_source_authority_read_cache_v1[idx])
+        idx = idx + 1
+    if not _source_authority_cache_entry_consistent_v1(matched, authority):
+        _source_authority_read_cache_v1 = updated
+        _source_authority_cache_invalidations_v1 = _source_authority_cache_invalidations_v1 + 1
+        return None
+    updated.push(matched)
+    _source_authority_read_cache_v1 = updated
+    Some(matched)
+
+fn _source_authority_cache_invalidate_stale_v1(
+    root: text, authority: CompilerSourceAuthorityV1
+):
+    var retained: [_SourceAuthorityReadCacheEntryV1] = []
+    for entry in _source_authority_read_cache_v1:
+        val stale_for_snapshot = entry.root == root and
+            entry.snapshot_root == authority.snapshot.snapshot_root
+        val stale_for_generation = entry.root == root and (
+            entry.inventory_generation != authority.inventory_generation or
+            entry.source_inventory_digest != authority.source_inventory_digest)
+        if stale_for_snapshot or stale_for_generation:
+            _source_authority_cache_invalidations_v1 = _source_authority_cache_invalidations_v1 + 1
+        else:
+            retained.push(entry)
+    _source_authority_read_cache_v1 = retained
+
+fn _source_authority_cache_store_v1(
+    root: text, authority: CompilerSourceAuthorityV1,
+    inventory: CompileSourceInventoryV1, rows: [text]
+):
+    if not _source_authority_cache_key_cacheable_v1(authority):
+        return
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return
+    if inventory.generation != authority.inventory_generation or
+            rows.len() != authority.snapshot.inventory_count:
+        return
+    if _source_authority_read_cache_v1.len() >= SOURCE_AUTHORITY_READ_CACHE_CAPACITY_V1:
+        _source_authority_read_cache_v1 = _source_authority_read_cache_v1.slice(
+            1, _source_authority_read_cache_v1.len())
+        _source_authority_cache_invalidations_v1 = _source_authority_cache_invalidations_v1 + 1
+    _source_authority_read_cache_v1 = _source_authority_read_cache_v1.push(
+        _SourceAuthorityReadCacheEntryV1(
+            root: root,
+            snapshot_root: authority.snapshot.snapshot_root,
+            revision_id: authority.snapshot.revision_id,
+            inventory_digest: authority.snapshot.inventory_digest,
+            source_inventory_digest: authority.source_inventory_digest,
+            inventory_generation: authority.inventory_generation,
+            inventory_count: authority.snapshot.inventory_count,
+            inventory: inventory,
+            rows: rows))
+
 fn compiler_source_authority_inventory_rows_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<(CompileSourceInventoryV1, [text]), text>:
     if not authority.valid: return Err(authority.reason)
+    if not authority.snapshot.valid: return Err(authority.snapshot.reason)
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
     if cache_root == "": return Err("snapshot-source-owner-mismatch")
+    if _source_authority_cache_key_cacheable_v1(authority):
+        val cached = _source_authority_cache_lookup_v1(root, authority)
+        if cached.is_some():
+            _source_authority_cache_hits_v1 = _source_authority_cache_hits_v1 + 1
+            return Ok((cached!.inventory, cached!.rows))
+    _source_authority_cache_misses_v1 = _source_authority_cache_misses_v1 + 1
+    _source_authority_cache_invalidate_stale_v1(root, authority)
     val admitted = compile_source_inventory_read_admitted_digest_v1(
         cache_root, authority.source_inventory_digest)
+    _source_authority_cache_disk_reads_v1 = _source_authority_cache_disk_reads_v1 + 1
     val manifest = file_read_regular_no_follow_bounded(
         authority.snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
     if manifest.is_err(): return Err("snapshot-source-manifest-unreadable")
@@ -52,7 +199,10 @@ fn compiler_source_authority_inventory_rows_v1(root: text,
         authority.snapshot, authority.source_inventory_digest,
         authority.inventory_generation, admitted, manifest.unwrap())
     if rows.is_err(): return Err(rows.unwrap_err())
-    Ok((admitted.inventory!, rows.unwrap()))
+    val validated_rows = rows.unwrap()
+    val validated_inventory = admitted.inventory!
+    _source_authority_cache_store_v1(root, authority, validated_inventory, validated_rows)
+    Ok((validated_inventory, validated_rows))
 
 # Return precisely the generation admitted by the inherited snapshot, not
 # CURRENT. Receiving selection owners still check their request and every row.
@@ -447,3 +597,6 @@ fn compiler_source_authority_manifest_candidates_v1(selectors: [text]) -> [text]
     candidates
 
 export compiler_source_authority_manifest_selectors_v1
+export CompilerSourceAuthorityCacheStatsV1
+export compiler_source_authority_cache_reset_v1
+export compiler_source_authority_cache_stats_v1

@@ -914,8 +914,149 @@ impl JsInterpreter:
             self.bc_ic_slot_or_fn.push(-1)
             self.bc_ic_holder.push(-1)
             self.bc_ic_recv_proto.push(-1)
+            self.bc_ic_pic_idx.push(-1)
             i = i + 1
         ic_base
+
+    me _bc_ic_record(ic_idx: i64, kind: i64, shape: i64, epoch: i64, slot_or_fn: i64, holder: i64, recv_proto: i64):
+        val k0 = self.bc_ic_kind[ic_idx]
+        if k0 == -1:
+            return
+        val pbase = self.bc_ic_pic_idx[ic_idx]
+        if k0 == 0 or self.bc_ic_epoch[ic_idx] != epoch:
+            self.bc_ic_kind[ic_idx] = kind
+            self.bc_ic_shape[ic_idx] = shape
+            self.bc_ic_epoch[ic_idx] = epoch
+            self.bc_ic_slot_or_fn[ic_idx] = slot_or_fn
+            self.bc_ic_holder[ic_idx] = holder
+            self.bc_ic_recv_proto[ic_idx] = recv_proto
+            if pbase >= 0:
+                self.bc_pic_kind[pbase] = 0
+                self.bc_pic_kind[pbase + 1] = 0
+                self.bc_pic_kind[pbase + 2] = 0
+            return
+        if self.bc_ic_shape[ic_idx] == shape and self.bc_ic_recv_proto[ic_idx] == recv_proto and k0 == kind:
+            self.bc_ic_slot_or_fn[ic_idx] = slot_or_fn
+            self.bc_ic_holder[ic_idx] = holder
+            return
+        if pbase < 0:
+            val new_pbase = self.bc_pic_kind.len()
+            self.bc_ic_pic_idx[ic_idx] = new_pbase
+            self.bc_pic_kind.push(kind)
+            self.bc_pic_shape.push(shape)
+            self.bc_pic_epoch.push(epoch)
+            self.bc_pic_slot_or_fn.push(slot_or_fn)
+            self.bc_pic_holder.push(holder)
+            self.bc_pic_recv_proto.push(recv_proto)
+            var wi = 1
+            while wi < 3:
+                self.bc_pic_kind.push(0)
+                self.bc_pic_shape.push(-1)
+                self.bc_pic_epoch.push(-1)
+                self.bc_pic_slot_or_fn.push(-1)
+                self.bc_pic_holder.push(-1)
+                self.bc_pic_recv_proto.push(-1)
+                wi = wi + 1
+            return
+        var w = 0
+        while w < 3:
+            val pi = pbase + w
+            val pk = self.bc_pic_kind[pi]
+            if pk == 0 or self.bc_pic_epoch[pi] != epoch:
+                self.bc_pic_kind[pi] = kind
+                self.bc_pic_shape[pi] = shape
+                self.bc_pic_epoch[pi] = epoch
+                self.bc_pic_slot_or_fn[pi] = slot_or_fn
+                self.bc_pic_holder[pi] = holder
+                self.bc_pic_recv_proto[pi] = recv_proto
+                return
+            if self.bc_pic_shape[pi] == shape and self.bc_pic_recv_proto[pi] == recv_proto and pk == kind:
+                self.bc_pic_slot_or_fn[pi] = slot_or_fn
+                self.bc_pic_holder[pi] = holder
+                return
+            w = w + 1
+        self.bc_ic_kind[ic_idx] = -1
+        self.bc_pic_kind[pbase] = 0
+        self.bc_pic_kind[pbase + 1] = 0
+        self.bc_pic_kind[pbase + 2] = 0
+
+    fn _bc_pic_probe_getm(ic_idx: i64, oid: i64, oid_shape: i64, cur_epoch: i64) -> i64:
+        val pbase = self.bc_ic_pic_idx[ic_idx]
+        if pbase < 0 or oid_shape < 0 or not self.object_store._slot_lists_complete():
+            return -1
+        var w = 0
+        while w < 3:
+            val pi = pbase + w
+            val pk = self.bc_pic_kind[pi]
+            if pk == 0:
+                return -1
+            if oid_shape == self.bc_pic_shape[pi] and cur_epoch == self.bc_pic_epoch[pi]:
+                if pk == 1:
+                    if oid < self.object_store.obj_slots_by_id.len():
+                        val off = self.bc_pic_slot_or_fn[pi]
+                        if off >= 0 and off < self.object_store.obj_slots_by_id[oid].len():
+                            return self.object_store.obj_slots_by_id[oid][off]
+                elif pk == 2:
+                    if self._bc_obj_proto_id(oid) == self.bc_pic_recv_proto[pi]:
+                        val h_oid = self.bc_pic_holder[pi]
+                        val off = self.bc_pic_slot_or_fn[pi]
+                        if h_oid >= 1 and h_oid < self.object_store.obj_slots_by_id.len() and off >= 0 and off < self.object_store.obj_slots_by_id[h_oid].len():
+                            return self.object_store.obj_slots_by_id[h_oid][off]
+            w = w + 1
+        -1
+
+    me _bc_pic_probe_setm(ic_idx: i64, oid: i64, cur_epoch: i64, prop: text, rhs_v: JsValue) -> bool:
+        val pbase = self.bc_ic_pic_idx[ic_idx]
+        if pbase < 0:
+            return false
+        val oid_shape = self.object_store.shape_of(oid)
+        if oid_shape < 0:
+            return false
+        var w = 0
+        while w < 3:
+            val pi = pbase + w
+            val pk = self.bc_pic_kind[pi]
+            if pk == 0:
+                return false
+            if oid_shape == self.bc_pic_shape[pi] and cur_epoch == self.bc_pic_epoch[pi]:
+                if pk == 3:
+                    if self.object_store.ic_update_slot_at(oid, oid_shape, self.bc_pic_slot_or_fn[pi], rhs_v):
+                        return true
+                elif pk == 4:
+                    if not self.has_accessors or (self._bc_obj_proto_id(oid) == self.bc_pic_recv_proto[pi] and self._accessor_owner(oid, prop) < 0):
+                        if self.object_store.ic_append_slot_with_shape(oid, prop, rhs_v, oid_shape, self.bc_pic_slot_or_fn[pi], self.bc_pic_holder[pi]):
+                            return true
+            w = w + 1
+        false
+
+    me _bc_pic_probe_callm(ic_idx: i64, obj_id: i64, oid_shape: i64, cur_epoch: i64) -> (bool, i64, JsValue, bool):
+        val pbase = self.bc_ic_pic_idx[ic_idx]
+        if pbase < 0 or oid_shape < 0:
+            return (false, -1, _BC_UNDEF, false)
+        var w = 0
+        while w < 3:
+            val pi = pbase + w
+            val pk = self.bc_pic_kind[pi]
+            if pk == 0:
+                return (false, -1, _BC_UNDEF, false)
+            if pk == 5 and oid_shape == self.bc_pic_shape[pi] and cur_epoch == self.bc_pic_epoch[pi]:
+                if self.bc_pic_holder[pi] < 0:
+                    if self.object_store._slot_lists_complete() and obj_id < self.object_store.obj_slots_by_id.len():
+                        val off = self.bc_pic_slot_or_fn[pi]
+                        if off >= 0 and off < self.object_store.obj_slots_by_id[obj_id].len():
+                            val slot = self.object_store.obj_slots_by_id[obj_id][off]
+                            val cur_mval = self.object_store.prop_values[slot]
+                            match cur_mval:
+                                JsValue.Function(cur_fid):
+                                    if self._lookup_native_id(cur_fid) == 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(cur_fid)):
+                                        return (true, cur_fid, cur_mval, true)
+                                _: pass_dn
+                            return (true, -1, _BC_UNDEF, false)
+                elif self._bc_obj_proto_id(obj_id) == self.bc_pic_recv_proto[pi]:
+                    val tfid = self.bc_pic_slot_or_fn[pi]
+                    return (true, tfid, JsValue.Function(id: tfid), true)
+            w = w + 1
+        (false, -1, _BC_UNDEF, false)
 
     me _sync_host_special_objects():
         if (self.host_window_id == self.bc_synced_win_id
@@ -1841,6 +1982,13 @@ impl JsInterpreter:
                                         target_fid = self.bc_ic_slot_or_fn[ic_idx]
                                         callee_val = JsValue.Function(id: target_fid)
                                         callee_ready = true
+                                if not callm_ic_resolved and self.bc_ic_kind[ic_idx] > 0 and self.bc_ic_pic_idx[ic_idx] >= 0:
+                                    val (p_res, p_fid, p_cval, p_ready) = self._bc_pic_probe_callm(ic_idx, obj_id, oid_shape, cur_epoch)
+                                    if p_res:
+                                        callm_ic_resolved = true
+                                        target_fid = p_fid
+                                        callee_val = p_cval
+                                        callee_ready = p_ready
                                 if not callm_ic_resolved and not callee_ready and (not self.has_accessors or self._accessor_owner(obj_id, names[e]) < 0):
                                     val (mslot, mholder, moff) = self._bc_proto_lookup_holder(obj_id, names[e])
                                     if mslot >= 0:
@@ -1851,13 +1999,16 @@ impl JsInterpreter:
                                                     target_fid = mfid
                                                     callee_val = mval
                                                     callee_ready = true
-                                                    if oid_shape >= 0 and (mholder >= 0 or moff >= 0):
-                                                        self.bc_ic_kind[ic_idx] = 5
-                                                        self.bc_ic_shape[ic_idx] = oid_shape
-                                                        self.bc_ic_epoch[ic_idx] = cur_epoch
-                                                        self.bc_ic_slot_or_fn[ic_idx] = if mholder < 0: moff else: mfid
-                                                        self.bc_ic_holder[ic_idx] = mholder
-                                                        self.bc_ic_recv_proto[ic_idx] = if mholder >= 0: self._bc_obj_proto_id(obj_id) else: -1
+                                                    if self.bc_ic_kind[ic_idx] != -1 and oid_shape >= 0 and (mholder >= 0 or moff >= 0):
+                                                        self._bc_ic_record(
+                                                            ic_idx,
+                                                            5,
+                                                            oid_shape,
+                                                            cur_epoch,
+                                                            if mholder < 0: moff else: mfid,
+                                                            mholder,
+                                                            if mholder >= 0: self._bc_obj_proto_id(obj_id) else: -1
+                                                        )
                                             _: pass_dn
                         _:
                             val obj_id = self._js_prop_id(recv_val)
@@ -1916,8 +2067,6 @@ impl JsInterpreter:
                         continue
                     var new_this = recv_val
                     if is_new_op:
-                        val new_oid = self.create_object()
-                        new_this = JsValue.Object(id: new_oid)
                         var proto_id: i64 = -1
                         val cur_epoch = self.object_store.proto_epoch
                         if (target_fid >= 0 and target_fid < self.ctor_cache_proto_id.len()
@@ -1927,8 +2076,8 @@ impl JsInterpreter:
                         else:
                             proto_id = self._fn_plain_proto_id(target_fid, callee_val)
                             self._bc_store_ctor_cache(target_fid, proto_id, self.object_store.proto_epoch)
-                        if proto_id >= 0:
-                            self._link_proto_hidden(new_oid, proto_id)
+                        val new_oid = if proto_id >= 0: self.object_store.alloc_shaped_object_with_proto(proto_id) else: self.create_object()
+                        new_this = JsValue.Object(id: new_oid)
                     val abs_sp = saved_sp + sp
                     if abs_sp >= self.bc_stack_code.len():
                         self._ensure_bc_stack(abs_sp + 16)
@@ -2122,26 +2271,21 @@ impl JsInterpreter:
                                         val slot = self.object_store.obj_slots_by_id[h_oid][off]
                                         _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
                                         fast_m = true
+                            if not fast_m and ic_k > 0 and self.bc_ic_pic_idx[ic_idx] >= 0:
+                                val pslot = self._bc_pic_probe_getm(ic_idx, oid, oid_shape, cur_epoch)
+                                if pslot >= 0:
+                                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[pslot])
+                                    fast_m = true
                             if not fast_m and (not self.has_accessors or self._accessor_owner(oid, prop) < 0):
                                 val (slot, holder_oid, off) = self._bc_proto_lookup_holder(oid, prop)
                                 if slot >= 0:
                                     _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
                                     fast_m = true
-                                    if oid_shape >= 0 and off >= 0:
+                                    if ic_k != -1 and oid_shape >= 0 and off >= 0:
                                         if holder_oid < 0:
-                                            self.bc_ic_kind[ic_idx] = 1
-                                            self.bc_ic_shape[ic_idx] = oid_shape
-                                            self.bc_ic_epoch[ic_idx] = cur_epoch
-                                            self.bc_ic_slot_or_fn[ic_idx] = off
-                                            self.bc_ic_holder[ic_idx] = -1
-                                            self.bc_ic_recv_proto[ic_idx] = -1
+                                            self._bc_ic_record(ic_idx, 1, oid_shape, cur_epoch, off, -1, -1)
                                         else:
-                                            self.bc_ic_kind[ic_idx] = 2
-                                            self.bc_ic_shape[ic_idx] = oid_shape
-                                            self.bc_ic_epoch[ic_idx] = cur_epoch
-                                            self.bc_ic_slot_or_fn[ic_idx] = off
-                                            self.bc_ic_holder[ic_idx] = holder_oid
-                                            self.bc_ic_recv_proto[ic_idx] = self._bc_obj_proto_id(oid)
+                                            self._bc_ic_record(ic_idx, 2, oid_shape, cur_epoch, off, holder_oid, self._bc_obj_proto_id(oid))
                     JsValue.String(sv):
                         if prop == "length":
                             _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, JsValue.Number(v: self.js_text_unit_len(sv).to_f64()))
@@ -2205,28 +2349,21 @@ impl JsInterpreter:
                                     and (not self.has_accessors or (self._bc_obj_proto_id(oid) == self.bc_ic_recv_proto[ic_idx] and self._accessor_owner(oid, prop) < 0))):
                                 if self.object_store.ic_append_slot_with_shape(oid, prop, rhs_v, self.bc_ic_shape[ic_idx], self.bc_ic_slot_or_fn[ic_idx], self.bc_ic_holder[ic_idx]):
                                     fast_w = true
+                            if not fast_w and ic_k > 0 and self.bc_ic_pic_idx[ic_idx] >= 0:
+                                fast_w = self._bc_pic_probe_setm(ic_idx, oid, cur_epoch, prop, rhs_v)
                             if not fast_w and (not self.has_accessors or self._accessor_owner(oid, prop) < 0):
                                 val pre_shape = self.object_store.shape_of(oid)
                                 if pre_shape >= 0 and self.object_store.set_plain_shaped_property(oid, prop, rhs_v):
                                     fast_w = true
-                                    val post_shape = self.object_store.shape_of(oid)
-                                    if post_shape >= 0:
-                                        val off = self.object_store.shape_offset(post_shape, prop)
-                                        if off >= 0:
-                                            if post_shape == pre_shape:
-                                                self.bc_ic_kind[ic_idx] = 3
-                                                self.bc_ic_shape[ic_idx] = pre_shape
-                                                self.bc_ic_epoch[ic_idx] = self.object_store.proto_epoch
-                                                self.bc_ic_slot_or_fn[ic_idx] = off
-                                                self.bc_ic_holder[ic_idx] = -1
-                                                self.bc_ic_recv_proto[ic_idx] = -1
-                                            else:
-                                                self.bc_ic_kind[ic_idx] = 4
-                                                self.bc_ic_shape[ic_idx] = pre_shape
-                                                self.bc_ic_epoch[ic_idx] = self.object_store.proto_epoch
-                                                self.bc_ic_slot_or_fn[ic_idx] = off
-                                                self.bc_ic_holder[ic_idx] = post_shape
-                                                self.bc_ic_recv_proto[ic_idx] = self._bc_obj_proto_id(oid)
+                                    if ic_k != -1:
+                                        val post_shape = self.object_store.shape_of(oid)
+                                        if post_shape >= 0:
+                                            val off = self.object_store.shape_offset(post_shape, prop)
+                                            if off >= 0:
+                                                if post_shape == pre_shape:
+                                                    self._bc_ic_record(ic_idx, 3, pre_shape, self.object_store.proto_epoch, off, -1, -1)
+                                                else:
+                                                    self._bc_ic_record(ic_idx, 4, pre_shape, self.object_store.proto_epoch, off, post_shape, self._bc_obj_proto_id(oid))
                                 elif not self.has_accessors and not self.has_buffer_views:
                                     self.set_object_property(oid, prop, rhs_v)
                                     fast_w = true

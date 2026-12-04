@@ -31,6 +31,7 @@ use std.gc_async_mut.gpu.browser_simple_parser_host.{
     Block, IfArm, CallArg, BinOp, UnaryOp, AssignOp
 }
 
+val SS_JIR_TY_UNSUPPORTED: i64 = -1
 val SS_JIR_TY_NONE: i64 = 0
 val SS_JIR_TY_INT: i64 = 1
 val SS_JIR_TY_FLOAT: i64 = 2
@@ -47,6 +48,26 @@ pub struct SsJirFnDesc:
     body_expr: Expr?
     has_ast: bool
     closure_env_id: i64
+    param_type_hints: [i64]
+    ret_type_hint: i64
+
+class SsJirFnAnalysis:
+    fn_idx: i64
+    name: text
+    has_ast: bool
+    closure_env_id: i64
+    param_count: i64
+    stmt_count: i64
+    has_body_expr: bool
+    eligible_shape: bool
+    has_loop: bool
+    direct_callee_names: [text]
+    direct_callee_indices: [i64]
+    has_unresolved_callee: bool
+    param_ty_hints: [i64]
+    ret_ty_hint: i64
+    body_param_uses: [i64]
+    cached_fn_index_len: i64
 
 class SsJirMeta:
     fn_idx: i64
@@ -67,6 +88,10 @@ pub class SimpleScriptJirState:
     coordinator: WebSharedJitCoordinator
     metas: [SsJirMeta]
     fn_to_meta: [i64]
+    fn_analyses: [SsJirFnAnalysis]
+    fn_to_analysis: [i64]
+    analysis_builds: i64
+    analysis_cache_hits: i64
     loop_entries: [SsJirLoopEntry]
     loop_key_to_entry: [i64]
     next_loop_id: i64
@@ -77,10 +102,34 @@ pub fn ss_jir_state_new() -> SimpleScriptJirState:
         coordinator: WebSharedJitCoordinator.create(ExecLanguage.SimpleScript, 1, 4),
         metas: [],
         fn_to_meta: [],
+        fn_analyses: [],
+        fn_to_analysis: [],
+        analysis_builds: 0,
+        analysis_cache_hits: 0,
         loop_entries: [],
         loop_key_to_entry: [],
         next_loop_id: 1
     )
+
+@allow(primitive_api) # reason: internal bit-cast bridge for zero-alloc compiled JIR float marshaling
+pub fn ss_jir_f64_to_bits(v: f64) -> i64:
+    spl_f64_to_bits(v)
+
+@allow(primitive_api) # reason: fast O(1) negative-cache check by internal function index
+pub fn ss_jir_is_rejected_fn(state: SimpleScriptJirState, fn_idx: i64) -> bool:
+    if fn_idx < 0: return false
+    state.coordinator.is_rejected(_ss_jir_fn_slot(fn_idx))
+
+@allow(primitive_api) # reason: fast O(1) compiled parameter type lookup by internal function index
+pub fn ss_jir_compiled_param_tys(state: SimpleScriptJirState, fn_idx: i64) -> (bool, [i64]):
+    if fn_idx < 0 or fn_idx >= state.fn_to_meta.len():
+        return (false, [])
+    val m_idx = state.fn_to_meta[fn_idx]
+    if m_idx < 0 or m_idx >= state.metas.len():
+        return (false, [])
+    if not state.coordinator.is_compiled(_ss_jir_fn_slot(fn_idx)):
+        return (false, [])
+    (true, state.metas[m_idx].param_tys)
 
 fn _ss_jir_fn_slot(fn_idx: i64) -> i64:
     fn_idx * 2
@@ -1101,57 +1150,275 @@ fn _ss_jir_infer_expr_ty(
                     if not fn_ret_tys.contains_key(cname): return SS_JIR_TY_NONE
                     val pt = fn_param_tys[cname]
                     if call_args.len() != pt.len(): return SS_JIR_TY_NONE
+                    var ai = 0
+                    while ai < call_args.len():
+                        val carg = call_args[ai]
+                        if carg.has_name: return SS_JIR_TY_NONE
+                        val at = _ss_jir_infer_expr_ty(carg.value, env_tys, fn_ret_tys, fn_param_tys, seen_tys)
+                        if at != pt[ai]: return SS_JIR_TY_NONE
+                        ai = ai + 1
                     fn_ret_tys[cname]
                 _: SS_JIR_TY_NONE
         _: SS_JIR_TY_NONE
 
-fn _ss_jir_collect_calls_in_expr(e: Expr, out_names: [text]):
+fn _ss_jir_record_body_param_use(
+    param_idx_by_name: Dict<text, i64>,
+    shadowed: Dict<text, bool>,
+    body_param_uses: [i64],
+    e: Expr,
+    expected_ty: i64
+):
+    if expected_ty == SS_JIR_TY_NONE:
+        return
     match e.kind:
-        ExprKind.Unary(_, i): _ss_jir_collect_calls_in_expr(i, out_names)
-        ExprKind.Binary(_, l, r):
-            _ss_jir_collect_calls_in_expr(l, out_names)
-            _ss_jir_collect_calls_in_expr(r, out_names)
+        ExprKind.Ident(n):
+            if not shadowed.contains_key(n) and param_idx_by_name.contains_key(n):
+                val pi = param_idx_by_name[n]
+                val cur = body_param_uses[pi]
+                if cur == SS_JIR_TY_NONE:
+                    body_param_uses[pi] = expected_ty
+                elif cur != expected_ty:
+                    body_param_uses[pi] = SS_JIR_TY_UNSUPPORTED
+        _: pass_dn
+
+fn _ss_jir_literal_hint_ty(e: Expr) -> i64:
+    match e.kind:
+        ExprKind.IntLit(_): SS_JIR_TY_INT
+        ExprKind.FloatLit(_): SS_JIR_TY_FLOAT
+        ExprKind.BoolLit(_): SS_JIR_TY_BOOL
+        _: SS_JIR_TY_NONE
+
+fn _ss_jir_scan_expr(
+    e: Expr,
+    param_idx_by_name: Dict<text, i64>,
+    shadowed: Dict<text, bool>,
+    out_names: [text],
+    has_loop: [bool],
+    body_param_uses: [i64]
+):
+    match e.kind:
+        ExprKind.Unary(op, i):
+            match op:
+                UnaryOp.BitNot:
+                    _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, i, SS_JIR_TY_INT)
+                _: pass_dn
+            _ss_jir_scan_expr(i, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+        ExprKind.Binary(op, l, r):
+            match op:
+                BinOp.Mod | BinOp.BitAnd | BinOp.BitOr | BinOp.BitXor | BinOp.Shl | BinOp.Shr:
+                    _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, l, SS_JIR_TY_INT)
+                    _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, r, SS_JIR_TY_INT)
+                BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Lt | BinOp.LtEq | BinOp.Gt | BinOp.GtEq:
+                    val lt = _ss_jir_literal_hint_ty(l)
+                    val rt = _ss_jir_literal_hint_ty(r)
+                    if rt == SS_JIR_TY_INT or rt == SS_JIR_TY_FLOAT:
+                        _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, l, rt)
+                    if lt == SS_JIR_TY_INT or lt == SS_JIR_TY_FLOAT:
+                        _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, r, lt)
+                BinOp.Eq | BinOp.NotEq:
+                    val lt = _ss_jir_literal_hint_ty(l)
+                    val rt = _ss_jir_literal_hint_ty(r)
+                    if rt != SS_JIR_TY_NONE:
+                        _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, l, rt)
+                    if lt != SS_JIR_TY_NONE:
+                        _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, r, lt)
+                _: pass_dn
+            _ss_jir_scan_expr(l, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            _ss_jir_scan_expr(r, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
         ExprKind.If(c, tb, eb):
-            _ss_jir_collect_calls_in_expr(c, out_names)
-            _ss_jir_collect_calls_in_stmts(tb.stmts, out_names)
-            if eb.?: _ss_jir_collect_calls_in_stmts(eb.unwrap().stmts, out_names)
+            _ss_jir_scan_expr(c, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            _ss_jir_scan_stmts(tb.stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            if eb.?: _ss_jir_scan_stmts(eb.unwrap().stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
         ExprKind.IfChain(arms, eb):
             for arm in arms:
-                _ss_jir_collect_calls_in_expr(arm.cond, out_names)
-                _ss_jir_collect_calls_in_stmts(arm.then_.stmts, out_names)
-            if eb.?: _ss_jir_collect_calls_in_stmts(eb.unwrap().stmts, out_names)
+                _ss_jir_scan_expr(arm.cond, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+                _ss_jir_scan_stmts(arm.then_.stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            if eb.?: _ss_jir_scan_stmts(eb.unwrap().stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
         ExprKind.Block(blk):
-            _ss_jir_collect_calls_in_stmts(blk.stmts, out_names)
-        ExprKind.Assign(_, _, rhs): _ss_jir_collect_calls_in_expr(rhs, out_names)
+            _ss_jir_scan_stmts(blk.stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+        ExprKind.Assign(t, op_opt, rhs):
+            if op_opt.?:
+                match op_opt.unwrap():
+                    AssignOp.Mod:
+                        _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, t, SS_JIR_TY_INT)
+                    _:
+                        val rt = _ss_jir_literal_hint_ty(rhs)
+                        if rt == SS_JIR_TY_INT or rt == SS_JIR_TY_FLOAT:
+                            _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, t, rt)
+            else:
+                val rt = _ss_jir_literal_hint_ty(rhs)
+                if rt != SS_JIR_TY_NONE:
+                    _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, t, rt)
+            _ss_jir_scan_expr(rhs, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
         ExprKind.Call(callee, args):
             match callee.kind:
                 ExprKind.Ident(n):
                     if not out_names.contains(n): out_names.push(n)
                 _: pass_dn
-            for a in args: _ss_jir_collect_calls_in_expr(a.value, out_names)
+            for a in args: _ss_jir_scan_expr(a.value, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
         _: pass_dn
 
-fn _ss_jir_collect_calls_in_stmts(stmts: [Stmt], out_names: [text]):
+fn _ss_jir_scan_stmts(
+    stmts: [Stmt],
+    param_idx_by_name: Dict<text, i64>,
+    shadowed: Dict<text, bool>,
+    out_names: [text],
+    has_loop: [bool],
+    body_param_uses: [i64]
+):
     for st in stmts:
         match st.kind:
-            StmtKind.Expr(e): _ss_jir_collect_calls_in_expr(e, out_names)
-            StmtKind.Val(_, _, e): _ss_jir_collect_calls_in_expr(e, out_names)
-            StmtKind.Var(_, _, oe):
-                if oe.?: _ss_jir_collect_calls_in_expr(oe.unwrap(), out_names)
-            StmtKind.Assign(_, _, rhs): _ss_jir_collect_calls_in_expr(rhs, out_names)
+            StmtKind.Expr(e): _ss_jir_scan_expr(e, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            StmtKind.Val(n, _, e):
+                _ss_jir_scan_expr(e, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+                shadowed[n] = true
+            StmtKind.Var(n, _, oe):
+                if oe.?: _ss_jir_scan_expr(oe.unwrap(), param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+                shadowed[n] = true
+            StmtKind.Assign(t, op_opt, rhs):
+                if op_opt.?:
+                    match op_opt.unwrap():
+                        AssignOp.Mod:
+                            _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, t, SS_JIR_TY_INT)
+                        _:
+                            val rt = _ss_jir_literal_hint_ty(rhs)
+                            if rt == SS_JIR_TY_INT or rt == SS_JIR_TY_FLOAT:
+                                _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, t, rt)
+                else:
+                    val rt = _ss_jir_literal_hint_ty(rhs)
+                    if rt != SS_JIR_TY_NONE:
+                        _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, t, rt)
+                _ss_jir_scan_expr(rhs, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
             StmtKind.While(c, b):
-                _ss_jir_collect_calls_in_expr(c, out_names)
-                _ss_jir_collect_calls_in_stmts(b.stmts, out_names)
-            StmtKind.For(_, it, b):
+                has_loop[0] = true
+                _ss_jir_scan_expr(c, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+                _ss_jir_scan_stmts(b.stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            StmtKind.For(vn, it, b):
+                has_loop[0] = true
                 match it.kind:
                     ExprKind.Range(s_o, e_o, _, _):
-                        if s_o.?: _ss_jir_collect_calls_in_expr(s_o.unwrap(), out_names)
-                        if e_o.?: _ss_jir_collect_calls_in_expr(e_o.unwrap(), out_names)
+                        if s_o.?:
+                            _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, s_o.unwrap(), SS_JIR_TY_INT)
+                            _ss_jir_scan_expr(s_o.unwrap(), param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+                        if e_o.?:
+                            _ss_jir_record_body_param_use(param_idx_by_name, shadowed, body_param_uses, e_o.unwrap(), SS_JIR_TY_INT)
+                            _ss_jir_scan_expr(e_o.unwrap(), param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
                     _: pass_dn
-                _ss_jir_collect_calls_in_stmts(b.stmts, out_names)
+                shadowed[vn] = true
+                _ss_jir_scan_stmts(b.stmts, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
             StmtKind.Return(oe):
-                if oe.?: _ss_jir_collect_calls_in_expr(oe.unwrap(), out_names)
+                if oe.?: _ss_jir_scan_expr(oe.unwrap(), param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
             _: pass_dn
+
+fn _ss_jir_analyze_fn(fn_idx: i64, fd: SsJirFnDesc, fn_index: Dict<text, i64>) -> SsJirFnAnalysis:
+    var p_hints: [i64] = []
+    var body_uses: [i64] = []
+    var param_idx_by_name: Dict<text, i64> = {}
+    var has_unsup_hint = false
+    var pi = 0
+    while pi < fd.params.len():
+        param_idx_by_name[fd.params[pi]] = pi
+        val ht = if pi < fd.param_type_hints.len(): fd.param_type_hints[pi] else: SS_JIR_TY_NONE
+        if ht == SS_JIR_TY_UNSUPPORTED:
+            has_unsup_hint = true
+        p_hints.push(ht)
+        body_uses.push(SS_JIR_TY_NONE)
+        pi = pi + 1
+    if fd.ret_type_hint == SS_JIR_TY_UNSUPPORTED:
+        has_unsup_hint = true
+    val eligible_shape = fd.closure_env_id < 0 and fd.has_ast and fd.params.len() <= JIR_MAX_CALL_ARGS and not has_unsup_hint
+    var cnames: [text] = []
+    var has_loop_arr: [bool] = [false]
+    var shadowed: Dict<text, bool> = {}
+    if fd.has_ast:
+        if fd.body_expr.?:
+            _ss_jir_scan_expr(fd.body_expr.unwrap(), param_idx_by_name, shadowed, cnames, has_loop_arr, body_uses)
+        else:
+            _ss_jir_scan_stmts(fd.body_stmts, param_idx_by_name, shadowed, cnames, has_loop_arr, body_uses)
+    var cids: [i64] = []
+    var unres = false
+    for cname in cnames:
+        val cid = fn_index[cname] ?? -1
+        cids.push(cid)
+        if cid < 0:
+            unres = true
+    SsJirFnAnalysis(
+        fn_idx: fn_idx,
+        name: fd.name,
+        has_ast: fd.has_ast,
+        closure_env_id: fd.closure_env_id,
+        param_count: fd.params.len(),
+        stmt_count: fd.body_stmts.len(),
+        has_body_expr: fd.body_expr.?,
+        eligible_shape: eligible_shape,
+        has_loop: has_loop_arr[0],
+        direct_callee_names: cnames,
+        direct_callee_indices: cids,
+        has_unresolved_callee: unres,
+        param_ty_hints: p_hints,
+        ret_ty_hint: fd.ret_type_hint,
+        body_param_uses: body_uses,
+        cached_fn_index_len: fn_index.len()
+    )
+
+fn _ss_jir_get_or_build_analysis(
+    mut state: SimpleScriptJirState,
+    fn_idx: i64,
+    fn_descs: [SsJirFnDesc],
+    fn_index: Dict<text, i64>,
+    allow_cache: bool
+) -> SsJirFnAnalysis:
+    val fd = fn_descs[fn_idx]
+    if allow_cache and fn_idx >= 0 and fn_idx < state.fn_to_analysis.len():
+        val a_idx = state.fn_to_analysis[fn_idx]
+        if a_idx >= 0 and a_idx < state.fn_analyses.len():
+            val cached = state.fn_analyses[a_idx]
+            val same_fn = (cached.fn_idx == fn_idx and
+                cached.name == fd.name and
+                cached.has_ast == fd.has_ast and
+                cached.closure_env_id == fd.closure_env_id and
+                cached.param_count == fd.params.len() and
+                cached.stmt_count == fd.body_stmts.len() and
+                cached.has_body_expr == fd.body_expr.?)
+            if same_fn:
+                if cached.cached_fn_index_len == fn_index.len():
+                    var deps_ok = true
+                    var ci = 0
+                    while ci < cached.direct_callee_names.len():
+                        if (fn_index[cached.direct_callee_names[ci]] ?? -1) != cached.direct_callee_indices[ci]:
+                            deps_ok = false
+                            break
+                        ci = ci + 1
+                    if deps_ok:
+                        state.analysis_cache_hits = state.analysis_cache_hits + 1
+                        return cached
+                var new_cids: [i64] = []
+                var unres = false
+                for cname in cached.direct_callee_names:
+                    val cid = fn_index[cname] ?? -1
+                    new_cids.push(cid)
+                    if cid < 0: unres = true
+                var updated = cached
+                updated.direct_callee_indices = new_cids
+                updated.has_unresolved_callee = unres
+                updated.cached_fn_index_len = fn_index.len()
+                state.fn_analyses[a_idx] = updated
+                state.analysis_cache_hits = state.analysis_cache_hits + 1
+                return updated
+
+    val built = _ss_jir_analyze_fn(fn_idx, fd, fn_index)
+    state.analysis_builds = state.analysis_builds + 1
+    if allow_cache and fn_idx >= 0:
+        while state.fn_to_analysis.len() <= fn_idx:
+            state.fn_to_analysis.push(-1)
+        val existing_a = state.fn_to_analysis[fn_idx]
+        if existing_a >= 0 and existing_a < state.fn_analyses.len():
+            state.fn_analyses[existing_a] = built
+        else:
+            val new_a = state.fn_analyses.len()
+            state.fn_analyses.push(built)
+            state.fn_to_analysis[fn_idx] = new_a
+    built
 
 fn _ss_jir_infer_arg_tys(args_kinds: [text], param_count: i64) -> (bool, [i64]):
     if args_kinds.len() < param_count or param_count > JIR_MAX_CALL_ARGS:
@@ -1167,6 +1434,452 @@ fn _ss_jir_infer_arg_tys(args_kinds: [text], param_count: i64) -> (bool, [i64]):
         i = i + 1
     (true, ptys)
 
+fn _ss_jir_prop_bind_param(
+    cur_fn_name: text,
+    cur_param_idx_by_name: Dict<text, i64>,
+    pname: text,
+    inferred_ty: i64,
+    env_tys: Dict<text, i64>,
+    seen_tys: Dict<text, i64>,
+    param_tys_by_name: Dict<text, [i64]>,
+    flags: [bool]
+):
+    if inferred_ty == SS_JIR_TY_NONE:
+        return
+    if not cur_param_idx_by_name.contains_key(pname):
+        return
+    if env_tys.contains_key(pname) and env_tys[pname] != SS_JIR_TY_NONE:
+        if env_tys[pname] != inferred_ty:
+            flags[1] = true
+        return
+    val pi = cur_param_idx_by_name[pname]
+    var cur_ptys = param_tys_by_name[cur_fn_name]
+    if cur_ptys[pi] == SS_JIR_TY_NONE:
+        cur_ptys[pi] = inferred_ty
+        param_tys_by_name[cur_fn_name] = cur_ptys
+        env_tys[pname] = inferred_ty
+        seen_tys[pname] = inferred_ty
+        flags[0] = true
+    elif cur_ptys[pi] != inferred_ty:
+        flags[1] = true
+
+fn _ss_jir_propagate_value_block(
+    blk: Block,
+    cur_fn_name: text,
+    cur_param_idx_by_name: Dict<text, i64>,
+    env_tys: Dict<text, i64>,
+    seen_tys: Dict<text, i64>,
+    ret_ty_by_name: Dict<text, i64>,
+    param_tys_by_name: Dict<text, [i64]>,
+    flags: [bool]
+) -> i64:
+    if blk.stmts.len() == 0:
+        flags[1] = true
+        return SS_JIR_TY_NONE
+    var local_tys = _ss_jir_clone_tys(env_tys)
+    if blk.stmts.len() > 1:
+        var prefix: [Stmt] = []
+        var pi = 0
+        while pi < blk.stmts.len() - 1:
+            prefix.push(blk.stmts[pi])
+            pi = pi + 1
+        var dummy_ret: [i64] = [SS_JIR_TY_NONE]
+        _ss_jir_propagate_stmts(prefix, cur_fn_name, cur_param_idx_by_name, local_tys, seen_tys, ret_ty_by_name, param_tys_by_name, dummy_ret, flags)
+        if flags[1]:
+            return SS_JIR_TY_NONE
+        if dummy_ret[0] != SS_JIR_TY_NONE:
+            flags[1] = true
+            return SS_JIR_TY_NONE
+    match blk.stmts[blk.stmts.len() - 1].kind:
+        StmtKind.Expr(ex):
+            _ss_jir_propagate_expr(ex, cur_fn_name, cur_param_idx_by_name, local_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+        _:
+            flags[1] = true
+            SS_JIR_TY_NONE
+
+fn _ss_jir_propagate_arms_value(
+    arms: [IfArm],
+    else_opt: Block?,
+    cur_fn_name: text,
+    cur_param_idx_by_name: Dict<text, i64>,
+    env_tys: Dict<text, i64>,
+    seen_tys: Dict<text, i64>,
+    ret_ty_by_name: Dict<text, i64>,
+    param_tys_by_name: Dict<text, [i64]>,
+    flags: [bool]
+) -> i64:
+    if arms.len() == 0 or not else_opt.?:
+        flags[1] = true
+        return SS_JIR_TY_NONE
+    val base_ty = _ss_jir_propagate_value_block(else_opt.unwrap(), cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+    if flags[1]: return SS_JIR_TY_NONE
+    var all_same = (base_ty != SS_JIR_TY_NONE)
+    for arm in arms:
+        val _ct = _ss_jir_propagate_expr(arm.cond, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+        if flags[1]: return SS_JIR_TY_NONE
+        val at = _ss_jir_propagate_value_block(arm.then_, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+        if flags[1]: return SS_JIR_TY_NONE
+        if at == SS_JIR_TY_NONE:
+            all_same = false
+        elif base_ty != SS_JIR_TY_NONE and at != base_ty:
+            flags[1] = true
+            return SS_JIR_TY_NONE
+    if all_same: base_ty else: SS_JIR_TY_NONE
+
+fn _ss_jir_propagate_assign(
+    target: Expr,
+    op_opt: AssignOp?,
+    rhs: Expr,
+    cur_fn_name: text,
+    cur_param_idx_by_name: Dict<text, i64>,
+    env_tys: Dict<text, i64>,
+    seen_tys: Dict<text, i64>,
+    ret_ty_by_name: Dict<text, i64>,
+    param_tys_by_name: Dict<text, [i64]>,
+    flags: [bool]
+) -> i64:
+    match target.kind:
+        ExprKind.Ident(vname):
+            if not env_tys.contains_key(vname):
+                flags[1] = true
+                return SS_JIR_TY_NONE
+            val lt = env_tys[vname]
+            val rt = _ss_jir_propagate_expr(rhs, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            if flags[1]: return SS_JIR_TY_NONE
+            if lt == SS_JIR_TY_NONE:
+                if rt != SS_JIR_TY_NONE:
+                    _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, vname, rt, env_tys, seen_tys, param_tys_by_name, flags)
+                return rt
+            if rt == SS_JIR_TY_NONE:
+                return lt
+            if rt != lt:
+                flags[1] = true
+                return SS_JIR_TY_NONE
+            if op_opt.?:
+                match op_opt.unwrap():
+                    AssignOp.Mod:
+                        if lt != SS_JIR_TY_INT:
+                            flags[1] = true
+                            return SS_JIR_TY_NONE
+                    AssignOp.Add | AssignOp.Sub | AssignOp.Mul | AssignOp.Div:
+                        if lt != SS_JIR_TY_INT and lt != SS_JIR_TY_FLOAT:
+                            flags[1] = true
+                            return SS_JIR_TY_NONE
+            lt
+        _:
+            flags[1] = true
+            SS_JIR_TY_NONE
+
+fn _ss_jir_propagate_expr(
+    e: Expr,
+    cur_fn_name: text,
+    cur_param_idx_by_name: Dict<text, i64>,
+    env_tys: Dict<text, i64>,
+    seen_tys: Dict<text, i64>,
+    ret_ty_by_name: Dict<text, i64>,
+    param_tys_by_name: Dict<text, [i64]>,
+    flags: [bool]
+) -> i64:
+    if flags[1]: return SS_JIR_TY_NONE
+    match e.kind:
+        ExprKind.IntLit(_): SS_JIR_TY_INT
+        ExprKind.FloatLit(_): SS_JIR_TY_FLOAT
+        ExprKind.BoolLit(_): SS_JIR_TY_BOOL
+        ExprKind.Ident(name): env_tys[name] ?? SS_JIR_TY_NONE
+        ExprKind.Unary(op, inner):
+            val it = _ss_jir_propagate_expr(inner, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            if flags[1]: return SS_JIR_TY_NONE
+            match op:
+                UnaryOp.Not: SS_JIR_TY_BOOL
+                UnaryOp.Neg:
+                    if it == SS_JIR_TY_NONE: SS_JIR_TY_NONE
+                    elif it == SS_JIR_TY_INT or it == SS_JIR_TY_FLOAT: it
+                    else:
+                        flags[1] = true
+                        SS_JIR_TY_NONE
+                UnaryOp.BitNot:
+                    if it == SS_JIR_TY_NONE:
+                        match inner.kind:
+                            ExprKind.Ident(pn):
+                                _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, SS_JIR_TY_INT, env_tys, seen_tys, param_tys_by_name, flags)
+                            _: pass_dn
+                        SS_JIR_TY_INT
+                    elif it == SS_JIR_TY_INT: SS_JIR_TY_INT
+                    else:
+                        flags[1] = true
+                        SS_JIR_TY_NONE
+                _:
+                    flags[1] = true
+                    SS_JIR_TY_NONE
+        ExprKind.Binary(op, lhs, rhs):
+            val lt = _ss_jir_propagate_expr(lhs, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            val rt = _ss_jir_propagate_expr(rhs, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            if flags[1]: return SS_JIR_TY_NONE
+            match op:
+                BinOp.And | BinOp.Or:
+                    SS_JIR_TY_BOOL
+                BinOp.Mod | BinOp.BitAnd | BinOp.BitOr | BinOp.BitXor | BinOp.Shl | BinOp.Shr:
+                    if lt == SS_JIR_TY_NONE:
+                        match lhs.kind:
+                            ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, SS_JIR_TY_INT, env_tys, seen_tys, param_tys_by_name, flags)
+                            _: pass_dn
+                    elif lt != SS_JIR_TY_INT:
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    if rt == SS_JIR_TY_NONE:
+                        match rhs.kind:
+                            ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, SS_JIR_TY_INT, env_tys, seen_tys, param_tys_by_name, flags)
+                            _: pass_dn
+                    elif rt != SS_JIR_TY_INT:
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    SS_JIR_TY_INT
+                BinOp.Eq | BinOp.NotEq:
+                    if lt != SS_JIR_TY_NONE and rt == SS_JIR_TY_NONE:
+                        match rhs.kind:
+                            ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, lt, env_tys, seen_tys, param_tys_by_name, flags)
+                            _: pass_dn
+                    elif rt != SS_JIR_TY_NONE and lt == SS_JIR_TY_NONE:
+                        match lhs.kind:
+                            ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, rt, env_tys, seen_tys, param_tys_by_name, flags)
+                            _: pass_dn
+                    elif lt != SS_JIR_TY_NONE and rt != SS_JIR_TY_NONE and lt != rt:
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    SS_JIR_TY_BOOL
+                BinOp.Lt | BinOp.LtEq | BinOp.Gt | BinOp.GtEq:
+                    if lt != SS_JIR_TY_NONE and rt == SS_JIR_TY_NONE:
+                        if lt == SS_JIR_TY_INT or lt == SS_JIR_TY_FLOAT:
+                            match rhs.kind:
+                                ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, lt, env_tys, seen_tys, param_tys_by_name, flags)
+                                _: pass_dn
+                        else:
+                            flags[1] = true
+                            return SS_JIR_TY_NONE
+                    elif rt != SS_JIR_TY_NONE and lt == SS_JIR_TY_NONE:
+                        if rt == SS_JIR_TY_INT or rt == SS_JIR_TY_FLOAT:
+                            match lhs.kind:
+                                ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, rt, env_tys, seen_tys, param_tys_by_name, flags)
+                                _: pass_dn
+                        else:
+                            flags[1] = true
+                            return SS_JIR_TY_NONE
+                    elif lt != SS_JIR_TY_NONE and rt != SS_JIR_TY_NONE:
+                        if lt != rt or (lt != SS_JIR_TY_INT and lt != SS_JIR_TY_FLOAT):
+                            flags[1] = true
+                            return SS_JIR_TY_NONE
+                    SS_JIR_TY_BOOL
+                BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div:
+                    if lt != SS_JIR_TY_NONE and rt == SS_JIR_TY_NONE:
+                        if lt == SS_JIR_TY_INT or lt == SS_JIR_TY_FLOAT:
+                            match rhs.kind:
+                                ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, lt, env_tys, seen_tys, param_tys_by_name, flags)
+                                _: pass_dn
+                            return lt
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    elif rt != SS_JIR_TY_NONE and lt == SS_JIR_TY_NONE:
+                        if rt == SS_JIR_TY_INT or rt == SS_JIR_TY_FLOAT:
+                            match lhs.kind:
+                                ExprKind.Ident(pn): _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, rt, env_tys, seen_tys, param_tys_by_name, flags)
+                                _: pass_dn
+                            return rt
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    elif lt != SS_JIR_TY_NONE and rt != SS_JIR_TY_NONE:
+                        if lt == rt and (lt == SS_JIR_TY_INT or lt == SS_JIR_TY_FLOAT):
+                            return lt
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    SS_JIR_TY_NONE
+                _:
+                    flags[1] = true
+                    SS_JIR_TY_NONE
+        ExprKind.If(cond, tb, eb_opt):
+            val _ct = _ss_jir_propagate_expr(cond, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            if flags[1] or not eb_opt.?:
+                flags[1] = true
+                return SS_JIR_TY_NONE
+            val t1 = _ss_jir_propagate_value_block(tb, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            val t2 = _ss_jir_propagate_value_block(eb_opt.unwrap(), cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            if flags[1]: return SS_JIR_TY_NONE
+            if t1 != SS_JIR_TY_NONE and t2 != SS_JIR_TY_NONE:
+                if t1 == t2: return t1
+                flags[1] = true
+            SS_JIR_TY_NONE
+        ExprKind.IfChain(arms, eb_opt):
+            _ss_jir_propagate_arms_value(arms, eb_opt, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+        ExprKind.Assign(target, op_opt, rhs):
+            _ss_jir_propagate_assign(target, op_opt, rhs, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+        ExprKind.Call(callee, call_args):
+            match callee.kind:
+                ExprKind.Ident(cname):
+                    if env_tys.contains_key(cname) or seen_tys.contains_key(cname):
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    if not param_tys_by_name.contains_key(cname):
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    var pt = param_tys_by_name[cname]
+                    if call_args.len() != pt.len():
+                        flags[1] = true
+                        return SS_JIR_TY_NONE
+                    var ai = 0
+                    while ai < call_args.len():
+                        val carg = call_args[ai]
+                        if carg.has_name:
+                            flags[1] = true
+                            return SS_JIR_TY_NONE
+                        val at = _ss_jir_propagate_expr(carg.value, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                        if flags[1]: return SS_JIR_TY_NONE
+                        if at != SS_JIR_TY_NONE:
+                            if pt[ai] == SS_JIR_TY_NONE:
+                                pt[ai] = at
+                                param_tys_by_name[cname] = pt
+                                flags[0] = true
+                            elif pt[ai] != at:
+                                flags[1] = true
+                                return SS_JIR_TY_NONE
+                        elif pt[ai] != SS_JIR_TY_NONE:
+                            match carg.value.kind:
+                                ExprKind.Ident(pn):
+                                    _ss_jir_prop_bind_param(cur_fn_name, cur_param_idx_by_name, pn, pt[ai], env_tys, seen_tys, param_tys_by_name, flags)
+                                _: pass_dn
+                        ai = ai + 1
+                    ret_ty_by_name[cname] ?? SS_JIR_TY_NONE
+                _:
+                    flags[1] = true
+                    SS_JIR_TY_NONE
+        _:
+            flags[1] = true
+            SS_JIR_TY_NONE
+
+fn _ss_jir_propagate_stmts(
+    stmts: [Stmt],
+    cur_fn_name: text,
+    cur_param_idx_by_name: Dict<text, i64>,
+    env_tys: Dict<text, i64>,
+    seen_tys: Dict<text, i64>,
+    ret_ty_by_name: Dict<text, i64>,
+    param_tys_by_name: Dict<text, [i64]>,
+    out_ret_ty: [i64],
+    flags: [bool]
+):
+    for st in stmts:
+        if flags[1]: return
+        match st.kind:
+            StmtKind.Expr(e):
+                match e.kind:
+                    ExprKind.If(cond, tb, eb_opt):
+                        val _ct = _ss_jir_propagate_expr(cond, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                        if flags[1]: return
+                        var tb_tys = _ss_jir_clone_tys(env_tys)
+                        _ss_jir_propagate_stmts(tb.stmts, cur_fn_name, cur_param_idx_by_name, tb_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+                        if flags[1]: return
+                        if eb_opt.?:
+                            var eb_tys = _ss_jir_clone_tys(env_tys)
+                            _ss_jir_propagate_stmts(eb_opt.unwrap().stmts, cur_fn_name, cur_param_idx_by_name, eb_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+                    ExprKind.IfChain(arms, eb_opt):
+                        for arm in arms:
+                            val _ct = _ss_jir_propagate_expr(arm.cond, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                            if flags[1]: return
+                            var arm_tys = _ss_jir_clone_tys(env_tys)
+                            _ss_jir_propagate_stmts(arm.then_.stmts, cur_fn_name, cur_param_idx_by_name, arm_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+                            if flags[1]: return
+                        if eb_opt.?:
+                            var eb_tys = _ss_jir_clone_tys(env_tys)
+                            _ss_jir_propagate_stmts(eb_opt.unwrap().stmts, cur_fn_name, cur_param_idx_by_name, eb_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+                    ExprKind.Block(blk):
+                        _ss_jir_propagate_stmts(blk.stmts, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+                    _:
+                        val _et = _ss_jir_propagate_expr(e, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            StmtKind.Val(name, _, e):
+                val et = _ss_jir_propagate_expr(e, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                if flags[1]: return
+                if et != SS_JIR_TY_NONE:
+                    if env_tys.contains_key(name) and env_tys[name] != SS_JIR_TY_NONE and env_tys[name] != et:
+                        flags[1] = true
+                        return
+                    if seen_tys.contains_key(name) and seen_tys[name] != SS_JIR_TY_NONE and seen_tys[name] != et:
+                        flags[1] = true
+                        return
+                    env_tys[name] = et
+                    seen_tys[name] = et
+            StmtKind.Var(name, _, oe):
+                if not oe.?:
+                    flags[1] = true
+                    return
+                val et = _ss_jir_propagate_expr(oe.unwrap(), cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                if flags[1]: return
+                if et != SS_JIR_TY_NONE:
+                    if env_tys.contains_key(name) and env_tys[name] != SS_JIR_TY_NONE and env_tys[name] != et:
+                        flags[1] = true
+                        return
+                    if seen_tys.contains_key(name) and seen_tys[name] != SS_JIR_TY_NONE and seen_tys[name] != et:
+                        flags[1] = true
+                        return
+                    env_tys[name] = et
+                    seen_tys[name] = et
+            StmtKind.Assign(target, op_opt, rhs):
+                val _at = _ss_jir_propagate_assign(target, op_opt, rhs, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+            StmtKind.Return(oe):
+                if not oe.?:
+                    flags[1] = true
+                    return
+                val rt = _ss_jir_propagate_expr(oe.unwrap(), cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                if flags[1]: return
+                if rt != SS_JIR_TY_NONE:
+                    if out_ret_ty[0] == SS_JIR_TY_NONE:
+                        out_ret_ty[0] = rt
+                    elif out_ret_ty[0] != rt:
+                        flags[1] = true
+                        return
+            StmtKind.While(cond, body):
+                val _ct = _ss_jir_propagate_expr(cond, cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                if flags[1]: return
+                var body_tys = _ss_jir_clone_tys(env_tys)
+                _ss_jir_propagate_stmts(body.stmts, cur_fn_name, cur_param_idx_by_name, body_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+            StmtKind.For(vname, iter_e, body):
+                match iter_e.kind:
+                    ExprKind.Range(s_o, e_o, _, st_o):
+                        if st_o.?:
+                            flags[1] = true
+                            return
+                        if s_o.?:
+                            val st = _ss_jir_propagate_expr(s_o.unwrap(), cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                            if flags[1] or (st != SS_JIR_TY_NONE and st != SS_JIR_TY_INT):
+                                flags[1] = true
+                                return
+                        if e_o.?:
+                            val et = _ss_jir_propagate_expr(e_o.unwrap(), cur_fn_name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                            if flags[1] or (et != SS_JIR_TY_NONE and et != SS_JIR_TY_INT):
+                                flags[1] = true
+                                return
+                        if env_tys.contains_key(vname) and env_tys[vname] != SS_JIR_TY_INT:
+                            flags[1] = true
+                            return
+                        if seen_tys.contains_key(vname) and seen_tys[vname] != SS_JIR_TY_INT:
+                            flags[1] = true
+                            return
+                        seen_tys[vname] = SS_JIR_TY_INT
+                        var loop_tys = _ss_jir_clone_tys(env_tys)
+                        loop_tys[vname] = SS_JIR_TY_INT
+                        _ss_jir_propagate_stmts(body.stmts, cur_fn_name, cur_param_idx_by_name, loop_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_ret_ty, flags)
+                    _:
+                        flags[1] = true
+                        return
+            StmtKind.Break(l):
+                if l.?:
+                    flags[1] = true
+                    return
+            StmtKind.Continue(l):
+                if l.?:
+                    flags[1] = true
+                    return
+            _:
+                flags[1] = true
+                return
+
 fn _ss_jir_compile_group_impl(
     mut state: SimpleScriptJirState,
     use_custom_slot: bool,
@@ -1181,35 +1894,34 @@ fn _ss_jir_compile_group_impl(
         return (false, SS_JIR_TY_NONE)
     val reject_slot = if use_custom_slot: custom_entry_slot else: _ss_jir_fn_slot(entry_idx)
     val entry_f = fn_descs[entry_idx]
-    if entry_f.closure_env_id >= 0 or not entry_f.has_ast or entry_f.params.len() > JIR_MAX_CALL_ARGS:
-        state.coordinator.mark_rejected(reject_slot, "ineligible")
-        return (false, SS_JIR_TY_NONE)
 
-    # Collect transitive call closure
+    # Collect transitive call closure using cached per-function SsJirFnAnalysis
     var group_indices: [i64] = [entry_idx]
+    var group_analyses: [SsJirFnAnalysis] = []
     var qi = 0
     while qi < group_indices.len():
         if group_indices.len() > SS_JIR_MAX_GROUP_FNS:
             state.coordinator.mark_rejected(reject_slot, "group-too-large")
             return (false, SS_JIR_TY_NONE)
         val fi = group_indices[qi]
-        val fd = fn_descs[fi]
-        if fd.closure_env_id >= 0 or not fd.has_ast or fd.params.len() > JIR_MAX_CALL_ARGS:
-            state.coordinator.mark_rejected(reject_slot, "callee-ineligible")
+        val allow_c = not (use_custom_slot and fi == entry_idx)
+        val an = _ss_jir_get_or_build_analysis(state, fi, fn_descs, fn_index, allow_c)
+        if not an.eligible_shape:
+            state.coordinator.mark_rejected(reject_slot, if qi == 0: "ineligible" else: "callee-ineligible")
             return (false, SS_JIR_TY_NONE)
-        var cnames: [text] = []
-        if fd.body_expr.?: _ss_jir_collect_calls_in_expr(fd.body_expr.unwrap(), cnames)
-        else: _ss_jir_collect_calls_in_stmts(fd.body_stmts, cnames)
-        for cname in cnames:
-            if not fn_index.contains_key(cname):
-                state.coordinator.mark_rejected(reject_slot, "external-call:{cname}")
+        var ci = 0
+        while ci < an.direct_callee_names.len():
+            val cid = an.direct_callee_indices[ci]
+            if cid < 0:
+                state.coordinator.mark_rejected(reject_slot, "external-call:{an.direct_callee_names[ci]}")
                 return (false, SS_JIR_TY_NONE)
-            val cid = fn_index[cname]
             if not group_indices.contains(cid):
                 group_indices.push(cid)
+            ci = ci + 1
+        group_analyses.push(an)
         qi = qi + 1
 
-    # Infer parameter & return types across the closure
+    # Seed parameter & return types from entry_param_tys, explicit annotations, and body usage hints
     var param_tys_by_name: Dict<text, [i64]> = {}
     var ret_ty_by_name: Dict<text, i64> = {}
     var mod_idx_by_name: Dict<text, i64> = {}
@@ -1217,79 +1929,165 @@ fn _ss_jir_compile_group_impl(
     while gi < group_indices.len():
         val fi = group_indices[gi]
         val fd = fn_descs[fi]
+        val an = group_analyses[gi]
         mod_idx_by_name[fd.name] = gi
+        var pt: [i64] = []
         if gi == 0:
-            param_tys_by_name[fd.name] = entry_param_tys
+            if entry_param_tys.len() != fd.params.len():
+                state.coordinator.mark_rejected(reject_slot, "param-count-mismatch")
+                return (false, SS_JIR_TY_NONE)
+            var pi = 0
+            while pi < fd.params.len():
+                val e_ty = entry_param_tys[pi]
+                val h_ty = if pi < an.param_ty_hints.len(): an.param_ty_hints[pi] else: SS_JIR_TY_NONE
+                val b_ty = if pi < an.body_param_uses.len(): an.body_param_uses[pi] else: SS_JIR_TY_NONE
+                if h_ty == SS_JIR_TY_UNSUPPORTED or b_ty == SS_JIR_TY_UNSUPPORTED:
+                    state.coordinator.mark_rejected(reject_slot, "param-ty-unsupported")
+                    return (false, SS_JIR_TY_NONE)
+                if h_ty != SS_JIR_TY_NONE and h_ty != e_ty:
+                    state.coordinator.mark_rejected(reject_slot, "param-ty-annotation-mismatch")
+                    return (false, SS_JIR_TY_NONE)
+                if b_ty != SS_JIR_TY_NONE and b_ty != e_ty:
+                    state.coordinator.mark_rejected(reject_slot, "param-ty-body-mismatch")
+                    return (false, SS_JIR_TY_NONE)
+                pt.push(e_ty)
+                pi = pi + 1
         else:
-            # Sibling default parameter type matches integer fast-path
-            var pt: [i64] = []
-            for _p in fd.params: pt.push(SS_JIR_TY_INT)
-            param_tys_by_name[fd.name] = pt
-        ret_ty_by_name[fd.name] = SS_JIR_TY_INT
+            var pi = 0
+            while pi < fd.params.len():
+                val h_ty = if pi < an.param_ty_hints.len(): an.param_ty_hints[pi] else: SS_JIR_TY_NONE
+                val b_ty = if pi < an.body_param_uses.len(): an.body_param_uses[pi] else: SS_JIR_TY_NONE
+                if h_ty == SS_JIR_TY_UNSUPPORTED or b_ty == SS_JIR_TY_UNSUPPORTED:
+                    state.coordinator.mark_rejected(reject_slot, "sibling-param-ty-unsupported")
+                    return (false, SS_JIR_TY_NONE)
+                if h_ty != SS_JIR_TY_NONE and b_ty != SS_JIR_TY_NONE and h_ty != b_ty:
+                    state.coordinator.mark_rejected(reject_slot, "sibling-param-ty-conflict")
+                    return (false, SS_JIR_TY_NONE)
+                pt.push(if h_ty != SS_JIR_TY_NONE: h_ty else: b_ty)
+                pi = pi + 1
+        param_tys_by_name[fd.name] = pt
+        if an.ret_ty_hint == SS_JIR_TY_UNSUPPORTED:
+            state.coordinator.mark_rejected(reject_slot, "ret-ty-unsupported")
+            return (false, SS_JIR_TY_NONE)
+        ret_ty_by_name[fd.name] = an.ret_ty_hint
         gi = gi + 1
 
-    # Fixpoint passes so multi-hop recursive/sibling return types stabilize
-    val max_group_passes = if group_indices.len() + 2 < 16: group_indices.len() + 2 else: 16
+    # Fixpoint passes for sibling parameter + return type inference across the closure
+    val max_group_passes = if group_indices.len() * 2 + 4 < 24: group_indices.len() * 2 + 4 else: 24
     var pass_n = 0
     var converged = false
     while pass_n < max_group_passes:
-        var changed_ret = false
+        var flags: [bool] = [false, false] # [changed, fatal_conflict]
         gi = 0
         while gi < group_indices.len():
             val fi = group_indices[gi]
             val fd = fn_descs[fi]
+            val an = group_analyses[gi]
             var env_tys: Dict<text, i64> = {}
+            var cur_param_idx_by_name: Dict<text, i64> = {}
             val ptys = param_tys_by_name[fd.name]
             var pi = 0
             while pi < fd.params.len():
-                env_tys[fd.params[pi]] = ptys[pi]
+                cur_param_idx_by_name[fd.params[pi]] = pi
+                if ptys[pi] != SS_JIR_TY_NONE:
+                    env_tys[fd.params[pi]] = ptys[pi]
                 pi = pi + 1
             var seen_tys = _ss_jir_clone_tys(env_tys)
             var out_rt: [i64] = [SS_JIR_TY_NONE]
             if fd.body_expr.?:
-                val ert = _ss_jir_infer_expr_ty(fd.body_expr.unwrap(), env_tys, ret_ty_by_name, param_tys_by_name, seen_tys)
-                if ert == SS_JIR_TY_NONE:
-                    state.coordinator.mark_rejected(reject_slot, "expr-ty-rejected")
+                val ert = _ss_jir_propagate_expr(fd.body_expr.unwrap(), fd.name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                if flags[1]:
+                    state.coordinator.mark_rejected(reject_slot, "expr-ty-conflict")
                     return (false, SS_JIR_TY_NONE)
                 out_rt[0] = ert
             else:
-                if not _ss_jir_infer_stmt_list(fd.body_stmts, env_tys, ret_ty_by_name, param_tys_by_name, out_rt, seen_tys):
-                    state.coordinator.mark_rejected(reject_slot, "stmt-ty-rejected")
+                _ss_jir_propagate_stmts(fd.body_stmts, fd.name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_rt, flags)
+                if flags[1]:
+                    state.coordinator.mark_rejected(reject_slot, "stmt-ty-conflict")
                     return (false, SS_JIR_TY_NONE)
-                if out_rt[0] == SS_JIR_TY_NONE:
-                    # Check tail Expr statement
-                    if fd.body_stmts.len() > 0:
-                        match fd.body_stmts[fd.body_stmts.len() - 1].kind:
-                            StmtKind.Expr(te):
-                                val trt = _ss_jir_infer_expr_ty(te, env_tys, ret_ty_by_name, param_tys_by_name, seen_tys)
-                                if trt == SS_JIR_TY_NONE:
-                                    state.coordinator.mark_rejected(reject_slot, "no-ret-ty")
-                                    return (false, SS_JIR_TY_NONE)
-                                out_rt[0] = trt
-                            _:
-                                state.coordinator.mark_rejected(reject_slot, "no-ret-ty")
+                if out_rt[0] == SS_JIR_TY_NONE and fd.body_stmts.len() > 0:
+                    match fd.body_stmts[fd.body_stmts.len() - 1].kind:
+                        StmtKind.Expr(te):
+                            val trt = _ss_jir_propagate_expr(te, fd.name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
+                            if flags[1]:
+                                state.coordinator.mark_rejected(reject_slot, "tail-ty-conflict")
                                 return (false, SS_JIR_TY_NONE)
-                    else:
-                        state.coordinator.mark_rejected(reject_slot, "empty-fn")
-                        return (false, SS_JIR_TY_NONE)
-            val prev_rt = ret_ty_by_name[fd.name] ?? SS_JIR_TY_INT
-            if prev_rt != out_rt[0]:
-                ret_ty_by_name[fd.name] = out_rt[0]
-                changed_ret = true
+                            out_rt[0] = trt
+                        _: pass_dn
+            if out_rt[0] != SS_JIR_TY_NONE:
+                if an.ret_ty_hint != SS_JIR_TY_NONE and an.ret_ty_hint != out_rt[0]:
+                    state.coordinator.mark_rejected(reject_slot, "ret-ty-annotation-mismatch")
+                    return (false, SS_JIR_TY_NONE)
+                val prev_rt = ret_ty_by_name[fd.name] ?? SS_JIR_TY_NONE
+                if prev_rt == SS_JIR_TY_NONE:
+                    ret_ty_by_name[fd.name] = out_rt[0]
+                    flags[0] = true
+                elif prev_rt != out_rt[0]:
+                    state.coordinator.mark_rejected(reject_slot, "ret-ty-conflict")
+                    return (false, SS_JIR_TY_NONE)
             gi = gi + 1
         pass_n = pass_n + 1
-        if not changed_ret:
+        if not flags[0]:
             converged = true
             break
     if not converged:
         state.coordinator.mark_rejected(reject_slot, "ret-ty-unstable")
         return (false, SS_JIR_TY_NONE)
 
+    # Strict post-convergence validation across all functions in the group
+    gi = 0
+    while gi < group_indices.len():
+        val fi = group_indices[gi]
+        val fd = fn_descs[fi]
+        val ptys = param_tys_by_name[fd.name]
+        val rty = ret_ty_by_name[fd.name] ?? SS_JIR_TY_NONE
+        if rty == SS_JIR_TY_NONE:
+            state.coordinator.mark_rejected(reject_slot, "no-ret-ty")
+            return (false, SS_JIR_TY_NONE)
+        var env_tys: Dict<text, i64> = {}
+        var pi = 0
+        while pi < fd.params.len():
+            if ptys[pi] == SS_JIR_TY_NONE:
+                state.coordinator.mark_rejected(reject_slot, "unresolved-param-ty")
+                return (false, SS_JIR_TY_NONE)
+            env_tys[fd.params[pi]] = ptys[pi]
+            pi = pi + 1
+        var seen_tys = _ss_jir_clone_tys(env_tys)
+        var strict_rt: [i64] = [SS_JIR_TY_NONE]
+        if fd.body_expr.?:
+            val ert = _ss_jir_infer_expr_ty(fd.body_expr.unwrap(), env_tys, ret_ty_by_name, param_tys_by_name, seen_tys)
+            if ert != rty:
+                state.coordinator.mark_rejected(reject_slot, "strict-expr-ty-rejected")
+                return (false, SS_JIR_TY_NONE)
+        else:
+            if not _ss_jir_infer_stmt_list(fd.body_stmts, env_tys, ret_ty_by_name, param_tys_by_name, strict_rt, seen_tys):
+                state.coordinator.mark_rejected(reject_slot, "strict-stmt-ty-rejected")
+                return (false, SS_JIR_TY_NONE)
+            if strict_rt[0] == SS_JIR_TY_NONE:
+                if fd.body_stmts.len() > 0:
+                    match fd.body_stmts[fd.body_stmts.len() - 1].kind:
+                        StmtKind.Expr(te):
+                            val trt = _ss_jir_infer_expr_ty(te, env_tys, ret_ty_by_name, param_tys_by_name, seen_tys)
+                            if trt != rty:
+                                state.coordinator.mark_rejected(reject_slot, "strict-tail-ty-rejected")
+                                return (false, SS_JIR_TY_NONE)
+                        _:
+                            state.coordinator.mark_rejected(reject_slot, "no-ret-ty")
+                            return (false, SS_JIR_TY_NONE)
+                else:
+                    state.coordinator.mark_rejected(reject_slot, "empty-fn")
+                    return (false, SS_JIR_TY_NONE)
+            elif strict_rt[0] != rty:
+                state.coordinator.mark_rejected(reject_slot, "strict-ret-ty-mismatch")
+                return (false, SS_JIR_TY_NONE)
+        gi = gi + 1
+
     # Lower all functions in group_indices to JirFunction
     var signatures: [JirSignature] = []
     var jir_funcs: [JirFunction] = []
     var pub_ids: [i64] = []
     var pub_mod_indices: [i64] = []
+    var pub_fis: [i64] = []
     var dep_names: [text] = []
     var dep_indices: [i64] = []
 
@@ -1338,8 +2136,10 @@ fn _ss_jir_compile_group_impl(
             val slot_id = _ss_jir_fn_slot(fi)
             if not state.coordinator.is_registered(slot_id):
                 state.coordinator.register_fn(slot_id, "ss_fn_{fd.name}", ((fi + 1) * 97) as u64, fd.params.len(), true, fd.body_stmts.len() + 1)
-            pub_ids.push(slot_id)
-            pub_mod_indices.push(gi)
+            if gi == 0 or not state.coordinator.is_compiled(slot_id):
+                pub_ids.push(slot_id)
+                pub_mod_indices.push(gi)
+                pub_fis.push(fi)
         gi = gi + 1
 
     if not use_custom_slot and state.metas.len() >= SS_JIR_MAX_METAS and (entry_idx >= state.fn_to_meta.len() or state.fn_to_meta[entry_idx] < 0):
@@ -1371,9 +2171,7 @@ fn _ss_jir_compile_group_impl(
         return (false, SS_JIR_TY_NONE)
 
     if not use_custom_slot:
-        gi = 0
-        while gi < group_indices.len():
-            val fi = group_indices[gi]
+        for fi in pub_fis:
             val fd = fn_descs[fi]
             while state.fn_to_meta.len() <= fi:
                 state.fn_to_meta.push(-1)
@@ -1391,7 +2189,6 @@ fn _ss_jir_compile_group_impl(
                 val m_idx = state.metas.len()
                 state.metas.push(new_meta)
                 state.fn_to_meta[fi] = m_idx
-            gi = gi + 1
     (true, ret_ty_by_name[entry_f.name])
 
 fn _ss_jir_compile_fn_group(
@@ -1405,25 +2202,39 @@ fn _ss_jir_compile_fn_group(
     val (ok_comp, _) = _ss_jir_compile_group_impl(state, false, -1, entry_idx, fn_descs, fn_index, entry_param_tys, steps_budget)
     ok_comp
 
-fn _ss_jir_fn_has_loop(stmts: [Stmt]) -> bool:
-    for st in stmts:
-        match st.kind:
-            StmtKind.While(_, _) | StmtKind.For(_, _, _):
-                return true
-            StmtKind.Expr(e):
-                match e.kind:
-                    ExprKind.If(_, tb, eb_opt):
-                        if _ss_jir_fn_has_loop(tb.stmts): return true
-                        if eb_opt.? and _ss_jir_fn_has_loop(eb_opt.unwrap().stmts): return true
-                    ExprKind.IfChain(arms, eb_opt):
-                        for arm in arms:
-                            if _ss_jir_fn_has_loop(arm.then_.stmts): return true
-                        if eb_opt.? and _ss_jir_fn_has_loop(eb_opt.unwrap().stmts): return true
-                    ExprKind.Block(blk):
-                        if _ss_jir_fn_has_loop(blk.stmts): return true
-                    _: pass_dn
-            _: pass_dn
-    false
+@allow(primitive_api) # reason: zero-alloc fast path for already-compiled JIR function calls
+pub fn ss_jir_call_compiled_raw(
+    mut state: SimpleScriptJirState,
+    fn_idx: i64,
+    fn_index: Dict<text, i64>,
+    raw_args: [i64],
+    steps_remaining: i64
+) -> (bool, i64, i64, f64, bool, WebJirCallKind, i64, text):
+    if fn_idx < 0 or fn_idx >= state.fn_to_meta.len():
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+    val m_idx = state.fn_to_meta[fn_idx]
+    if m_idx < 0 or m_idx >= state.metas.len():
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+    val slot_id = _ss_jir_fn_slot(fn_idx)
+    val meta = state.metas[m_idx]
+    var di = 0
+    while di < meta.dep_names.len():
+        if (fn_index[meta.dep_names[di]] ?? -1) != meta.dep_indices[di]:
+            state.coordinator.invalidate_fn(slot_id, "fn-rebound")
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        di = di + 1
+    val res = state.coordinator.call_fn(slot_id, raw_args, steps_remaining, 0)
+    match res.kind:
+        WebJirCallKind.Ok:
+            if meta.ret_ty == SS_JIR_TY_FLOAT:
+                return (true, SS_JIR_TY_FLOAT, 0, spl_bits_to_f64(res.raw_value), false, WebJirCallKind.Ok, res.steps_used, "")
+            if meta.ret_ty == SS_JIR_TY_BOOL:
+                return (true, SS_JIR_TY_BOOL, 0, 0.0, res.raw_value != 0, WebJirCallKind.Ok, res.steps_used, "")
+            return (true, SS_JIR_TY_INT, res.raw_value, 0.0, false, WebJirCallKind.Ok, res.steps_used, "")
+        WebJirCallKind.Fallback:
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, res.steps_used, res.detail)
+        _:
+            return (true, SS_JIR_TY_NONE, 0, 0.0, false, res.kind, res.steps_used, res.detail)
 
 @allow(primitive_api) # reason: hotness/call dispatch across SimpleScript AST function calls and JIR sandbox
 pub fn ss_jir_try_call_fn(
@@ -1445,15 +2256,14 @@ pub fn ss_jir_try_call_fn(
         return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
 
     val fd = fn_descs[fn_idx]
-    if fd.closure_env_id >= 0 or not fd.has_ast or fd.params.len() > JIR_MAX_CALL_ARGS:
-        state.coordinator.mark_rejected(slot_id, "ineligible")
-        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
-
-    if not state.coordinator.is_registered(slot_id):
-        state.coordinator.register_fn(slot_id, "ss_fn_{fd.name}", ((fn_idx + 1) * 97) as u64, fd.params.len(), true, fd.body_stmts.len() + 1)
-
     if not state.coordinator.is_compiled(slot_id):
-        val should_comp = if _ss_jir_fn_has_loop(fd.body_stmts):
+        val analysis = _ss_jir_get_or_build_analysis(state, fn_idx, fn_descs, fn_index, true)
+        if not analysis.eligible_shape:
+            state.coordinator.mark_rejected(slot_id, "ineligible")
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        if not state.coordinator.is_registered(slot_id):
+            state.coordinator.register_fn(slot_id, "ss_fn_{fd.name}", ((fn_idx + 1) * 97) as u64, fd.params.len(), true, fd.body_stmts.len() + 1)
+        val should_comp = if analysis.has_loop:
             state.coordinator.record_backedge_should_compile(slot_id, 4)
         else:
             state.coordinator.record_call_should_compile(slot_id)
@@ -1468,13 +2278,6 @@ pub fn ss_jir_try_call_fn(
     if fn_idx >= state.fn_to_meta.len() or state.fn_to_meta[fn_idx] < 0:
         return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
     val meta = state.metas[state.fn_to_meta[fn_idx]]
-
-    var di = 0
-    while di < meta.dep_names.len():
-        if (fn_index[meta.dep_names[di]] ?? -1) != meta.dep_indices[di]:
-            state.coordinator.invalidate_fn(slot_id, "fn-rebound")
-            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
-        di = di + 1
 
     if arg_kinds.len() < meta.param_tys.len():
         return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
@@ -1495,18 +2298,7 @@ pub fn ss_jir_try_call_fn(
             raw_args.push(if arg_bools[ai]: 1 else: 0)
         ai = ai + 1
 
-    val res = state.coordinator.call_fn(slot_id, raw_args, steps_remaining, 0)
-    match res.kind:
-        WebJirCallKind.Ok:
-            if meta.ret_ty == SS_JIR_TY_FLOAT:
-                return (true, SS_JIR_TY_FLOAT, 0, spl_bits_to_f64(res.raw_value), false, WebJirCallKind.Ok, res.steps_used, "")
-            if meta.ret_ty == SS_JIR_TY_BOOL:
-                return (true, SS_JIR_TY_BOOL, 0, 0.0, res.raw_value != 0, WebJirCallKind.Ok, res.steps_used, "")
-            return (true, SS_JIR_TY_INT, res.raw_value, 0.0, false, WebJirCallKind.Ok, res.steps_used, "")
-        WebJirCallKind.Fallback:
-            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, res.steps_used, res.detail)
-        _:
-            return (true, SS_JIR_TY_NONE, 0, 0.0, false, res.kind, res.steps_used, res.detail)
+    ss_jir_call_compiled_raw(state, fn_idx, fn_index, raw_args, steps_remaining)
 
 # --- Top-level loop acceleration (module `for i in a..b:` / `while ...:`) ---
 
@@ -1967,7 +2759,9 @@ pub fn ss_jir_try_top_loop(
             body_stmts: [loop_stmt, ret_stmt],
             body_expr: None,
             has_ast: true,
-            closure_env_id: -1
+            closure_env_id: -1,
+            param_type_hints: p_tys,
+            ret_type_hint: SS_JIR_TY_NONE
         ))
         var synth_fn_map: Dict<text, i64> = {}
         for k in fn_index.keys():

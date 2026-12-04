@@ -61,6 +61,20 @@ val JS_JIR_TY_BOOL: i64 = 2
 val JS_JIR_MAX_GROUP_FNS: i64 = 12
 val JS_JIR_MAX_BC_INSTS: i64 = 1500
 val JS_JIR_MAX_METAS: i64 = 512
+val JS_JIR_MAX_ANALYSES: i64 = 1024
+
+class JsJirCodeAnalysis:
+    fn_id: i64
+    code_hash: u64
+    inst_count: i64
+    eligible_shape: bool
+    supported_ops: bool
+    wants_f64: bool
+    wants_int_only: bool
+    has_backward_jump: bool
+    reachable: [bool]
+    is_leader: [bool]
+    call_pcs: [i64]
 
 class JsJirMeta:
     fn_id: i64
@@ -79,6 +93,10 @@ class JsJirState:
     fn_to_meta: [i64]
     jit_threshold: i64
     backedge_threshold: i64
+    analysis_cache: [JsJirCodeAnalysis]
+    fn_to_analysis: [i64]
+    analysis_builds: i64
+    analysis_cache_hits: i64
 
 @allow(primitive_api) # reason: constructs internal JS JIR tier coordinator state
 pub fn js_jir_state_new() -> JsJirState:
@@ -87,7 +105,11 @@ pub fn js_jir_state_new() -> JsJirState:
         metas: [],
         fn_to_meta: [],
         jit_threshold: 6,
-        backedge_threshold: 32
+        backedge_threshold: 32,
+        analysis_cache: [],
+        fn_to_analysis: [],
+        analysis_builds: 0,
+        analysis_cache_hits: 0
     )
 
 fn _js_jir_slot_normal(fn_id: i64) -> i64:
@@ -123,13 +145,28 @@ fn _js_jir_const_needs_f64(code: JsCode, kb: i64) -> bool:
         return not _js_jir_is_safe_i64(code.const_ints[kb])
     false
 
+@allow(primitive_api) # reason: returns raw 64-bit FNV/polynomial code fingerprint for JIR analysis cache key
+pub fn js_jir_code_hash(code: JsCode) -> u64:
+    _js_jir_code_hash(code)
+
 fn _js_jir_code_hash(code: JsCode) -> u64:
-    var h: i64 = code.ops.len() * 131 + code.register_count * 17 + code.param_count * 31
+    val mask: i64 = 0x7FFFFFFFFF
+    val n_ops = code.ops.len()
+    val n_consts = code.const_tags.len()
+    var h: i64 = (n_ops * 131 + code.register_count * 17 + code.param_count * 31 + code.upvalue_count * 59 + n_consts * 73 + code.names.len() * 97) & mask
     var i = 0
-    val lim = if code.ops.len() < 48: code.ops.len() else: 48
-    while i < lim:
-        h = (h * 33 + code.ops[i]) & 2147483647
+    while i < n_ops:
+        h = (h * 33 + (code.ops[i] & mask) + 1) & mask
         i = i + 1
+    var k = 0
+    while k < n_consts:
+        val kt = code.const_tags[k]
+        h = (h * 33 + kt + 7) & mask
+        if kt == JS_BC_TAG_INT or kt == JS_BC_TAG_BOOL:
+            h = (h * 33 + (code.const_ints[k] & mask)) & mask
+        elif kt == JS_BC_TAG_NUM:
+            h = (h * 33 + (spl_f64_to_bits(code.const_nums[k]) & mask)) & mask
+        k = k + 1
     h as u64
 
 fn _js_jir_has_backward_jump(code: JsCode) -> bool:
@@ -208,80 +245,162 @@ fn _js_jir_compute_reachable(code: JsCode) -> [bool]:
             queue.push(pc + 1)
     reach
 
-fn _js_jir_code_needs_f64(code: JsCode) -> (bool, bool):
-    # Returns (supported_by_ops, wants_f64)
-    if not _js_jir_is_eligible_shape(code):
-        return (false, false)
+fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJirCodeAnalysis:
     val n = code.ops.len() / JS_BC_WIDTH
+    val eligible = _js_jir_is_eligible_shape(code)
+    if not eligible:
+        return JsJirCodeAnalysis(
+            fn_id: fn_id,
+            code_hash: code_hash,
+            inst_count: n,
+            eligible_shape: false,
+            supported_ops: false,
+            wants_f64: false,
+            wants_int_only: false,
+            has_backward_jump: _js_jir_has_backward_jump(code),
+            reachable: [],
+            is_leader: [],
+            call_pcs: []
+        )
     val reach = _js_jir_compute_reachable(code)
+    var is_leader: [bool] = []
+    var i = 0
+    while i < n:
+        is_leader.push(false)
+        i = i + 1
+    if n > 0:
+        is_leader[0] = true
+    var call_pcs: [i64] = []
+    var has_back = false
+    var supported = true
     var wants_f64 = false
     var wants_int_only = false
     var pc = 0
     while pc < n:
-        if not reach[pc]:
-            pc = pc + 1
-            continue
         val at = pc * JS_BC_WIDTH
         val op = code.ops[at]
-        if op == JS_BC_LOADK:
-            val kb = code.ops[at + 2]
-            val kt = code.const_tags[kb]
-            if kt == JS_BC_TAG_NUM:
-                val fv = code.const_nums[kb]
-                if fv != fv:
+        if op == JS_BC_JMP:
+            val tgt = code.ops[at + 1]
+            if tgt <= pc: has_back = true
+            if tgt >= 0 and tgt < n: is_leader[tgt] = true
+            if pc + 1 < n: is_leader[pc + 1] = true
+        elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+            val tgt = code.ops[at + 2]
+            if tgt <= pc: has_back = true
+            if tgt >= 0 and tgt < n: is_leader[tgt] = true
+            if pc + 1 < n: is_leader[pc + 1] = true
+        elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+            val tgt = code.ops[at + 3]
+            if tgt <= pc: has_back = true
+            if tgt >= 0 and tgt < n: is_leader[tgt] = true
+            if pc + 1 < n: is_leader[pc + 1] = true
+        elif op == JS_BC_RET:
+            if pc + 1 < n: is_leader[pc + 1] = true
+
+        if reach[pc] and supported:
+            if op == JS_BC_LOADK:
+                val kb = code.ops[at + 2]
+                val kt = code.const_tags[kb]
+                if kt == JS_BC_TAG_NUM:
                     wants_f64 = true
+                elif kt == JS_BC_TAG_INT:
+                    if not _js_jir_is_safe_i64(code.const_ints[kb]):
+                        wants_f64 = true
+                elif kt != JS_BC_TAG_BOOL:
+                    supported = false
+            elif op == JS_BC_MOVE or op == JS_BC_JMP or op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_RET:
+                pass_dn
+            elif op == JS_BC_BIN:
+                val d = code.ops[at + 4]
+                if d == JS_BC_FAST_DIV:
+                    wants_f64 = true
+                elif d == JS_BC_FAST_MOD or (d >= JS_BC_FAST_BAND and d <= JS_BC_FAST_USHR):
+                    wants_int_only = true
+                elif d == JS_BC_FAST_NONE or d > JS_BC_FAST_USHR:
+                    supported = false
+            elif op == JS_BC_ADD_K or op == JS_BC_SUB_K:
+                val kc = code.ops[at + 3]
+                val kt = code.const_tags[kc]
+                if kt == JS_BC_TAG_NUM:
+                    wants_f64 = true
+                elif kt != JS_BC_TAG_INT and kt != JS_BC_TAG_BOOL:
+                    supported = false
+            elif op == JS_BC_LT_JMPF:
+                pass_dn
+            elif op == JS_BC_LT_K_JMPF:
+                val kb = code.ops[at + 2]
+                val kt = code.const_tags[kb]
+                if kt == JS_BC_TAG_NUM:
+                    wants_f64 = true
+                elif kt != JS_BC_TAG_INT and kt != JS_BC_TAG_BOOL:
+                    supported = false
+            elif op == JS_BC_STEP_LOCAL:
+                pass_dn
+            elif op == JS_BC_UN:
+                val hint = code.ops[at + 4]
+                if hint == JS_BC_UN_BITNOT:
+                    wants_int_only = true
+                elif hint != JS_BC_UN_NOT and hint != JS_BC_UN_NEG and hint != JS_BC_UN_POS:
+                    supported = false
+            elif op == JS_BC_CALL:
+                val b = code.ops[at + 2]
+                val d = code.ops[at + 4]
+                if b >= 0 or d < 0 or d > JIR_MAX_CALL_ARGS:
+                    supported = false
                 else:
-                    wants_f64 = true
-            elif kt == JS_BC_TAG_INT:
-                if not _js_jir_is_safe_i64(code.const_ints[kb]):
-                    wants_f64 = true
-            elif kt != JS_BC_TAG_BOOL:
-                return (false, false)
-        elif op == JS_BC_MOVE or op == JS_BC_JMP or op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_RET:
-            pass_dn
-        elif op == JS_BC_BIN:
-            val d = code.ops[at + 4]
-            if d == JS_BC_FAST_DIV:
-                wants_f64 = true
-            elif d == JS_BC_FAST_MOD or (d >= JS_BC_FAST_BAND and d <= JS_BC_FAST_USHR):
-                wants_int_only = true
-            elif d == JS_BC_FAST_NONE or d > JS_BC_FAST_USHR:
-                return (false, false)
-        elif op == JS_BC_ADD_K or op == JS_BC_SUB_K:
-            val kc = code.ops[at + 3]
-            val kt = code.const_tags[kc]
-            if kt == JS_BC_TAG_NUM:
-                wants_f64 = true
-            elif kt != JS_BC_TAG_INT and kt != JS_BC_TAG_BOOL:
-                return (false, false)
-        elif op == JS_BC_LT_JMPF:
-            pass_dn
-        elif op == JS_BC_LT_K_JMPF:
-            val kb = code.ops[at + 2]
-            val kt = code.const_tags[kb]
-            if kt == JS_BC_TAG_NUM:
-                wants_f64 = true
-            elif kt != JS_BC_TAG_INT and kt != JS_BC_TAG_BOOL:
-                return (false, false)
-        elif op == JS_BC_STEP_LOCAL:
-            pass_dn
-        elif op == JS_BC_UN:
-            val hint = code.ops[at + 4]
-            if hint == JS_BC_UN_BITNOT:
-                wants_int_only = true
-            elif hint != JS_BC_UN_NOT and hint != JS_BC_UN_NEG and hint != JS_BC_UN_POS:
-                return (false, false)
-        elif op == JS_BC_CALL:
-            val b = code.ops[at + 2]
-            val d = code.ops[at + 4]
-            if b >= 0 or d < 0 or d > JIR_MAX_CALL_ARGS:
-                return (false, false)
-        else:
-            return (false, false)
+                    call_pcs.push(pc)
+            else:
+                supported = false
         pc = pc + 1
     if wants_f64 and wants_int_only:
-        return (false, false)
-    (true, wants_f64)
+        supported = false
+    JsJirCodeAnalysis(
+        fn_id: fn_id,
+        code_hash: code_hash,
+        inst_count: n,
+        eligible_shape: true,
+        supported_ops: supported,
+        wants_f64: wants_f64,
+        wants_int_only: wants_int_only,
+        has_backward_jump: has_back,
+        reachable: reach,
+        is_leader: is_leader,
+        call_pcs: call_pcs
+    )
+
+fn _js_jir_get_analysis(mut state: JsJirState, fn_id: i64, code: JsCode) -> JsJirCodeAnalysis:
+    val code_hash = _js_jir_code_hash(code)
+    if fn_id >= 0 and fn_id < state.fn_to_analysis.len():
+        val idx = state.fn_to_analysis[fn_id]
+        if idx >= 0 and idx < state.analysis_cache.len():
+            val cached = state.analysis_cache[idx]
+            if cached.fn_id == fn_id and cached.code_hash == code_hash:
+                state.analysis_cache_hits = state.analysis_cache_hits + 1
+                return cached
+    val built = _js_jir_build_code_analysis(fn_id, code, code_hash)
+    state.analysis_builds = state.analysis_builds + 1
+    if fn_id >= 0:
+        while state.fn_to_analysis.len() <= fn_id:
+            state.fn_to_analysis.push(-1)
+        val existing_idx = state.fn_to_analysis[fn_id]
+        if existing_idx >= 0 and existing_idx < state.analysis_cache.len():
+            state.analysis_cache[existing_idx] = built
+        elif state.analysis_cache.len() < JS_JIR_MAX_ANALYSES:
+            val slot = state.analysis_cache.len()
+            state.analysis_cache.push(built)
+            state.fn_to_analysis[fn_id] = slot
+        else:
+            val evict_slot = fn_id % JS_JIR_MAX_ANALYSES
+            val old_fid = state.analysis_cache[evict_slot].fn_id
+            if old_fid >= 0 and old_fid < state.fn_to_analysis.len() and state.fn_to_analysis[old_fid] == evict_slot:
+                state.fn_to_analysis[old_fid] = -1
+            state.analysis_cache[evict_slot] = built
+            state.fn_to_analysis[fn_id] = evict_slot
+    built
+
+fn _js_jir_code_needs_f64(code: JsCode) -> (bool, bool):
+    val a = _js_jir_build_code_analysis(-1, code, _js_jir_code_hash(code))
+    (a.supported_ops, a.wants_f64)
 
 class JsJirFnInfo:
     fn_id: i64
@@ -289,7 +408,7 @@ class JsJirFnInfo:
     reg_masks: [i64]
     ret_is_bool: bool
 
-fn _js_jir_analyze_regs(code: JsCode, callee_ret_bools: Dict<i64, bool>, call_targets: [i64]) -> (bool, [i64], bool):
+fn _js_jir_analyze_regs(code: JsCode, reach: [bool], callee_ret_bools: Dict<i64, bool>, call_targets: [i64]) -> (bool, [i64], bool):
     val rc = code.register_count
     var masks: [i64] = []
     var r = 0
@@ -298,7 +417,6 @@ fn _js_jir_analyze_regs(code: JsCode, callee_ret_bools: Dict<i64, bool>, call_ta
         r = r + 1
 
     val n = code.ops.len() / JS_BC_WIDTH
-    val reach = _js_jir_compute_reachable(code)
     var ret_mask = JS_JIR_TY_NONE
     var pass_idx = 0
     val max_passes = rc + 8
@@ -752,6 +870,7 @@ fn _js_jir_compute_live_at_pc(code: JsCode, start_pc: i64, masks: [i64]) -> (boo
 
 fn _js_jir_emit_fn_body(
     code: JsCode,
+    analysis: JsJirCodeAnalysis,
     sig_idx: i64,
     is_f64: bool,
     masks: [i64],
@@ -811,40 +930,12 @@ fn _js_jir_emit_fn_body(
     else:
         JsJirFnBuilder.create(code.param_count, code.register_count, is_f64, masks)
 
-    # Identify basic block leaders
-    var is_leader: [bool] = []
-    var i = 0
-    while i < n:
-        is_leader.push(false)
-        i = i + 1
-    is_leader[0] = true
-    if is_osr and osr_pc < n:
-        is_leader[osr_pc] = true
-    var pc0 = 0
-    while pc0 < n:
-        val at = pc0 * JS_BC_WIDTH
-        val op = code.ops[at]
-        if op == JS_BC_JMP:
-            val tgt = code.ops[at + 1]
-            if tgt >= 0 and tgt < n: is_leader[tgt] = true
-            if pc0 + 1 < n: is_leader[pc0 + 1] = true
-        elif op == JS_BC_JMPF or op == JS_BC_JMPT:
-            val tgt = code.ops[at + 2]
-            if tgt >= 0 and tgt < n: is_leader[tgt] = true
-            if pc0 + 1 < n: is_leader[pc0 + 1] = true
-        elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
-            val tgt = code.ops[at + 3]
-            if tgt >= 0 and tgt < n: is_leader[tgt] = true
-            if pc0 + 1 < n: is_leader[pc0 + 1] = true
-        elif op == JS_BC_RET:
-            if pc0 + 1 < n: is_leader[pc0 + 1] = true
-        pc0 = pc0 + 1
-
     # Allocate JIR block ids for each leader pc
     var block_for_pc: [i64] = []
     var pc1 = 0
     while pc1 < n:
-        if is_leader[pc1]:
+        val is_hdr = analysis.is_leader[pc1] or (is_osr and pc1 == osr_pc)
+        if is_hdr:
             block_for_pc.push(b.new_block())
         else:
             block_for_pc.push(-1)
@@ -866,16 +957,17 @@ fn _js_jir_emit_fn_body(
         b.finish_block(jir_jump(block_for_pc[0]))
 
     # Lower instructions block by block
-    val reach = _js_jir_compute_reachable(code)
+    val reach = analysis.reachable
     var pc = 0
     while pc < n:
+        val is_hdr = analysis.is_leader[pc] or (is_osr and pc == osr_pc)
         if not reach[pc]:
-            if is_leader[pc]:
+            if is_hdr:
                 b.switch_to(block_for_pc[pc])
                 b.finish_block(jir_trap(WEB_JIR_TRAP_DEOPT))
             pc = pc + 1
             continue
-        if is_leader[pc]:
+        if is_hdr:
             b.switch_to(block_for_pc[pc])
         val at = pc * JS_BC_WIDTH
         val op = code.ops[at]
@@ -1203,7 +1295,7 @@ fn _js_jir_emit_fn_body(
 
         if not block_ended:
             val next_pc = pc + 1
-            if next_pc < n and is_leader[next_pc]:
+            if next_pc < n and (analysis.is_leader[next_pc] or (is_osr and next_pc == osr_pc)):
                 b.finish_block(jir_jump(block_for_pc[next_pc]))
             elif next_pc >= n:
                 b.finish_block(jir_trap(WEB_JIR_TRAP_DEOPT))
@@ -1270,12 +1362,14 @@ fn _js_jir_deps_still_valid(meta: JsJirMeta, global_bindings: Dict<text, JsValue
     true
 
 fn _js_jir_collect_closure(
+    mut state: JsJirState,
     entry_fid: i64,
     bc_cache: JsBytecodeCache,
     global_bindings: Dict<text, JsValue>
-) -> (bool, bool, [i64], [JsCode], [[i64]], [text], [i64]):
+) -> (bool, bool, [i64], [JsCode], [JsJirCodeAnalysis], [[i64]], [text], [i64]):
     var group_fids: [i64] = [entry_fid]
     var group_codes: [JsCode] = []
+    var group_analyses: [JsJirCodeAnalysis] = []
     var group_calls: [[i64]] = []
     var dep_names: [text] = []
     var dep_fids: [i64] = []
@@ -1283,26 +1377,28 @@ fn _js_jir_collect_closure(
     var qi = 0
     while qi < group_fids.len():
         if group_fids.len() > JS_JIR_MAX_GROUP_FNS:
-            return (false, false, [], [], [], [], [])
+            return (false, false, [], [], [], [], [], [])
         val fid = group_fids[qi]
         if fid < 0 or fid >= bc_cache.states.len():
-            return (false, false, [], [], [], [], [])
+            return (false, false, [], [], [], [], [], [])
         val st = bc_cache.states[fid]
         if st < 2:
-            return (false, false, [], [], [], [], [])
+            return (false, false, [], [], [], [], [], [])
         val code = bc_cache.codes[st - 2]
-        val (ok_ops, wants_f64) = _js_jir_code_needs_f64(code)
-        if not ok_ops:
-            return (false, false, [], [], [], [], [])
-        if wants_f64:
+        val analysis = _js_jir_get_analysis(state, fid, code)
+        if not analysis.supported_ops:
+            return (false, false, [], [], [], [], [], [])
+        if analysis.wants_f64:
             any_f64 = true
 
-        val n = code.ops.len() / JS_BC_WIDTH
-        val reach = _js_jir_compute_reachable(code)
+        val n = analysis.inst_count
         var call_targets: [i64] = []
-        var pc = 0
-        while pc < n:
-            if reach[pc] and code.ops[pc * JS_BC_WIDTH] == JS_BC_CALL:
+        if analysis.call_pcs.len() > 0:
+            var ci = 0
+            while ci < n:
+                call_targets.push(-1)
+                ci = ci + 1
+            for pc in analysis.call_pcs:
                 val at = pc * JS_BC_WIDTH
                 val d_cnt = code.ops[at + 4]
                 val e_idx = code.ops[at + 5]
@@ -1318,10 +1414,10 @@ fn _js_jir_collect_closure(
                                 _: pass_dn
                     _: pass_dn
                 if resolved_fid < 0 or resolved_fid >= bc_cache.states.len() or bc_cache.states[resolved_fid] < 2:
-                    return (false, false, [], [], [], [], [])
+                    return (false, false, [], [], [], [], [], [])
                 val target_code = bc_cache.codes[bc_cache.states[resolved_fid] - 2]
                 if d_cnt != target_code.param_count:
-                    return (false, false, [], [], [], [], [])
+                    return (false, false, [], [], [], [], [], [])
                 # Record dep for dynamic guard
                 var dep_seen = false
                 for dn in dep_names:
@@ -1332,33 +1428,17 @@ fn _js_jir_collect_closure(
                     dep_fids.push(resolved_fid)
                 if not group_fids.contains(resolved_fid):
                     group_fids.push(resolved_fid)
-                call_targets.push(resolved_fid)
-            else:
-                call_targets.push(-1)
-            pc = pc + 1
+                call_targets[pc] = resolved_fid
         group_codes.push(code)
+        group_analyses.push(analysis)
         group_calls.push(call_targets)
         qi = qi + 1
     # Re-check if mixing int-only ops with any_f64 across sibling callees
     if any_f64:
-        for gc in group_codes:
-            val n2 = gc.ops.len() / JS_BC_WIDTH
-            val reach2 = _js_jir_compute_reachable(gc)
-            var pc2 = 0
-            while pc2 < n2:
-                if not reach2[pc2]:
-                    pc2 = pc2 + 1
-                    continue
-                val at = pc2 * JS_BC_WIDTH
-                val op = gc.ops[at]
-                if op == JS_BC_BIN:
-                    val d = gc.ops[at + 4]
-                    if d == JS_BC_FAST_MOD or (d >= JS_BC_FAST_BAND and d <= JS_BC_FAST_USHR):
-                        return (false, false, [], [], [], [], [])
-                elif op == JS_BC_UN and gc.ops[at + 4] == JS_BC_UN_BITNOT:
-                    return (false, false, [], [], [], [], [])
-                pc2 = pc2 + 1
-    (true, any_f64, group_fids, group_codes, group_calls, dep_names, dep_fids)
+        for ga in group_analyses:
+            if ga.wants_int_only:
+                return (false, false, [], [], [], [], [], [])
+    (true, any_f64, group_fids, group_codes, group_analyses, group_calls, dep_names, dep_fids)
 
 fn _js_jir_compile_group(
     mut state: JsJirState,
@@ -1368,8 +1448,8 @@ fn _js_jir_compile_group(
     osr_pc: i64,
     steps_budget: i64
 ) -> bool:
-    val (ok_col, is_f64, group_fids, group_codes, group_calls, dep_names, dep_fids) = _js_jir_collect_closure(
-        entry_fid, bc_cache, global_bindings
+    val (ok_col, is_f64, group_fids, group_codes, group_analyses, group_calls, dep_names, dep_fids) = _js_jir_collect_closure(
+        state, entry_fid, bc_cache, global_bindings
     )
     if not ok_col:
         state.coordinator.mark_rejected(_js_jir_slot_normal(entry_fid), "not-lowerable")
@@ -1387,7 +1467,7 @@ fn _js_jir_compile_group(
         gi = 0
         while gi < group_fids.len():
             val fid = group_fids[gi]
-            val (ok_r, masks, ret_b) = _js_jir_analyze_regs(group_codes[gi], ret_bool_map, group_calls[gi])
+            val (ok_r, masks, ret_b) = _js_jir_analyze_regs(group_codes[gi], group_analyses[gi].reachable, ret_bool_map, group_calls[gi])
             if not ok_r:
                 state.coordinator.mark_rejected(_js_jir_slot_normal(entry_fid), "mixed-reg-types")
                 return false
@@ -1433,6 +1513,7 @@ fn _js_jir_compile_group(
     while gi < group_fids.len():
         val fid = group_fids[gi]
         val code = group_codes[gi]
+        val ga = group_analyses[gi]
         val r_bool = ret_bool_map[fid] ?? false
         var p_tys: [i64] = []
         var pi = 0
@@ -1441,12 +1522,12 @@ fn _js_jir_compile_group(
             pi = pi + 1
         val sig_idx = signatures.len()
         signatures.push(JirSignature(params: p_tys, result: if r_bool: JIR_TYPE_BOOL else: num_ty))
-        match _js_jir_emit_fn_body(code, sig_idx, is_f64, reg_masks_final[gi], r_bool, group_calls[gi], mod_idx_by_fn_id, -1, [], []):
+        match _js_jir_emit_fn_body(code, ga, sig_idx, is_f64, reg_masks_final[gi], r_bool, group_calls[gi], mod_idx_by_fn_id, -1, [], []):
             Some(jf):
                 jir_funcs.push(jf)
                 val slot_id = _js_jir_slot_normal(fid)
                 if not state.coordinator.is_registered(slot_id):
-                    state.coordinator.register_fn(slot_id, "js_fn_{fid}", _js_jir_code_hash(code), code.param_count, _js_jir_has_backward_jump(code), code.ops.len())
+                    state.coordinator.register_fn(slot_id, "js_fn_{fid}", ga.code_hash, code.param_count, ga.has_backward_jump, code.ops.len())
                 pub_ids.push(slot_id)
                 pub_mod_indices.push(gi)
             None:
@@ -1461,13 +1542,13 @@ fn _js_jir_compile_group(
             osr_p_tys.push(if lb: JIR_TYPE_BOOL else: num_ty)
         val osr_sig_idx = signatures.len()
         signatures.push(JirSignature(params: osr_p_tys, result: if r_bool0: JIR_TYPE_BOOL else: num_ty))
-        match _js_jir_emit_fn_body(group_codes[0], osr_sig_idx, is_f64, reg_masks_final[0], r_bool0, group_calls[0], mod_idx_by_fn_id, osr_pc, osr_live_regs, osr_live_bool):
+        match _js_jir_emit_fn_body(group_codes[0], group_analyses[0], osr_sig_idx, is_f64, reg_masks_final[0], r_bool0, group_calls[0], mod_idx_by_fn_id, osr_pc, osr_live_regs, osr_live_bool):
             Some(osr_jf):
                 val osr_mod_idx = jir_funcs.len()
                 jir_funcs.push(osr_jf)
                 val osr_slot_id = _js_jir_slot_osr(entry_fid)
                 if not state.coordinator.is_registered(osr_slot_id):
-                    state.coordinator.register_fn(osr_slot_id, "js_fn_{entry_fid}_osr_{osr_pc}", _js_jir_code_hash(group_codes[0]) + (osr_pc as u64), osr_live_regs.len(), true, group_codes[0].ops.len())
+                    state.coordinator.register_fn(osr_slot_id, "js_fn_{entry_fid}_osr_{osr_pc}", group_analyses[0].code_hash + (osr_pc as u64), osr_live_regs.len(), true, group_codes[0].ops.len())
                 pub_ids.push(osr_slot_id)
                 pub_mod_indices.push(osr_mod_idx)
             None:
@@ -1546,9 +1627,9 @@ pub fn js_jir_try_call(
 
     val code = bc_cache.codes[bc_cache.states[fn_id] - 2]
     if not state.coordinator.is_registered(slot_id):
-        val (ok_ops, _) = _js_jir_code_needs_f64(code)
-        state.coordinator.register_fn(slot_id, "js_fn_{fn_id}", _js_jir_code_hash(code), code.param_count, _js_jir_has_backward_jump(code), code.ops.len())
-        if not ok_ops:
+        val analysis = _js_jir_get_analysis(state, fn_id, code)
+        state.coordinator.register_fn(slot_id, "js_fn_{fn_id}", analysis.code_hash, code.param_count, analysis.has_backward_jump, code.ops.len())
+        if not analysis.supported_ops:
             state.coordinator.mark_rejected(slot_id, "not-lowerable")
             return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
 
@@ -1605,9 +1686,9 @@ pub fn js_jir_try_osr(
 
     val code = bc_cache.codes[bc_cache.states[fn_id] - 2]
     if not state.coordinator.is_registered(slot_id):
-        val (ok_ops, _) = _js_jir_code_needs_f64(code)
-        state.coordinator.register_fn(slot_id, "js_fn_{fn_id}", _js_jir_code_hash(code), code.param_count, true, code.ops.len())
-        if not ok_ops:
+        val analysis = _js_jir_get_analysis(state, fn_id, code)
+        state.coordinator.register_fn(slot_id, "js_fn_{fn_id}", analysis.code_hash, code.param_count, true, code.ops.len())
+        if not analysis.supported_ops:
             state.coordinator.mark_rejected(slot_id, "not-lowerable")
             return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
 

@@ -997,7 +997,20 @@ fn thread_stack_low() -> Option<u64> {
         let size = libc::pthread_get_stacksize_np(thread) as u64;
         (top > size).then(|| top - size)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    // SAFETY: kernel32 GetCurrentThreadStackLimits writes the calling thread's
+    // reserved stack range [low, high) into two local usize variables.
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+        }
+        let mut low: usize = 0;
+        let mut high: usize = 0;
+        GetCurrentThreadStackLimits(&mut low, &mut high);
+        (low != 0 && high > low).then_some(low as u64)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
     }
