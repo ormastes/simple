@@ -481,11 +481,13 @@ fn resolve_parts_with_search_roots(base: &Path, parts: &[String], use_stmt: &Use
 }
 
 /// [`resolve_from_stdlib_root_uncached`], memoised per `(root, parts)` while a
-/// [`ResolveUseCacheScope`] is open. The resolve-use memo
-/// is keyed on the importing directory, but every importer's ancestor climb
-/// probes the same stdlib roots for a `std.*` path; this answers each root
-/// once. Same soundness argument as `RESOLVE_USE_CACHE`: nothing writes the
-/// filesystem the probes read while the scope is open.
+/// [`ResolveUseCacheScope`] is open: during the lazy-tree scan and during
+/// every whole-program load (`load_module_with_imports_internal` opens the
+/// same scope). The resolve-use memo is keyed on the importing directory,
+/// but every importer's ancestor climb probes the same stdlib roots for a
+/// `std.*` path; this answers each root once. It adds no staleness: the
+/// probes it skips read `fs_probe`, which already caches every path for the
+/// whole process.
 fn resolve_from_stdlib_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
     // The answer does not depend on the import target.
     let key: ResolveUseKey = (root.to_path_buf(), parts.to_vec(), String::new());
@@ -2282,6 +2284,7 @@ fn scan_deferred_lazy_trees(
 ) -> Result<HashSet<String>, HashSet<String>> {
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
+    let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
     let started = std::time::Instant::now();
     let stat_misses = crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed);
     LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
@@ -2316,10 +2319,13 @@ fn scan_deferred_lazy_trees(
             continue;
         };
         complete &= !scanned.eager;
+        if scanned.eager && trace {
+            eprintln!("[rust-jit] use lazy scan eager: {}:{}", path.display(), scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
+        }
         names.extend(scanned.names);
         work.extend(scanned.imports);
     }
-    if std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1") {
+    if trace {
         let counters = LAZY_SCAN_COUNTERS.with(Cell::get);
         let total = started.elapsed();
         eprintln!(
@@ -2375,12 +2381,75 @@ struct ScannedBlock {
     opaque: bool,
 }
 
+/// Whether a global initializer (or one of its continuation lines) is only
+/// literals: numbers, strings without interpolation, `true` / `false` /
+/// `None` / `nil`, a unary minus, list / tuple / dict brackets, and names
+/// in `literal_globals`. Any other text may run code at load (a call with
+/// or without parentheses, a pipe, a method, a lambda, an operator), so the
+/// scan loads the module eagerly: an allowlist, as call shapes have no end.
+fn initializer_is_literal(text: &str, literal_globals: &HashSet<String>) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    // After a value, `(` or `.` would call or project it.
+    let mut after_value = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b' ' | b'\t' => i += 1,
+            b'(' | b'.' if after_value => return false,
+            b',' | b':' | b'[' | b']' | b'(' | b')' | b'{' | b'}' => {
+                after_value = matches!(c, b']' | b')' | b'}');
+                i += 1;
+            }
+            b'-' if !after_value => i += 1,
+            // A line continuation; the next line is checked on its own.
+            b'\\' if text[i + 1..].trim().is_empty() => i = bytes.len(),
+            b'"' | b'\'' => {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] != c {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                if end >= bytes.len() || (c == b'"' && text[i + 1..end].contains('{')) {
+                    return false;
+                }
+                i = end + 1;
+                after_value = true;
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || (bytes[i] == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
+                {
+                    i += 1;
+                }
+                after_value = true;
+            }
+            _ if is_simple_ident_char(c as char) => {
+                let start = i;
+                while i < bytes.len() && is_simple_ident_char(bytes[i] as char) {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                if !matches!(word, "true" | "false" | "True" | "False" | "None" | "nil") && !literal_globals.contains(word) {
+                    return false;
+                }
+                after_value = true;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// What [`scan_lazy_tree_file`] reads from one module.
 struct ScannedFile {
     names: Vec<String>,
     imports: Vec<PathBuf>,
     /// The module must be loaded although nothing names it.
     eager: bool,
+    /// The first line that forced it (`None`: an impl or the `use` lines).
+    eager_line: Option<usize>,
 }
 
 /// One module of a deferred `use lazy` tree, read as text: its column-0
@@ -2396,7 +2465,7 @@ struct ScannedFile {
 /// trait it does not declare or with
 /// a method the runtime calls by convention (`__*`, `iter`, `eq`,
 /// `to_string`, ...; allowed for its own trait on a builtin type), a `literal
-/// fn`, a global initializer that calls something -- or when the scan cannot
+/// fn`, a global initializer that is not only literals -- or when the scan cannot
 /// tell: an unreadable file, `use` lines that do not parse, a foreign impl
 /// member that is not a plain method, an inline `mod` body, or a column-0
 /// line it does not recognise. `None` only for an unreadable file.
@@ -2407,15 +2476,9 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     } else {
         raw
     };
-    let calls_something = |text: &str| {
-        let bytes = text.as_bytes();
-        bytes.iter().enumerate().any(|(i, &b)| {
-            b == b'(' && i > 0 && is_simple_ident_char(bytes[i - 1] as char) && {
-                let start = text[..i].rfind(|c: char| !is_simple_ident_char(c)).map_or(0, |p| p + 1);
-                text[start..].starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-            }
-        })
-    };
+    // Globals of this module whose initializer is a literal: naming one keeps
+    // an initializer literal.
+    let mut literal_globals: HashSet<String> = HashSet::new();
     let mut names: Vec<String> = Vec::new();
     // Set by an item with an effect no name shows; the scan goes on, so that
     // the names are complete if the eager reload then fails.
@@ -2442,7 +2505,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     let mut in_use = false;
     let mut in_global_init = false;
     let mut in_docstring = false;
-    for raw_line in source.lines() {
+    // The first line that forced `eager` (1-based), for the trace.
+    let mut eager_line = None;
+    for (index, raw_line) in source.lines().enumerate() {
+        if eager && eager_line.is_none() {
+            eager_line = Some(index);
+        }
         let was_in_docstring = in_docstring;
         let code = strip_comment_outside_quotes(raw_line, &mut in_docstring);
         if was_in_docstring {
@@ -2482,7 +2550,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
                     }
                 }
             }
-            eager |= in_global_init && calls_something(trimmed);
+            eager |= in_global_init && !initializer_is_literal(trimmed, &literal_globals);
             continue;
         }
         in_global_init = false;
@@ -2549,8 +2617,14 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             "let" | "val" | "var" | "const" | "static" => {
                 let (lhs, rhs) = after_kw.split_once('=').unwrap_or((after_kw, ""));
                 let lhs = lhs.split(':').next().unwrap_or(lhs);
-                names.extend(lhs.split(|c: char| !is_simple_ident_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
-                eager |= calls_something(rhs);
+                let declared = lhs.split(|c: char| !is_simple_ident_char(c)).filter(|w| !w.is_empty()).map(str::to_string);
+                let declared: Vec<String> = declared.collect();
+                if initializer_is_literal(rhs, &literal_globals) {
+                    literal_globals.extend(declared.iter().cloned());
+                } else {
+                    eager = true;
+                }
+                names.extend(declared);
                 in_global_init = true;
             }
             "impl" | "extend" => {
@@ -2583,14 +2657,20 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             }
             // `export a, b` / `export a from m` is a (re-)export, no declaration.
             "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
-            _ if saw_export => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
-            // A bare `NAME = value` binds a module global whose initializer
-            // runs at load, as a `val` one does (measured on the JIT lane).
+            // A bare (or `export`ed) `NAME = value` binds a module global whose
+            // initializer runs at load, as a `val` one does (measured on the
+            // JIT lane).
             _ if after_kw.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('=')) => {
+                let rhs = after_kw.trim_start().trim_start_matches('=');
+                if initializer_is_literal(rhs, &literal_globals) {
+                    literal_globals.insert(kw.to_string());
+                } else {
+                    eager = true;
+                }
                 names.push(kw.to_string());
-                eager |= calls_something(after_kw);
                 in_global_init = true;
             }
+            _ if saw_export => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
             // Any other top-level statement (a call, `print`, `if`, a
             // compound assignment, ...): the JIT lane never runs one.
             "print" | "if" | "elif" | "else" | "for" | "while" | "match" | "loop" | "return" | "assert" | "pass" => {}
@@ -2603,6 +2683,9 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             // A `literal fn`, or a form not known here.
             _ => eager = true,
         }
+    }
+    if eager && eager_line.is_none() {
+        eager_line = Some(source.lines().count());
     }
     blocks.extend(block);
     // An impl of a type this module declares is reached through that type's
@@ -2688,7 +2771,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             None => eager = true,
         }
     }
-    Some(ScannedFile { names, imports, eager })
+    Some(ScannedFile { names, imports, eager, eager_line })
 }
 
 /// The files the eager load of `use_stmt` (in a module under `dir`) reads:
@@ -4701,6 +4784,11 @@ mod tests {
             ),
             ("top-level statements (never run on the JIT)", "print \"loaded\"\nsetup()\nG += 1\n", vec!["setup", "G"]),
             ("bare global with a plain value", "G = 5\nH = [\n    1,\n]\n", vec!["G", "H"]),
+            (
+                "literal initializers in every declaration form",
+                "val A = -1\nexport B = \"s\\\"q\"\npub val C = [1.5, (2, 'x'), {\"k\": None}]\nconst D: i64 = 0x1F\nE = A\nvar F = [\n    true,\n    nil,\n]\n",
+                vec!["A", "B", "C", "D", "E", "F"],
+            ),
             ("effect decorator and plain attribute", "@unsafe\n@inline\nfn f() -> i64:\n    1\n", vec!["f"]),
             ("decorated class", "@my_hook\nclass K:\n    x: i64\n", vec!["K"]),
             (
@@ -4730,6 +4818,19 @@ mod tests {
             ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
             ("bare global calling initializer", "G = side()\n"),
             ("bare global calling initializer continuation", "G = [\n    side(),\n]\n"),
+            ("exported global calling initializer", "export G = side()\n"),
+            ("exported global calling initializer continuation", "export G = [\n    side(),\n]\n"),
+            ("paren-less static call", "G = Holder.make\n"),
+            ("paren-less static call in a val", "val G = Holder.make\n"),
+            ("pipe", "G = 3 |> sidep\n"),
+            ("paren-less call", "G = side\n"),
+            ("operator", "val MB = 1 << 20\n"),
+            ("interpolated string", "val S = \"n={side()}\"\n"),
+            ("method on a literal", "G = \"x\".len()\n"),
+            ("lambda", "G = \\x: side()\n"),
+            ("if expression", "G = if true: side() else: 0\n"),
+            ("value on the next line", "G =\n    side()\n"),
+            ("backslash continuation", "G = 1 + \\\n    side()\n"),
             ("literal fn", "literal fn _km(s: text) -> i64:\n    0\n"),
             ("unparsable use", "use a.{a_fn,\n"),
             ("deprecated std.ffi", "use std.ffi.libc.{puts}\n"),

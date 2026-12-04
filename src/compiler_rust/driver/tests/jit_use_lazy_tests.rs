@@ -283,16 +283,29 @@ fn jit_stdout(entry: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// A bare column-0 `NAME = value` global runs its initializer at load, as a
-/// `val` does: one that calls a function (directly or on a continuation
-/// line) makes the unused lazy module load, as the eager closure does.
+/// A bare or `export`ed column-0 `NAME = value` global runs its initializer
+/// at load, as a `val` does: one that may run code (a call, directly or on a
+/// continuation line, a paren-less static call, a pipe) makes the unused
+/// lazy module load, as the eager closure does.
 #[test]
 fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
     let dir = tempfile::tempdir().unwrap();
     let side = "fn side() -> i64:\n    print \"RAN\"\n    1\n\n";
-    write(dir.path(), "g_one.spl", &format!("{side}G = side()\n\npub fn um() -> i64:\n    0\n"));
-    write(dir.path(), "g_cont.spl", &format!("{side}G = [\n    side(),\n]\n\npub fn um() -> i64:\n    0\n"));
-    for module in ["g_one", "g_cont"] {
+    let um = "\npub fn um() -> i64:\n    0\n";
+    write(dir.path(), "g_one.spl", &format!("{side}G = side()\n{um}"));
+    write(dir.path(), "g_cont.spl", &format!("{side}G = [\n    side(),\n]\n{um}"));
+    write(dir.path(), "g_export.spl", &format!("{side}export G = side()\n{um}"));
+    write(
+        dir.path(),
+        "g_static.spl",
+        &format!("G = Holder.make\nstruct Holder:\n    x: i64\nimpl Holder:\n    static fn make() -> i64:\n        print \"RAN\"\n        1\n{um}"),
+    );
+    write(
+        dir.path(),
+        "g_pipe.spl",
+        &format!("G = 3 |> sidep\nfn sidep(x: i64) -> i64:\n    print \"RAN\"\n    x\n{um}"),
+    );
+    for module in ["g_one", "g_cont", "g_export", "g_static", "g_pipe"] {
         let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
         let eager = write(dir.path(), &format!("{module}_eager.spl"), &format!("use {module}.{{um}}{main}"));
         let lazy = write(dir.path(), &format!("{module}_lazy.spl"), &format!("use lazy {module}.{{um}}{main}"));

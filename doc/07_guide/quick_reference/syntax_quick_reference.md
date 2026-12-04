@@ -303,8 +303,10 @@ use lazy app.tools.heavy.*          # glob
     on a builtin type: a primitive such as `text`, `Option`, `Result`, an
     array or a tuple), a decorated method or a non-method member; a decorated
     default method in a trait its module declares; a `literal fn`; an inline
-    `mod x:` body; a global initializer (`val`, `let`, ... or a bare
-    `NAME = value`, its continuation lines included) that calls a function; a column-0
+    `mod x:` body; a global initializer (`val`, `let`, `export`, ... or a bare
+    `NAME = value`, its continuation lines included) that is not only
+    literals (numbers, plain strings, `true` / `false` / `None` / `nil`, a
+    unary minus, list / tuple / dict brackets, earlier literal globals); a column-0
     line the scan does not recognise (a bodiless `mod a.b` only declares `b`;
     any other top-level statement (a call, `print`, a compound assignment),
     a decorator and an attribute such as `@init` or

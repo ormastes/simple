@@ -276,8 +276,12 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      -- e.g. `impl Hash for text` in `src/lib/nogc_sync_mut/src/hash.spl`), a
      decorated method or non-method member (in a trait: a decorated
      method), an inline `mod x:` body, a `literal fn`, a global initializer
-     (`val` / `let` / ... or a bare `NAME = value`, continuation lines
-     included) that calls a function, a column-0 line the scan does not
+     (`val` / `let` / `export` / ... or a bare `NAME = value`, continuation
+     lines included) that is not only literals (numbers, plain strings,
+     `true` / `false` / `None` / `nil`, a unary minus, list / tuple / dict
+     brackets, earlier literal globals: an allowlist, since Fable round 4
+     found `export G = side()`, `G = Holder.make` and `G = 3 |> sidep`
+     past the earlier call-shape check), a column-0 line the scan does not
      recognise, an unreadable file, `use` lines that do not parse, or a
      `std.ffi` path. Any other top-level statement (a call, `print`, a
      compound assignment) is skipped: measured on an eagerly imported,
