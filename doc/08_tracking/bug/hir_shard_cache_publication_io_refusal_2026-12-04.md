@@ -10,7 +10,8 @@ stale-state hypothesis is **disproved** below, so the name leaves that out.
 
 ## Symptom
 
-Phase 4 (`p4-cli-debug-xray`, source `fb57212a678`, P3b sha256 `d958a42545c31c48`)
+Phase 4 (`p4-cli-debug-xray`, source `fb57212a678` for run2, run3 and wa4; run1 was
+`d8a7dd2ff7a`, snapshot `d7e453...` vs `01f0f5...`, which likely explains run2 `cached=0`, P3b sha256 `d958a42545c31c48`)
 stops in the HIR shard pre-pass with this error:
 
 ```
@@ -42,11 +43,12 @@ worker (BLOCKED), the link is blocked, and the build cannot produce a binary.
    - run1: `[hir-cache] store failed at write: .../dc1ff8937ce7...parser-v4.hir`, summary `io_failed=1 reason=io-write`.
    - wa4 main build: `store failed at write: .../ff6a074ea9b6...parser-v4.hir`, summary `stores=1767 io_failed=6 reason=io-write` (about 0.3% of stores).
    Only the shard path (`driver_hir_pipeline_lowering.spl:1014`) treats it as fatal.
-3. **The refusal is not tied to a path.** In run2, `sysinfo_ops` failed. In
-   run3 its entry `ef81bff7...parser-v4.hir` (40282 bytes, mtime
+3. **The same module at the same snapshot failed in run2 and stored in run3.**
+   (Equal keys were not proven.) In run3 the `sysinfo_ops` entry `ef81bff7...parser-v4.hir` (40282 bytes, mtime
    `09:51:11`, inside the run3 window) published cleanly into the same stale
    directory.
-4. **The stale directory holds nothing that could refuse a write.**
+4. **The stale directory holds nothing that could refuse a write.** Checked
+   with `/usr/bin/find ! -perm -u+w` (0 hits) and `iconv` over every entry (0 invalid).
    `build-p4-0353.stale-run1-3/.../cli-debug/cache/hir` contains 2909
    `*.parser-v4.hir` entries, `.by-source/` (idx plus 0644 `.idx.lock`), `.used/`
    and one `mir-queue-*`. It has no `*.tmp.*`, no non-regular files and no
@@ -63,6 +65,9 @@ worker (BLOCKED), the link is blocked, and the build cannot produce a binary.
    `over-storage-cap`, not `io-write`.
 
 ## Why the operation cannot be named
+
+Line numbers are as of `fb57212a678` (`disk_bound.spl` differs on release/1.0.0).
+Census by `/usr/bin/grep -rn` over `src/`.
 
 `io-write` is set at exactly one place, `driver_hir_cache.spl:1120-1122`, when
 `file_atomic_write(final_path, content_text)` returns false. That bool collapses
