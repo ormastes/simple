@@ -22,6 +22,9 @@ class SfntGlyfCommand:
     y1: f64
     x2: f64
     y2: f64
+    # The (x2, y2) end (or a MOVE's point) is a TrueType implied on-curve
+    # midpoint of two off-curve controls, not a stored point.
+    mid: bool
 
 class SfntGlyfOutline:
     commands: [SfntGlyfCommand]
@@ -67,7 +70,10 @@ fn _active_has(active: [u32], glyph_id: u32) -> bool:
     false
 
 fn _command(verb: i64, x1: f64, y1: f64, x2: f64, y2: f64) -> SfntGlyfCommand:
-    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2)
+    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2, mid: false)
+
+fn _command_mid(verb: i64, x1: f64, y1: f64, x2: f64, y2: f64, mid: bool) -> SfntGlyfCommand:
+    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2, mid: mid)
 
 fn _append_transformed(dst: [SfntGlyfCommand], src: [SfntGlyfCommand], xx: f64, xy: f64, yx: f64, yy: f64, dx: f64, dy: f64) -> [SfntGlyfCommand]:
     var out = dst
@@ -75,11 +81,11 @@ fn _append_transformed(dst: [SfntGlyfCommand], src: [SfntGlyfCommand], xx: f64, 
         if command.verb == SFNT_GLYF_CLOSE:
             out = out.push(command)
         else:
-            out = out.push(_command(command.verb,
+            out = out.push(_command_mid(command.verb,
                 xx * command.x1 + xy * command.y1 + dx,
                 yx * command.x1 + yy * command.y1 + dy,
                 xx * command.x2 + xy * command.y2 + dx,
-                yx * command.x2 + yy * command.y2 + dy))
+                yx * command.x2 + yy * command.y2 + dy, command.mid))
     out
 
 # Composite component points: FreeType transforms and rounds them to font units.
@@ -224,7 +230,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
             else:
                 move_x = (xs[contour_start] as f64 + xs[contour_end] as f64) / 2.0
                 move_y = (ys[contour_start] as f64 + ys[contour_end] as f64) / 2.0
-        commands = commands.push(_command(SFNT_GLYF_MOVE, move_x, move_y, 0.0, 0.0))
+        commands = commands.push(_command_mid(SFNT_GLYF_MOVE, move_x, move_y, 0.0, 0.0, not first_on and not last_on))
         while point <= contour_end:
             val x = xs[point] as f64
             val y = ys[point] as f64
@@ -243,7 +249,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
                     commands = commands.push(_command(SFNT_GLYF_QUAD, x, y, next_x, next_y))
                     point = point + 1
                 else:
-                    commands = commands.push(_command(SFNT_GLYF_QUAD, x, y, (x + next_x) / 2.0, (y + next_y) / 2.0))
+                    commands = commands.push(_command_mid(SFNT_GLYF_QUAD, x, y, (x + next_x) / 2.0, (y + next_y) / 2.0, true))
             point = point + 1
         commands = commands.push(_command(SFNT_GLYF_CLOSE, 0.0, 0.0, 0.0, 0.0))
         contour_start = contour_end + 1
@@ -1461,7 +1467,7 @@ fn _scale_commands_x(commands: [SfntGlyfCommand], ratio: f64) -> [SfntGlyfComman
         if c.verb == SFNT_GLYF_CLOSE:
             out = out.push(c)
         else:
-            out = out.push(_command(c.verb, c.x1 * ratio, c.y1, c.x2 * ratio, c.y2))
+            out = out.push(_command_mid(c.verb, c.x1 * ratio, c.y1, c.x2 * ratio, c.y2, c.mid))
     out
 
 var _af_face_memo: Dict<text, [i64]> = {}
@@ -3586,6 +3592,77 @@ fn _aaa_fat_row(o: [i64], l: i64, r: i64, y: i64, pl: f64, pr: f64, pv: f64):
         x = x + 1
     _aaa_real(o, r - 1, y, _aaa_scalar_alpha((((pr * pv) as f32) as f64)))
 
+# Scaled outline points (font units x scale, device px, y up), four per
+# command: x1, y1, x2, y2. A gray glyph (per_px 1) comes from FreeType, which
+# scales every stored point into 26.6 fixed point (FT_MulFix: nearest 1/64 px,
+# ties away from zero) and only then, in FT_Outline_Decompose, makes each
+# implied on-curve point as (control + control) / 2 in 26.6 (C division,
+# toward zero); Skia reads that back as SkPath points. Off the 1/64 grid
+# (18 / 19 / 20 px text at k = 4: a font unit is 2.25 / 2.375 / 2.5 64ths) a
+# chord end can land in the next quarter row and shade a crest a whole step
+# off; at 24 px (3 64ths a unit) only implied points are off it. The LCD path
+# (per_px 4) keeps the f32 product it was fitted with.
+fn _aaa_device_points(commands: [SfntGlyfCommand], scale: f64, per_px: i64) -> [f64]:
+    var out: [f64] = []
+    val n = commands.len()
+    var k = 0
+    if per_px != 1:
+        # cpu-lane-loop-ok: one pass over one glyph's commands
+        while k < n:
+            val c = commands[k]
+            out.push(((c.x1 * scale) as f32) as f64)
+            out.push(((c.y1 * scale) as f32) as f64)
+            out.push(((c.x2 * scale) as f32) as f64)
+            out.push(((c.y2 * scale) as f32) as f64)
+            k = k + 1
+        return out
+    var move_at = 0
+    var move_x: i64 = 0
+    var move_y: i64 = 0
+    # cpu-lane-loop-ok: one pass over one glyph's commands
+    while k < n:
+        val c = commands[k]
+        var x1 = _ft_mul_26_6(c.x1, scale)
+        var y1 = _ft_mul_26_6(c.y1, scale)
+        var x2 = _ft_mul_26_6(c.x2, scale)
+        var y2 = _ft_mul_26_6(c.y2, scale)
+        if c.verb == SFNT_GLYF_MOVE:
+            move_at = k
+            if c.mid:
+                # First and last points are both off-curve: the start is
+                # their midpoint (the contour's first and last QUAD controls).
+                var last = k + 1
+                # cpu-lane-loop-ok: to the end of one contour
+                while last + 1 < n and commands[last + 1].verb != SFNT_GLYF_CLOSE and commands[last + 1].verb != SFNT_GLYF_MOVE:
+                    last = last + 1
+                if k + 1 < n and commands[k + 1].verb == SFNT_GLYF_QUAD and commands[last].verb == SFNT_GLYF_QUAD:
+                    x1 = _ft_half(_ft_mul_26_6(commands[k + 1].x1, scale) + _ft_mul_26_6(commands[last].x1, scale))
+                    y1 = _ft_half(_ft_mul_26_6(commands[k + 1].y1, scale) + _ft_mul_26_6(commands[last].y1, scale))
+            move_x = x1
+            move_y = y1
+        elif c.verb == SFNT_GLYF_QUAD:
+            val wraps = k + 1 >= n or commands[k + 1].verb == SFNT_GLYF_CLOSE or commands[k + 1].verb == SFNT_GLYF_MOVE
+            if c.mid and not wraps and commands[k + 1].verb == SFNT_GLYF_QUAD:
+                x2 = _ft_half(x1 + _ft_mul_26_6(commands[k + 1].x1, scale))
+                y2 = _ft_half(y1 + _ft_mul_26_6(commands[k + 1].y1, scale))
+            elif wraps and commands[move_at].mid and c.x2 == commands[move_at].x1 and c.y2 == commands[move_at].y1:
+                x2 = move_x
+                y2 = move_y
+        out.push((x1 as f64) / 64.0)
+        out.push((y1 as f64) / 64.0)
+        out.push((x2 as f64) / 64.0)
+        out.push((y2 as f64) / 64.0)
+        k = k + 1
+    out
+
+# FT_MulFix of one font-unit coordinate by the scale, in 26.6 (ties away from 0).
+fn _ft_mul_26_6(u: f64, scale: f64) -> i64:
+    (u * scale * 64.0).round() as i64
+
+# (a + b) / 2 in 26.6 with C integer division (toward zero).
+fn _ft_half(s: i64) -> i64:
+    if s >= 0: s / 2 else: 0 - ((0 - s) / 2)
+
 # Skia AAA fill of `commands` (font units, y up) into an A8 mask of `aw` x `h`
 # samples at `per_px` samples per pixel, as GenerateImageFromPath does. LCD
 # (per_px 4): x' = 4 (x*scale + phase) - 4 (x0 + 1). Gray A8 (per_px 1):
@@ -3601,7 +3678,10 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     var px: [f64] = []
     var py: [f64] = []
     var moves = 0
+    val dp = _aaa_device_points(commands, scale, per_px)
+    var ci = -1
     for command in commands:
+        ci = ci + 1
         if command.verb == SFNT_GLYF_CLOSE: continue
         if command.verb == SFNT_GLYF_MOVE:
             pv.push(0)
@@ -3610,14 +3690,14 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
             pv.push(1)
         else:
             pv.push(2)
-        val ax = (((command.x1 * scale) as f32) as f64)
-        val ay = (((command.y1 * scale) as f32) as f64)
+        val ax = dp[ci * 4]
+        val ay = dp[ci * 4 + 1]
         px.push((((sx * ((((ax + phase) as f32) as f64)) + cx) as f32) as f64))
         py.push((((top - ay) as f32) as f64))
         if command.verb == SFNT_GLYF_QUAD:
             pv.push(3)
-            val bx = (((command.x2 * scale) as f32) as f64)
-            val by = (((command.y2 * scale) as f32) as f64)
+            val bx = dp[ci * 4 + 2]
+            val by = dp[ci * 4 + 3]
             px.push((((sx * ((((bx + phase) as f32) as f64)) + cx) as f32) as f64))
             py.push((((top - by) as f32) as f64))
     val np = pv.len()
@@ -4270,18 +4350,21 @@ fn _gray_aaa_convex_at(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: 
     var px: [f64] = []
     var py: [f64] = []
     var moves = 0
+    val dp = _aaa_device_points(commands, scale, 1)
+    var ci = -1
     for command in commands:
+        ci = ci + 1
         if command.verb == SFNT_GLYF_CLOSE: continue
         if command.verb == SFNT_GLYF_MOVE:
             moves = moves + 1
             if moves > 1: return false
-        val ax = (((command.x1 * scale) as f32) as f64)
-        val ay = (((command.y1 * scale) as f32) as f64)
+        val ax = dp[ci * 4]
+        val ay = dp[ci * 4 + 1]
         px.push((((1.0 * ((((ax + phase) as f32) as f64)) + cx) as f32) as f64))
         py.push((((top - ay) as f32) as f64))
         if command.verb == SFNT_GLYF_QUAD:
-            val bx = (((command.x2 * scale) as f32) as f64)
-            val by = (((command.y2 * scale) as f32) as f64)
+            val bx = dp[ci * 4 + 2]
+            val by = dp[ci * 4 + 3]
             px.push((((1.0 * ((((bx + phase) as f32) as f64)) + cx) as f32) as f64))
             py.push((((top - by) as f32) as f64))
     moves == 1 and _aaa_convex(px, py, px.len())
