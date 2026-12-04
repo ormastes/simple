@@ -7863,3 +7863,55 @@ px over tol 8 vs Chrome 159 CPU raster (seed f43f68c218e, same Chrome fixtures):
 - **Catalog (seed bec67a7cec4, px over tol 8, base 259e2b2e2df -> head, same Chrome frames):** 4x overview 4 -> 0, html 2 -> 0, css-layout 6 -> 0, css-paint 7 -> 0, forms-media 17 -> 12, animation 13 -> 7, evidence 0, tab-bar 7; 1x px identical (forms-media 1, rest 0). 1x css-layout / animation frames change by 1..3 levels on 6 / a few pill-corner pixels (all within tol; css-layout sum of |d| +5, animation -9).
 - **Spec:** `list_disc_marker_aa_4x_chrome159_spec` AC-3 (walk == oracle grid, 0 cells off) and AC-4 (0 disc pixels over tol 8): red on base (2 failed), green now.
 - **Trap:** Chrome-config means Chromium's SkUserConfig, not Skia's default build. Check `skia/config/SkUserConfig.h` for `SK_SUPPORT_LEGACY_*` before trusting a libskia oracle.
+
+## 2026-12-04: style-block path cascade moved closer to Chrome (not full parity)
+
+`style_block.process_style_blocks` (the DOM `<style>` applicator, not the
+renderer) used to apply rules in source order, accept any ancestor for
+` `/`+`/`~`, and bucket `*:not(.x)` / `div:not(.x)` under the class key
+`x)`, silently dropping the rule. What it does now:
+- one cascade per element, `style_block.sb_cascade_element`, shared by the
+  full restyle and by `style_invalidation`'s incremental restyle. Write
+  order: sheet normal (packed (a,b,c) specificity from
+  `style_block_resolve.sb_selector_specificity`, then source order), inline
+  `style` normal, sheet `!important`, inline `!important`. `color` and
+  `font-size` go through all four tiers first so `em` resolves against the
+  winning size. `parse_declarations` strips `!important` into
+  `CssDecl.important`. The cascade also runs when there are no `<style>`
+  rules, so inline styles always apply (a page with neither rules nor
+  `style=` skips the walk). `build_selector_rule_index` keeps the last
+  index in a one-entry cache keyed by the selector list, so a restyle
+  with an unchanged sheet does not re-parse selectors;
+- combinators match right to left over the real ancestor chain
+  (`selector_matches_in_chain`). The walk keeps one push/pop stack of
+  ancestors plus each parent's element-children list, so there is no
+  per-node copy and no per-match sibling rebuild. Single-compound selectors
+  take a fast path. A dangling or doubled combinator (`div >`, `div > > p`)
+  makes the selector invalid;
+- compounds split on top-level simple selectors only
+  (`style_block.sb_compound_tokens`), so `.`/`#` inside `(...)`/`[...]`
+  never pick a bucket key or a match branch. `:before`, `:after`,
+  `:first-line` and `:first-letter` count as pseudo-elements (0,0,1).
+
+Still open (known gaps against Chrome):
+- escaped class/id names (`.a\:b`) are not unescaped;
+- a selector list with one invalid member keeps its valid members (Chrome
+  drops the whole rule);
+- `:not()`, `:is()` and `:has()` arguments with combinators are scored but
+  matched as single compounds;
+- `collect_css_vars` ignores `!important` on custom properties;
+- `style_invalidation` skips a rematch when the element's own bucket keys
+  are unchanged and none is dirty (`apply_rules_to_node_invalidated`), so
+  the incremental restyle can diverge from a full one when:
+  - an ancestor or sibling changes (combinator rules are not re-run);
+  - the element's own inline style, attributes or position change while
+    its tag/id/classes do not (universal-bucket rules: `[attr]`,
+    `:nth-child`, `:empty`, `:has()`);
+  - the stylesheet changes but the same state is reused;
+  - a rule stops matching: the skip never clears the declarations it wrote,
+    and a rematch writes over the node's old style instead of starting
+    from defaults;
+- a relative `font-size` (`2em`) from several matching rules compounds;
+- a quoted `(` or `]` inside an attribute value (`[title="a(b"] > p`)
+  unbalances the selector splitters, which do not track quotes.
+Spec: `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
