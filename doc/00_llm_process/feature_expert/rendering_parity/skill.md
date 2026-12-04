@@ -258,11 +258,57 @@ separators or `..` and equal comparisons are rejected without publishing.
   where ftgrays gives 0x2c. Moving the two FreeType points down 1/64 px in
   the probe gave Simple's mask cell for cell, which proved the AAA port
   exact before any edit.
-- forms-media 1x 1 px (unfixed): blue fringe 0xe0 vs Chrome 0xef at device
-  (111, 247), one px left of the select label `A` foot (bottom row). Cause
-  not established. Checked only: Liberation Sans `A` light-hinted points at
-  13.33 px (26.6 size 853) equal FreeType's; the label's own size was not
-  confirmed, and no LCD probe was run.
+- A `<select>` label is CLIPPED (2026-12-05), not an LCD raster bug. The
+  last 1x catalog pixel (forms-media (111, 247), blue 0xe0 vs Chrome 0xef)
+  was the `A` foot's LCD fringe one px left of the menulist inner content
+  box. Chrome: select left 99.25, 13.3333px Arial (Liberation Sans), pen
+  99.25 + 1 + 8 + 4 = 112.25 (quarter phase 1). A Skia probe of the path
+  route (light-hinted FreeType outline -> SkPath ->
+  `SkScalerContext::GenerateImageFromPath` LCD16 with the 0.2 / 1.2
+  preblend, LCD16 blend) draws 0xe0 there too and matches Chrome on every
+  other `A` pixel, so the raster is exact; a plain span at the same pen in
+  Chrome also shows 0xe0. Blink clips menulist children to the select content
+  box intersected with the inner block's content box (start pad 4, end pad
+  16 = SELECT_ARROW_WIDTH_PX - 4), pixel-snapped with LayoutUnit round, ties
+  up (lefts 99 / 99.25 / 99.5 / 99.75 cut at 112 / 112 / 113 / 113; a 50 px
+  select's `WWWW...` label stops at 124 = round(140.25 - 16)).
+  `_html_draw_ir_select_label_clip` (paint_draw_ir) narrows the label's
+  x clip; y keeps the ancestor clip; at k > 1 it takes floor / ceil (never
+  tighter than Chrome; device edges not modelled); rtl unclipped
+  (select_label_control_clip_chrome159_spec). Seed bec67a7cec4, base
+  e0a759b533e, px over tol 8: forms-media 1x 1 -> 0 (max_delta 15 -> 8);
+  every other page at 1x and all 8 at 4x stay 0. Probe trap: Skia's own
+  `drawString` LCD goes through FT_Render_Glyph (FreeType Harmony LCD) and
+  does NOT match Chrome (crossbar 0e0e0e vs 000000); use the path route.
+- Form-control text at a fractional ABSOLUTE left (2026-12-05). Chrome
+  does not pixel-snap a select label / text input value / textarea value:
+  pen = LayoutUnit left (CSS length truncated onto 1/(64 k) CSS px) + frame
+  (+ inner start 4 for select), then the quarter glyph phase. Ruler proof
+  (an abs span at an on-grid left is pixel-identical to the select row):
+  1x select 99.12 == span 112.109375 / 112.12, not 112.125 (LU round); 4x
+  select 99.03 == span 112.02734375 (1/256 floor), not 112.03125. Simple
+  snapped the abs box (`box_x_snap`, halves up) and only recorded the
+  remainder as `box_line_start_err`, which the control text paths never read
+  (they read `pen_origin_milli`; the inline loop records it for in-flow
+  controls). Fix: `abs_control_pen_origin_record` (layout_engine) forwards
+  the snap remainder as the control's pen origin; `_decl_inset_exact_milli`
+  takes the device LayoutUnit grid like margins (px / em / rem / bare only;
+  other units keep the 1/64 floor). At k = 1 every abs `<input>` gets the
+  pen (a button-type label sized to its box reads it, as in-flow), at k > 1
+  only column-sized ones, matching the inline site
+  (form_control_text_fractional_left_chrome159_spec, red 0/8 -> 8/8). Probe
+  (4 abs selects at 99/99.25/99.5/99.75): 1x 1598 -> 0 px; it predates
+  #14284 (pre-#14284 base e0a759b533e: 2225 px). Residuals, separate gaps: (a) the
+  `examples/06_io/ui/web_render_page_ppm.spl` driver draws form-control
+  labels GRAY at 1x when the page has no plain text node (Chrome LCD); the
+  spec render API draws LCD on the same page; probe with a plain text node;
+  (b) `<button>` at any left incl. integer: 1x one border column at the
+  right edge (x 149, 46 px per button); 4x 45 px of border AA (144 vs 168,
+  max_delta 24), not a width error; (c) `right:100.25px` select at 4x is 1
+  CSS px off (4450 px, base too); (d) select label clip at k > 1 is CSS
+  floor, not Chrome's device edge: 99.13 `jAlpha` hook keeps 8 px at 4x.
+  Not probed: `position:fixed` controls, and flex / grid / float controls
+  placed by the other `box_x_snap` callers.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2

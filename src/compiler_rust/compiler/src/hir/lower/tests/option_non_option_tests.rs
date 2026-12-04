@@ -415,3 +415,86 @@ fn main() -> i64:
     let msg = eval_err(outer_scalar_restored);
     assert!(msg.contains("SPL-PAT-001"), "outer i64 must be checked again after the loop: `{msg}`");
 }
+
+/// Parse `source`, stamp each top-level `fn` with the owner the flattener
+/// would give it (`owners[i]` for the i-th function; `None` = entry file),
+/// and run the interpreter's SPL-PAT-001 pre-check over the flattened items.
+fn flattened_shape_check(source: &str, owners: &[Option<&str>]) -> Option<String> {
+    let mut parser = Parser::new(source);
+    let mut ast = parser.parse().expect("parse failed");
+    let mut owners = owners.iter();
+    for item in ast.items.iter_mut() {
+        if let simple_parser::ast::Node::Function(f) = item {
+            if let Some(Some(owner)) = owners.next() {
+                crate::interpreter::tag_function_module_owner(f, owner);
+            }
+        }
+    }
+    crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+}
+
+// doc/08_tracking/bug/spl_pat001_cocompiled_fn_return_collision_gzip_validate_2026-12-05.md
+// Two co-compiled modules both define `dec`; the caller's own `dec` returns
+// an Option, a LATER-flattened foreign `dec` returns an array. The caller must
+// be checked against its own module's definition, not the last one flattened.
+#[test]
+fn interp_shape_check_resolves_cocompiled_callee_by_caller_owner() {
+    let src = "\
+fn dec(x: [i64]) -> [i64]?:
+    Some(x)
+fn validate(x: [i64]) -> bool:
+    dec(x).is_some()
+fn dec(x: [i64]) -> [i64]:
+    x
+";
+    let owners = [Some("mod_a.spl"), Some("mod_a.spl"), Some("mod_b.spl")];
+    assert_eq!(flattened_shape_check(src, &owners), None);
+}
+
+#[test]
+fn interp_shape_check_still_rejects_same_owner_non_option_callee() {
+    // Negative: the caller's OWN `dec` returns an array, so `.is_some()` is a
+    // real SPL-PAT-001 even though a foreign `dec` returns an Option.
+    let src = "\
+fn dec(x: [i64]) -> [i64]:
+    x
+fn validate(x: [i64]) -> bool:
+    dec(x).is_some()
+fn dec(x: [i64]) -> [i64]?:
+    Some(x)
+";
+    let owners = [Some("mod_a.spl"), Some("mod_a.spl"), Some("mod_b.spl")];
+    let msg = flattened_shape_check(src, &owners).expect("same-owner array callee must be rejected");
+    assert!(msg.contains("SPL-PAT-001"), "unexpected diagnostic `{msg}`");
+}
+
+#[test]
+fn interp_shape_check_still_rejects_single_non_option_callee() {
+    // Negative: one definition only (no collision) keeps the global lookup.
+    let src = "\
+fn dec(x: [i64]) -> [i64]:
+    x
+fn validate(x: [i64]) -> bool:
+    dec(x).is_some()
+";
+    let owners = [Some("mod_b.spl"), Some("mod_a.spl")];
+    let msg = flattened_shape_check(src, &owners).expect("array callee must be rejected");
+    assert!(msg.contains("SPL-PAT-001"), "unexpected diagnostic `{msg}`");
+}
+
+#[test]
+fn interp_shape_check_agreeing_cocompiled_callees_resolve_globally() {
+    // Negative: both co-compiled `dec` agree on `[i64]`, so a third module's
+    // caller is still checked against that shape and rejected.
+    let src = "\
+fn dec(x: [i64]) -> [i64]:
+    x
+fn dec(x: [i64]) -> [i64]:
+    x
+fn validate(x: [i64]) -> bool:
+    dec(x).is_some()
+";
+    let owners = [Some("mod_a.spl"), Some("mod_b.spl"), Some("mod_c.spl")];
+    let msg = flattened_shape_check(src, &owners).expect("agreeing array callees must be rejected");
+    assert!(msg.contains("SPL-PAT-001"), "unexpected diagnostic `{msg}`");
+}

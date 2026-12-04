@@ -18,7 +18,7 @@ use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{text_codepoint_len, text_codepoints}
 use common.string_builder.{StringBuilder}
 use common.ui.draw_ir.{DrawIrCommand, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_style_prop, draw_ir_text_styled_clipped}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, sized_button_outer_milli, box_line_start_err_at, box_frac_w_at, BOX_FRAC_W_UNSET, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_css_top, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, sized_button_outer_milli, box_line_start_err_at, box_frac_w_at, BOX_FRAC_W_UNSET, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_css_top, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area, SELECT_ARROW_WIDTH_PX, SELECT_LABEL_INLINE_START_PX}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans, chrome_checkable_spans, chrome_select_arrow_spans, chrome_resizer_spans, chrome_frame_spans}
 use std.gc_async_mut.gpu.browser_engine.media_control_chrome.{chrome_audio_control_spans, chrome_video_control_spans}
@@ -835,6 +835,47 @@ fn _html_draw_ir_text_raster_props(nodes: [HNode], styles: [Style], i: i32, prop
         out.push(draw_ir_style_prop("word-spacing-milli", "{st.word_spacing_milli}"))
     out
 
+# A `<select>`'s label is clipped to Blink's menulist control clip
+# (LayoutFlexibleBox::ControlClipRect): the select's content box intersected
+# with the inner block's content box, whose start padding is
+# SELECT_LABEL_INLINE_START_PX and whose end padding is the rest of
+# SELECT_ARROW_WIDTH_PX. Paint snaps it to whole px (LayoutUnit round, ties
+# up: Chrome 159 lefts 99, 99.25, 99.5, 99.75 cut at 112, 112, 113, 113).
+# Only the x edges are measured (select_label_control_clip_chrome159_spec);
+# y keeps the ancestor clip. At k > 1 the edges are k x CSS px, so the CSS
+# clip takes floor / ceil and never cuts ink Chrome keeps; Chrome's device
+# edges (round(k x exact)) are not modelled there. An rtl select is unclipped.
+fn _html_draw_ir_select_label_clip(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32, clip_rect: DrawIrRect
+) -> DrawIrRect:
+    var sel = nodes[i].parent as i32
+    if sel >= 0 and nodes[sel].tag == "option":
+        sel = nodes[sel].parent as i32
+    if sel < 0 or nodes[sel].tag != "select" or not clip_rect.present:
+        return clip_rect
+    val ss = styles[sel]
+    if ss.direction_rtl:
+        return clip_rect
+    val content_w = boxes.bw[sel] - ss.border_l - ss.border_r - ss.pad_l - ss.pad_r
+    val left_milli = ((boxes.bx[sel] + ss.border_l + ss.pad_l + SELECT_LABEL_INLINE_START_PX) as i64) * 1000 + (text_pen_origin_at(boxes.pen_origin_milli, sel) as i64)
+    val right_milli = left_milli + ((content_w - SELECT_ARROW_WIDTH_PX) as i64) * 1000
+    val exact = layout_device_scale() <= 1
+    val x0 = _html_draw_ir_select_clip_floor_milli(left_milli + (if exact: 500 else: 0))
+    val x1 = _html_draw_ir_select_clip_floor_milli(right_milli + (if exact: 500 else: 999))
+    var cx0 = clip_rect.x
+    var cx1 = clip_rect.x + clip_rect.width
+    if x0 > cx0:
+        cx0 = x0
+    if x1 < cx1:
+        cx1 = x1
+    if cx1 < cx0:
+        cx1 = cx0
+    draw_ir_rect_bounds(cx0, clip_rect.y, cx1 - cx0, clip_rect.height)
+
+fn _html_draw_ir_select_clip_floor_milli(v: i64) -> i32:
+    val q = v / 1000
+    (if q * 1000 > v: q - 1 else: q) as i32
+
 fn _html_draw_ir_command(
     nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32,
     clip: ClipRect, vector_fonts: bool
@@ -852,7 +893,7 @@ fn _html_draw_ir_command(
     val border_rect = draw_ir_rect_bounds(x, y, w, h)
     val content_rect = draw_ir_rect_bounds(content_x, content_y, content_w, content_h)
     val hit_rect = draw_ir_rect_bounds(x, y, w, h)
-    val clip_rect = draw_ir_rect_bounds(
+    var clip_rect = draw_ir_rect_bounds(
         clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0
     )
     var computed_style = _html_draw_ir_style_props(node, st)
@@ -926,6 +967,7 @@ fn _html_draw_ir_command(
                 run_pen_origin = text_pen_origin_at(boxes.pen_origin_milli, owner)
         if run_pen_origin != 0:
             computed_style.push(draw_ir_style_prop("pen-origin-milli", "{run_pen_origin}"))
+        clip_rect = _html_draw_ir_select_label_clip(nodes, styles, boxes, i, clip_rect)
         computed_style = _html_draw_ir_text_raster_props(nodes, styles, i, computed_style)
         # `_html_draw_ir_command` is the only text-command builder reachable
         # from the Draw IR tree; `ellipsize_text_for_width` is otherwise only
