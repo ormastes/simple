@@ -1006,3 +1006,14 @@ fn text_to_int_is_option_on_both_engines() {
         "true true true -7 9 true\n8\n2\n",
     );
 }
+
+/// Erased (`any`) receivers: text parses to `Some(n)`/`None`, numbers still
+/// truncate to an int, identically on the interpreter and the JIT.
+#[test]
+fn any_receiver_to_int_is_option_for_text_on_both_engines() {
+    assert_success_parity(
+        "any_to_int_option.spl",
+        "fn conv(x: any) -> i64:\n    x.to_int() ?? 7\n\nfn m(x: any) -> text:\n    match x.to_int():\n        case Some(n): \"some {n}\"\n        case None: \"none\"\n\nfn main():\n    print conv(\"12\")\n    print conv(\"x1\")\n    print conv(5.9)\n    print m(\"12\")\n    print m(\"x1\")\n",
+        "12\n7\n5\nsome 12\nnone\n",
+    );
+}

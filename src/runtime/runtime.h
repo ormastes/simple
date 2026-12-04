@@ -1181,6 +1181,7 @@ int64_t  rt_string_to_int(int64_t value);
 int64_t  rt_string_to_int_lenient(int64_t value);
 int64_t  rt_to_int_dynamic(int64_t value);
 int64_t  rt_any_to_int(int64_t value);
+int64_t  rt_any_to_int_opt(int64_t value);
 void     rt_print_str(const uint8_t* ptr, uint64_t len);
 void     rt_println_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprint_str(const uint8_t* ptr, uint64_t len);

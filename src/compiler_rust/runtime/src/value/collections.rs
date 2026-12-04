@@ -7325,6 +7325,19 @@ pub extern "C" fn rt_any_to_int(value: RuntimeValue) -> i64 {
     crate::value::sffi::value_ops::rt_value_unbox_int(value)
 }
 
+/// Erased-receiver text-aware `.to_int()` (owner decision 2026-12-04): TAGGED
+/// result matching the interpreter. Text -> `Some(n)` (the tagged int) or NIL
+/// (`None`) exactly like `rt_string_parse_int`; every other tagged value ->
+/// its tagged int (a float truncates). `.to_i64()` keeps `rt_any_to_int`.
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_any_to_int_opt(value: RuntimeValue) -> RuntimeValue {
+    if value.heap_type() == Some(HeapObjectType::String) {
+        return rt_string_parse_int(value);
+    }
+    RuntimeValue::from_int(rt_any_to_int(value))
+}
+
 /// `v as <int>` with `v: any` (MIR `lower_cast_expr`). Same as
 /// `rt_any_to_int` except TEXT, which takes the CAST contract of
 /// `rt_value_as_int` (one code point -> that code point, longer text ->

@@ -5084,3 +5084,15 @@ fn index_get_tuple_negative_index_counts_from_the_end() {
     assert!(at(3).is_nil());
     assert!(at(-4).is_nil());
 }
+
+/// Owner decision 2026-12-04: erased `.to_int()` -- text is Option-shaped
+/// (tagged int / NIL), numbers convert to a tagged int.
+#[test]
+fn rt_any_to_int_opt_text_is_option_and_numbers_convert() {
+    let ok = unsafe { super::rt_string_new(b"12".as_ptr(), 2) };
+    let bad = unsafe { super::rt_string_new(b"x1".as_ptr(), 2) };
+    assert_eq!(super::rt_any_to_int_opt(ok), RuntimeValue::from_int(12));
+    assert!(super::rt_any_to_int_opt(bad).is_nil());
+    assert_eq!(super::rt_any_to_int_opt(RuntimeValue::from_float(5.9)), RuntimeValue::from_int(5));
+    assert_eq!(super::rt_any_to_int_opt(RuntimeValue::from_int(-7)), RuntimeValue::from_int(-7));
+}

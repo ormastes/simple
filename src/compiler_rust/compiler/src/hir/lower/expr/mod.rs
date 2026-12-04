@@ -3526,7 +3526,12 @@ impl Lowerer {
                 "map" | "and_then" | "or_else" => Some(TypeId::ANY),
                 // Type conversion
                 "to_string" | "to_text" => Some(TypeId::STRING),
-                "to_int" | "to_i64" => Some(TypeId::I64),
+                "to_i64" => Some(TypeId::I64),
+                // Erased `to_int`: text parses to `Some(n)`/`None`, numbers
+                // convert to an int (tagged), exactly like the interpreter.
+                // Renamed below so every backend routes it to
+                // `rt_any_to_int_opt` and types the result ANY (tagged).
+                "to_int" => Some(TypeId::ANY),
                 // The narrower integer casts produce the same RAW native result
                 // as `to_i64` (codegen rt_any_to_int + narrow). Leaving them ANY
                 // made consumers disagree: a `[u8]` push took the word raw while
@@ -3586,6 +3591,28 @@ impl Lowerer {
                         generic_args: Vec::new(),
                     },
                     ty: TypeId::I64,
+                }));
+            }
+
+            // Erased-receiver `to_int` (no user type declares a `to_int`
+            // method): Option for text, int for numbers. See the table above.
+            let erased_to_int = method == "to_int"
+                && hir_args.is_empty()
+                && dict_kv.is_none()
+                && !self
+                    .method_return_types
+                    .keys()
+                    .any(|key| key.rsplit_once('.').is_some_and(|(_, leaf)| leaf == "to_int"));
+            if erased_to_int {
+                return Ok(Some(HirExpr {
+                    kind: HirExprKind::MethodCall {
+                        receiver: Box::new(receiver.clone()),
+                        method: "to_int_any_opt".to_string(),
+                        args: hir_args,
+                        dispatch: DispatchMode::Static,
+                        generic_args: Vec::new(),
+                    },
+                    ty: TypeId::ANY,
                 }));
             }
 
