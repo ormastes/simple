@@ -851,6 +851,18 @@ window floor stays at a maximized window (7,372,800 px). Traps:
   device start (316-334 ms) runs on the compositor loop after present and
   recurs after every settled resize, which is why the floor was not lowered
   to the 2560x1440 0.5x crossover.
-- The native IDE host (`gui_native_host.spl`) still defaults to software; the
-  band covers compositor GUI content windows only. `engine2d_auto_lane`'s GUI
-  workload and the web workload stay software.
+- `engine2d_auto_lane`'s GUI workload and the web workload stay software.
+
+## Decision: the native IDE window renders on Vulkan (2026-12-05)
+
+Owner decision 2026-12-01. `run_ide_native_gui` presents an unpinned window's
+first frame on software, then `ide_native_upgrade_backend` moves it to
+`ide_native_auto_gpu_lane` (vulkan while the D1 band setting is on, hosted
+Linux only; a pinned backend passes through). The 4K output floor is not
+applied: the IDE window is fixed at 960x600 and starts its device once.
+At 960x600 steady vulkan is 2.3-2.6 ms vs software 2.9-5.6 ms (5 alternated
+rounds, 0 px); device start 336-476 ms after present. Fail-closed: a frame
+that did not render on the lane (no ICD -> `cpu` demotion, or a CPU fallback)
+puts the window back on a software engine (`ide_native_gpu_default_spec`).
+`--gui-frame-once` stays software (a fresh engine per call would pay the
+device start every time).

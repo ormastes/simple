@@ -48,6 +48,12 @@ use std.nogc_sync_mut.io.tcp.{
 use std.io_runtime.{thread_sleep}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    engine2d_backend_request_is_unpinned,
+    engine2d_auto_lane_platform_measured,
+    engine2d_gui_window_auto_gpu_min_pixels
+}
+use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name}
 
 val IDE_WIN_W: i32 = 960
 val IDE_WIN_H: i32 = 600
@@ -107,6 +113,57 @@ pub fn ide_native_rerender(state: IdeNativeState) -> IdeNativeState:
         last_hit: state.last_hit,
         render_count: state.render_count + 1
     )
+
+# reason: backend request, SIMPLE_GUI_AUTO_GPU value and platform are the CLI/env text forms
+@allow(primitive_api)
+pub fn ide_native_auto_gpu_lane(requested: text, auto_gpu_setting: text, platform: text) -> text:
+    """The lane a native IDE window renders on after its first frame
+    (owner decision 2026-12-01: the IDE renders on GPU).
+
+    A pinned backend (--backend / SIMPLE_GUI_BACKEND) is returned unchanged.
+    An unpinned window ("" / "auto") moves to vulkan when the GUI window band
+    of decision D1 is on (SIMPLE_GUI_AUTO_GPU unset or "4k", the shipped
+    default since todo 863; "off" or a bad value = software) on a measured
+    platform (hosted Linux). The band's 4K output floor does not apply: it
+    exists because a content window restarts its device after every settled
+    resize, while the IDE window is fixed at 960x600 and starts it once.
+    Measured 2026-12-05 at 960x600 (seed sha256 1d9d1ae141b9cf55, GB10,
+    gpu_4k_sweep_probe ide scene, JIT, 5 alternated rounds, 0 px): steady
+    vulkan 2.3-2.6 ms vs software 2.9-5.6 ms; device start 336-476 ms, which
+    `run_ide_native_gui` takes after the first software frame is presented.
+    """
+    if not engine2d_backend_request_is_unpinned(requested):
+        return requested
+    if not engine2d_auto_lane_platform_measured(platform):
+        return "software"
+    match engine2d_gui_window_auto_gpu_min_pixels(auto_gpu_setting):
+        Ok(pixels):
+            if pixels > 0:
+                return "vulkan"
+            "software"
+        Err(reason):
+            print "[ide] error: {reason}; IDE window stays on software"
+            "software"
+
+# reason: lane is the Engine2D backend key text
+@allow(primitive_api)
+pub fn ide_native_upgrade_backend(state: IdeNativeState, lane: text) -> IdeNativeState:
+    """Rerender a window on `lane` (the deferred device start, after the
+    first frame is presented). Fail-closed: unless the frame really rendered
+    on `lane` with no CPU fallback, the window goes back to a software engine
+    and stays there. Like `ide_native_rerender`, `state.last_frame` is not
+    released; a host adopts the result with `ide_native_host_adopt`."""
+    if lane == state.backend:
+        return state
+    var attempt = state
+    attempt.backend = lane
+    val upgraded = ide_native_rerender(attempt)
+    if upgraded.last_frame.resolved_backend == lane and not upgraded.last_frame.cpu_fallback_used:
+        return upgraded
+    var fallback = upgraded
+    fallback.backend = "software"
+    # The engine owner releases the refused engine on the backend change.
+    ide_native_host_adopt(upgraded, ide_native_rerender(fallback))
 
 # reason: coordinate hit-test entrypoint used by host loop and system spec
 @allow(primitive_api)
@@ -332,12 +389,18 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
         print "Error: failed to open native Simple IDE window (requires SIMPLE_GUI=1 and build/sffi/libspl_winit.dylib)"
         return 1
     var renderer = created.unwrap()
-    var state = ide_native_state_new(session, profile, backend)
+    # An unpinned window shows its first frame on software, then moves to the
+    # lane `ide_native_auto_gpu_lane` picks (vulkan by default), fail-closed.
+    val first_lane = if engine2d_backend_request_is_unpinned(backend): "software" else: backend
+    val lane = ide_native_auto_gpu_lane(backend, env_get("SIMPLE_GUI_AUTO_GPU"), platform_name())
+    var state = ide_native_state_new(session, profile, first_lane)
     if not _ide_present(renderer, state.last_frame):
         print "Error: failed to present initial IDE frame"
         _ide_release_frame_engine(state)
         _ = renderer.close()
         return 1
+    if lane != state.backend:
+        state = ide_native_host_adopt(state, ide_native_upgrade_backend(state, lane))
 
     if capture_png != "":
         _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
