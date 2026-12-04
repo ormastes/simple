@@ -1532,11 +1532,7 @@ pub(crate) fn call_value_as_callable_once(
             // recursive nested `fn` would fail with `variable <name> not found`
             // unless it is bound here. Only fills a name the captured scope does not
             // already define, so an outer binding of the same name still wins.
-            // A block-local enum's static resolves itself and its siblings from
-            // its scope's group, so it records only that scope (O(1)).
-            if !crate::interpreter::enter_block_enum_static(&def, &captured_env, &mut captured_env_clone)
-                && !captured_env_clone.contains_key(&fn_name)
-            {
+            if !captured_env_clone.contains_key(&fn_name) {
                 captured_env_clone.insert(
                     fn_name.clone(),
                     Value::Function {
@@ -1772,21 +1768,19 @@ pub(crate) fn evaluate_identifier_user_call(
     // before lookup, so a same-named function cannot answer for it.
     crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
 
-    // Inside a block-local enum's static, `Opt__m(..)` names a member of
-    // that static's group (`bind_block_enum_statics`), never a module `Opt`.
+    // `Opt__m(..)` where a block-local enum `Opt` is visible names its static
+    // (`bind_block_enum_statics`), never a module `Opt`.
     if name.contains("__") {
-        if let Some(member) = crate::interpreter::block_enum_static_named(env, name) {
-            if let Some(result) = call_value_as_callable(member, args, env, functions, classes, enums, impl_methods)? {
-                return Ok(result);
-            }
+        if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
+            let mut frame = crate::interpreter::block_enum_frame(&table);
+            return core::exec_function_with_captured_env(&def, args, env, &mut frame, functions, classes, enums, impl_methods);
         }
     }
 
     // `Opt__make(..)` where another module also declares an enum `Opt` and the
     // bare entry belongs to the first one loaded: follow the `Opt` the calling
     // module sees.
-    // A lexical local `Opt__m` (a block-scoped enum's static) is not redirected.
-    if crate::interpreter::is_shared_enum_static(name) && !env.is_local(name) {
+    if crate::interpreter::is_shared_enum_static(name) {
         let splits = name.match_indices("__").map(|(at, _)| (&name[..at], &name[at + 2..]));
         if let Some(scoped) = splits.filter(|(class, method)| !class.is_empty() && !method.is_empty()).find_map(|(class, method)| scoped_static_name(class, method, functions)) {
             return evaluate_identifier_user_call(&scoped, args, env, functions, classes, enums, impl_methods);

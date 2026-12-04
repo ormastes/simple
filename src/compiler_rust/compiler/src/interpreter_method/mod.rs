@@ -1584,19 +1584,13 @@ pub(crate) fn evaluate_method_call(
                     }
                 }
 
-                // A function- or block-local enum binds its statics as lexical
-                // `Enum__m` locals of the declaring scope, and a static's own frame
-                // resolves its group (`bind_block_enum_statics`); both shadow the
-                // module-wide table.
+                // A function- or block-local enum's statics shadow the module-wide
+                // table (`bind_block_enum_statics`), and run like a module static.
+                if let Some((def, table)) = crate::interpreter::block_enum_static(env, enum_name, method) {
+                    let mut frame = crate::interpreter::block_enum_frame(&table);
+                    return super::interpreter_call::exec_function_with_captured_env(&def, args, env, &mut frame, functions, classes, enums, impl_methods);
+                }
                 let local = format!("{enum_name}__{method}");
-                if env.is_local(&local) && env.get(&local).is_some() {
-                    return super::interpreter_call::evaluate_identifier_user_call(&local, args, env, functions, classes, enums, impl_methods);
-                }
-                if let Some(member) = crate::interpreter::block_enum_static(env, enum_name, method) {
-                    if let Some(result) = super::interpreter_call::call_value_as_callable(member, args, env, functions, classes, enums, impl_methods)? {
-                        return Ok(result);
-                    }
-                }
                 // A static of the enum is registered as `Enum__m`: dispatch it like
                 // `Enum__m(..)` so every overload is scored, not the first by name.
                 if let Some(mangled) = super::interpreter_call::mangled_static_name_from(local, enum_name, method, functions) {
