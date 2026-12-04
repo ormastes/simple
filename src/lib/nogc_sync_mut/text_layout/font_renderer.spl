@@ -2273,6 +2273,14 @@ class FontRenderer:
         var steps_per_px: i64 = 0
         var unit_steps: i64 = 0
         var pen_steps: [i64] = []
+        # A gray integer-size run's pens as whole font units (size/upem px),
+        # [] when unknown. Its milli pens drop the sub-milli rest: at 64 px a
+        # unit is 31.25 milli, so `e` of ` values` at k=4 (exact 117.40625 px
+        # past the run start) reads 117.406, falls under its quarter tie with
+        # the 1/128 px origin and rounds DOWN where Chrome rounds up
+        # (gray_glyph_unit_pen_tie_k4_chrome159_spec).
+        var gray_units: [i64] = []
+        var gray_upem: i64 = 0
         if frac:
             var ref: i64 = ((size_milli + 500) / 1000) * 8
             if ref > 512:
@@ -2338,11 +2346,16 @@ class FontRenderer:
                     pens[k] = _fr_scale_round(units, grid_den, upem)
                     pen_steps[k] = units * unit_steps
                 elif upem > 0:
-                    pens[k] = _fr_scale_round(_fr_scale_round(pens[k], upem, grid_den), grid_den, upem)
+                    val sum_units = _fr_scale_round(pens[k], upem, grid_den)
+                    pens[k] = _fr_scale_round(sum_units, grid_den, upem)
+                    if gray:
+                        gray_units.push(sum_units)
+                        gray_upem = upem
                 k = k + 1
         if letter_milli != 0 or word_milli != 0:
             # Spaced pens are milli sums again: no exact grid.
             steps_per_px = 0
+            gray_units = []
             var extra: i64 = 0
             var placed: i64 = 0
             var k: i64 = 0
@@ -2395,10 +2408,16 @@ class FontRenderer:
             # operands (floor division) for |delta| < 3.6 px.
             val delta16 = (pens[i] - px * 1000) * 16 + origin_128 * 125
             # Exact pen and origin in 1/steps_per_px px (or 1/16000 px when
-            # off-grid / gray / fractional): an exact quarter tie stays a tie
+            # off-grid / fractional; 1/(128 upem) px for a gray unit pen): an
+            # exact quarter tie stays a tie
             # and rounds up as in Chrome (SkFixed pen + 1/8, floor).
+            # A gray run's unit pen is exact in 1/(128 upem) px together with
+            # the 1/128 px origin.
+            val gray_den: i64 = gray_upem * 128
             val q = if steps_per_px > 0 and steps_per_px <= 250:
                 (8 * (pen_steps[i] - px * steps_per_px + origin_steps) + 33 * steps_per_px) / (2 * steps_per_px) - 16
+            elif gray_upem > 0 and gray_units.len() == n + 1:
+                (8 * (gray_units[i] * (font_size as i64) * 128 - px * gray_den + origin_128 * gray_upem) + 33 * gray_den) / (2 * gray_den) - 16
             else:
                 (delta16 + 2000 + 64000) / 4000 - 16
             val whole = (q + 16) / 4 - 4
