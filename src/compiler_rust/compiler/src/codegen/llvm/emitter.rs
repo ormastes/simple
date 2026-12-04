@@ -351,6 +351,7 @@ impl LlvmEmitter<'_> {
             "to_string" | "str" => Some("rt_to_string"),
             "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => Some("rt_string_to_float"),
             "to_int" | "to_i64" => Some("rt_string_to_int"),
+            "to_int_any_opt" => Some("rt_any_to_int_opt"),
             "parse_int" | "parse_i32" | "parse_i64" => Some("rt_string_parse_int"),
             // Receiver-polymorphic: `index_of` must NOT go straight to the
             // string-only `rt_string_find`, which returns its -1 receiver-
