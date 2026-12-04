@@ -337,6 +337,30 @@ separators or `..` and equal comparisons are rejected without publishing.
   `_engine2d_draw_ir_render_borders` (1x frames byte-identical); the raster
   lane twin in `simple_web_html_layout_renderer_paint_primitives.spl` keeps
   the ring model, so a 2px rounded border at 1x still differs.
+- Select label clip at k > 1 (2026-12-05, closes residual (d) above;
+  select_label_clip_device_edge_4x_chrome159_spec, red 0/2 -> 2/2): Blink
+  snaps the menulist control clip in DEVICE px, each x edge round(k x exact
+  LayoutUnit edge), halves up. Measured at 4x on nine 90 px selects at lefts
+  99 .. 99.88: first ink 448 448 449 449 449 450 450 451 452, last ink 655
+  655 656 656 656 657 657 658 659. The Draw IR clip stays whole CSS px
+  (floor / ceil); `_html_draw_ir_select_label_device_clip_x` adds
+  `device-clip-x` = "dl,dr", which `_dir_scale_command` adds to the scaled
+  clip after `device-clip`, only for an edge the select sets. Probe 205 -> 0
+  px at 4x.
+- Right-anchored form control at k > 1 (2026-12-05, closes residual (c)
+  above; select_right_inset_device_left_4x_chrome159_spec, red 0/1 -> 1/1):
+  Chrome's device left is the right edge minus the DEVICE width (a 72.25 px
+  select is 289 device px: `right:100px` spans 511..799). The containing-block
+  pass (`abspos_containing_block_pass`) placed it from the whole CSS width
+  (73) and the control then shrank by 3 device px, so it sat 3 px left.
+  `abs_right_anchor_device_dx` moves the box's device dx by minus its
+  device extra width (select, input, textarea; not `<button>`). Probe of four
+  right-inset selects: 17825 -> 0 px at 4x. One select whose containing
+  block is its parent already matched (shifting it broke it), so that path
+  is unchanged; a textarea there is unmeasured. Residuals: a right-anchored
+  `type=submit` label sits in the right column but 37 px of glyph phase
+  differ; the mixed probe (input / textarea / submit) is still ~29900 px
+  off at 4x and 2603 at 1x (same at 1x on base), undiagnosed.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
