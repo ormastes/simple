@@ -30,7 +30,7 @@ systemd-run --user --scope -p MemoryMax=48G -p MemorySwapMax=0 \
 #      BOOTSTRAP_VERIFY_CAMPAIGN_TIMEOUT_SECONDS=108000
 ```
 
-Phase times: Stage 1 (Rust seed) ~340 s; Stage 2 build + admission ~1,006 s
+Phase times: Stage 1 (Rust seed) ~5 min (Stage 2 began at ~342 s); Stage 2 build + admission ~1,006 s
 (Stage 2 sha256 `207ba81d94d1d62387f69153e6f5a8e0a0b22518e5f335e28e12aacca5daf52e`);
 matrix ~15,550 s; verdict at 16,560 s:
 
@@ -46,11 +46,14 @@ compiler_jobs=2 budget_ceiling_kib=58720256`. The timeouts were not binding.
 ## Where it died
 
 `compiler_cli_build.log`: 19 `[hir-shard] done` units and 18 MIR units had
-finished (64 modules per unit, about 1,150 of 4,272 modules). Unit 19 ended in
-MIR setup (`current=mir_setup:struct_prescan`, `total=4272`), which walks the
-whole program, not the 64-module unit. The 18 finished units took about 14 min
-each. About 49 units remain, so a passing row needs another ~12 h on top of a
-cap that fits the MIR-setup peak (>= 31 GiB measured on r9).
+finished. The finished MIR units claimed 1,160 of 4,272 modules in total, and
+their per-unit MIR `total=` varied from 218 to 1,804. Unit 19 ended in MIR setup
+(`current=mir_setup:struct_prescan`, `total=4272`), which walks the whole
+program. The finished work took about 15,550 s. At that rate the remaining
+~3,100 modules need roughly another 11-12 h; the number of remaining units is
+not known from the log. The row also needs a cap that fits the MIR-setup peak
+(30,932,884 KiB, about 29.5 GiB, measured on r9). The caps that fired were
+about 23.5 GiB (this lane) and 24.0 GiB (r9).
 
 ## Contradiction with the docs
 
@@ -69,7 +72,7 @@ refuses while any other `native-build` runs on the host.
 
 ## Options
 
-1. Derive the row cap from the measured MIR-setup peak (>= 31 GiB), not from
+1. Derive the row cap from the measured MIR-setup peak (about 29.5 GiB measured on r9), not from
    the file-worker floor, and refuse up front when the scope cannot hold it.
    Today the refusal comes about 4 h in.
 2. Fix the structural cost (warm or shared frontend across unit children; see
