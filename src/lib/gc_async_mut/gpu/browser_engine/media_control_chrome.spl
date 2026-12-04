@@ -19,7 +19,8 @@
 #   h/2 - 10), black at 30 %.
 # - audio kebab: `more_vert`, three r = 2 dots 6 units apart, icon box at
 #   (w - 36, h/2 - 10), black.
-# - video timeline: stadium x 16 .. w - 16, y h - 24 .. h - 20, white at 30 %.
+# - video timeline: x 16 .. w - 16, y h - 24 .. h - 20, white at 30 %, an
+#   rrect of radius 2 filled by Skia's analytic AA walk (not a stadium).
 # - video kebab: the same dots centred on (w - 24, h - 48), white at 30 %.
 #
 # A wider video also shows a play button, the time text, volume and
@@ -29,7 +30,7 @@
 # 1/64 device px, so every lane rasterizes the same spans.
 
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans}
-use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid, engine2d_rrect_fill_aaa_corner_cells}
 use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage}
 
 val _MCC_DISABLED_DARK: u32 = 0x4D000000u32
@@ -372,6 +373,52 @@ fn _mcc_append_track(acc: ChromeSpans, x0: i64, x1: i64, cy: i64, r: i64, color:
     val track = _MccShape(kind: 2, pts: [], cy: cy, r1: r, x0: x0, x1: x1)
     _mcc_append(acc, track, x0, cy - r, x1, cy + r, color)
 
+# A track on whole device px (x0, cy - r)-(x1, cy + r), 1/64 device px, filled
+# as Chrome 159's CPU raster fills an rrect of radius r: Skia's analytic AA
+# walk (engine2d_rrect_fill_aaa_corner_cells). Straight rows and the middle
+# band are solid spans; each end's corner cells are 1 x 1 spans.
+fn _mcc_append_aaa_track(acc: ChromeSpans, x0: i64, x1: i64, cy: i64, r: i64, color: u32) -> ChromeSpans:
+    var out = acc
+    val left = (x0 / 64) as i32
+    val top = ((cy - r) / 64) as i32
+    val w = ((x1 - x0) / 64) as i32
+    val h = ((2 * r) / 64) as i32
+    val rr = (r / 64) as i32
+    val cells = engine2d_rrect_fill_aaa_corner_cells(w, h, rr, rr, rr, rr)
+    val n = rr * rr
+    if w - 2 * rr > 0:
+        out.xs.push(left + rr)
+        out.ys.push(top)
+        out.ws.push(w - 2 * rr)
+        out.hs.push(h)
+        out.colors.push(color)
+    if h - 2 * rr > 0:
+        out.xs.push(left)
+        out.ys.push(top + rr)
+        out.ws.push(rr)
+        out.hs.push(h - 2 * rr)
+        out.colors.push(color)
+        out.xs.push(left + w - rr)
+        out.ys.push(top + rr)
+        out.ws.push(rr)
+        out.hs.push(h - 2 * rr)
+        out.colors.push(color)
+    var i = 0
+    # cpu-lane-loop-ok: the 4 r x r corner blocks of one track
+    while i < 4 * n:
+        val c = cells[i]
+        if c > 0:
+            val blk = i / n
+            val cx = (i % n) % rr + (if blk == 1 or blk == 2: w - rr else: 0)
+            val cyy = (i % n) / rr + (if blk >= 2: h - rr else: 0)
+            out.xs.push(left + cx)
+            out.ys.push(top + cyy)
+            out.ws.push(1)
+            out.hs.push(1)
+            out.colors.push(_mcc_scale_alpha(color, if c >= 256: 255 else: c - 1))
+        i = i + 1
+    out
+
 var g_mcc_cache_keys: [text] = []
 var g_mcc_cache_vals: [ChromeSpans] = []
 
@@ -441,7 +488,7 @@ pub fn chrome_video_control_spans(w: i32, h: i32, k: i32) -> ChromeSpans:
         return g_mcc_cache_vals[hit]
     val kk = k as i64
     out = _mcc_append_kebab(out, ((w - 34) as i64) * 64, ((h - 58) as i64) * 64, kk, _MCC_DISABLED_LIGHT)
-    out = _mcc_append_track(
+    out = _mcc_append_aaa_track(
         out, 16 * 64 * kk, ((w - 16) as i64) * 64 * kk,
         ((h - 22) as i64) * 64 * kk, 128 * kk, _MCC_DISABLED_LIGHT)
     _mcc_remember(key, out)
