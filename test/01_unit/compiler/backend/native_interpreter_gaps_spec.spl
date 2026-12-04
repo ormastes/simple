@@ -32,6 +32,17 @@ fn gap_run(src: text) -> text:
         case Err(_): "err"
         case _: "other"
 
+# Like gap_run, but keeps the interpreter error text so a negative case can
+# assert on the exact diagnostic instead of any failure.
+fn gap_err(src: text) -> text:
+    val module = parse_full_frontend(src, "gap_main.spl", "gap_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("gap_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Err(e): e.message
+        case _: "no-error"
+
 # One io_runtime extern program: `decls` are extern lines, `body` runs inside
 # an unsafe(ffi) block of `main() -> <ret>`, indented by eight spaces.
 fn io_run(decls: text, ret: text, body: text) -> text:
@@ -270,6 +281,17 @@ describe "native interpreter: Result queries":
     it "answers is_ok, is_err, unwrap, unwrap_err and unwrap_or on a Result":
         val src = "fn give(n: i64) -> Result<i64, text>:\n    if n > 0: return Ok(n)\n    Err(\"neg\")\n\nfn main() -> i64:\n    val a = give(4)\n    val b = give(0)\n    var r = 0\n    if a.is_ok(): r = r + 1\n    if b.is_err(): r = r + 10\n    r = r + a.unwrap() * 100\n    if b.unwrap_err() == \"neg\": r = r + 1000\n    r + b.unwrap_or(7) * 10000\n"
         expect(gap_run(src)).to_equal("int:71411")
+
+    # P4 `final5` stopped linux_service_native_identity_v3_spec at 90:8 with
+    # "unresolved method call: is_err (receiver kind result)": a unit Result
+    # from a `-> Result<(), text>` helper, bound by `val`, queried in an `if`.
+    it "answers is_err and unwrap_err on a unit Result bound by val":
+        val src = "fn avail(bad: bool) -> Result<(), text>:\n    if bad: return Err(\"quarantined\")\n    Ok(())\n\nfn main() -> i64:\n    var r = 0\n    val good = avail(false)\n    if good.is_err():\n        return 99\n    if good.is_ok(): r = r + 1\n    val bad = avail(true)\n    if bad.is_err():\n        if bad.unwrap_err() == \"quarantined\": r = r + 10\n    r\n"
+        expect(gap_run(src)).to_equal("int:11")
+
+    it "still rejects an unknown method on a Result":
+        val src = "fn give() -> Result<i64, text>:\n    Ok(1)\n\nfn main() -> i64:\n    val a = give()\n    if a.frobnicate(): return 1\n    0\n"
+        expect(gap_err(src).contains("unresolved method call: frobnicate (receiver kind result)")).to_equal(true)
 
 # host_identity_store_linux_v1 binds `val identity_linux_pid_v1: i32 =
 # getpid()` to the libc `extern fn getpid() -> i32` (via

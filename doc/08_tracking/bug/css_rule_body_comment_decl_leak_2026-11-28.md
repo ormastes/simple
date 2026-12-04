@@ -1,7 +1,7 @@
 # CSS declarations inside `/* */` rule-body comments leak into the cascade
 ## Registered 2026-11-28 by p3sweep5 lane (found while closing html_css_rendering_inventory_lexical_false_pass_2026-09-05)
 
-**Status:** fix-implemented-verification-pending (2026-11-28, `work/webrender-css-comment-frac-20261128`: `_css_strip_comments` in `simple_web_html_layout_renderer_core_css_rules.spl`; pinned by `css_rule_body_comment_chrome159_spec`)
+**Status:** open (reopened 2026-12-03 — renderer-core path fixed by `_css_strip_comments` and pinned by `css_rule_body_comment_chrome159_spec` 9/9; `style_block_parse.parse_css_rules` still leaks, see the 2026-12-03 section)
 **Severity:** P3
 **Lane observed:** Windows x86_64, tree-built seed
 
@@ -37,3 +37,30 @@ body before any `;` tokenization.
 The example rule applies NONE of the three commented declarations; a
 regression spec pins the shape (commented declaration runs at rule-body
 start and mid-body, plus top-level commented rules staying inert).
+
+## Verification 2026-12-03 (p3-fix-pending-verify) — reopened
+
+On seed `simple-local-20261203-lazyjit.exe`, sha256 `cf0d2f04421ae6088d54378551e643f22d52d13f455df31e9601652521557c03` (seed-rev `ba442333446`), release/1.0.0 `db894161b67`, Windows x86_64:
+
+- `test/01_unit/browser_engine/css_rule_body_comment_chrome159_spec.spl`:
+  `outcome=OK executed=9 passed=9 failed=0`. The renderer-core path
+  (`_css_strip_comments` in `simple_web_html_layout_renderer_core_css_rules.spl`) is fixed.
+- The second rule-body path still leaks. A probe that calls
+  `std.gc_async_mut.gpu.browser_engine.style_block_parse.parse_css_rules` on the
+  example above (`<seed> run`, `SIMPLE_LIB=src`) prints:
+
+  ```
+  rules=1
+  selector=.box decls=3
+    decl /* background-color=#d04060
+    decl width=40px
+    decl height=20px */
+  ```
+
+  `parse_css_rules` (`style_block_parse.spl:366-368`, reached from
+  `style_block.process_style_blocks`) passes the raw rule body to
+  `parse_declarations`, which splits on `;` without stripping comments. The
+  `sb_strip_comments` from the reverted first fix is not at tip, and
+  `src/app/ui.browser/dom_bridge.spl` has its own `parse_declarations`.
+- The acceptance criterion is not met on this path, so the status is back to `open`.
+  There is still no distinct prevention spec for `check-bug-close-evidence.shs`.

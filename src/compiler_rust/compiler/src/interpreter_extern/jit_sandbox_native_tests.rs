@@ -490,6 +490,12 @@ fn type_checker_runs_and_its_known_gaps_are_pinned() {
 /// program must compile and run with an EMPTY allow-list.
 const CORPUS: &[(&str, &str, i64, i64)] = &[
     ("fib", FIB, 15, 610),
+    (
+        "sp",
+        "struct P:\n    x: i64\n    y: i64\n\nfn inc(a: i64) -> i64:\n    a + 1\n\nfn rd(p: P) -> i64:\n    inc(p.x) + p.y\n\nfn sp(n: i64) -> i64:\n    rd(P(x: n, y: 2))\n",
+        5,
+        8,
+    ),
     ("cpush", "fn cpush(n: i64) -> i64:\n    val g = \\x: x + 1\n    var xs: [i64] = []\n    xs.push(g(n))\n    xs[0]\n", 4, 5),
     ("cjoin", "fn cjoin(n: i64) -> i64:\n    val s = [1, 2, n].join(\",\")\n    s.len()\n", 3, 5),
     ("cmap", "fn cmap(n: i64) -> i64:\n    val g = \\x: x * 2\n    val ys = [1, 2, n].map(g)\n    ys[2]\n", 4, 8),
