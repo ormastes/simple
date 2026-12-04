@@ -32,9 +32,12 @@
 #
 # Exit: 0 = no FAIL (BLOCKED / NOT_RUN are reported distinctly and do not fail),
 #       1 = at least one FAIL-class verdict, 2 = script error (nothing trusted).
-# Each spec row carries `peak_rss_kb=<n>`: the largest single-process max RSS
-# GNU time saw for the spec (not the cgroup total; `unknown` when GNU time is
-# absent or was itself killed), plus the runner's TERMINATED line on FAIL_OOM.
+# Each spec row carries `peak_rss_kb=<n>`: the peak memory of the spec's WHOLE
+# process tree in kB, including the `run` child in its own user scope and on a
+# timeout: sampled cgroup memory.peak of every scope the tree occupies plus
+# the RSS of members in this script's own cgroup, or GNU time's %M if larger
+# (`unknown` only when neither is available); see run_spec. Plus the runner's
+# TERMINATED line on FAIL_OOM.
 # The last stdout line is always the verdict: `PASS — ...`, `BLOCKED — ...`,
 # `FAIL — ...` or `ERROR — ...`.
 #
@@ -210,7 +213,7 @@ selftest() {
     : > "$ST/root/src/app/orchestrator/main.spl"
     mkdir -p "$ST/root/$(dirname "$INTENT_FIXTURE")"
     : > "$ST/root/$INTENT_FIXTURE"
-    for st_n in pass fail blocked crash silent vacuous notrun timeout oom killed ssh; do
+    for st_n in pass fail blocked crash silent vacuous notrun timeout oom killed treepeak ssh; do
         : > "$ST/root/t/${st_n}_spec.spl"
     done
     git -C "$ST/root" init -q && git -C "$ST/root" add -A &&
@@ -253,6 +256,17 @@ case "$2" in
         echo "$v outcome=NOT_RUN declared>=0 executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0"; exit 5 ;;
     # The cgroup OOM killer took the whole runner: SIGKILL, no verdict line.
     */killed_spec.spl) exit 137 ;;
+    # N7: the `run` child holds ~150 MB (in its own user scope when
+    # FAKE_CHILD_SCOPE=1, like the real runner's) while the parent hits the
+    # spec timeout, so the child's rusage never reaches GNU time.
+    */treepeak_spec.spl)
+        hold='x=$(head -c 150000000 /dev/zero | tr "\000" a); sleep 8'
+        if [ "${FAKE_CHILD_SCOPE:-0}" = 1 ]; then
+            systemd-run --user --scope -q sh -c "$hold" &
+        else
+            sh -c "$hold" &
+        fi
+        exec sleep 60 ;;
 esac
 exit 64
 FAKE
@@ -297,6 +311,24 @@ FAKE
     selftest_run 1 "oom beside not-run" $st_common --no-ssh --list "$ST/l3c" "$ST/fake"
     selftest_expect "$ST/out/last-run.txt" '^NOT_RUN t/notrun_spec.spl' "case3c"
     selftest_expect "$ST/out.txt" '^FAIL — .*fail=1 blocked=0 not_run=1 oom=1' "case3c"
+
+    # 3d. N7: a timed-out spec's peak_rss_kb covers its whole process tree,
+    #     not only the parent: with the child in the runner's cgroup or in its
+    #     own sibling user scope, and with and without the runner's own scope.
+    printf 'cited t/treepeak_spec.spl\n' > "$ST/l3d"
+    st_modes="0:0"
+    if systemd-run --user --scope -q true >/dev/null 2>&1; then
+        st_modes="$st_modes 1:0 0:2G 1:2G"
+    fi
+    for st_m in $st_modes; do
+        env FAKE_CHILD_SCOPE="${st_m%%:*}" ORCH_QUAL_MEM_MAX="${st_m##*:}" ORCH_QUAL_SPEC_TIMEOUT=5 \
+            ORCH_QUAL_IN_SELFTEST=1 sh "$0" $st_common --no-ssh --list "$ST/l3d" "$ST/fake" > "$ST/out.txt" 2>&1
+        st_rc=$?
+        [ "$st_rc" -eq 1 ] || selftest_fail "case3d $st_m: exit $st_rc, wanted 1"
+        st_pk=$(sed -n 's/^CRASH t\/treepeak_spec\.spl rc=124 peak_rss_kb=\([0-9]*\) .*/\1/p' "$ST/out/last-run.txt")
+        { is_uint "$st_pk" && [ "$st_pk" -ge 140000 ]; } ||
+            selftest_fail "case3d child_scope:mem_max=$st_m: peak_rss_kb='$st_pk', below the ~146000 kB child ($(grep treepeak "$ST/out/last-run.txt"))"
+    done
 
     # 4. a listed path that does not exist, and an empty selection, are ERRORs.
     printf 'cited t/pass_spec.spl\ncited t/missing_spec.spl\n' > "$ST/l4"
@@ -371,7 +403,7 @@ FAKE
     fi
 
     rm -rf "$ST"
-    echo "selftest: OK (classification, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
+    echo "selftest: OK (classification, timed-out tree peak, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
 }
 
 # ---------------------------------------------------------------------------
@@ -428,21 +460,90 @@ record() {
 PEAK_TIME=""
 if /usr/bin/time --version 2>&1 | grep -q 'GNU'; then PEAK_TIME=/usr/bin/time; fi
 
+# GNU time alone misses the `run` child: `simple test` starts it in its own
+# sibling user scope, and on a timeout (rc 124) the killed parent never reaps
+# it, so its rusage never reaches GNU time (N7: 1.52 GB reported while the
+# child was seen at 7.1 GB). A sampler therefore walks the spec's whole process
+# tree every PEAK_SAMPLE_S seconds. Per tick the tree's charge is the
+# memory.peak of every cgroup a member occupies other than this script's own
+# (the $WRAP scope, the child's scope; each kept at its largest value, since
+# a scope's cgroup vanishes when it empties) plus the RSS of members still in
+# this script's cgroup, whose peak is shared with unrelated processes. The
+# row's peak_rss_kb is the largest tick, or GNU time's %M if that is larger.
+PEAK_SAMPLE_S="${ORCH_QUAL_PEAK_SAMPLE_S:-1}"
+OWN_CGROUP=$(host_proc_tree_mem "$$" 2>/dev/null | awk -F'\t' -v p="$$" '$1 == p { print $3 }')
+[ -n "$OWN_CGROUP" ] || OWN_CGROUP=-
+
+peak_sample_tick() {
+    # peak_sample_tick <root pid> <state file>: fold one sample into the state
+    # (`cg <dir> <peak kB>` rows and one `best <kB>` row), replaced atomically.
+    pst_rows=$(host_proc_tree_mem "$1" 2>/dev/null) || return 0
+    printf '%s\n' "$pst_rows" | awk -F'\t' -v own="$OWN_CGROUP" -v state="$2" '
+        BEGIN {
+            while ((getline l < state) > 0) {
+                split(l, f, " ")
+                if (f[1] == "cg") cgpeak[f[2]] = f[3]
+                else if (f[1] == "best") best = f[2]
+            }
+            close(state)
+        }
+        NF >= 3 && $2 ~ /^[0-9]+$/ {
+            if ($3 == "-" || $3 == own) { loose += $2; next }
+            v = ""
+            if ((getline v < ($3 "/memory.peak")) > 0 && v ~ /^[0-9]+$/) {
+                kb = int(v / 1024)
+                if (!($3 in cgpeak) || kb > cgpeak[$3]) cgpeak[$3] = kb
+            } else {
+                unpeaked[$3] += $2
+            }
+            close($3 "/memory.peak")
+        }
+        END {
+            total = loose
+            for (c in cgpeak) total += cgpeak[c]
+            for (c in unpeaked) if (!(c in cgpeak)) total += unpeaked[c]
+            if (total > best + 0) best = total
+            for (c in cgpeak) printf "cg %s %d\n", c, cgpeak[c]
+            printf "best %d\n", best
+        }' > "$2.tmp" && mv -f "$2.tmp" "$2"
+}
+
+peak_sampler() {
+    # peak_sampler <root pid> <state file>: runs until killed by its caller.
+    while :; do
+        peak_sample_tick "$1" "$2"
+        sleep "$PEAK_SAMPLE_S"
+    done
+}
+
 LOG_SEQ=0
 run_spec() {
     # run_spec <spec>; honours the caller's environment. Sets RS_RC, RS_LOG
-    # and RS_PEAK (max RSS in kB, or `unknown`).
+    # and RS_PEAK (peak kB of the spec's whole process tree, or `unknown`).
     LOG_SEQ=$((LOG_SEQ + 1))
     RS_LOG="$OUT_DIR/logs/$(printf '%03d' "$LOG_SEQ")-$(basename "$1" .spl).log"
     rs_peak_file="$RS_LOG.peak"
-    rm -f "$rs_peak_file"
+    rs_tree_file="$RS_LOG.treepeak"
+    rm -f "$rs_peak_file" "$rs_tree_file" "$rs_tree_file.tmp"
     rs_time=""
     [ -z "$PEAK_TIME" ] || rs_time="$PEAK_TIME -q -f %M -o $rs_peak_file"
     # shellcheck disable=SC2086
-    SIMPLE_CACHE_SCOPE="$CACHE_SCOPE" $WRAP $rs_time timeout "$SPEC_TIMEOUT" "$BIN" test "$1" > "$RS_LOG" 2>&1
+    SIMPLE_CACHE_SCOPE="$CACHE_SCOPE" $WRAP $rs_time timeout "$SPEC_TIMEOUT" "$BIN" test "$1" > "$RS_LOG" 2>&1 &
+    rs_pid=$!
+    peak_sampler "$rs_pid" "$rs_tree_file" &
+    rs_sampler=$!
+    wait "$rs_pid"
     RS_RC=$?
+    kill "$rs_sampler" 2>/dev/null
+    wait "$rs_sampler" 2>/dev/null
     RS_PEAK=$(tail -n 1 "$rs_peak_file" 2>/dev/null)
-    is_uint "$RS_PEAK" || RS_PEAK=unknown
+    is_uint "$RS_PEAK" || RS_PEAK=""
+    rs_tree=$(sed -n 's/^best //p' "$rs_tree_file" 2>/dev/null)
+    if is_uint "$rs_tree" && [ "$rs_tree" -gt 0 ] && { [ -z "$RS_PEAK" ] || [ "$rs_tree" -gt "$RS_PEAK" ]; }; then
+        RS_PEAK=$rs_tree
+    fi
+    rm -f "$rs_tree_file" "$rs_tree_file.tmp"
+    [ -n "$RS_PEAK" ] || RS_PEAK=unknown
 }
 
 run_and_record() {
