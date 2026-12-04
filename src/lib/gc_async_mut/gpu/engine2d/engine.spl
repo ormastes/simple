@@ -3951,15 +3951,17 @@ class Engine2D with DrawIrRenderTarget:
                     # blends it on the host.
                     val cuda = active.unwrap()
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    quad_index = cuda.draw_font_batch_ordered(x, y, batch)
+                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, true, self.gray_preblend)
                     self.cuda_backend = cuda
                     self.backend = cuda
                     if quad_index == batch.quads.len():
                         attempts.push("cuda:success")
                         winner = "cuda"
-                    elif not _engine2d_font_batch_has_lcd_cell(batch):
-                        # Declined, but gray only: the per-quad font kernel
-                        # still draws it on the device.
+                    elif not _engine2d_font_batch_has_lcd_cell(batch) and not self.gray_preblend:
+                        # Declined, but gray only and bare coverage (a shadow
+                        # mask): the per-quad font kernel still draws it on the
+                        # device. It has no preblend tables, so preblended gray
+                        # text takes the host composite below instead.
                         attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
                         quad_index = cuda.draw_font_batch(x, y, batch)
                         self.cuda_backend = cuda
@@ -3976,7 +3978,12 @@ class Engine2D with DrawIrRenderTarget:
                 else:
                     val cuda = active.unwrap()
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    quad_index = cuda.draw_font_batch(x, y, batch)
+                    # Gray text takes the ordered kernel with its LCD branch off:
+                    # one launch, the CPU lane's clip and blend rules, and the
+                    # A8 preblend tables unless set_gray_preblend(false). (The
+                    # per-quad kernel has no preblend tables and declines any
+                    # clip.)
+                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, false, self.gray_preblend)
                     self.cuda_backend = cuda
                     if self.selected_backend_name == "cuda":
                         self.backend = cuda
