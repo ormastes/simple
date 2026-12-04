@@ -721,31 +721,35 @@ only its statics are keyed by owner.
   module-wide `functions` table under the bare `Opt__m`, and never removed it.
   `block_execution.rs` (BDD `it` bodies, block closures) registered no statics
   at all, so `Opt.make()` there resolved to the module `Opt`'s static.
-- Fix: `bind_block_enum_statics` (`node_exec.rs`), shared by all three arms,
-  binds the statics as `Opt__m` lexical locals (`mark_local` plus `insert`) of
-  the declaring scope. A statement-level enum never enters `functions`; an
-  enum a macro emits still does (see the second review below). No owner key
-  is needed: a lexical local cannot collide across scopes.
-  - Current design (after the second review): each declaration captures ONE
-    scope that holds the static group as a single Arc-shared entry
-    (`block_enum_group_key`, a `Value::Dict` keyed by static name), so a
-    callee frame copied from it shares the group. Entering a static records
-    that scope in the callee frame (`enter_block_enum_static`, one entry in
-    place of the letrec self-binding), and a sibling or the static itself
-    resolves from the group on demand (`block_enum_static`,
-    `block_enum_static_named`). Superseded versions: a two-pass snapshot
-    (siblings unbound from the second hop on), a whole-group rebind on every
-    call, and a `Value::Tuple` group deep-copied with every frame. The last
-    two cost O(group) per call; see "Second review fixes" for the numbers.
+- Fix (final design, after the third review): `bind_block_enum_statics`
+  (`node_exec.rs`), shared by all three arms, binds the statics into ONE
+  hidden local of the declaring scope, `BLOCK_ENUMS`: an Arc-shared
+  `Value::Dict` from enum name to its static group. A statement-level enum
+  never enters `functions`; an enum a macro emits still does (see the second
+  review below).
+  - A static runs like a module static: `exec_function_with_captured_env`
+    over a fresh frame seeded with the table only (`block_enum_frame`, one
+    shared entry), not a closure call over a copy of the declaring scope.
+    Inside it, `Opt` and the siblings resolve from that table.
+  - The table never touches the module function table. A declaring function
+    that recurses rebinds one entry per activation; nothing grows, and no
+    `module_cache` clear is involved.
+  - Statics do not see the declaring function's locals. Base parity: base
+    ran them from the module table.
   - An enum declared in a nested block ends with that block: the block's
     scope-shadow capture (`interpreter/block_exec.rs`,
-    `capture_block_enum_shadows`) restores an enclosing block enum's statics.
-  - `Opt.m(..)` on an `EnumType` receiver dispatches a lexical `Opt__m` first,
-    then the group (`interpreter_method/mod.rs`).
-  - `Opt__m(..)` reaches a lexical one through the existing Priority 3.9 rule
-    and a group member before the shared-enum redirect
-    (`evaluate_identifier_user_call`); `Opt__m` as a value resolves the same
-    way (`interpreter/expr/literals.rs`).
+    `capture_block_enum_shadows`) saves and restores the one table key.
+  - `Opt.m(..)` on an `EnumType` receiver consults the table first
+    (`interpreter_method/mod.rs`); `Opt__m(..)` before the shared-enum
+    redirect (`evaluate_identifier_user_call`, every `__` split tried);
+    `Opt__m` as a value is a function closing over the table frame only
+    (`interpreter/expr/literals.rs`). Each lookup is gated on
+    `is_local(BLOCK_ENUMS)`, so a module enum dispatch pays one set probe.
+  - Superseded versions: lexical `Opt__m` locals with a two-pass snapshot,
+    a whole-group rebind per call, a per-declaration captured scope with a
+    deep-copied `Value::Tuple` group, then an Arc-shared group. All but the
+    last cost O(group) per call; that one and its predecessor still paid a
+    closure call over the declaring scope (see the third review).
 - Tests: `tests/interpreter_enum_static_block_scope.rs`, 6 tests.
   - Before the fix, 3 of the first 4 failed:
     - `function_local_enum_statics_do_not_clobber_module_enum` (2).
@@ -926,11 +930,8 @@ The Fable re-review blocked again. Findings and what changed:
     and the scope drops its inherited dirty set.
   - Step 3: the scope drops the declaring block's per-member block-local
     tracking (N entries copied into every frame).
-  - Guard: `block_enum_static_cost_tests::entering_a_static_is_independent_of_the_group_size`
-    (`node_exec.rs`) asserts that a frame copy shares the group (`Arc::ptr_eq`;
-    the Tuple version fails it), that entering adds one frame entry, and that
-    the scope size is equal for 2 and 18 statics.
-  - Perf, `measure.ps1`, 3 interleaved runs, CPU ms, lazyjit / final seed.
+  - Perf after step 3 (seed `enumblock4`), `measure.ps1`, 3 interleaved
+    runs, CPU ms, lazyjit / enumblock4.
     Probes are the reviewer's: 300k calls of `Opt.add` that calls a sibling,
     with 2 and 18 statics.
     - group of 2: 7156 / 9875, 6969 / 9734, 7281 / 10375. Means 7135 / 9995
@@ -939,15 +940,10 @@ The Fable re-review blocked again. Findings and what changed:
       10453 (1.18x).
     - p7 (`p7_mir_off.spl`, no block static): 35844 / 36297, 40453 / 40109,
       41078 / 39469. Means 39125 / 38625. `mir_hash=483848787` on all six.
-  - **The target (within noise) is NOT met.** The per-call cost no longer
-    grows with the group (2 -> 18 adds ~0.5 s on both seeds), but a block
-    static is a lexical closure call and costs more than the module-function
-    call lazyjit makes (by clobbering the module statics). Reference points,
-    same host, both seeds equal: a module-level enum static loop 5.8 s, the
-    same loop through a nested `fn` closure 8.4 s. The remaining gap is that
-    closure-call path, not this change; closing it needs a cheaper
-    closure-call path or routing block statics through module-function
-    dispatch. Still open.
+  - The target (within noise) was not met by these steps: a block static was
+    still a closure call over a copy of the declaring scope (a module-enum
+    static loop 5.8 s against 8.4 s through a nested `fn` closure, both
+    seeds). Fixed in the third review, below.
 - P2, `use pkg.k.{kval}` (class `Opt`) plus `use pkg.b.{Opt}` (enum):
   `Opt.Bogus` now fails with "unknown variant or method 'Bogus' on enum Opt"
   (base: "method `Bogus` not found on type `Opt`"). Test
@@ -984,3 +980,37 @@ The Fable re-review blocked again. Findings and what changed:
 - Seed: `C:/dev/keep/seeds/simple-local-20261204-enumblock4.exe`
   (bootstrap profile, built at `0a7e05cdc94`, sha256 prefix
   `682fe7ca31ec98f5`).
+
+#### Third review fixes (2026-12-04, same branch)
+
+The owner rule: a perf regression is fixed, not documented. Block statics now
+run through the module-static path (final design in the Fix section above).
+
+- Tests: `block_enum_static_cost_tests` (`node_exec.rs`):
+  - `callee_frame_is_independent_of_group_and_scope_size`: the callee frame is
+    one shared entry (`Arc::ptr_eq`) for 2 or 18 statics and a declaring
+    scope with 0 or 50 other locals.
+  - `recursing_declaration_does_not_grow_the_table`: 100 nested activations
+    re-running one declaration leave one table entry of 4 statics.
+  - All 18 block-scope tests and 20 flattened-lane tests pass unchanged
+    (recursion, chains, mutual recursion, namesake top=9000, escaped static,
+    closure capture, inner block 112211, `My__E`, `it` block).
+- Perf, seed `enumblock5` (`2e9cce2d61d`, sha256 prefix `9c1714f837f74314`),
+  `measure.ps1`, 3 interleaved runs, CPU ms, lazyjit / enumblock5:
+  - group of 2: 6766 / 6500, 7438 / 6734, 6938 / 6406. Means 7047 / 6547
+    (0.93x).
+  - group of 18: 8562 / 6562, 9188 / 6734, 8281 / 6484. Means 8677 / 6593
+    (0.76x; lazyjit pays for the clobbered module table it dispatches
+    through).
+  - p7: 39125 / 39594, 36266 / 37969, 34875 / 37047. Means 36755 / 38203
+    (+3.9%, every pair slower). Cause: every module enum dispatch probed the
+    hidden key with `env.get`, which walks every shared layer on a miss.
+- Fix for the p7 cost (`94defad89f9`): each lookup is gated on
+  `is_local(BLOCK_ENUMS)` first, as the `enumblock4` seed did (p7 equal
+  there). Seed `C:/dev/keep/seeds/simple-local-20261204-enumblock6.exe`
+  (built at `94defad89f9`, sha256 prefix `be10fabbeb48e705`). **Not yet
+  measured:** the regression suites, probes and 3-round perf on this seed
+  were stopped by the host under memory pressure before they ran.
+- Interleaved suites and probes on `enumblock5`: 16 related suites plus lib
+  filter green; `interpreter_flattened_module_globals` keeps its 4
+  pre-existing failures; all reviewer probes match (interpreter mode).
