@@ -7878,7 +7878,10 @@ renderer) used to apply rules in source order, accept any ancestor for
   `font-size` go through all four tiers first so `em` resolves against the
   winning size. `parse_declarations` strips `!important` into
   `CssDecl.important`. The cascade also runs when there are no `<style>`
-  rules, so inline styles always apply;
+  rules, so inline styles always apply (a page with neither rules nor
+  `style=` skips the walk). `build_selector_rule_index` keeps the last
+  index in a one-entry cache keyed by the selector list, so a restyle
+  with an unchanged sheet does not re-parse selectors;
 - combinators match right to left over the real ancestor chain
   (`selector_matches_in_chain`). The walk keeps one push/pop stack of
   ancestors plus each parent's element-children list, so there is no
