@@ -44,7 +44,7 @@ pub mod instance;
 pub mod pipeline;
 pub mod sync;
 
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan-window")]
 pub mod window;
 
 #[cfg(feature = "vulkan")]
@@ -76,7 +76,7 @@ pub use instance::{VulkanInstance, VulkanPhysicalDevice};
 pub use pipeline::ComputePipeline;
 pub use sync::{Fence, Semaphore, SemaphorePool};
 
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan-window")]
 pub use window::{FullscreenMode, WindowEvent, WindowHandle, WindowManager};
 
 #[cfg(feature = "vulkan")]

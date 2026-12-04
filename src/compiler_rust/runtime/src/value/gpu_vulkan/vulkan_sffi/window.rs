@@ -7,9 +7,10 @@
 //! All window operations are guarded by the `WINDOW_MANAGER` global singleton, which
 //! manages the underlying `WindowManager` and coordinates with the Vulkan surface system.
 
-#[cfg(feature = "vulkan")]
-use super::common::{next_handle, VulkanFfiError, WINDOW_MANAGER, WINDOW_SURFACES};
-#[cfg(feature = "vulkan")]
+use super::common::VulkanFfiError;
+#[cfg(feature = "vulkan-window")]
+use super::common::{next_handle, WINDOW_MANAGER, WINDOW_SURFACES};
+#[cfg(feature = "vulkan-window")]
 use std::sync::Arc;
 
 /// Initialize or get the global window manager
@@ -19,7 +20,7 @@ use std::sync::Arc;
 ///
 /// # Safety
 /// Safe to call from SFFI context. Uses thread-safe globals with proper locking.
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan-window")]
 fn get_or_init_window_manager() -> Result<Arc<parking_lot::Mutex<crate::vulkan::WindowManager>>, VulkanFfiError> {
     let mut manager_opt = WINDOW_MANAGER.lock();
 
@@ -57,7 +58,7 @@ fn get_or_init_window_manager() -> Result<Arc<parking_lot::Mutex<crate::vulkan::
 ///
 /// # Safety
 /// Safe to call with valid output pointers. Caller must ensure buffers are large enough.
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan-window")]
 fn serialize_window_event(
     event: crate::vulkan::window::WindowEvent,
     out_window: *mut i64,
@@ -185,7 +186,7 @@ pub extern "C" fn rt_vk_window_create(
     title_ptr: *const u8,
     title_len: u64,
 ) -> i64 {
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "vulkan-window")]
     {
         // Convert title from raw pointer
         let title = if title_ptr.is_null() || title_len == 0 {
@@ -222,7 +223,7 @@ pub extern "C" fn rt_vk_window_create(
             }
         }
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(not(feature = "vulkan-window"))]
     {
         VulkanFfiError::NotAvailable as i64
     }
@@ -246,7 +247,7 @@ pub extern "C" fn rt_vk_window_create(
 /// Safe to call from SFFI. Handle should be valid and not previously destroyed.
 #[no_mangle]
 pub extern "C" fn rt_vk_window_destroy(window_handle: i64) -> i32 {
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "vulkan-window")]
     {
         if window_handle < 0 {
             return VulkanFfiError::InvalidHandle as i32;
@@ -271,7 +272,7 @@ pub extern "C" fn rt_vk_window_destroy(window_handle: i64) -> i32 {
             Err(e) => e as i32,
         }
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(not(feature = "vulkan-window"))]
     {
         VulkanFfiError::NotAvailable as i32
     }
@@ -297,7 +298,7 @@ pub extern "C" fn rt_vk_window_destroy(window_handle: i64) -> i32 {
 /// Safe to call with valid output pointers. Must not be null.
 #[no_mangle]
 pub extern "C" fn rt_vk_window_get_size(window_handle: i64, out_width: *mut u32, out_height: *mut u32) -> i32 {
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "vulkan-window")]
     {
         if window_handle < 0 {
             return VulkanFfiError::InvalidHandle as i32;
@@ -326,7 +327,7 @@ pub extern "C" fn rt_vk_window_get_size(window_handle: i64, out_width: *mut u32,
             Err(e) => e as i32,
         }
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(not(feature = "vulkan-window"))]
     {
         VulkanFfiError::NotAvailable as i32
     }
@@ -355,7 +356,7 @@ pub extern "C" fn rt_vk_window_get_size(window_handle: i64, out_width: *mut u32,
 /// Safe to call from SFFI. May trigger window state changes and event notifications.
 #[no_mangle]
 pub extern "C" fn rt_vk_window_set_fullscreen(window_handle: i64, mode: i32) -> i32 {
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "vulkan-window")]
     {
         use crate::vulkan::window::FullscreenMode;
 
@@ -387,7 +388,7 @@ pub extern "C" fn rt_vk_window_set_fullscreen(window_handle: i64, mode: i32) -> 
             Err(e) => e as i32,
         }
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(not(feature = "vulkan-window"))]
     {
         VulkanFfiError::NotAvailable as i32
     }
@@ -427,7 +428,7 @@ pub extern "C" fn rt_vk_window_poll_event(
     out_data_ptr: *mut u8,
     out_data_len: u64,
 ) -> i32 {
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "vulkan-window")]
     {
         use crate::vulkan::window::WindowEvent;
 
@@ -446,7 +447,7 @@ pub extern "C" fn rt_vk_window_poll_event(
             Err(e) => e as i32,
         }
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(not(feature = "vulkan-window"))]
     {
         VulkanFfiError::NotAvailable as i32
     }
@@ -488,7 +489,7 @@ pub extern "C" fn rt_vk_window_wait_event(
     out_data_ptr: *mut u8,
     out_data_len: u64,
 ) -> i32 {
-    #[cfg(feature = "vulkan")]
+    #[cfg(feature = "vulkan-window")]
     {
         use crate::vulkan::window::WindowEvent;
 
@@ -507,7 +508,7 @@ pub extern "C" fn rt_vk_window_wait_event(
             Err(e) => e as i32,
         }
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(not(feature = "vulkan-window"))]
     {
         VulkanFfiError::NotAvailable as i32
     }
