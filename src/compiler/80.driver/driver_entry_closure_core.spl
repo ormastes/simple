@@ -906,6 +906,45 @@ fn _driver_needles_min_v1(next_at: [i64]) -> i64:
         i = i + 1
     best
 
+fn _driver_scan_doc_and_comment_v1(raw_line: text, in_doc: bool) -> (text, i64, bool):
+    """Strip `#` comments outside docstrings and count triple-quote toggles in a
+    single left-to-right pass so an opening triple-quote followed by `#` or a
+    single-line docstring containing `#` cannot truncate a closing delimiter or
+    asymmetrically latch `in_doc`.
+
+    Returns `(scan_line, quote_count, next_in_doc)`."""
+    val has_triple = _driver_text_index_of(raw_line, "\"\"\"") >= 0
+    if not in_doc and not has_triple:
+        val comment_at = _driver_text_index_of(raw_line, "#")
+        if comment_at >= 0:
+            return (raw_line[0:comment_at], 0, false)
+        return (raw_line, 0, false)
+    var cur_in_doc = in_doc
+    var quote_count: i64 = 0
+    var rest = raw_line
+    while rest != "":
+        val triple_at = _driver_text_index_of(rest, "\"\"\"")
+        if not cur_in_doc:
+            val hash_at = _driver_text_index_of(rest, "#")
+            if hash_at >= 0 and (triple_at < 0 or hash_at < triple_at):
+                if quote_count == 0:
+                    return (raw_line[0:hash_at], 0, false)
+                return ("", quote_count, false)
+            if triple_at < 0:
+                break
+            quote_count = quote_count + 1
+            cur_in_doc = true
+            rest = rest.substring(triple_at + 3)
+        else:
+            if triple_at < 0:
+                break
+            quote_count = quote_count + 1
+            cur_in_doc = false
+            rest = rest.substring(triple_at + 3)
+    if quote_count > 0 or in_doc:
+        return ("", quote_count, cur_in_doc)
+    (raw_line, 0, cur_in_doc)
+
 fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
     # Whole-content early-out, mirroring the `mod `/`export ` gate in
     # _driver_entry_sibling_paths below: a file with no use/import keyword at all
@@ -943,17 +982,9 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
             continue
         val (raw_line, line_char_end) = _driver_line_slice_v1(content, current_start, line_end, direct_slice, conv)
         conv = [line_end, line_char_end]
-        var scan_line = raw_line
-        if not in_doc:
-            val comment_at = _driver_text_index_of(scan_line, "#")
-            if comment_at >= 0:
-                scan_line = scan_line[0:comment_at]
-        var quote_count = 0
-        if scan_line.contains("\"\"\""):
-            quote_count = scan_line.split("\"\"\"").len() - 1
         val was_in_doc = in_doc
-        if quote_count % 2 == 1:
-            in_doc = not in_doc
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        in_doc = next_in_doc
         if was_in_doc or quote_count > 0:
             continue
 
@@ -1234,17 +1265,9 @@ pub fn _driver_entry_sibling_module_paths(content: text) -> [text]:
             continue
         val (raw_line, line_char_end) = _driver_line_slice_v1(content, current_start, line_end, direct_slice, conv)
         conv = [line_end, line_char_end]
-        var scan_line = raw_line
-        if not in_doc:
-            val comment_at = _driver_text_index_of(scan_line, "#")
-            if comment_at >= 0:
-                scan_line = scan_line[0:comment_at]
-        var quote_count = 0
-        if scan_line.contains("\"\"\""):
-            quote_count = scan_line.split("\"\"\"").len() - 1
         val was_in_doc = in_doc
-        if quote_count % 2 == 1:
-            in_doc = not in_doc
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        in_doc = next_in_doc
         if was_in_doc or quote_count > 0:
             generated_owner = ""
             continue
