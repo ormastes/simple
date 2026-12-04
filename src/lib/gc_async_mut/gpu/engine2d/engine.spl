@@ -677,23 +677,19 @@ var _viable_auto_backend_cache: text = ""
 # resolve path only (auto_lane.spl holds the rule).
 # - attempts: GPU creates or probes the auto path started. A CPU pick never
 #   moves it, which is how a spec proves a small target touched no GPU.
-# - proven: the GPU lane that passed the deep viability probe in
-#   auto_lane_backend_name, so later resolves cost one text compare.
 # - refusal: "<lane>: <why>" after the first failed GPU create or probe. Every
 #   later unpinned request then goes to software without retrying the device,
 #   and carries this reason.
 var _engine2d_auto_gpu_create_attempts: i64 = 0
-var _engine2d_auto_gpu_proven: text = ""
 var _engine2d_auto_gpu_refusal: text = ""
 
 # Read by test/02_integration/gpu/engine2d_auto_lane_spec.spl only.
 fn engine2d_auto_gpu_create_attempts() -> i64:
     _engine2d_auto_gpu_create_attempts
 
-# Forget the proven lane and the refusal (the attempt counter keeps counting).
+# Forget the refusal (the attempt counter keeps counting).
 # For a spec that forces a refusal and must not leave it to later examples.
 fn engine2d_auto_lane_state_reset():
-    _engine2d_auto_gpu_proven = ""
     _engine2d_auto_gpu_refusal = ""
 
 fn engine2d_auto_lane_rule_active() -> bool:
@@ -1948,31 +1944,18 @@ class Engine2D with DrawIrRenderTarget:
         Engine2DAutoLane(engine: cpu, workload: workload, picked_lane: lane,
             resolved_backend: cpu.selected_backend_name, fallback_reason: reason)
 
-    static fn auto_lane_backend_name(width: i32, height: i32, workload: text) -> (text, text):
-        """Backend name for an unpinned request whose owner creates the engine
-        itself (the web renderer): `(name, fallback reason)`.
+    static fn auto_lane_backend_name() -> (text, text):
+        """Backend name for an unpinned web page, whose renderer creates the
+        engine itself: `(name, fallback reason)`.
 
-        Same rule and same process state as `create_auto_lane`. A GPU pick is
-        proven once per process by the deep viability probe; a CPU pick probes
-        nothing.
+        On a measured platform an unpinned web page stays on software at every
+        size (owner decision 2026-12-04, todo 860) and probes nothing. Where
+        the rule is not active (unmeasured platform, or SIMPLE_2D_BACKEND
+        names a backend) the viability-gated probe order decides.
         """
         if not engine2d_auto_lane_rule_active():
             return (Engine2D.detect_best_backend_viable(), "")
-        val lane = engine2d_auto_lane(workload, width, height)
-        if lane == "software":
-            return ("software", "")
-        if _engine2d_auto_gpu_refusal != "":
-            return ("software", _engine2d_auto_gpu_refusal)
-        if _engine2d_auto_gpu_proven == lane:
-            return (lane, "")
-        _engine2d_auto_gpu_create_attempts = _engine2d_auto_gpu_create_attempts + 1
-        val probe = Engine2D.probe_backend_viable_candidate(lane)
-        if backend_probe_initialized(probe):
-            _engine2d_auto_gpu_proven = lane
-            return (lane, "")
-        _engine2d_auto_gpu_refusal = lane + ": " + probe.reason
-        print "[engine2d] auto lane {lane} unavailable, using software: {probe.reason}"
-        ("software", _engine2d_auto_gpu_refusal)
+        ("software", "")
 
     static fn create_with_backend(width: i32, height: i32, backend_name: text) -> Engine2D:
         """Create engine with a specific backend.
