@@ -674,3 +674,24 @@ fn main() -> i64:
     );
     assert_eq!(eval(&source), 1221);
 }
+
+#[test]
+fn it_block_nested_fn_declared_before_the_enum_sees_it() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+var captured = 0
+describe \"g\":
+    it \"x\":
+        fn before() -> i64:
+            Opt.c()
+        enum Opt:
+            Yes
+            No
+            static fn c() -> i64:
+                1
+        captured = before() * 10 + Opt.c()
+main = captured
+"
+    );
+    assert_eq!(eval(&source), 11);
+}

@@ -128,6 +128,9 @@ fn capture_block_enum_shadows<'a>(
     shadows: &mut Vec<(&'a str, Option<Value>)>,
     env: &mut Env,
 ) {
+    if !enum_def.methods.iter().any(crate::interpreter::is_enum_static) {
+        return;
+    }
     let key = crate::interpreter::BLOCK_ENUMS;
     if !shadows.iter().any(|(seen, _)| *seen == key) {
         shadows.push((key, env.get(key).cloned()));

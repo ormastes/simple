@@ -414,6 +414,13 @@ pub(super) fn exec_block_closure_into(
     }
 
     let mut local_env = out_env;
+    // A block's enums are bound before its first statement runs, as in
+    // `exec_block`, so a nested `fn` declared earlier sees them.
+    for node in nodes {
+        if let Node::Enum(e) = node {
+            crate::interpreter::bind_block_enum_statics(e, local_env);
+        }
+    }
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();

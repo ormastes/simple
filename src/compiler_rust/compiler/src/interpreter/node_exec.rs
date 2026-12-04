@@ -490,10 +490,24 @@ pub(crate) const BLOCK_ENUMS: &str = "\u{1}block_enums";
 /// them like a module static, in a frame that carries only this table
 /// ([`block_enum_frame`]); see [`block_enum_static`].
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
+    let Some(first) = e.methods.iter().find(|m| is_enum_static(m)) else {
+        return;
+    };
+    // The block's pre-scan already bound this declaration: the statement
+    // itself must not clone and rebuild the table a second time.
+    if env.is_local(BLOCK_ENUMS) {
+        if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
+            if let Some(Value::Dict(group)) = table.get(&e.name) {
+                if matches!(group.get(&first.name), Some(Value::Function { def, .. }) if def.span == first.span) {
+                    return;
+                }
+            }
+        }
+    }
     let group: crate::value::DictMap = e
         .methods
         .iter()
-        .filter(|method| method.is_static || !method.params.iter().any(|p| p.name == "self"))
+        .filter(|method| is_enum_static(method))
         .map(|method| {
             let member = Value::Function {
                 name: format!("{}__{}", e.name, method.name),
@@ -503,9 +517,6 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
             (method.name.clone(), member)
         })
         .collect();
-    if group.is_empty() {
-        return;
-    }
     let mut table = match env.get(BLOCK_ENUMS) {
         Some(Value::Dict(table)) => (**table).clone(),
         _ => crate::value::DictMap::default(),
@@ -513,6 +524,11 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
     table.insert(e.name.clone(), Value::Dict(Arc::new(group)));
     env.mark_local(BLOCK_ENUMS);
     env.insert_str(BLOCK_ENUMS, Value::Dict(Arc::new(table)));
+}
+
+/// A method of an enum that is called on the enum, not on a value.
+pub(crate) fn is_enum_static(method: &FunctionDef) -> bool {
+    method.is_static || !method.params.iter().any(|p| p.name == "self")
 }
 
 /// The callee frame seed of a block-enum static: the block-enum table of the
@@ -4746,8 +4762,6 @@ mod block_enum_static_cost_tests {
         assert_eq!(callee_frame_len(18, 50), 1);
     }
 
-    /// A declaring function that recurses re-runs its enum declaration in
-    /// every activation; each frame still holds one entry for the enum.
     /// A block that fails part-way still ends its block enums: the outer
     /// scope's table is back when the error reaches it.
     #[test]
@@ -4779,6 +4793,25 @@ mod block_enum_static_cost_tests {
         assert!(Arc::ptr_eq(&outer, after), "the inner enum outlived its failing block");
     }
 
+    /// Running the declaration again (the block pre-scan, then the `enum`
+    /// statement itself) keeps the bound table instead of rebuilding it.
+    #[test]
+    fn rebinding_the_same_declaration_keeps_the_table() {
+        let e = enum_with_statics(3);
+        let mut env = Env::new();
+        bind_block_enum_statics(&e, &mut env);
+        let Some(Value::Dict(first)) = env.get(BLOCK_ENUMS).cloned() else {
+            panic!("no table");
+        };
+        bind_block_enum_statics(&e, &mut env);
+        let Some(Value::Dict(second)) = env.get(BLOCK_ENUMS) else {
+            panic!("no table");
+        };
+        assert!(Arc::ptr_eq(&first, second), "the table was rebuilt");
+    }
+
+    /// A declaring function that recurses re-runs its enum declaration in
+    /// every activation; each frame still holds one entry for the enum.
     #[test]
     fn recursing_declaration_does_not_grow_the_table() {
         let e = enum_with_statics(4);
