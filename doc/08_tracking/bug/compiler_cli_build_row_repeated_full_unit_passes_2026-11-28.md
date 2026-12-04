@@ -268,9 +268,9 @@ surfaces order `callable_names` by name (`[helper, scale]`), source-built ones
 by position (`[scale, helper]`). Semantic hashes and digests agree, so the
 order is not part of the identity, but the spec asserts it.
 
-## 2026-12-04: R9 per-module MIR cost is environmental, not a code regression
+## 2026-12-04: R9 per-module MIR cost not reproduced; environmental cause suspected
 
-R9's `compiler_cli_build` row lowered child-5+ modules in 6-19 s each, and its
+R9's `compiler_cli_build` row lowered child-5+ modules in 6-20 s each, and its
 campaign died at `rss-cap-exceeded cap_kib=25158508 peak_kib=30932884`. This
 probe asked two questions: is there a fixed-cost regression in MIR lowering
 between 7e773bd04faf and aa8d60bc6de8, and does it explain the memory growth?
@@ -285,7 +285,7 @@ worker KB, `FAIL_FAST=0`, `STAGE4=0`, ABI policy, CC and target.
 - **Setup is reproduced exactly.** Each child loaded the same HIR closure as
   R9 (218/349/368/852/881). `mir_setup:enum_inventory` took 5.0/6.9/7.8/24.2/
   20.5 s in the probe against 5.0/7.2/9.5/21.6/25.0 s in R9.
-- **Per-module MIR is not.** In child 5 the same modules took about 10x less
+- **Per-module MIR is not.** In child 5 the same modules took 4-14x less
   time in the probe:
 
   | module | R9 `[mir-slow]` (ms) | probe, profiled (ms) | probe, inert knobs (ms) |
@@ -295,15 +295,15 @@ worker KB, `FAIL_FAST=0`, `STAGE4=0`, ABI policy, CC and target.
   | `match_type_pattern` | 7007 | 654 | 474 |
   | `primary_expr` | 9802 | 2392 | 1686 |
 
-  Across the 55 matched modules that R9 took 6 s or more on, R9 adds a nearly
+  Across the 55 modules from all R9 children that R9 took 6 s or more on (and the probe profiled), R9 adds a nearly
   constant 6.6 s per module. The inert knobs did not reproduce it: child 5 in
-  that run produced 2 `[mir-slow]` lines of 6 s or more, against R9's 58.
+  that run produced 2 `[mir-slow]` lines of 6 s or more; R9 child 5 had 58 `[mir-slow]` lines (>= 2 s), none under 6 s.
 - **The R9 per-child pattern is not a function of the code.**
   - Child 9 (986 HIR modules) had only 8 slow modules, mean 3.0 s.
   - Child 14 (1347 HIR modules) had only 4.
-  - Children 10-15 averaged 17-20 s per module.
+  - Children 10-13 and 15 averaged 17-20 s per `[mir-slow]` module (`[mir-slow]` = 2 s or more).
 
-  The slowdown follows wall-clock time, not closure size. The host was swapping
+  The slowdown does not track closure size and only loosely tracks run time (children 9 and 14 are exceptions). The host was swapping
   (15 GB swap, 6 GB used, `pswpout` 7.8e8). A concurrent 27 GB `native-build`
   lane was also running. Memory pressure, meaning swap and major faults, is
   the leading suspect but is unverified, because R9 is no longer live and
@@ -313,8 +313,8 @@ worker KB, `FAIL_FAST=0`, `STAGE4=0`, ABI policy, CC and target.
     profile.
   - Child RSS follows the HIR closure: R9's `rss_mib` was 9.7 GB at 881
     modules and 12.9 GB at 1486.
-  - The 30.9 GB campaign peak is two concurrent compiler jobs
-    (`compiler_jobs=2`) plus the coordinator. It is not state carried from
+  - The 30.9 GB campaign peak is consistent with two concurrent compiler jobs
+    (`compiler_jobs=2`) plus the coordinator (coordinator RSS not measured), not state carried from
     child to child.
 - **A real but secondary cost.** `s3_promote_owner` grows within a child, from
   about 0.3 to 1.2 s on an 852-module closure. It is not the row's culprit and
