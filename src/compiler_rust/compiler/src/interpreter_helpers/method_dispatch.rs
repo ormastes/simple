@@ -740,6 +740,11 @@ pub(crate) fn call_method_on_value_with_args(
             "to_f32" => return Ok(Value::Float32(*n as f32)),
             // Unsigned view; see interpreter_method/primitives.rs.
             "to_u64" => return Ok(Value::UInt { value: *n as u64, width: 64 }),
+            // Chained `x.f().to_hex()` must reach the builtin (same format as
+            // interpreter_method/primitives.rs), not a same-named free fn.
+            "to_hex" => return Ok(Value::text(format!("{:x}", n))),
+            "to_bin" => return Ok(Value::text(format!("{:b}", n))),
+            "to_oct" => return Ok(Value::text(format!("{:o}", n))),
             "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
                 let tname = &method[3..];
                 let nt = NumericType::from_name(tname).expect("handled above");
@@ -762,6 +767,9 @@ pub(crate) fn call_method_on_value_with_args(
             "to_float" | "to_f64" => return Ok(Value::Float(*value as f64)),
             "to_f32" => return Ok(Value::Float32(*value as f32)),
             "to_u64" => return Ok(Value::UInt { value: *value, width: 64 }),
+            "to_hex" => return Ok(Value::text(format!("{:x}", value))),
+            "to_bin" => return Ok(Value::text(format!("{:b}", value))),
+            "to_oct" => return Ok(Value::text(format!("{:o}", value))),
             "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_u8" | "to_u16" | "to_u32" => {
                 let tname = &method[3..];
                 let nt = NumericType::from_name(tname).expect("handled above");
@@ -1117,7 +1125,11 @@ pub(crate) fn call_method_on_value_with_args(
 
     // UFCS Fallback: Try to find a free function with the method name
     // This allows both len(x) and x.len() syntax to work in chained calls
-    if let Some(func) = _functions.get(method).cloned() {
+    if let Some(func) = _functions
+        .get(method)
+        .filter(|func| crate::interpreter::interpreter_call::ufcs_receiver_accepted(func, &recv_val, _classes, _enums))
+        .cloned()
+    {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {
             crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, exprs)
                 .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;

@@ -9,7 +9,7 @@
 # Uses only sanctioned app.io.* facades so direct-env-runtime-guard.shs passes.
 
 use app.io.env_ops.{env_get, host_os}
-use app.io.process_ops.{process_run_inherit, eprint}
+use app.io.process_ops.{process_run_inherit, process_run_timeout, eprint}
 use app.io.file_ops.{file_exists}
 use app.io.cli_ops.{cli_current_exe_path}
 
@@ -57,7 +57,9 @@ fn _optional_tool_specs_v1() -> [OptionalToolSpecV1]:
         OptionalToolSpecV1(command: "leak-check", binary_stem: "leak_check", package_name: "simple-tools", script_fallback: "src/compiler/90.tools/leak_check/main.spl"),
         OptionalToolSpecV1(command: "orchestrator", binary_stem: "orchestrator", package_name: "simple-orchestrator", script_fallback: "src/app/orchestrator/main.spl"),
         OptionalToolSpecV1(command: "os", binary_stem: "os", package_name: "simple-os", script_fallback: "src/app/os/main.spl"),
-        OptionalToolSpecV1(command: "simpleos", binary_stem: "simpleos", package_name: "simple-os", script_fallback: "src/app/os/main.spl")
+        OptionalToolSpecV1(command: "simpleos", binary_stem: "simpleos", package_name: "simple-os", script_fallback: "src/app/os/main.spl"),
+        OptionalToolSpecV1(command: "build-progress", binary_stem: "build_progress", package_name: "simple-tools", script_fallback: "src/app/build_progress/main.spl"),
+        OptionalToolSpecV1(command: "provider", binary_stem: "provider", package_name: "simple-tools", script_fallback: "src/app/provider_cli/main.spl")
     ]
 
 pub fn optional_tool_find_spec_v1(command: text) -> OptionalToolSpecV1?:
@@ -200,3 +202,30 @@ pub fn optional_tool_dispatch_v1(command: text, args: [text]) -> i64:
         return process_run_inherit(resolved, forward)
     eprint(optional_tool_refusal_message_v1(command))
     OPTIONAL_TOOL_UNINSTALLED_EXIT_CODE
+
+val WORKAROUND_REFRESH_TIMEOUT_MS_V1: i64 = 600000
+
+# Slim core: refresh the workaround index through an installed `check-dbs`
+# provider, skipping silently (0) when none is installed. Returns the
+# provider's exit code; a failure message goes to stderr.
+# reason: CLI process exit code matches app.cli main entry contract
+@allow(primitive_api)
+# reason: runs an optional sibling tool and returns its process exit code
+@allow(primitive_api)
+pub fn optional_tool_refresh_workarounds_v1(exe_dir: text, tool_dir_env: text, path_env: text) -> i64:
+    val refresher = optional_tool_resolve_executable_v1("check-dbs", exe_dir, tool_dir_env, path_env)
+    if refresher == "":
+        return 0
+    val (_out, err, code) = process_run_timeout(refresher, ["--refresh-workarounds"], WORKAROUND_REFRESH_TIMEOUT_MS_V1)
+    if code != 0:
+        val detail = if err.trim() != "": err.trim() else: "timed out or failed to start"
+        eprint("workarounds: refresh failed (exit {code}): {detail}")
+    elif err.trim() != "":
+        eprint(err.trim())
+    code as i64
+
+# reason: returns the refresh tool process exit code
+@allow(primitive_api)
+pub fn optional_tool_refresh_workarounds_here_v1() -> i64:
+    optional_tool_refresh_workarounds_v1(_dir_of_path_v1(cli_current_exe_path()),
+        env_get("SIMPLE_TOOL_DIR") ?? "", env_get("PATH") ?? "")

@@ -688,6 +688,10 @@ fn parse_unsafe_block_expr_if_present() -> i64:
     if par_kind_get() == TOK_LPAREN:
         var unsafe_caps: [text] = []
         var unsafe_ok = true
+        # Set once `unsafe(reason:` / `unsafe(capabilities:` is seen: from then
+        # on this can only be an unsafe header, so a malformed tail is a parse
+        # error instead of a silent rollback into an ordinary call.
+        var unsafe_header = false
         parser_advance()
         while par_kind_get() != TOK_RPAREN and par_kind_get() != TOK_EOF:
             parser_skip_newlines()
@@ -702,6 +706,7 @@ fn parse_unsafe_block_expr_if_present() -> i64:
             if par_kind_get() != TOK_COLON:
                 unsafe_ok = false
                 break
+            unsafe_header = true
             parser_advance()
             if unsafe_arg == "reason" and par_kind_get() == TOK_STRING_LIT:
                 parser_advance()
@@ -749,6 +754,13 @@ fn parse_unsafe_block_expr_if_present() -> i64:
                 lex_snapshot_commit(unsafe_snap)
                 representation_record_region_v1(unsafe_caps)
                 return expr_unsafe_block_with_caps(unsafe_body, unsafe_caps, 0)
+            # A well-formed header with no `:` is an ordinary call such as
+            # `sink(unsafe(capabilities: [ffi]))`, unless an operand follows
+            # directly: `unsafe(capabilities: [ffi]) rt_read(addr)` lost its `:`.
+            if unsafe_header and par_kind_get() == TOK_IDENT:
+                parser_error("missing `:` after unsafe header `unsafe(...)`")
+        elif unsafe_header:
+            parser_error("malformed unsafe header: expected `unsafe(reason: \"...\", capabilities: [a, b]):` followed by a block")
 
     lex_snapshot_rollback(unsafe_snap)
     parser_tok_restore(unsafe_tok_nums, unsafe_tok_text)

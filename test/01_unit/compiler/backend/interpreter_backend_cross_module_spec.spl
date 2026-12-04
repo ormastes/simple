@@ -218,9 +218,9 @@ describe "HIR interpreter cross-module names follow the declaring scope":
         # `use m.{f as g}` binds `g` to m.f; HIR keeps the physical name
         # `pick` in the symbol and `g` only as the scope key, so the call
         # site says `pick`. The entry's global for that symbol carries its
-        # declaring module. Still open (needs the NamedVar SymbolId as the
-        # authority): an alias inside a provider module, and an alias beside
-        # a same-named own function -- see the bug doc.
+        # declaring module. Aliases inside a provider and beside a same-named
+        # own function resolve through the call site SymbolId (see the
+        # "aliases follow SymbolId authority" group below).
         val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, "use xm_real.\{pick as choose\}\n\nfn main() -> i64:\n    choose()\n"], "xm_main")
         expect(got).to_equal("int:2")
 
@@ -247,3 +247,25 @@ describe "HIR interpreter cross-module names follow the declaring scope":
         val mid = "use xm_real.\{pick\}\n\npub fn run() -> i64:\n    pick()\n"
         val got = xm_closure(["xm_decoy", "xm_real", "xm_mid", "xm_main"], [XM_DECOY, XM_REAL, mid, "use xm_mid.\{run\}\n\nfn main() -> i64:\n    run() + run()\n"], "xm_main")
         expect(got).to_equal("int:4")
+
+describe "HIR interpreter aliases follow SymbolId authority":
+    it "calls an alias inside a provider module, run from the caller":
+        val mid = "use xm_real.\{pick as choose\}\n\npub fn run() -> i64:\n    choose()\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_mid", "xm_main"], [XM_DECOY, XM_REAL, mid, "use xm_mid.\{run\}\n\nfn main() -> i64:\n    run()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "resolves an alias beside a same-named own function like the compiler":
+        val own = "use xm_real.\{pick as choose\}\n\nfn choose() -> i64:\n    7\n\nfn main() -> i64:\n    choose()\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, own], "xm_main")
+        expect(got).to_equal("int:7")
+
+    it "keeps the alias and the same-named own function apart":
+        # `choose` is xm_real.pick; the module's own `pick` is a different function.
+        val own = "use xm_real.\{pick as choose\}\n\nfn pick() -> i64:\n    7\n\nfn main() -> i64:\n    choose() + pick() * 10\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, own], "xm_main")
+        expect(got).to_equal("int:72")
+
+    it "reaches the aliased target through a function value in a provider":
+        val mid = "use xm_real.\{pick as choose\}\n\npub fn run() -> i64:\n    val h = choose\n    h()\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_mid", "xm_main"], [XM_DECOY, XM_REAL, mid, "use xm_mid.\{run\}\n\nfn main() -> i64:\n    run()\n"], "xm_main")
+        expect(got).to_equal("int:2")

@@ -47,7 +47,7 @@ use std.gc_async_mut.gpu.browser_engine.webgpu_context.{
 use std.gc_async_mut.gpu.engine2d.helpers.path_coverage.{Engine2dPathPoly, engine2d_path_row_band, engine2d_path_band_pixel_coverage, engine2d_path_band_pixel_signed_area}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid}
 use std.gc_async_mut.gpu.engine2d_host_io.{file_read_bytes_result}
-use std.common.encoding.sfnt_glyf.{sfnt_gray_glyph_outline_baseline, sfnt_gray_outline_raster, SFNT_GLYPH_SELECTOR_CODEPOINT}
+use std.common.encoding.sfnt_glyf.{sfnt_gray_glyph_outline_baseline, sfnt_lcd_glyph_outline, sfnt_gray_outline_raster, SFNT_GLYPH_SELECTOR_CODEPOINT}
 use std.common.encoding.utf8.{text_codepoints}
 use std.common.char_from_code_pure.{char_from_code}
 use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_rasterize_run, engine2d_sfnt_ascender_px, engine2d_sfnt_descender_px, engine2d_sfnt_text_advance_px, engine2d_sfnt_text_outline, SfntRasterBitmap}
@@ -496,9 +496,14 @@ pub class CanvasContext2D:
     line_cap: text
     miter_limit: f64
     _m: [f64]
-    # Skia subpixel glyph positioning (quarter-px origins); Chrome on Linux turns it
-    # on when the device scale is > 1. page_canvas_replay sets it from k.
+    # Skia subpixel glyph positioning (quarter-px origins). Chrome on Linux uses it
+    # for canvas text at every device scale; page_canvas_replay turns it on.
     text_quarter_phase: bool
+    # With text_quarter_phase: hint each glyph like Skia SkFontHinting::kSlight
+    # (FreeType light autohinter, y only). Chrome does this at device scale 1
+    # and draws unhinted glyphs at device scale > 1; page_canvas_replay sets it
+    # from k.
+    text_light_hint: bool
 
     me fill_rect(x: f64, y: f64, w: f64, h: f64):
         self._commands.push("fillRect {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(w)} {_canvas_num(h)} {self.fill_color}")
@@ -675,6 +680,9 @@ pub class CanvasContext2D:
 
     me set_text_quarter_phase(on: bool):
         self.text_quarter_phase = on
+
+    me set_text_light_hint(on: bool):
+        self.text_light_hint = on
 
     me set_text_align(a: text):
         if a == "start" or a == "end" or a == "left" or a == "right" or a == "center":
@@ -1853,19 +1861,28 @@ pub class CanvasContext2D:
             self._raster_blend_glyph_bitmap(rb, rgba)
             return
         val ty = self._ty(x + dx, y + dy)
-        if not self.text_quarter_phase:
-            self._raster_blend_glyph_bitmap(engine2d_sfnt_rasterize_run(self._tx(x + dx, y + dy), ty, txt, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), rgba)
-            return
-        # Skia subpixel glyph positioning (Chrome on Linux at device scale > 1):
-        # each glyph origin is rounded to its nearest quarter px (SkFixed pen
-        # + 1/8, floor), the pen itself advancing unrounded, and the glyph is
-        # the unhinted analytic gray mask (Skia AAA) at that quarter phase,
-        # framed on the baseline. A non-integer size or an unreadable face
-        # falls back to the 4x4 run raster at the same quarter origin.
-        var pen = self._tx(x + dx, y + dy)
-        val blob = _canvas_font_blob(path)
+        var blob: [u8] = []
+        if self.text_quarter_phase:
+            blob = _canvas_font_blob(path)
         val size_i = st[0] as i64
         val gray_ok = blob.len() > 12 and (size_i as f64) == st[0] and size_i > 0
+        # A non-integer size or an unreadable face at device scale 1 is not
+        # measured against Chrome: it keeps the whole-run raster.
+        if not self.text_quarter_phase or (self.text_light_hint and not gray_ok):
+            self._raster_blend_glyph_bitmap(engine2d_sfnt_rasterize_run(self._tx(x + dx, y + dy), ty, txt, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), rgba)
+            return
+        # Skia subpixel glyph positioning (Chrome on Linux canvas text, forced
+        # by Blink's WebFontRenderStyle::ApplyToSkFont unless hinting is full):
+        # each glyph origin is rounded to its nearest quarter px (SkFixed pen
+        # + 1/8, floor), the pen itself advancing unrounded, and the glyph is
+        # the analytic gray mask (Skia AAA) at that quarter phase, framed on
+        # the baseline. text_light_hint (device scale 1; gfx turns hinting off
+        # only above it) hints the outline in y with the light autohinter
+        # (SkFontHinting::kSlight -> FT_LOAD_TARGET_LIGHT), the same outline
+        # the page's 1x LCD text uses; otherwise it is unhinted. At k > 1 a
+        # non-integer size or an unreadable face falls back to the 4x4 run
+        # raster at the same quarter origin.
+        var pen = self._tx(x + dx, y + dy)
         val baseline_i = (ty + 0.5).floor() as i64
         for cp in text_codepoints(txt):
             val ch = char_from_code(cp)
@@ -1874,7 +1891,8 @@ pub class CanvasContext2D:
             val phase_q = (q4 - whole * 4.0) as i64
             var drawn = false
             if gray_ok:
-                if val Some(outline) = sfnt_gray_glyph_outline_baseline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_i, 0):
+                val glyph_outline = if self.text_light_hint: sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_i, 0) else: sfnt_gray_glyph_outline_baseline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_i, 0)
+                if val Some(outline) = glyph_outline:
                     if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
                         if g.slg_width > 0 and g.slg_height > 0 and g.slg_gray.len() == g.slg_width * g.slg_height:
                             self._raster_blend_gray_cells(g.slg_gray, ((whole as i64) + g.slg_bearing_x) as i32, (baseline_i - g.slg_bearing_y - g.slg_height) as i32, g.slg_width as i32, g.slg_height as i32, rgba)
@@ -2291,7 +2309,8 @@ pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
         line_cap: "butt",
         miter_limit: 10.0,
         _m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-        text_quarter_phase: false
+        text_quarter_phase: false,
+        text_light_hint: false
     )
 
 pub fn canvas_get_context_kind(kind: text) -> text:

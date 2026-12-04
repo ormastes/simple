@@ -240,21 +240,51 @@ separators or `..` and equal comparisons are rejected without publishing.
   (inline_box_underline_device_edges_4x_chrome159_spec). Seed f43f68c218e,
   catalog 4x px over tol 8 (base cb625e2d45c -> head): overview 190 -> 4,
   the other 7 frames and all of 1x byte-identical.
-- Open (css-layout 4x, 70 px): the `absolute` badge pill's LEFT cap differs
-  from Chrome's own right cap near the top/bottom tangents (rows 907-910,
-  1031-1033, up to 63 levels), while Simple's convex AAA walk equals the right
-  cap. Bisected: the asymmetry appears only when a NESTED `section` with a
-  blurred `box-shadow` sits later inside the outer section (removing the
-  inventory section, or giving it `box-shadow:none`, makes Chrome's caps
-  symmetric; a tall spacer or a shadowless nested section does not trigger
-  it). The same pill copied to a probe page at the same page-aligned tile
-  phase is symmetric, and a pill whose cap a tile edge cuts (x 508) is
-  chopped the same way. Chrome's left-cap row-907 ramp is linear from
-  x 3127 (as if chopped there); a tile x-phase other than 0 under the nested
-  shadow is unconfirmed (a pill-row probe overlapping page content was
-  inconclusive). Root cause open; not ported. The nested section's top
-  corners (y 1509-1551, <= 27 levels, cluster starting at x 3382) are the
+- **Chrome reference flag (owner 2026-12-04):** every Chrome CPU reference
+  capture adds `--disable-prefer-compositing-to-lcd-text`
+  (`check-chrome-catalog-pixel-diff.shs`, both the viewport probe and the
+  capture; the three-way gate's CPU frames come from it; the canvas fixture
+  headers name it). Chrome CPU raster stays THE reference; the flag only keeps
+  an `overflow:auto` scroller in the page raster. Measured seed f43f68c218e on
+  release 286f3f83cd8, px over tol 8 (old -> flag): css-layout 4x 70 -> 6 (the
+  6 are the list discs). Every other catalog frame at 1x, 4x and 3840x2160,
+  and the page_canvas / two_canvas fixtures, are byte-identical with the flag.
+  The GPU leg of the three-way gate (`chrome_web_bench.mjs gpu`) does NOT take
+  it: it is compared, never the reference. Any new Chrome CPU capture must
+  carry the flag, or css-layout 4x is back to 70 px.
+- RESOLVED by the flag above (css-layout 4x, 70 px; 2026-12-04, seed f43f68c218e,
+  Chrome 159): 64 of the 70 px came from Chrome COMPOSITING the
+  `overflow:auto` `.scroll` box at k=4. With the scroller composited, the
+  badge pill and the nested section's border land in a cc layer whose
+  254-pitch tile grid starts at that layer's ink left. For css-layout that is
+  the inventory section's blurred shadow, `4 * (left - 1.5 * blur)` = x 72.
+  A seam at x 3122 then chops the pill's left cap. The corners also vanish
+  with the flag below; the same mechanism is presumed (no y origin measured).
+  - **Proof:** with `--disable-prefer-compositing-to-lcd-text`,
+    Chrome vs Simple is 6 px (only the discs).
+  - **Predictive:** fitted on the default and blur 12/16/18 captures, the rule
+    then called these sweeps before capture. Moving the inventory 14 px left moved the cut to the RIGHT cap only;
+    -4 px cut both caps; +6 px cut neither. Blur 13-15 and >= 28 is clean,
+    16-24 is dirty.
+  - **Not ported:** which layer a chunk joins and what bounds it (Blink
+    PaintArtifactCompositor overlap/merge) is not established. The origin rule
+    did not transfer to two minimal pages with a composited scroller plus a
+    shadowed box. An `overflow:hidden` inventory is an unexplained
+    counterexample (0 px where 34 is predicted). A css-layout-specific offset
+    would overfit.
+  - **Trigger matrix, probes, rejected hypotheses and port outline:**
+    `doc/08_tracking/bug/css_layout_4x_composited_scroller_tile_origin_2026-12-04.md`.
+  - **Probe trick:** diff Chrome against Chrome with and without that flag at
+    tolerance 0 to see what layerization touched.
   other residual, cause not established.
+- Canvas text (Chrome on Linux): quarter-px glyph origins at EVERY device
+  scale (Blink `WebFontRenderStyle::ApplyToSkFont` forces `setSubpixel`
+  unless hinting is full); light autohint (kSlight, y only) at DSF 1, none
+  at DSF > 1 (gfx `font_render_params_linux.cc` drops hinting when it turns
+  subpixel positioning on). `text_light_hint` in `canvas_api.spl`; two_canvas
+  1x 375 -> 0. A stroked path (check mark, radio ring) is ONE SkStroke path
+  through one AAA fill: summing convex parts or subtracting an inner oval
+  left 17 px a part at 4x (`engine2d_stroked_rrect_path`, `_fcc_mark_path`).
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
   before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.

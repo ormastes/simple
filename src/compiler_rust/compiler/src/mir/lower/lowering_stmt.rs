@@ -659,6 +659,23 @@ impl<'a> MirLowerer<'a> {
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
+                    // ...or the private copy a `val x = m` of a parameter made:
+                    // the register is the `AggregateCopy` of exactly the loaded
+                    // parameter, emitted by this binding and nothing since.
+                    if vreg != pre_copy_vreg
+                        && pre_copy_vreg == raw_vreg
+                        && self.struct_return_releases.bind_locals.contains_key(&local_idx)
+                        && !(self.block_array_release && self.array_move_sites.block_release_locals.contains(&local_idx))
+                        && self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(),
+                                    Some(MirInst::AggregateCopy { dest, src, .. })
+                                        if *dest == vreg && *src == pre_copy_vreg)
+                            })
+                        })?
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
 
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
@@ -3724,7 +3741,20 @@ impl<'a> MirLowerer<'a> {
             })?;
             self.emit_wrapped_release(value, wrapper_ty, &inner)
         } else {
+            let bind_inner = self
+                .struct_return_releases
+                .bind_locals
+                .get(&local_index)
+                .copied()
+                .unwrap_or(false);
             let inner = match literal_inner {
+                Some(_) if bind_inner => {
+                    let ty = self.with_func(|func, _| {
+                        let nparams = func.params.len();
+                        func.locals[local_index - nparams].ty
+                    })?;
+                    self.entry_copy_deep_value_fields(ty)
+                }
                 Some(inner) => inner,
                 None => self
                     .struct_return_releases

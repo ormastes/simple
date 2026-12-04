@@ -576,10 +576,10 @@ measurement executed in this zero-build lane).
   iteration)~~: fixed in the seed for field reads and lends to copying /
   read-only-leaf callees, see "Named literal local" below. Pure-Simple twin
   ported at MIR level only (see "Pure-Simple twin of #14093" below).
-- A callee that binds its parameter (`var x = m`) keeps its entry copy and the
-  `x` copy: the entry copy is fixed in the seed (see "Entry copy dead after a
-  copying binding" below); the `x` copy and the caller's literal (a bound
-  parameter is not a lend) are not freed: open.
+- ~~A callee that binds its parameter (`var x = m`) keeps its entry copy, the
+  `x` copy, and the caller's literal~~: all three fixed in the seed, see "Entry
+  copy dead after a copying binding" and "Bound local freed, literal lent to a
+  bound-then-dead parameter" below. Pure-Simple twin: not ported.
 
 ## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
 
@@ -1216,19 +1216,23 @@ ran on this seed.
 Twin of the three seed items above, in `src/compiler/50.mir/`. Verified with
 MIR-level specs only; no Stage 2 build, native run, RSS or UAF probe.
 
-**1. Inline literal built in place: no twin change needed.** The twin's
-`lower_struct_construct_core` (`_MirLoweringExpr/switch_operators_calls.spl`)
-has no site-F copy at all: every field operand goes straight into the outer
-`Aggregate(Struct)`. Pinned by
-`test/01_unit/compiler/50.mir/struct_literal_inline_field_in_place_spec.spl`
-(green on the base): `make` has 2 struct aggregates with the `Inner` literal's
-own register stored raw, `make_nested` 3 / 2, `make_bound` 2. **Gap, named not
-fixed:** the initialisers the seed still snapshots are shared in the twin.
-`Memo(inner: i)` for a local `i` stores `i`'s block raw (2 aggregates, 1 raw),
-and `Memo(inner: G_INNER)` stores the global's block (1 aggregate). Field and
-param initialisers are stored from the entry copy without a further copy. The
-spec pins these counts so a change is visible; whether the twin should copy
-them like the seed (value semantics) is a separate decision. (2026-12-04: still open and deliberately not changed with the sandbox gate; the seed site F is `lowering_expr_struct.rs` ~line 184, `copy_if_value_type` on declared value-type field initialisers except `is_inline_struct_literal_block`; the twin has no snapshot step at all and would need one added around the field-operand push in `lower_struct_construct_core`, plus a Stage 2 run, so it needs the owner decision above first.)
+**1. Inline literal built in place, site F ported (closed at MIR level, owner
+decision 2026-12-04).** The twin's `lower_struct_construct_core`
+(`_MirLoweringExpr/switch_operators_calls.spl`) now mirrors the seed's site F
+(`lowering_expr_struct.rs`, `copy_if_value_type` except
+`is_inline_struct_literal_block`): every declared value-struct field
+initialiser is snapshotted with `maybe_copy_struct_value` (the deep copy site J
+uses), unless it is an inline literal / constructor of exactly the declared
+type (`rsf_fresh_ctor_layout_key_v1`), which is built in place. Like the seed,
+local, param, global, field, call-result and `if` initialisers are all copied
+(a call result may alias a place). Pinned by
+`test/01_unit/compiler/50.mir/struct_literal_inline_field_in_place_spec.spl`:
+`make` 2 aggregates / 1 raw, `make_nested` 3 / 2, `make_bound` 2 (unchanged);
+`from_local` 3 / 0 (was 2 / 1), `from_param` 3 / 0 (was 2 / 0), `from_global`
+2 / 0 (was 1 / 0), `from_field` 4 / 0 (was 3 / 0), `from_call` 2 / 0 (was 1 /
+0), `value_semantics` (`var i = Inner(v: 1); val m = Memo(inner: i); i.v = 9`)
+3 / 0: `m` stores a reloaded snapshot, never `i`'s block. MIR-level specs only;
+no Stage 2 build, native run, RSS or UAF probe.
 
 **2. Entry copy lent to a copying parameter.** `rsf_param_copy_exit_plan_v1`
 (`returned_struct_free_v1.spl`) replaces `struct_param_copy_escapes_v1`
@@ -1397,3 +1401,64 @@ seeds in plain, `SIMPLE_MEM_HARDEN=1` and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`.
 Tests: simple-compiler `mir::` 955 passed; the 9 `rt_free`-counting
 integration test files (123 tests) and driver `jit_error_paths_parity` (79)
 pass.
+
+## Bound local freed, literal lent to a bound-then-dead parameter (2026-12-04, seed)
+
+Closes the two blocks #14205 left in the `l_copy` shape (`fn bump(m: Memo):
+var x = m; x.length = x.length + 1; x.length`, caller `val p = Memo(..,
+inner: Inner(..))` in a loop).
+
+(A) The bound local `x`. `val x = m` / `var x = m` of a by-value, non-`mut`
+parameter of the local's own value-struct type now joins the literal-local
+release (`StructReturnReleases::literal_locals`, flagged in `bind_locals`):
+`x` is freed when its list falls through and on every `return` after its
+`Let`, under the same rules as a literal local (single `Let`, every mention
+after it in its own list, every mention a field chain or a confirmed lend, no
+`defer` / suspension / transient scope). Lowering confirms the `Let` emitted
+the `AggregateCopy` of exactly the loaded parameter as its last instruction
+(`vreg != pre_copy_vreg`, `src == raw_vreg`). The copy's deep-copied inner
+blocks (`entry_copy_deep_value_fields`) go with it when every other mention is
+a scalar field chain or a lend (`bind_locals` flag); otherwise outer only.
+Returned, pushed, captured, aliased (`val y = x`) or reassigned `x` is kept,
+as is the copy of a `mut` parameter.
+
+(B) The caller's literal. A parameter whose only bare mention is such a
+binding is "bound-then-dead": the callee still makes its site-J entry copy
+and `x` deep-copies that, so the incoming block is never kept.
+`param_mentions_private` (`compute_entry_copy_params`) now exempts that
+binding, so the parameter is an entry-copy parameter and a literal local
+(`literal_lend_params`) or a fresh call-argument temporary (`arg_temp`)
+passed to it is freed after the call. Confirmed per call by the existing
+`confirm_param_copy_lends`. A callee that also stores / captures / passes `m`
+on, or takes it `mut`, gets no lend.
+
+Intended count changes: `struct_param_copy_exit_free.rs` bound shapes gain the
+`x` free (`bound_var` 2 -> 4, `bound_twice` 2 -> 6, `aliased` 4 -> 6, ...),
+`bound_inner_out` / `bound_to_mut` 0 -> 2; `class_identity_kind_propagation`
+`escapes_by_binding` 2 -> 4; `returned_struct_arg_temp_free` `arg_rebind` 0 -> 2
+(`rebind(make(1))` is now a freed temporary). A lambda in the frame keeps
+everything (`bound_captured` 0).
+
+Tests: `compiler/tests/struct_bind_local_release.rs` (9; red first: 6 failed /
+3 passed on the base lowering).
+
+Evidence (seed `native-build` via `SIMPLE_NATIVE_BUILD_RUST=1`, aarch64, 2M
+iterations; live blocks from an `LD_PRELOAD` malloc counter, max RSS from
+`/usr/bin/time`). Base (release/1.0.0 `d6014229467`, i.e. with #14205) seed
+sha256 `eb209e23c1d60ef3` vs this change `b936ecc643a583fb`:
+
+| probe | live blocks base -> new | max RSS base -> new | wall base -> new |
+|---|---|---|---|
+| `l_copy` shape (callee `var x = m`, caller literal) | 8,000,010 -> 10 | 577 -> 1.1 MB | 2.31 -> 0.97 s (one run each) |
+
+Output identical (`total=2000001000000`). UAF probe (20,000 iterations, 8
+kept allocations per call: `x` mutated then returned, `m` read after the
+binding, `x` pushed, `m` pushed, scalar-only mutation of `x`, caller literal
+read after the call): byte-identical output on both seeds in plain,
+`SIMPLE_MEM_HARDEN=1` and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`; the new seed
+frees 280,000 more blocks (14 per iteration), no double free.
+Tests: simple-compiler `mir::` 955 passed; the 10 `rt_free`-counting
+integration test files (132 tests) and driver `jit_error_paths_parity` (79)
+pass.
+
+Not done: the pure-Simple twin (MIR level) still has the #14205 behaviour.

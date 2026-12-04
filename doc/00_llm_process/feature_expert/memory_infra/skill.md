@@ -286,3 +286,11 @@ variant. 2M-iteration probes: `make(i)` 2.0M live blocks -> 10 (145 -> 1 MB),
 "Inline literal built in place", "Entry copy lent to a copying parameter" and
 "Heap `Err` payload" in
 `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+Seed, 2026-12-04: a callee's `var x = m` of a by-value struct parameter frees
+both the entry copy (#14205) and `x` (a confirmed `AggregateCopy` Let joins the
+literal-local release, `StructReturnReleases::bind_locals`), and a parameter
+whose only bare mention is that binding is a lendable entry-copy parameter, so
+the caller's literal is freed too: `l_copy` 8.0M live blocks -> 10 (577 -> 1
+MB). Trap: a lambda in the frame keeps everything (0 frees). Twin not ported.
+Record: "Bound local freed, literal lent to a bound-then-dead parameter".

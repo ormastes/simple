@@ -17,9 +17,9 @@ afterwards, so the first frame costs what software costs.
   loop calls it after present), or the next frame when nobody did;
 - renders later frames on the device, oracle-exact with device provenance;
 - latches the window to CPU after one device failure (no per-frame retries);
-- keeps every window below the band, and every window while the shipped band
-  is off (SIMPLE_GUI_AUTO_GPU unset or `off`, the default), on CPU with no
-  device.
+- keeps every window below the band, and every window while the band is
+  turned off (SIMPLE_GUI_AUTO_GPU=off), on CPU with no device. The band ships
+  on (SIMPLE_GUI_AUTO_GPU unset = `4k`, todo 863).
 
 The band is keyed on the compositor output (`set_output_size`) and a window
 floor; both are lowered to the test window here so the
@@ -45,6 +45,7 @@ use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
 use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.io_runtime.{env_get, env_set, env_remove_process}
 use std.gc_async_mut.ui.gui_content_renderer.{
     GuiContentBackendFrame, GuiContentEngineCache, gui_session_content_frame_on_backend
 }
@@ -206,7 +207,7 @@ describe "Unpinned GUI windows: CPU first frame, deferred Vulkan device (D1)":
         # @req REQ-2D-OFFLOAD-002
         val _theme = install_default_host_wm_theme()
         val oracle = software_oracle()
-        step("Shipped band: the 152x84 window never schedules a device")
+        step("Shipped band, no 4K output: the 152x84 window never schedules a device")
         var shipped = GuiContentEngineCache.empty()
         for request in ["auto", "", "AUTO"]:
             val got = shipped.render_selected(
@@ -228,6 +229,39 @@ describe "Unpinned GUI windows: CPU first frame, deferred Vulkan device (D1)":
         expect(above.pending_device_count()).to_equal(0)
         expect(above.engines_created).to_equal(1)
         above.release_all()
+        reset_wm_chrome_theme()
+
+    it "ships the band on for a default cache and turns it off with SIMPLE_GUI_AUTO_GPU=off":
+        # @req REQ-2D-OFFLOAD-002
+        val saved = env_get("SIMPLE_GUI_AUTO_GPU")
+        env_remove_process("SIMPLE_GUI_AUTO_GPU")
+        val shipped = GuiContentEngineCache.empty()
+        env_set("SIMPLE_GUI_AUTO_GPU", "off")
+        var off = GuiContentEngineCache.empty()
+        # Restore before any expect, so a failure cannot leak the setting.
+        if saved == "":
+            env_remove_process("SIMPLE_GUI_AUTO_GPU")
+        else:
+            env_set("SIMPLE_GUI_AUTO_GPU", saved)
+        step("Unset: a default cache gates a maximized window on a 4K output onto vulkan")
+        expect(shipped.auto_gpu_min_pixels).to_equal(ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS)
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3832, 2020,
+            shipped.auto_gpu_min_pixels, shipped.auto_gpu_min_window_pixels)).to_equal("vulkan")
+        step("off: the same window stays on software")
+        expect(off.auto_gpu_min_pixels).to_equal(0)
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3832, 2020,
+            off.auto_gpu_min_pixels, off.auto_gpu_min_window_pixels)).to_equal("software")
+        step("off, with the output and window floors at the test window: rendered on CPU, no device")
+        val _theme = install_default_host_wm_theme()
+        off.set_output_size(CONTENT_W, CONTENT_H)
+        off.auto_gpu_min_window_pixels = (CONTENT_W * CONTENT_H).to_i64()
+        val o1 = render_auto(off, 1)
+        val o2 = render_auto(off, 2)
+        expect(o1.resolved_backend).to_equal("cpu")
+        expect(o2.resolved_backend).to_equal("cpu")
+        expect(off.pending_device_count()).to_equal(0)
+        expect(off.start_deferred_devices()).to_equal(0)
+        off.release_all()
         reset_wm_chrome_theme()
 
     it "puts a maximized window on a 3840x2160 output in the band and a small window out":

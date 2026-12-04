@@ -835,3 +835,22 @@ match every dispatch's `metal_host_alloc` size (census 2026-12-04), metal
 first in the probe order, the Carbon MTL-W0..L4 lanes, and WM alpha (#9850).
 Mac-only follow-up (device run of the Ok branch, a measured metal perf lane):
 todo 871.
+
+## Decision: the GUI window band ships on (2026-12-04, todo 863)
+
+With the readback fixes of `64946615c81` in the deployed seed (sha256
+`1d9d1ae141b9cf55`), the D1 bar is met at 3840x2160: retained IDE frame
+vulkan 7.7-8.2 ms vs software 22.5-25.0 ms (~0.34x), both GUI forms
+0.17-0.18x, 5 alternated rounds, 0 px. `engine2d_gui_window_auto_gpu_min_pixels("")`
+now returns the 4K output gate (`SIMPLE_GUI_AUTO_GPU=off` turns it off); the
+window floor stays at a maximized window (7,372,800 px). Traps:
+
+- Check the seed, not its rev file: `strings bin/local/simple | grep -c
+  download_staging_buffer` must be 1, or the IDE frame is 0.8-0.9x again.
+- "First frame" on the band is the CPU frame (unchanged by the band); the
+  device start (316-334 ms) runs on the compositor loop after present and
+  recurs after every settled resize, which is why the floor was not lowered
+  to the 2560x1440 0.5x crossover.
+- The native IDE host (`gui_native_host.spl`) still defaults to software; the
+  band covers compositor GUI content windows only. `engine2d_auto_lane`'s GUI
+  workload and the web workload stay software.

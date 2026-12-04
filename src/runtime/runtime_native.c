@@ -5466,6 +5466,19 @@ static inline RtCoreString* rt_core_as_string_or_data(int64_t value) {
     return rt_core_string_from_data_pointer(value);
 }
 
+/* Fast borrowed byte view of `value`: zero-overhead RtCoreString* fast path,
+ * falling back to rt_text_view_abi for bare char* receivers (e.g. spl_str_slice
+ * from Stage-3/seed-compiled code). */
+static inline int rt_string_bytes_fast(int64_t value, const char** data, size_t* len) {
+    RtCoreString* s = rt_core_as_string_or_data(value);
+    if (s) {
+        *data = s->data;
+        *len = (size_t)s->len;
+        return 1;
+    }
+    return rt_text_view_abi(value, data, len);
+}
+
 int64_t rt_string_len(int64_t string) {
     RtCoreString* s = rt_core_as_string(string);
     if (s) return (int64_t)s->len;
@@ -5580,18 +5593,20 @@ int64_t rt_string_bytes(int64_t string) {
 }
 
 int64_t rt_string_chars(int64_t string) {
-    RtCoreString* s = rt_core_as_string_or_data(string);
-    SplArray* chars = rt_array_new(s ? (int64_t)s->len : 0);
+    const char* s_data;
+    size_t s_len;
+    int has_str = rt_string_bytes_fast(string, &s_data, &s_len);
+    SplArray* chars = rt_array_new(has_str ? (int64_t)s_len : 0);
     if (!chars) return rt_core_nil();
-    if (!s) return (int64_t)(uintptr_t)chars;
+    if (!has_str) return (int64_t)(uintptr_t)chars;
 
-    for (uint64_t i = 0; i < s->len;) {
-        uint8_t lead = (uint8_t)s->data[i];
+    for (uint64_t i = 0; i < (uint64_t)s_len;) {
+        uint8_t lead = (uint8_t)s_data[i];
         uint64_t width = 1;
-        if (lead >= 0xc2 && lead <= 0xdf && i + 2 <= s->len) width = 2;
-        else if (lead >= 0xe0 && lead <= 0xef && i + 3 <= s->len) width = 3;
-        else if (lead >= 0xf0 && lead <= 0xf4 && i + 4 <= s->len) width = 4;
-        rt_array_push(chars, rt_string_new((const uint8_t*)s->data + i, width));
+        if (lead >= 0xc2 && lead <= 0xdf && i + 2 <= (uint64_t)s_len) width = 2;
+        else if (lead >= 0xe0 && lead <= 0xef && i + 3 <= (uint64_t)s_len) width = 3;
+        else if (lead >= 0xf0 && lead <= 0xf4 && i + 4 <= (uint64_t)s_len) width = 4;
+        rt_array_push(chars, rt_string_new((const uint8_t*)s_data + i, width));
         i += width;
     }
     return (int64_t)(uintptr_t)chars;
@@ -7106,10 +7121,16 @@ int64_t rt_string_starts_with(int64_t value, int64_t prefix) {
 }
 
 int64_t rt_string_ends_with(int64_t value, int64_t suffix) {
-    RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* p = rt_core_as_string_or_data(suffix);
-    if (!s || !p || p->len > s->len) return 0;
-    return p->len == 0 || memcmp(s->data + (s->len - p->len), p->data, (size_t)p->len) == 0;
+    const char* s_data;
+    size_t s_len;
+    const char* p_data;
+    size_t p_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(suffix, &p_data, &p_len) ||
+            p_len > s_len) {
+        return 0;
+    }
+    return p_len == 0 || memcmp(s_data + (s_len - p_len), p_data, p_len) == 0;
 }
 
 /* Bug (native_chr_builtin_no_lowering, 2026-07-18): `.chr()`/`.to_char()`
@@ -7175,16 +7196,21 @@ static const uint8_t* rt_string_find_bytes(const uint8_t* bytes, size_t size,
 }
 
 int64_t rt_string_find(int64_t value, int64_t needle_value) {
-    RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* n = rt_core_as_string_or_data(needle_value);
-    if (!s || !n) return -1;
-    if (n->len == 0) return 0;
+    const char* s_data;
+    size_t s_len;
+    const char* n_data;
+    size_t n_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(needle_value, &n_data, &n_len)) {
+        return -1;
+    }
+    if (n_len == 0) return 0;
     /* BYTE offset (owner decision 2026-11-13, ADR-005 "Staging"): index_of is
      * in the byte family with substring/slice(a, b)/byte_at, bounded by
      * byte_len(). Matches the Rust runtime rt_string_find. */
-    const uint8_t* bytes = (const uint8_t*)s->data;
-    const uint8_t* match = rt_string_find_bytes(bytes, (size_t)s->len,
-        (const uint8_t*)n->data, (size_t)n->len);
+    const uint8_t* bytes = (const uint8_t*)s_data;
+    const uint8_t* match = rt_string_find_bytes(bytes, s_len,
+        (const uint8_t*)n_data, n_len);
     return match == NULL ? -1 : (int64_t)(match - bytes);
 }
 
@@ -7195,32 +7221,42 @@ int64_t rt_string_index_of(int64_t value, int64_t needle) {
 }
 
 int64_t rt_text_find(int64_t value, int64_t needle, int64_t start) {
-    RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* n = rt_core_as_string_or_data(needle);
-    if (!s || !n) return -1;
+    const char* s_data;
+    size_t s_len;
+    const char* n_data;
+    size_t n_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(needle, &n_data, &n_len)) {
+        return -1;
+    }
     /* Negative start clamps to 0 (the two-arg index_of contract; matches the
      * Rust runtime crate and simple_core impls). */
     if (start < 0) start = 0;
     /* `start` and the answer are BYTE offsets (owner decision 2026-11-13,
      * ADR-005 "Staging"); matches the Rust runtime rt_text_find. */
-    int64_t hay_len = (int64_t)s->len;
-    if (n->len == 0) return start <= hay_len ? start : hay_len;
-    if (start >= hay_len || n->len > s->len) return -1;
-    for (uint64_t i = (uint64_t)start; i + n->len <= s->len; i++) {
-        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) return (int64_t)i;
+    int64_t hay_len = (int64_t)s_len;
+    if (n_len == 0) return start <= hay_len ? start : hay_len;
+    if (start >= hay_len || n_len > s_len) return -1;
+    for (uint64_t i = (uint64_t)start; i + (uint64_t)n_len <= (uint64_t)s_len; i++) {
+        if (memcmp(s_data + i, n_data, n_len) == 0) return (int64_t)i;
     }
     return -1;
 }
 
 int64_t rt_string_rfind(int64_t value, int64_t needle) {
-    RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* n = rt_core_as_string_or_data(needle);
-    if (!s || !n) return -1;
+    const char* s_data;
+    size_t s_len;
+    const char* n_data;
+    size_t n_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(needle, &n_data, &n_len)) {
+        return -1;
+    }
     /* BYTE offset, like index_of / find (owner decision 2026-11-13). */
-    if (n->len == 0) return (int64_t)s->len;
-    if (n->len > s->len) return -1;
-    for (uint64_t i = s->len - n->len + 1; i-- > 0;) {
-        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) {
+    if (n_len == 0) return (int64_t)s_len;
+    if (n_len > s_len) return -1;
+    for (uint64_t i = (uint64_t)(s_len - n_len) + 1; i-- > 0;) {
+        if (memcmp(s_data + i, n_data, n_len) == 0) {
             return (int64_t)i;
         }
     }
@@ -7549,9 +7585,9 @@ int64_t rt_string_to_float(int64_t value) {
     return rt_value_float(parsed);
 }
 
-static int64_t rt_string_split_byte(const RtCoreString* s, uint8_t delimiter) {
-    const uint8_t* begin = (const uint8_t*)s->data;
-    const uint8_t* end = begin + s->len;
+static int64_t rt_string_split_byte(const char* data, size_t len, uint8_t delimiter) {
+    const uint8_t* begin = (const uint8_t*)data;
+    const uint8_t* end = begin + len;
     const uint8_t* start = begin;
     const uint8_t* found;
     uint64_t count = 1;
@@ -7572,17 +7608,22 @@ static int64_t rt_string_split_byte(const RtCoreString* s, uint8_t delimiter) {
 }
 
 int64_t rt_string_split(int64_t value, int64_t delimiter) {
-    RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* d = rt_core_as_string_or_data(delimiter);
-    if (!s || !d) return rt_core_nil();
-    if (d->len == 0) return rt_string_chars(value);
-    if (d->len == 1) return rt_string_split_byte(s, (uint8_t)d->data[0]);
+    const char* s_data;
+    size_t s_len;
+    const char* d_data;
+    size_t d_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(delimiter, &d_data, &d_len)) {
+        return rt_core_nil();
+    }
+    if (d_len == 0) return rt_string_chars(value);
+    if (d_len == 1) return rt_string_split_byte(s_data, s_len, (uint8_t)d_data[0]);
 
     uint64_t count = 1;
-    for (uint64_t i = 0; i + d->len <= s->len;) {
-        if (memcmp(s->data + i, d->data, (size_t)d->len) == 0) {
+    for (uint64_t i = 0; i + (uint64_t)d_len <= (uint64_t)s_len;) {
+        if (memcmp(s_data + i, d_data, d_len) == 0) {
             count++;
-            i += d->len;
+            i += (uint64_t)d_len;
         } else {
             i++;
         }
@@ -7592,39 +7633,47 @@ int64_t rt_string_split(int64_t value, int64_t delimiter) {
     if (!parts) return rt_core_nil();
     uint64_t start = 0;
     uint64_t i = 0;
-    while (i + d->len <= s->len) {
-        if (memcmp(s->data + i, d->data, (size_t)d->len) == 0) {
-            rt_array_push(parts, rt_string_new((const uint8_t*)s->data + start, i - start));
-            i += d->len;
+    while (i + (uint64_t)d_len <= (uint64_t)s_len) {
+        if (memcmp(s_data + i, d_data, d_len) == 0) {
+            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, i - start));
+            i += (uint64_t)d_len;
             start = i;
         } else {
             i++;
         }
     }
-    rt_array_push(parts, rt_string_new((const uint8_t*)s->data + start, s->len - start));
+    rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start));
     return (int64_t)(uintptr_t)parts;
 }
 
 int64_t rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit) {
-    RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* d = rt_core_as_string_or_data(delimiter);
-    if (!s || !d) return rt_core_nil();
+    const char* s_data;
+    size_t s_len;
+    const char* d_data;
+    size_t d_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(delimiter, &d_data, &d_len)) {
+        return rt_core_nil();
+    }
     if (limit <= 0) return rt_string_split(value, delimiter);
     if (limit == 1) {
         SplArray* one = rt_array_new(1);
         if (!one) return rt_core_nil();
-        rt_array_push(one, value);
+        int64_t elem = rt_core_as_string_or_data(value)
+            ? value
+            : rt_string_new((const uint8_t*)s_data, (uint64_t)s_len);
+        rt_array_push(one, elem);
         return (int64_t)(uintptr_t)one;
     }
-    if (d->len == 0) {
+    if (d_len == 0) {
         SplArray* parts = rt_array_new(limit);
         if (!parts) return rt_core_nil();
         uint64_t start = 0;
-        while (start < s->len && parts->len < limit - 1) {
-            rt_array_push(parts, rt_string_new((const uint8_t*)s->data + start, 1));
+        while (start < (uint64_t)s_len && parts->len < limit - 1) {
+            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, 1));
             start++;
         }
-        rt_array_push(parts, rt_string_new((const uint8_t*)s->data + start, s->len - start));
+        rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start));
         return (int64_t)(uintptr_t)parts;
     }
     SplArray* parts = rt_array_new(limit);
@@ -7632,17 +7681,17 @@ int64_t rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit) {
     uint64_t start = 0;
     uint64_t i = 0;
     int64_t count = 1;
-    while (i + d->len <= s->len && count < limit) {
-        if (memcmp(s->data + i, d->data, (size_t)d->len) == 0) {
-            rt_array_push(parts, rt_string_new((const uint8_t*)s->data + start, i - start));
-            i += d->len;
+    while (i + (uint64_t)d_len <= (uint64_t)s_len && count < limit) {
+        if (memcmp(s_data + i, d_data, d_len) == 0) {
+            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, i - start));
+            i += (uint64_t)d_len;
             start = i;
             count++;
         } else {
             i++;
         }
     }
-    rt_array_push(parts, rt_string_new((const uint8_t*)s->data + start, s->len - start));
+    rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start));
     return (int64_t)(uintptr_t)parts;
 }
 
