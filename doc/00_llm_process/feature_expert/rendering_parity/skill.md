@@ -248,7 +248,7 @@ separators or `..` and equal comparisons are rejected without publishing.
   Seed bec67a7cec4, base
   5f73c81b490, px over tol 8: tab-bar 4x 7 -> 0, forms-media 4x 3 -> 0.
   Every 4x catalog page now has max_delta <= 8. 1x is byte-identical.
-  Probe: `clang++ ftp.cpp` against `libskia.a` + `libfreetype2.a` from the
+  Probe: a clang++ program against `libskia.a` + `libfreetype2.a` from the
   same out dir (`-I third_party/externals/freetype/include
   -I third_party/freetype2/include/freetype-no-type1`). FT_Load_Glyph
   (NO_HINTING), FT_Outline_Translate by the quarter phase, decompose into an
@@ -259,9 +259,10 @@ separators or `..` and equal comparisons are rejected without publishing.
   the probe gave Simple's mask cell for cell, which proved the AAA port
   exact before any edit.
 - forms-media 1x 1 px (unfixed): blue fringe 0xe0 vs Chrome 0xef at device
-  (111, 247), one px left of the select label `A` foot (bottom row). The
-  hinted points match FreeType light hinting, so the cause is in the LCD
-  mask bounds or filter spill, not the outline.
+  (111, 247), one px left of the select label `A` foot (bottom row). Cause
+  not established. Checked only: Liberation Sans `A` light-hinted points at
+  13.33 px (26.6 size 853) equal FreeType's; the label's own size was not
+  confirmed, and no LCD probe was run.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
