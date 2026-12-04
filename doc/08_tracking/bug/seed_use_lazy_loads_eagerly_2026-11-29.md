@@ -279,7 +279,11 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      (`val` / `let` / `export` / ... or a bare `NAME = value`, continuation
      lines included) that is not only literals (numbers, plain strings,
      `true` / `false` / `None` / `nil`, a unary minus, list / tuple / dict
-     brackets, earlier literal globals: an allowlist, since Fable round 4
+     brackets, earlier literal globals, and `T(...)` of a struct or class of
+     the same module with no `new` / `__init__` / `init` / `constructor`
+     member or decorator, whose arguments are these or the module's
+     function names -- needed by
+     `src/lib/nogc_sync_mut/io/group_process_owner.spl:32`: an allowlist, since Fable round 4
      found `export G = side()`, `G = Holder.make` and `G = 3 |> sidep`
      past the earlier call-shape check), a column-0 line the scan does not
      recognise, an unreadable file, `use` lines that do not parse, or a

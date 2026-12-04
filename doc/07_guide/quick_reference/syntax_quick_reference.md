@@ -306,7 +306,10 @@ use lazy app.tools.heavy.*          # glob
     `mod x:` body; a global initializer (`val`, `let`, `export`, ... or a bare
     `NAME = value`, its continuation lines included) that is not only
     literals (numbers, plain strings, `true` / `false` / `None` / `nil`, a
-    unary minus, list / tuple / dict brackets, earlier literal globals); a column-0
+    unary minus, list / tuple / dict brackets, earlier literal globals, and
+    `T(...)` of a struct or class of the same module with no `new` /
+    `__init__` / `init` / `constructor` member or decorator, whose arguments
+    are these or the module's function names); a column-0
     line the scan does not recognise (a bodiless `mod a.b` only declares `b`;
     any other top-level statement (a call, `print`, a compound assignment),
     a decorator and an attribute such as `@init` or
