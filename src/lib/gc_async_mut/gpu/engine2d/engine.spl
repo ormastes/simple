@@ -226,6 +226,10 @@ fn engine2d_platform_allows_hosted_gpu_probes(platform: text) -> bool:
     val canonical = platform.trim().lower()
     not canonical.contains("baremetal") and not canonical.contains("simpleos")
 
+fn _is_vulkan_family_backend(name: text) -> bool:
+    """True for native Vulkan and its emulation aliases backed by VulkanBackend."""
+    name == "vulkan" or name == "metal-on-vulkan" or name == "directx-on-vulkan"
+
 fn engine2d_is_hosted_hardware_backend(canonical: text) -> bool:
     if canonical == "baremetal" or canonical == "virtio_gpu":
         return false
@@ -1852,6 +1856,19 @@ class Engine2D with DrawIrRenderTarget:
         self.cuda_vulkan_backend = Some(cv)
         self.backend = cv
 
+    me _metal_primitive_target() -> MetalBackend?:
+        """Metal handle for PRIMITIVE routing -- nil unless selected and initialized."""
+        if self.selected_backend_name != "metal":
+            return None
+        if val Some(metal) = self.metal_backend:
+            if not metal.initialized:
+                return None
+        self.metal_backend
+
+    me _store_metal(metal: MetalBackend):
+        self.metal_backend = Some(metal)
+        self.backend = metal
+
     # @allow(primitive_api): diagnostic counters/predicates for the cuda_vulkan lane, same shape as existing Engine2D diagnostics
     fn cuda_vulkan_frame_poisoned() -> bool:
         """True once a failed submit or font failure poisoned the hybrid frame."""
@@ -2122,8 +2139,9 @@ class Engine2D with DrawIrRenderTarget:
         if not vulkan.init_with_session(width, height, parent.session):
             return Err(if vulkan.last_error == "": "shared-vulkan-surface-init-failed" else: vulkan.last_error)
         vulkan.enable_frame_batching()
+        val capability = vulkan.capability()
         var child = Engine2D(
-            backend: vulkan, capability: backend_capability_default(),
+            backend: vulkan, capability: capability,
             baremetal_backend: None, virtio_gpu_backend: None,
             cuda_backend: None, vulkan_backend: Some(vulkan),
             vulkan_font_state_unknown: false,
@@ -2156,8 +2174,9 @@ class Engine2D with DrawIrRenderTarget:
         if not vulkan.init_with_session_borrowed_fb(width, height, parent.session, scratch_fb):
             return self.create_shared_vulkan_offscreen(width, height)
         vulkan.enable_frame_batching()
+        val capability = vulkan.capability()
         var child = Engine2D(
-            backend: vulkan, capability: backend_capability_default(),
+            backend: vulkan, capability: capability,
             baremetal_backend: None, virtio_gpu_backend: None,
             cuda_backend: None, vulkan_backend: Some(vulkan),
             vulkan_font_state_unknown: false,
@@ -2253,8 +2272,9 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "cuda_vulkan":
             var cv = CudaVulkanBackend.create()
             if cv.init(width, height):
+                val capability = cv.capability()
                 return Ok(Engine2D(
-                    backend: cv, capability: backend_capability_default(),
+                    backend: cv, capability: capability,
                     baremetal_backend: None, virtio_gpu_backend: None,
                     cuda_backend: None, cuda_vulkan_backend: Some(cv),
                     vulkan_backend: None,
@@ -2274,8 +2294,9 @@ class Engine2D with DrawIrRenderTarget:
             var vulkan = VulkanBackend.create()
             if vulkan.init_shared_with_retry(width, height):
                 vulkan.enable_frame_batching()
+                val capability = vulkan.capability()
                 return Ok(Engine2D(
-                    backend: vulkan, capability: backend_capability_default(),
+                    backend: vulkan, capability: capability,
                     baremetal_backend: None, virtio_gpu_backend: None,
                     cuda_backend: None, vulkan_backend: Some(vulkan),
                     vulkan_font_state_unknown: false,
@@ -2310,9 +2331,24 @@ class Engine2D with DrawIrRenderTarget:
             # path gated by a real vkd3d/Vulkan ICD probe and honestly reported
             # as "directx-software-emulation".
             var dx_vk = VulkanBackend.create()
-            if dx_vk.init(width, height):
+            if dx_vk.init_shared_with_retry(width, height):
                 dx_vk.enable_frame_batching()
-                return Ok(Engine2D(backend: dx_vk, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "directx-on-vulkan"))
+                val capability = dx_vk.capability()
+                return Ok(Engine2D(
+                    backend: dx_vk, capability: capability,
+                    baremetal_backend: None, virtio_gpu_backend: None,
+                    cuda_backend: None, vulkan_backend: Some(dx_vk),
+                    vulkan_font_state_unknown: false,
+                    last_vulkan_font_evidence: None, metal_backend: None,
+                    opencl_backend: None, rocm_backend: None,
+                    software_backend: None, font_owner: Engine2DFontOwner.new(),
+                    last_font_execution_attempts: [],
+                    last_font_execution_target: "",
+                    w: width, h: height,
+                    pacing: make_frame_pacing_counters(),
+                    selected_backend_name: "directx-on-vulkan"))
+            if dx_vk.last_error != "":
+                return Err("backend unavailable: directx-on-vulkan: " + dx_vk.last_error)
 
         if requested_backend == "opencl":
             var opencl = OpenClBackend.create()
@@ -2346,9 +2382,24 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "metal-on-vulkan":
             # Compatibility stays explicit: strict "metal" never claims this lane.
             var metal_vk = VulkanBackend.create()
-            if metal_vk.init(width, height):
+            if metal_vk.init_shared_with_retry(width, height):
                 metal_vk.enable_frame_batching()
-                return Ok(Engine2D(backend: metal_vk, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "metal-on-vulkan"))
+                val capability = metal_vk.capability()
+                return Ok(Engine2D(
+                    backend: metal_vk, capability: capability,
+                    baremetal_backend: None, virtio_gpu_backend: None,
+                    cuda_backend: None, vulkan_backend: Some(metal_vk),
+                    vulkan_font_state_unknown: false,
+                    last_vulkan_font_evidence: None, metal_backend: None,
+                    opencl_backend: None, rocm_backend: None,
+                    software_backend: None, font_owner: Engine2DFontOwner.new(),
+                    last_font_execution_attempts: [],
+                    last_font_execution_target: "",
+                    w: width, h: height,
+                    pacing: make_frame_pacing_counters(),
+                    selected_backend_name: "metal-on-vulkan"))
+            if metal_vk.last_error != "":
+                return Err("backend unavailable: metal-on-vulkan: " + metal_vk.last_error)
 
         if requested_backend == "rocm":
             var rocm = RocmBackend.create()
@@ -2405,8 +2456,9 @@ class Engine2D with DrawIrRenderTarget:
         var vulkan = VulkanBackend.create()
         if vulkan.init(width, height):
             vulkan.enable_frame_batching()
+            val capability = vulkan.capability()
             return Ok(Engine2D(
-                backend: vulkan, capability: backend_capability_default(),
+                backend: vulkan, capability: capability,
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
@@ -2424,8 +2476,9 @@ class Engine2D with DrawIrRenderTarget:
         var vulkan = VulkanBackend.create()
         if vulkan.init_shared_with_retry(width, height):
             vulkan.enable_frame_batching()
+            val capability = vulkan.capability()
             return Ok(Engine2D(
-                backend: vulkan, capability: backend_capability_default(),
+                backend: vulkan, capability: capability,
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
@@ -2448,8 +2501,9 @@ class Engine2D with DrawIrRenderTarget:
         var vulkan = VulkanBackend.create()
         if vulkan.init_window_present(width, height, vsync):
             vulkan.enable_frame_batching()
+            val capability = vulkan.capability()
             return Ok(Engine2D(
-                backend: vulkan, capability: backend_capability_default(),
+                backend: vulkan, capability: capability,
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
@@ -2471,8 +2525,9 @@ class Engine2D with DrawIrRenderTarget:
         if vulkan.init_external_window_present(
             kind, display, window, width, height, vsync):
             vulkan.enable_frame_batching()
+            val capability = vulkan.capability()
             return Ok(Engine2D(
-                backend: vulkan, capability: backend_capability_default(),
+                backend: vulkan, capability: capability,
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
@@ -3278,6 +3333,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.clear(color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.clear(color)
+            self._store_metal(metal_typed)
         else:
             self.backend.clear(color)
 
@@ -3300,6 +3359,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_rect(x, y, w, h, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_rect(x, y, w, h, color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_rect(x, y, w, h, color)
 
@@ -3322,6 +3385,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_rect_filled(x, y, w, h, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_rect_filled(x, y, w, h, color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_rect_filled(x, y, w, h, color)
 
@@ -3404,6 +3471,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_line(x1, y1, x2, y2, color, thickness)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_line(x1, y1, x2, y2, color, thickness)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_line(x1, y1, x2, y2, color, thickness)
 
@@ -3426,6 +3497,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_circle(cx, cy, r, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_circle(cx, cy, r, color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_circle(cx, cy, r, color)
 
@@ -3448,6 +3523,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_circle_filled(cx, cy, r, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_circle_filled(cx, cy, r, color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_circle_filled(cx, cy, r, color)
 
@@ -3470,6 +3549,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_rounded_rect(x, y, w, h, radius, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_rounded_rect(x, y, w, h, radius, color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_rounded_rect(x, y, w, h, radius, color)
 
@@ -3492,6 +3575,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
 
@@ -3514,6 +3601,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
 
@@ -3787,7 +3878,7 @@ class Engine2D with DrawIrRenderTarget:
         if not self.lcd_text:
             return false
         val name = self.selected_backend_name
-        name == "cpu" or name == "cpu_simd" or name == "software" or name == "vulkan" or name == "cuda_vulkan" or name == "cuda"
+        name == "cpu" or name == "cpu_simd" or name == "software" or _is_vulkan_family_backend(name) or name == "cuda_vulkan" or name == "cuda"
 
     me _font_batch_receipt(source: text, content_count: i64):
         """Print only when a staged batch lost its payload (see _font_batch_receipt_count)."""
@@ -3994,7 +4085,7 @@ class Engine2D with DrawIrRenderTarget:
                 if val Some(metal) = self.metal_backend:
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
                     quad_index = metal.draw_font_batch(x, y, batch, self.gray_preblend)
-                    self.metal_backend = Some(metal)
+                    self._store_metal(metal)
                     if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
                     attempts.push(if quad_index == batch.quads.len(): "metal:success" else: "metal:failed")
                     if quad_index == batch.quads.len(): winner = "metal"
@@ -4171,6 +4262,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.draw_text(x, y, text_val, color, font_size)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_text(x, y, text_val, color, font_size)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_text(x, y, text_val, color, font_size)
 
@@ -4251,7 +4346,7 @@ class Engine2D with DrawIrRenderTarget:
         This is the strict DrawIR device primitive boundary: unlike the normal
         routing policy it never tries CUDA, Metal, or CPU after Vulkan.
         """
-        if self.selected_backend_name != "vulkan" or self.vulkan_font_state_unknown:
+        if not _is_vulkan_family_backend(self.selected_backend_name) or self.vulkan_font_state_unknown:
             return false
         val config = engine2d_default_font_config_for(font_size, false)
         if not font_render_config_selection_supported(config):
@@ -4342,7 +4437,7 @@ class Engine2D with DrawIrRenderTarget:
 
     me draw_shaped_text_vulkan_only(x: i32, y: i32, glyph_run: DrawIrGlyphRunPayload, color: u32, font_size: i32) -> bool:
         """Draw a shaped run through the canonical Vulkan font batch only."""
-        if self.selected_backend_name != "vulkan" or self.vulkan_font_state_unknown:
+        if not _is_vulkan_family_backend(self.selected_backend_name) or self.vulkan_font_state_unknown:
             return false
         val config = engine2d_default_font_config_for(font_size, false)
         if not font_render_config_selection_supported(config):
@@ -4380,7 +4475,7 @@ class Engine2D with DrawIrRenderTarget:
             self.opencl_backend = opencl
         if val Some(metal) = self.metal_backend:
             metal.invalidate_font_atlas()
-            self.metal_backend = Some(metal)
+            self._store_metal(metal)
         val active_rocm = self.rocm_backend
         if active_rocm.is_some():
             val rocm = active_rocm.unwrap()
@@ -4451,7 +4546,7 @@ class Engine2D with DrawIrRenderTarget:
             self.opencl_backend = opencl
         if val Some(metal) = self.metal_backend:
             metal.invalidate_font_atlas()
-            self.metal_backend = Some(metal)
+            self._store_metal(metal)
         val active_rocm = self.rocm_backend
         if active_rocm.is_some():
             val rocm = active_rocm.unwrap()
@@ -4789,6 +4884,10 @@ class Engine2D with DrawIrRenderTarget:
                 x, y, text_buf.width, text_buf.height, text_buf.pixels)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_text_bg(x, y, text_val, fg, bg, font_size)
+            self._store_metal(metal_typed)
         else:
             emu_draw_text_bg(self.backend, x, y, text_val, fg, bg, font_size)
 
@@ -4811,6 +4910,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_image(x, y, w, h, pixels)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_image(x, y, w, h, pixels)
+            self._store_metal(metal_typed)
         else:
             self.backend.draw_image(x, y, w, h, pixels)
 
@@ -4828,6 +4931,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_ellipse(cv, cx, cy, rx, ry, color)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_ellipse(metal_typed, cx, cy, rx, ry, color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_ellipse(self.backend, cx, cy, rx, ry, color)
 
@@ -4845,6 +4952,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_ellipse_filled(cv, cx, cy, rx, ry, color)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_ellipse_filled(metal_typed, cx, cy, rx, ry, color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_ellipse_filled(self.backend, cx, cy, rx, ry, color)
 
@@ -4862,6 +4973,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_arc(cv, cx, cy, r, start_deg, end_deg, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_arc(metal_typed, cx, cy, r, start_deg, end_deg, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_arc(self.backend, cx, cy, r, start_deg, end_deg, color, thickness)
 
@@ -4879,6 +4994,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_bezier(cv, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_bezier(metal_typed, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_bezier(self.backend, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
 
@@ -4896,6 +5015,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_polygon_filled(cv, xs, ys, count, color)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_polygon_filled(metal_typed, xs, ys, count, color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_polygon_filled(self.backend, xs, ys, count, color)
 
@@ -4913,6 +5036,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_polyline(cv, xs, ys, count, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_polyline(metal_typed, xs, ys, count, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_polyline(self.backend, xs, ys, count, color, thickness)
 
@@ -4930,6 +5057,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_rect_thick(cv, x, y, w, h, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_rect_thick(x, y, w, h, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_rect_thick(self.backend, x, y, w, h, color, thickness)
 
@@ -4947,6 +5078,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_circle_thick(cv, cx, cy, r, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_circle_thick(metal_typed, cx, cy, r, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_circle_thick(self.backend, cx, cy, r, color, thickness)
 
@@ -4964,6 +5099,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_rounded_rect_outline(cv, x, y, w, h, radius, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_rounded_rect_outline(metal_typed, x, y, w, h, radius, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_rounded_rect_outline(self.backend, x, y, w, h, radius, color, thickness)
 
@@ -4987,6 +5126,10 @@ class Engine2D with DrawIrRenderTarget:
                 x, y, w, h, left_color, right_color)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_gradient_rect_h(self.backend, x, y, w, h, left_color, right_color)
 
@@ -5004,6 +5147,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_radial_gradient(cv, cx, cy, r, center_color, edge_color)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_radial_gradient(metal_typed, cx, cy, r, center_color, edge_color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_radial_gradient(self.backend, cx, cy, r, center_color, edge_color)
 
@@ -5021,6 +5168,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_linear_gradient_stops(cv, x, y, w, h, stop_colors, stop_positions, angle_deg)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_linear_gradient_stops(metal_typed, x, y, w, h, stop_colors, stop_positions, angle_deg)
+            self._store_metal(metal_typed)
         else:
             emu_draw_linear_gradient_stops(self.backend, x, y, w, h, stop_colors, stop_positions, angle_deg)
 
@@ -5038,6 +5189,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_radial_gradient_stops(cv, cx, cy, r, stop_colors, stop_positions)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_radial_gradient_stops(metal_typed, cx, cy, r, stop_colors, stop_positions)
+            self._store_metal(metal_typed)
         else:
             emu_draw_radial_gradient_stops(self.backend, cx, cy, r, stop_colors, stop_positions)
 
@@ -5147,6 +5302,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.draw_rect_blend(x, y, w, h, color)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_rect_blend(x, y, w, h, color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_rect_blend(self.backend, x, y, w, h, color)
 
@@ -5175,6 +5334,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.draw_image_blend(x, y, w, h, pixels)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_image_blend(x, y, w, h, pixels)
+            self._store_metal(metal_typed)
         else:
             # emu_* free-function route like draw_image_scaled: the AOT lane
             # also flags the `self.backend.<method>` trait-object call as a
@@ -5264,7 +5427,16 @@ class Engine2D with DrawIrRenderTarget:
         # "unknown property or method ... on Option".
         if val Some(metal) = self.metal_backend:
             val completed = metal.draw_image_blend_checked(dst_x, dst_y, width, height, pixels, opacity_milli)
-            self.metal_backend = Some(metal)
+            self._store_metal(metal)
+            return completed
+        false
+
+    me draw_cuda_vulkan_image_blend_checked(dst_x: i32, dst_y: i32, width: i32, height: i32, pixels: [u32], opacity_milli: i32) -> bool:
+        """Blend child pixels only through the active checked CudaVulkan path."""
+        if val Some(cv_found) = self.cuda_vulkan_backend:
+            var cv_typed: CudaVulkanBackend = cv_found
+            val completed = cv_typed.draw_image_blend_checked(dst_x, dst_y, width, height, pixels, opacity_milli)
+            self._store_cuda_vulkan(cv_typed)
             return completed
         false
 
@@ -5280,7 +5452,7 @@ class Engine2D with DrawIrRenderTarget:
     # DrawIrRenderTarget` (the mixin form) registers no vtable. See
     # doc/08_tracking/bug/native_with_trait_impl_no_vtable_duck_trap_2026-07-28.md
     me draw_ir_create_offscreen_engine(width: i32, height: i32) -> Result<Engine2D, text>:
-        if self.backend_name() == "vulkan":
+        if _is_vulkan_family_backend(self.backend_name()):
             val created = self.create_shared_vulkan_offscreen(width, height)
             match created:
                 Err(reason): Err(reason)
@@ -5309,15 +5481,20 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if readback.pixels.len() != width.to_i64() * height.to_i64():
             return false
-        if self.backend_name() == "vulkan":
-            if readback.source != "device_readback" or readback.backend_handle <= 0:
+        if _is_vulkan_family_backend(self.backend_name()):
+            if readback.source != "device_readback" or readback.backend_handle <= 0 or readback.device_identity <= 0:
                 return false
             return self.draw_vulkan_image_blend_checked(
                 dst_x, dst_y, width, height, readback.pixels, opacity_milli)
         if self.backend_name() == "metal":
-            if readback.source != "device_readback" or readback.backend_handle <= 0:
+            if readback.source != "device_readback" or readback.backend_handle <= 0 or readback.device_identity <= 0:
                 return false
             return self.draw_metal_image_blend_checked(
+                dst_x, dst_y, width, height, readback.pixels, opacity_milli)
+        elif self.backend_name() == "cuda_vulkan":
+            if readback.source != "device_readback" or readback.backend_handle <= 0 or readback.device_identity <= 0:
+                return false
+            return self.draw_cuda_vulkan_image_blend_checked(
                 dst_x, dst_y, width, height, readback.pixels, opacity_milli)
         var pixels = readback.pixels
         if opacity_milli < 1000:
@@ -5349,7 +5526,7 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
-        if self.backend_name() != "vulkan" or layer.backend_name() != "vulkan":
+        if not _is_vulkan_family_backend(self.backend_name()) or not _is_vulkan_family_backend(layer.backend_name()):
             return false
         if self.vulkan_font_state_unknown or layer.vulkan_font_state_unknown:
             return false
@@ -5379,7 +5556,7 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
-        if self.backend_name() != "vulkan" or layer.backend_name() != "vulkan":
+        if not _is_vulkan_family_backend(self.backend_name()) or not _is_vulkan_family_backend(layer.backend_name()):
             return false
         if self.vulkan_font_state_unknown or layer.vulkan_font_state_unknown:
             return false
@@ -5470,6 +5647,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_image_scaled(self.backend, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
         elif val Some(bm) = self.baremetal_backend:
             emu_draw_image_scaled(self.backend, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            self._store_metal(metal_typed)
         else:
             emu_draw_image_scaled(self.backend, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
 
@@ -5492,6 +5673,10 @@ class Engine2D with DrawIrRenderTarget:
                 dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_image_scaled_blend(metal_typed, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            self._store_metal(metal_typed)
         else:
             emu_draw_image_scaled_blend(self.backend, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
 
@@ -5509,6 +5694,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv: CudaVulkanBackend = cv_found
             emu_draw_triangle_outline(cv, x1, y1, x2, y2, x3, y3, color, thickness)
             self._store_cuda_vulkan(cv)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_triangle_outline(metal_typed, x1, y1, x2, y2, x3, y3, color, thickness)
+            self._store_metal(metal_typed)
         else:
             emu_draw_triangle_outline(self.backend, x1, y1, x2, y2, x3, y3, color, thickness)
 
@@ -5531,6 +5720,10 @@ class Engine2D with DrawIrRenderTarget:
             var cv_typed: CudaVulkanBackend = cv_found
             cv_typed.draw_blur_rect(x, y, w, h, radius)
             self._store_cuda_vulkan(cv_typed)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_blur_rect(metal_typed, x, y, w, h, radius)
+            self._store_metal(metal_typed)
         else:
             emu_draw_blur_rect(self.backend, x, y, w, h, radius)
 
@@ -5555,6 +5748,10 @@ class Engine2D with DrawIrRenderTarget:
             cv_typed.draw_shadow_rect(
                 x, y, w, h, offset_x, offset_y, blur_r, color)
             self._store_cuda_vulkan(cv_typed)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_shadow_rect(metal_typed, x, y, w, h, offset_x, offset_y, blur_r, color)
+            self._store_metal(metal_typed)
         else:
             emu_draw_shadow_rect(self.backend, x, y, w, h, offset_x, offset_y, blur_r, color)
 
@@ -5572,6 +5769,8 @@ class Engine2D with DrawIrRenderTarget:
         elif val Some(vulkan) = self._vulkan_primitive_target():
             self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
         elif val Some(cv) = self._cuda_vulkan_primitive_target():
+            self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+        elif val Some(metal) = self._metal_primitive_target():
             self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
         else:
             emu_draw_shadow_rect_outside(self.backend, x, y, w, h, offset_x, offset_y, blur_r, color, hx, hy, hw, hh)
@@ -5598,6 +5797,10 @@ class Engine2D with DrawIrRenderTarget:
             cv_typed.draw_image_transform(
                 dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
             self._store_cuda_vulkan(cv_typed)
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_image_transform(metal_typed, dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
+            self._store_metal(metal_typed)
         else:
             emu_draw_image_transform(self.backend, dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
 
@@ -5620,6 +5823,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.draw_rect_blend_mode(x, y, w, h, color, mode)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            emu_draw_rect_blend_mode(metal_typed, x, y, w, h, color, mode)
+            self._store_metal(metal_typed)
         else:
             emu_draw_rect_blend_mode(self.backend, x, y, w, h, color, mode)
 
@@ -5643,6 +5850,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.set_mask(mask_pixels, w, h)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.set_mask(mask_pixels, w, h)
+            self._store_metal(metal_typed)
         else:
             self.backend.set_mask(mask_pixels, w, h)
 
@@ -5666,6 +5877,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.clear_mask()
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.clear_mask()
+            self._store_metal(metal_typed)
         else:
             self.backend.clear_mask()
 
@@ -5689,6 +5904,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.set_clip(x, y, w, h)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.set_clip(x, y, w, h)
+            self._store_metal(metal_typed)
         else:
             self.backend.set_clip(x, y, w, h)
 
@@ -5712,6 +5931,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.clear_clip()
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.clear_clip()
+            self._store_metal(metal_typed)
         else:
             self.backend.clear_clip()
 
@@ -5734,6 +5957,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.present()
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            metal_typed.present()
+            self._store_metal(metal_typed)
         else:
             self.backend.present()
 
@@ -5787,6 +6014,11 @@ class Engine2D with DrawIrRenderTarget:
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
             return ok
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            val ok = metal_typed.submit_batch()
+            self._store_metal(metal_typed)
+            return ok
         else:
             return self.backend.submit_batch()
 
@@ -5822,6 +6054,11 @@ class Engine2D with DrawIrRenderTarget:
             val pixels = vulkan.read_pixels()
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+            return pixels
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            val pixels = metal_typed.read_pixels()
+            self._store_metal(metal_typed)
             return pixels
         else:
             return self.backend.read_pixels()
@@ -5884,6 +6121,11 @@ class Engine2D with DrawIrRenderTarget:
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
             readback
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            val readback = metal_typed.read_pixels_with_source()
+            self._store_metal(metal_typed)
+            readback
         else:
             self.backend.read_pixels_with_source()
 
@@ -5925,6 +6167,11 @@ class Engine2D with DrawIrRenderTarget:
             val readback = vulkan.read_pixels_region(x, y, width, height)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+            readback
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            val readback = metal_typed.read_pixels_region(x, y, width, height)
+            self._store_metal(metal_typed)
             readback
         else:
             self.backend.read_pixels_region(x, y, width, height)
@@ -6049,7 +6296,7 @@ class Engine2D with DrawIrRenderTarget:
             if val Some(software) = self.software_backend:
                 software.shutdown()
             return
-        if self.selected_backend_name == "vulkan":
+        if _is_vulkan_family_backend(self.selected_backend_name):
             if val Some(vulkan) = self.vulkan_backend:
                 vulkan.shutdown()
                 if vulkan.completion_unknown:
@@ -6069,6 +6316,7 @@ class Engine2D with DrawIrRenderTarget:
         if self.selected_backend_name == "metal":
             if val Some(metal) = self.metal_backend:
                 metal.shutdown()
+                self.metal_backend = None
                 return
         if self.selected_backend_name == "opencl":
             if val Some(opencl) = self.opencl_backend:
