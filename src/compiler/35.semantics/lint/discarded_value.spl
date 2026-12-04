@@ -1,7 +1,8 @@
 # Discarded statement value lint
 #
-# DISCARDED-VALUE-001: a `match` or `if/else` whose branches are all literal
-# values, in statement position, followed by more code            WARNING
+# DISCARDED-VALUE-001: a `match` or `if/else` whose branches are all pure values
+# (literal, name, field, f-string, arithmetic, array/tuple/struct), in statement
+# position, followed by more code                                  WARNING
 #
 # Why this exists
 # ---------------
@@ -11,8 +12,10 @@
 # Bug: doc/08_tracking/bug/trailing_match_in_if_body_value_discarded_2026-12-03.md
 #
 # Lint has no type information, so the rule is deliberately conservative:
-# it fires only when EVERY branch is a single-line literal (string, number,
-# true/false), every enclosing block up to the `fn` header is an
+# it fires only when EVERY branch is a single-line pure value (literal, name,
+# field access, f-string, arithmetic or comparison of those, array or tuple
+# literal, struct literal with named args; never a call or placeholder `pass*`)
+# and every enclosing block up to the `fn` header is an
 # `if`/`elif`/`else`/`for`/`while` block (so the construct is not an arm body
 # or a bound/returned expression), and more code follows it. Arms that are
 # statements, `return`, assignments or calls never fire. A construct followed
@@ -73,34 +76,208 @@ fn _dv_clean(lines: [text]) -> [text]:
 fn _dv_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
 
-fn _dv_is_literal(value: text) -> bool:
-    val t = value.trim()
+fn _dv_is_ident_start(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+fn _dv_is_ident_char(ch: text) -> bool:
+    _dv_is_ident_start(ch) or _dv_is_digit(ch)
+
+# Words that are statements (or absent values), never a dropped value.
+fn _dv_is_keyword(w: text) -> bool:
+    w == "_" or w.starts_with("pass") or w == "break" or w == "continue" or w == "return" or w == "nil" or w == "None" or w == "not" or w == "and" or w == "or" or w == "print"
+
+# End index of the operand starting at `i` in `t` (-1 when there is none): a
+# string (optional `f` prefix), a number, or a name / field-access chain.
+fn _dv_operand_end(t: text, i: i64) -> i64:
     val len = t.byte_len()
-    if t == "true" or t == "false":
-        return true
-    if len >= 2 and t.starts_with("\"") and t.ends_with("\"") and not t.starts_with("\"\"\""):
-        var i = 1
-        while i < len - 1:
-            val ch = t.substring(i, i + 1)
+    if i >= len:
+        return -1
+    var s = i
+    if t.substring(s, s + 1) == "f" and s + 1 < len and t.substring(s + 1, s + 2) == "\"":
+        s = s + 1
+    val ch = t.substring(s, s + 1)
+    if ch == "\"":
+        if _dv_at(t, s, 3) == "\"\"\"":
+            return -1
+        var k = s + 1
+        while k < len:
+            val c = t.substring(k, k + 1)
+            if c == "\\":
+                k = k + 2
+                continue
+            if c == "\"":
+                return k + 1
+            k = k + 1
+        return -1
+    if _dv_is_digit(ch):
+        var k = s
+        while k < len and (_dv_is_digit(t.substring(k, k + 1)) or t.substring(k, k + 1) == "_" or (t.substring(k, k + 1) == "." and k + 1 < len and _dv_is_digit(t.substring(k + 1, k + 2)))):
+            k = k + 1
+        return k
+    if _dv_is_ident_start(ch):
+        var k = s
+        var seg_start = s
+        while k <= len:
+            if k < len and _dv_is_ident_char(t.substring(k, k + 1)):
+                k = k + 1
+                continue
+            val word = t.substring(seg_start, k)
+            if seg_start == s and _dv_is_keyword(word):
+                return -1
+            if k < len and t.substring(k, k + 1) == "." and k + 1 < len and _dv_is_ident_start(t.substring(k + 1, k + 2)):
+                k = k + 1
+                seg_start = k
+                continue
+            return k
+    -1
+
+# Substring of `n` bytes at `i`, or "" when it would run past the end.
+fn _dv_at(t: text, i: i64, n: i64) -> text:
+    if i < 0 or i + n > t.byte_len():
+        return ""
+    t.substring(i, i + n)
+
+# Index of `needle` in `t`, -1 when absent.
+fn _dv_find(t: text, needle: text) -> i64:
+    var i = 0
+    while i + needle.byte_len() <= t.byte_len():
+        if _dv_at(t, i, needle.byte_len()) == needle:
+            return i
+        i = i + 1
+    -1
+
+fn _dv_skip_spaces(t: text, from: i64) -> i64:
+    var i = from
+    while i < t.byte_len() and t.substring(i, i + 1) == " ":
+        i = i + 1
+    i
+
+# Length of the binary operator at `i` (0 when none).
+fn _dv_operator_len(t: text, i: i64) -> i64:
+    val two = _dv_at(t, i, 2)
+    if two == "==" or two == "!=" or two == "<=" or two == ">=":
+        return 2
+    val one = _dv_at(t, i, 1)
+    if one == "+" or one == "-" or one == "*" or one == "/" or one == "%" or one == "<" or one == ">":
+        return 1
+    if _dv_at(t, i, 4) == "and ":
+        return 3
+    if _dv_at(t, i, 3) == "or ":
+        return 2
+    0
+
+# Operands joined by arithmetic / comparison / and / or operators; no calls,
+# indexing, assignment or other statement syntax.
+fn _dv_is_operand_expr(text_in: text) -> bool:
+    val t = text_in.trim()
+    val len = t.byte_len()
+    var i = 0
+    while true:
+        i = _dv_skip_spaces(t, i)
+        if _dv_at(t, i, 4) == "not ":
+            i = _dv_skip_spaces(t, i + 4)
+        elif _dv_at(t, i, 1) == "-":
+            i = i + 1
+        val e = _dv_operand_end(t, i)
+        if e < 0:
+            return false
+        i = _dv_skip_spaces(t, e)
+        if i >= len:
+            return true
+        val ol = _dv_operator_len(t, i)
+        if ol == 0:
+            return false
+        i = i + ol
+    false
+
+# Split `body` on top-level commas; [] when brackets are unbalanced or a part is empty.
+fn _dv_split_args(body: text) -> [text]:
+    var parts: [text] = []
+    var depth = 0
+    var in_str = false
+    var start = 0
+    val len = body.byte_len()
+    var i = 0
+    while i < len:
+        val ch = body.substring(i, i + 1)
+        if in_str:
             if ch == "\\":
                 i = i + 2
                 continue
             if ch == "\"":
-                return false
-            i = i + 1
-        return true
-    var start = 0
-    if len > 1 and t.starts_with("-"):
-        start = 1
-    if start >= len or not _dv_is_digit(t.substring(start, start + 1)):
+                in_str = false
+        elif ch == "\"":
+            in_str = true
+        elif ch == "(" or ch == "[":
+            depth = depth + 1
+        elif ch == ")" or ch == "]":
+            depth = depth - 1
+            if depth < 0:
+                return []
+        elif ch == "," and depth == 0:
+            parts.push(body.substring(start, i).trim())
+            start = i + 1
+        i = i + 1
+    parts.push(body.substring(start, len).trim())
+    if depth != 0 or in_str:
+        return []
+    for p in parts:
+        if p == "":
+            return []
+    parts
+
+# `name: expr` named struct-literal argument whose expr is a pure value.
+fn _dv_is_named_arg(arg: text) -> bool:
+    val colon = _dv_find(arg, ": ")
+    if colon < 1:
         return false
-    var j = start
-    while j < len:
-        val ch = t.substring(j, j + 1)
-        if not (_dv_is_digit(ch) or ch == "." or ch == "_"):
+    val name = arg.substring(0, colon)
+    val n = name.byte_len()
+    if not _dv_is_ident_start(name.substring(0, 1)):
+        return false
+    var k = 0
+    while k < n:
+        if not _dv_is_ident_char(name.substring(k, k + 1)):
             return false
-        j = j + 1
-    not t.ends_with(".")
+        k = k + 1
+    _dv_is_pure_value(arg.substring(colon + 2, arg.byte_len()))
+
+fn _dv_all_pure(parts: [text]) -> bool:
+    if parts.len() == 0:
+        return false
+    for p in parts:
+        if not _dv_is_pure_value(p):
+            return false
+    true
+
+# A single-line expression that is clearly a value and cannot be a statement:
+# literal, f-string, name, field access, arithmetic / comparison of those,
+# array / tuple literal, or a struct literal with named args. Calls never match.
+fn _dv_is_pure_value(value: text) -> bool:
+    val t = value.trim()
+    val len = t.byte_len()
+    if len == 0:
+        return false
+    if t.starts_with("[") and t.ends_with("]"):
+        return _dv_all_pure(_dv_split_args(t.substring(1, len - 1)))
+    if t.starts_with("(") and t.ends_with(")"):
+        return _dv_all_pure(_dv_split_args(t.substring(1, len - 1)))
+    val first = t.substring(0, 1)
+    if first >= "A" and first <= "Z" and t.ends_with(")"):
+        val paren = _dv_find(t, "(")
+        if paren > 0:
+            var k = 0
+            while k < paren and _dv_is_ident_char(t.substring(k, k + 1)):
+                k = k + 1
+            if k == paren:
+                val args = _dv_split_args(t.substring(paren + 1, len - 1))
+                if args.len() == 0:
+                    return false
+                for a in args:
+                    if not _dv_is_named_arg(a):
+                        return false
+                return true
+    _dv_is_operand_expr(t)
 
 # Value text of a `pattern: value` arm line ("" when the line has no inline value).
 fn _dv_arm_value(trimmed: text) -> text:
@@ -206,7 +383,7 @@ fn _dv_match_all_literal(lines: [text], i: i64, end: i64, ind: i64) -> bool:
                 arm_indent = a
             if a != arm_indent:
                 return false
-            if not _dv_is_literal(_dv_arm_value(lines[j].trim())):
+            if not _dv_is_pure_value(_dv_arm_value(lines[j].trim())):
                 return false
             arms = arms + 1
         j = j + 1
@@ -220,7 +397,7 @@ fn _dv_branch_literal_end(lines: [text], i: i64, ind: i64) -> i64:
     while j < end:
         if not _dv_skippable(lines[j]):
             count = count + 1
-            if not _dv_is_literal(lines[j].trim()):
+            if not _dv_is_pure_value(lines[j].trim()):
                 return -1
         j = j + 1
     if count == 1:
