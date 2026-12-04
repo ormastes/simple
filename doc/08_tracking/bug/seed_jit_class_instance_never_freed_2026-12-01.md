@@ -1352,6 +1352,67 @@ Evidence (`MemoryMax=12G`, `SIMPLE_MEM_HARDEN=1`,
 Not ported here: Fix 5/Fix 6 heap-field ownership summaries and the S1–S3
 proven-unique scalar array release on the pure-Simple MIR lane.
 
+## Pure-Simple twin, slice 5 (2026-12-04, todo 611): owned nested class-literal fields
+
+Slices 1 to 4 freed the outer block only. `val o = Outer(inner: Pt(x: i, y: 1), n: 2)`
+left the nested `Pt` block allocated on every iteration. Slice 5 ports the
+nested-literal half of Fix 5 to `returned_struct_free_v1.spl`, behind the same
+`free_literal_object_locals`.
+
+- **Plan** (`rsf_literal_owned_object_fields_v1`): only for a literal-bound
+  local with zero bare mentions (not lent, not a receiver, not aliased). A
+  field qualifies when it is initialised BY NAME with a literal of the field's
+  declared class type, and every outermost chain through it is `o.f.g` with
+  `g` a scalar field (read or written). A chain that binds, passes, stores,
+  returns, receives, replaces or goes deeper drops the field. Value-struct
+  fields, positional arguments and repeated names are kept.
+- **Confirmation**: `lower_struct_construct_core` resets
+  `last_literal_object_local` before each field value and records the fields
+  whose stored operand is the nested literal's own `Aggregate(Struct)` dest.
+  `maybe_register_literal_object_let_v1` frees the intersection with the plan
+  through `returned_struct_inner_syms`, so the inner guarded `rt_free` runs
+  inside the outer guard on fall-through, `return`, `break` and `continue`.
+- One level only. Array and string fields are not ported: array literals do
+  not run on the Cranelift JIT lane (probe 2026-12-04: `rt_array_push`
+  signature refused, `rt_value_int_wide` and `__simple_intrinsic_bounds_check`
+  unbound). An interpolated string field does run there; its release is left.
+
+Evidence. Pure-Simple compiler source run by the seed (copy of
+`bin/local/simple`, 54,601,824 bytes, sha256 prefix `1d9d1ae141b9cf55`),
+`MemoryMax=12G`.
+
+- MIR shape, `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`:
+  red 6 of 10 (four positives: 1 free where 2 are expected, 2 where 4), green
+  10 of 10. Negatives keep the inner block: bound, passed to a storing callee,
+  stored in a global, returned, used as a receiver, replaced, built from a
+  local, outer lent to its own method, positional, value struct, longer chain.
+- Executed code, `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`:
+  red 1 of 3 (8 frees where 14 are expected), green 3 of 3 with
+  `SIMPLE_MEM_HARDEN=1`. Two nested instances handed out before the churn
+  (returned through `o.inner`, parked in a global by a callee) are read after it.
+- Positive control (`OBJ_RELEASE_CONTROL=1`, the frees of `churn` doubled):
+  `SIMPLE_MEM_HARDEN: double free of block ... (size 16 bytes)`.
+- Mutation check: with the chain guard off (no field ever dropped) the exec
+  spec frees 16 blocks and the checksum is wrong (the kept instances are
+  poisoned), so the negatives catch a bad free.
+- Memory at 2,000,000 iterations, cgroup `memory.peak` of the run's scope
+  (compiler included): slice 5 on 2,139,164,672 and 2,083,053,568 bytes;
+  base (slices 1-4, `ec01b85fe68`) 2,400,317,440 and 2,289,700,864; release
+  off 2,586,730,496 and 2,587,959,296. Wall 71-72 s on, 63 s off (the seed
+  interpreting the compiler dominates).
+- Reruns, all green under `SIMPLE_MEM_HARDEN=1` with no pin moved:
+  `literal_object_local_release_spec` 16/16, `object_lend_factory_release_spec`
+  24/24, `object_method_lend_release_spec` 21/21,
+  `object_temp_conditional_factory_release_spec` 8/8,
+  `returned_struct_free_spec` 11/11, `returned_struct_arg_temp_free_spec`
+  15/15, `returned_struct_nested_free_spec` 9/9, `returned_result_free_spec`
+  16/16, and the four k1 exec specs 3/3, 6/6, 4/4, 3/3.
+
+Not changed: the per-symbol lend COUNT backstop. Every `Call` lowers through
+`lower_call` and every `MethodCall` through the dispatch confirm site, so a
+lend that is counted but never reaches a confirmation was not constructible;
+no spec could be made red, so per-site keys were not landed.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-03):

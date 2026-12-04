@@ -2166,6 +2166,7 @@ impl MirLowering:
         self.literal_bind_params = {}
         self.last_struct_value_copy_local = -1
         self.literal_object_release_syms = {}
+        self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
         self.arg_temp_enabled = self.free_returned_structs and self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
         self.reset_object_release_function_state_v1(fn_)
@@ -2488,7 +2489,11 @@ impl MirLowering:
         """Register `val p = Pt(..)` for block-end release when the binding holds
         the Aggregate(Struct) dest that lower_struct_construct_core just emitted."""
         val literal_local = self.last_literal_object_local
+        val owned_indices: [i64] = self.last_literal_object_owned_indices
+        val owned_names: [text] = self.last_literal_object_owned_names
         self.last_literal_object_local = -1
+        self.last_literal_object_owned_indices = []
+        self.last_literal_object_owned_names = []
         if not self.free_literal_object_locals:
             return
         # The binding of a literal holds that literal's block (a copy of the
@@ -2519,6 +2524,20 @@ impl MirLowering:
             return
         if self.returned_struct_release_frames.len() == 0:
             return
+        if self.literal_object_owned_field_plan.has(sym_id):
+            # slice 5: free a planned field only where this construction
+            # stored the nested literal's own Aggregate(Struct) dest raw.
+            val plan: [text] = self.literal_object_owned_field_plan[sym_id]
+            var inner: [i64] = []
+            var oi = 0
+            while oi < owned_names.len() and oi < owned_indices.len():
+                if rsf_name_index_v1(plan, owned_names[oi]) >= 0:
+                    # A leaf node of the inner-free tree (one level: no children).
+                    for word in rsf_tree_node_v1(owned_indices[oi], []):
+                        inner.push(word)
+                oi = oi + 1
+            if inner.len() > 0:
+                self.returned_struct_inner_syms[sym_id] = inner
         self.returned_struct_bound_locals[sym_id] = bound_local.id
         val top_idx = self.returned_struct_release_frames.len() - 1
         var top: [i64] = self.returned_struct_release_frames[top_idx]
@@ -3145,12 +3164,113 @@ impl MirLowering:
             return
         if is_literal:
             self.literal_object_release_syms[sid] = true
+            if bare == 0:
+                # slice 5: never mentioned whole, so only field chains reach
+                # the nested literals the outer literal stores.
+                val owned = self.rsf_literal_owned_object_fields_v1(fn_.body, sid, init_expr, object_symbol)
+                if owned.len() > 0:
+                    self.literal_object_owned_field_plan[sid] = owned
         else:
             self.factory_object_release_syms[sid] = factory_link
         if lends > 0:
             self.object_lend_expected[sid] = lends
             self.object_lend_symbol[sid] = object_symbol
             self.object_lend_confirmed[sid] = 0
+
+    fn rsf_class_layout_key_v1(symbol_id: i64) -> text:
+        """struct_field_order key of a non-generic class, else "" (value
+        structs are copied on store, so their fields are never owned here)."""
+        if self.rsf_object_symbol_ok_v1(symbol_id) < 0:
+            return ""
+        val sym_opt: HirSymbol? = self.symbols.get_symbol_raw(symbol_id)
+        if val sym = sym_opt:
+            val s: HirSymbol = sym
+            if s.kind != SymbolKind.Class or self.struct_field_order_conflict_warned.contains(s.name):
+                return ""
+            if self.struct_field_order.has(s.name) and self.struct_field_hir_type.has(s.name):
+                return s.name
+        ""
+
+    fn rsf_layout_field_is_scalar_v1(layout: text, field_name: text) -> bool:
+        val fidx = rsf_name_index_v1(self.struct_field_order[layout], field_name)
+        val types: [HirType] = self.struct_field_hir_type[layout]
+        fidx >= 0 and fidx < types.len() and rsf_type_is_primitive_scalar_v1(types[fidx])
+
+    me rsf_literal_owned_object_fields_v1(body: HirBlock, target_id: i64, init_expr: HirExpr, object_symbol: i64) -> [text]:
+        """Slice 5 (todo 611, twin of the nested-literal half of the seed's Fix 5):
+        names of the fields of the class literal `init_expr` (bound to
+        `target_id`) that are initialised by name with a literal of the field's
+        declared class type and that every chain through reads or writes as
+        `o.f.g` with `g` a scalar field. Any other chain through `f` (bound,
+        passed, stored, returned, a receiver, replaced, longer) keeps `f`.
+        Positional arguments are not resolved here: their fields are kept."""
+        val outer_key = self.rsf_class_layout_key_v1(object_symbol)
+        if outer_key == "":
+            return []
+        val outer_names: [text] = self.struct_field_order[outer_key]
+        val outer_types: [HirType] = self.struct_field_hir_type[outer_key]
+        var names: [text] = []
+        var values: [HirExpr] = []
+        match init_expr.kind:
+            case HirExprKind.StructLit(_, fields):
+                for field in fields:
+                    names.push(field.0)
+                    values.push(field.1)
+            case HirExprKind.Call(_, args, _):
+                for call_arg in args:
+                    if call_arg.has_name:
+                        names.push(call_arg.name)
+                        values.push(call_arg.value)
+            case _: ()
+        var owned: [text] = []
+        var owned_keys: [text] = []
+        var vi = 0
+        while vi < names.len():
+            if rsf_name_index_v1(names, names[vi]) != vi:
+                # A repeated field name: which initializer is stored is not decided here.
+                return []
+            val fidx = rsf_name_index_v1(outer_names, names[vi])
+            if fidx >= 0 and fidx < outer_types.len():
+                val nested_symbol = self.rsf_object_literal_symbol_v1(values[vi])
+                if nested_symbol >= 0 and self.rsf_object_type_symbol_v1(outer_types[fidx]) == nested_symbol:
+                    val nested_key = self.rsf_class_layout_key_v1(nested_symbol)
+                    if nested_key != "":
+                        owned.push(names[vi])
+                        owned_keys.push(nested_key)
+            vi = vi + 1
+        if owned.len() == 0:
+            return []
+        var dropped: Dict<text, bool> = {}
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            var descend = true
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Field(_, _, _):
+                            if rsf_field_chain_root_v1(expr) == target_id:
+                                # The outermost chain rooted at the local: its
+                                # inner Field nodes are prefixes, not uses.
+                                descend = false
+                                val chain = self.rsf_field_chain_names_v1(expr)
+                                if chain.len() > 0:
+                                    val oi = rsf_name_index_v1(owned, chain[0])
+                                    if oi >= 0:
+                                        if chain.len() != 2 or not self.rsf_layout_field_is_scalar_v1(owned_keys[oi], chain[1]):
+                                            dropped[chain[0]] = true
+                        case _: ()
+                case _: ()
+            if descend:
+                for child in hir_children_of(node):
+                    work = work.push(child)
+        var kept: [text] = []
+        for name in owned:
+            if not dropped.has(name):
+                kept.push(name)
+        kept
 
     me emit_object_release_for_sym_v1(sid: i64):
         """One release of a registered sym on the current edge."""
