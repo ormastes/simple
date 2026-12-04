@@ -164,7 +164,7 @@ separators or `..` and equal comparisons are rejected without publishing.
   interiors [254k+1, 254k+255), clip one px past the interior); a path
   crossing a tile line is chopped there by SkEdgeClipper, which changes the
   AA of the nearby pixels. An untiled libskia harness was 10 px off Chrome on
-  an r=48 corner crossing y=512, the 254/1 tiled harness 0 (max delta 1);
+  an r=48 corner crossing a tile line (y=509), the 254/1 tiled harness 0 (max delta 1);
   the port's `clip` argument replays it. 2026-12-04, seed f43f68c218e, base
   4165f2dbdf6, tol-8 px 4x: tab-bar 518 -> 336 (rest is the text tie),
   forms-media 672 -> 501, animation 488 -> 379, html 230 -> 220, overview
@@ -172,6 +172,8 @@ separators or `..` and equal comparisons are rejected without publishing.
   identical. Chrome-GPU column raised (tab-bar 375 -> 601; Ganesh is untiled).
   stroked_rrect_border_aaa_4x_chrome159_spec. Non-uniform rings keep the old
   per-side painter; the paint_primitives software twin is unchanged.
+  Ceiling: the grid is anchored at the root layer origin (page device px,
+  no scroll); a composited or scrolled layer has its own tile grid.
 - Mid-line pen origins are LayoutUnit sums; milli-px carries drift about half a
   milli per item unless snapped (inline_pen_origin_layout_unit_drift_chrome159_spec).
 
