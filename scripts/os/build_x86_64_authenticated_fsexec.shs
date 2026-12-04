@@ -1,6 +1,8 @@
 #!/bin/sh
 # Sign an existing nonce-patched x86_64 /FSEXEC.ELF for loader admission.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 fail() { echo "x86-64-auth-fsexec-builder: $*" >&2; exit 1; }
 [ "$#" -eq 4 ] || fail 'usage: OUTPUT_DIR KERNEL_ELF SIGNING_KEY_PEM PUBLIC_KEY_PEM'
@@ -40,13 +42,13 @@ message: .ascii "hello from SimpleOS LLVM\n"
 EOF
 clang --target=x86_64-unknown-none-elf -c -ffreestanding -nostdlib "$work/hello.S" -o "$work/hello.o"
 ld.lld -m elf_x86_64 -static --build-id=none -z max-page-size=4096 -e _start -Ttext=0x201000 "$work/hello.o" -o "$work/FSEXEC.ELF"
-image_hash=$(sha256sum "$work/FSEXEC.ELF" | awk '{print $1}')
-kernel_hash=$(sha256sum "$kernel" | awk '{print $1}')
+image_hash=$(host_sha256_file "$work/FSEXEC.ELF" || :)
+kernel_hash=$(host_sha256_file "$kernel" || :)
 openssl pkey -pubin -in "$public_key" -outform DER -out "$work/public.der" >/dev/null 2>&1
 pub_size=$(wc -c < "$work/public.der" | tr -d ' ')
 [ "$pub_size" -ge 32 ] || fail 'public key DER too short'
 dd if="$work/public.der" of="$work/public.raw" bs=1 skip=$((pub_size - 32)) count=32 2>/dev/null
-trust_hash=$(sha256sum "$work/public.raw" | awk '{print $1}')
+trust_hash=$(host_sha256_file "$work/public.raw" || :)
 contract_tool=${SIMPLEOS_X86_64_AUTH_CONTRACT_TOOL:-}
 [ -x "$contract_tool" ] || fail 'SIMPLEOS_X86_64_AUTH_CONTRACT_TOOL must name the admitted Simple canonical-body producer'
 body=$work/signing.body
@@ -56,7 +58,7 @@ body=$work/signing.body
 if [ -n "${SIMPLEOS_X86_64_AUTH_BODY_OUTPUT:-}" ]; then
     cp "$body" "$SIMPLEOS_X86_64_AUTH_BODY_OUTPUT"
 fi
-manifest_hash=$(sha256sum "$body" | awk '{print $1}')
+manifest_hash=$(host_sha256_file "$body" || :)
 openssl pkeyutl -sign -rawin -inkey "$private_key" -in "$body" -out "$work/signature.raw" >/dev/null 2>&1 || fail 'Ed25519 signing failed'
 openssl pkeyutl -verify -rawin -pubin -inkey "$public_key" -sigfile "$work/signature.raw" -in "$body" >/dev/null 2>&1 || fail 'key mismatch'
 printf 'schema=simpleos-authhello-manifest-v1\nimage_hash=%s\n' "$image_hash" > "$work/AUTHHEL.MAN"

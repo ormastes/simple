@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build and sign the immutable RV64 authenticated hello-world payload.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 fail() { echo "rv64-authhello-builder: $*" >&2; exit 1; }
 [ "$#" -eq 4 ] || fail 'usage: OUTPUT_DIR KERNEL_ELF SIGNING_KEY_PEM PUBLIC_KEY_PEM'
@@ -50,13 +52,13 @@ clang --target=riscv64-unknown-none-elf -c -ffreestanding -nostdlib \
 ld.lld -m elf64lriscv -static --build-id=none -z max-page-size=4096 \
     -e _start -Ttext=0x201000 "$work/hello.o" -o "$work/AUTHHELLO.ELF"
 
-image_hash=$(sha256sum "$work/AUTHHELLO.ELF" | awk '{print $1}')
-kernel_hash=$(sha256sum "$kernel" | awk '{print $1}')
+image_hash=$(host_sha256_file "$work/AUTHHELLO.ELF" || :)
+kernel_hash=$(host_sha256_file "$kernel" || :)
 openssl pkey -pubin -in "$public_key" -outform DER -out "$work/public.der" >/dev/null 2>&1
 pub_size=$(wc -c < "$work/public.der" | tr -d ' ')
 [ "$pub_size" -ge 32 ] || fail 'public key DER too short'
 dd if="$work/public.der" of="$work/public.raw" bs=1 skip=$((pub_size - 32)) count=32 2>/dev/null
-trust_hash=$(sha256sum "$work/public.raw" | awk '{print $1}')
+trust_hash=$(host_sha256_file "$work/public.raw" || :)
 
 body=$work/signing.body
 contract_tool=${SIMPLEOS_RV64_AUTH_CONTRACT_TOOL:-}
@@ -67,7 +69,7 @@ contract_tool=${SIMPLEOS_RV64_AUTH_CONTRACT_TOOL:-}
 [ -s "$body" ] || fail 'Simple canonical signing body is empty'
 domain=$(dd if="$body" bs=1 count=32 2>/dev/null)
 [ "$domain" = simpleos-executable-admission-v1 ] || fail 'canonical signing domain mismatch'
-manifest_hash=$(sha256sum "$body" | awk '{print $1}')
+manifest_hash=$(host_sha256_file "$body" || :)
 openssl pkeyutl -sign -rawin -inkey "$private_key" -in "$body" \
     -out "$work/signature.raw" >/dev/null 2>&1 || fail 'Ed25519 signing failed'
 [ "$(wc -c < "$work/signature.raw" | tr -d ' ')" -eq 64 ] || fail 'signature size'
