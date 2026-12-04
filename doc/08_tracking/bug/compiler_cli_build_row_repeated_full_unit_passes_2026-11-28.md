@@ -157,3 +157,38 @@ that knob exists and needs no code change.
   native-build was run (forbidden while the lane is active). The next
   bootstrap lane is the end-to-end check: success = `compiler_cli_build`
   PASS inside its timeout with ~66 unit children in the row log.
+
+## Update 2026-12-04: why each child re-parses its import closure
+
+The repeated "full pass" per child is mostly the **TLDR fallback**: a unit
+child parses from source every import whose summary yields no surface, and
+`fallbacks` tracks the closure size (v-f3cf lane: 686 of 693, 740 of 750).
+Load + parse + HIR averaged 110 + 149 + 143 s per child against 89 s of
+MIR + codegen (179 children, batch 16).
+
+Gates that reject a summary, weighted by fallback events (today's R9
+`test_runner_build`, 77 failing modules):
+
+| gate | modules | note |
+|---|---|---|
+| non-extern `fn` without `->` | 52 | by design: untyped returns are inferred from the body (`declaration_lowering.spl` ~411), which a summary does not carry |
+| summary unreadable (byte/char count mix) | 9 | **fixed here** |
+| `fallback|` rows (unsupported/conditional/reexport) | 11 | by design |
+| extern-only `fn` without `->` | 5 | safe to admit (bodyless extern = Unit, `module_callable_types.spl` ~623); not changed here |
+
+**Fixed defect:** `module_tldr_sections_render_v1` wrote each record count as
+`body.len()` (code points) while `module_tldr_sections_parse_v1` slices by
+byte offset, and `tldr_summary_parse_v1` compared byte `consumed` with
+`body.len()`. Any summary or companion whose rendered body had non-ASCII text
+never parsed: `tldr_summary_ensure_v1` re-produced it on every call, returned
+nil, and every unit child fell back to parsing that module's source (e.g.
+`compiler.hir.hir_definitions`, imported by most compiler modules: 97 of 179
+children in the v-f3cf lane). Measured on today's R9 cache: 55 of 1,140
+`full-cli` and 11 of 251 `test-runner` summaries fail the byte parse. Counts
+are now byte widths; seed probe on `hir_definitions`: 0/5 -> 5/5 summaries
+read back, 99 -> 20 ms for 5 warm `ensure` calls.
+
+Expected row effect: small (about 7% of no-summary fallback events in both
+lanes measured). The ranked next levers are the untyped-`fn` gate (needs a
+summary-side return contract, a design change), admitting extern-only
+no-arrow summaries, and a warm parent per worker (load_sources once).
