@@ -135,3 +135,36 @@ ceiling unused. The Vulkan retry path now uses the same cadence and limits:
   injected `-3`s on `probe_backend_viable("cuda_vulkan")` past the old 8-attempt cap), and
   `vulkan_named_retry_spec.spl` (4/4 interpreter and Cranelift JIT, including 12 injected `-3`s
   on `create_requested_backend(64, 64, "vulkan")`).
+
+## Follow-up 2026-12-04: full host memory exhaustion (todo 512)
+
+With no memory left no retry can produce a device, so the contract is fail-closed.
+Verified on the GB10 (seed `bin/local/simple`), every run under
+`systemd-run --user --scope -p MemoryMax` (6-8G) plus a per-run limit:
+
+- `MemoryMax` <= 1150M: the cgroup OOM killer SIGKILLs the interpreter while it
+  loads, before any GPU call. A memcg limit kills rather than failing an
+  allocation, so it cannot exercise the driver path.
+- `ulimit -v` 1.5-2G: the runtime allocator aborts during startup (rc 134),
+  again before any GPU call.
+- `ulimit -v` 2.5-12G: the cuda lanes fail with no device. The cuInit status was
+  read at two limits: 8G returns `CUDA_ERROR_OUT_OF_MEMORY` (2); 3G returns
+  `CUDA_ERROR_OPERATING_SYSTEM` (304), where `vkCreateInstance` also reports
+  `ERROR_INCOMPATIBLE_DRIVER`. No hang (whole run ~4-6 s, `cuInit` is cached in a
+  `OnceLock`, so no retry), no crash, and `create_with_priority` lands on
+  `vulkan` or `cpu`. 60 failed creates kept the fd count flat.
+- Defect found and fixed: the cuInit status was hidden. `cuda` reported a bare
+  `CUDA runtime unavailable`; `cuda_vulkan` blamed
+  `CUDA external memory/semaphore interop unavailable or device UUID mismatch`.
+  Both now read `CUDA runtime unavailable (cuInit: CUDA_ERROR_OUT_OF_MEMORY (2))`
+  (`cuda_runtime_unavailable_reason`, `backend_cuda.spl`; cuda_vulkan checks
+  `cuda_available()` before the interop probe). 304 is now named.
+- Persistent `cuCtxCreate` OOM (injected 100000x): the named `cuda` create
+  returns Err after 48 attempts / 9150 ms backoff (9.2 s wall); the next 10
+  `cuda` / `cuda_vulkan` creates (after a warm-up create) take 153 ms in total (shared budget spent); fds
+  stay flat (47 -> 47) after the one-time shared Vulkan session open (~29 fds,
+  kept for the process); `create_with_priority(["cuda", "cuda_vulkan"])` is `cpu`.
+  fd count is a proxy for driver handles, not a device-side census.
+
+Spec: `test/02_integration/gpu/gpu_create_memory_exhaustion_spec.spl` (3/3; run it
+also under `ulimit -v 8388608` to exercise the cuInit example).

@@ -249,3 +249,11 @@ end of the band was measured in the same lane and stays at 1920x1080
   and `vulkan_named_retry_spec.spl` (4/4 interpreter & JIT, 12 injected `-3`s).
   Record: `doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md`
   § Follow-up 2026-12-03.
+- 2026-12-04, row 512 (exhaustion verified fail-closed, row stays closed):
+  under `ulimit -v 8G` cuInit returns CUDA_ERROR_OUT_OF_MEMORY and both CUDA lanes
+  now name it (they said "CUDA runtime unavailable" / blamed interop); a
+  persistent cuCtxCreate OOM fails the named create in 9.2 s, later creates are
+  fast, fds stay flat, and the priority path falls back to cpu. Spec:
+  `test/02_integration/gpu/gpu_create_memory_exhaustion_spec.spl`. Record:
+  `doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md`
+  § Follow-up 2026-12-04.
