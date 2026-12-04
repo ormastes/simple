@@ -1,0 +1,80 @@
+# Owner decision 2026-12-04: in the pure-Simple HIR interpreter a call to an
+# `extern fn` with no runtime binding must raise a runtime error naming the
+# symbol. It used to fall through to the extern's empty body and silently
+# return nil (unregistered_extern_silent_nil class), which surfaced far away as
+# a confusing type error or a wrong branch.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+#
+# doc/08_tracking/bug/unregistered_extern_silent_nil_2026-08-01.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn ue_lower(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "ue_main.spl", "ue_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("ue_main.spl")
+    lowering.lower_module(module)
+
+fn ue_run(src: text) -> text:
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(ue_lower(src)):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Nil)): "nil"
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn ue_run_importing(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val log = Logger(level: 0)
+    val dep_path = dep_name + ".spl"
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    var dep_lowering = HirLowering.with_filename(dep_path)
+    val provider = dep_lowering.lower_module(dep_module)
+    val module = parse_full_frontend(entry_src, "ue_main.spl", "ue_main", log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules["ue_main"] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: "ue_main.spl", content: entry_src, module_name: "ue_main")]
+    var lowering = hirlowering_for_module("ue_main.spl", module_surfaces_from_modules(modules, sources).unwrap())
+    val entry = lowering.lower_module(module)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Nil)): "nil"
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter: unbound extern fn":
+    it "raises for an unbound extern reached through an imported module":
+        val dep = "extern fn rt_ue_probe_dep_20261204(x: i64) -> i64\n\npub fn ue_wrap(x: i64) -> i64:\n    rt_ue_probe_dep_20261204(x)\n"
+        val entry = "use ue_dep.\{ue_wrap\}\n\nfn main() -> i64:\n    ue_wrap(5)\n"
+        expect(ue_run_importing(entry, dep, "ue_dep")).to_equal("error:unbound extern function: rt_ue_probe_dep_20261204 (no runtime binding)")
+
+    it "raises a runtime error naming the symbol instead of returning nil":
+        val src = "extern fn rt_ue_probe_unbound_20261204(x: i64) -> i64\n\nfn main() -> i64:\n    rt_ue_probe_unbound_20261204(3)\n"
+        expect(ue_run(src)).to_equal("error:unbound extern function: rt_ue_probe_unbound_20261204 (no runtime binding)")
+
+    it "raises for an unbound extern with an optional return too":
+        val src = "extern fn rt_ue_probe_opt_20261204() -> i64?\n\nfn main() -> i64:\n    val r = rt_ue_probe_opt_20261204()\n    if r == nil:\n        return 1\n    2\n"
+        expect(ue_run(src)).to_equal("error:unbound extern function: rt_ue_probe_opt_20261204 (no runtime binding)")
+
+    it "still runs a bound extern":
+        val src = "extern fn rt_atomic_int_new(initial: i64) -> i64\nextern fn rt_atomic_int_load(handle: i64) -> i64\n\nfn main() -> i64:\n    rt_atomic_int_load(rt_atomic_int_new(41)) + 1\n"
+        expect(ue_run(src)).to_equal("int:42")
+
+    it "leaves ordinary functions untouched":
+        val src = "fn twice(x: i64) -> i64:\n    x * 2\n\nfn main() -> i64:\n    twice(21)\n"
+        expect(ue_run(src)).to_equal("int:42")

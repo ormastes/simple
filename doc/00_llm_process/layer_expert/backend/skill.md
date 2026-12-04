@@ -717,3 +717,20 @@ Nothing in it is implemented yet. Pointers that save a search:
   `smf_mmap_native.spl` (RW -> RX, icache flush). `rt_mmap_raw` refuses W+X.
 - "Compiled" is not "entered" (owner decision D14): report evidence level E0-E3
   (design §9) with any native-tier claim.
+
+## 2026-12-04 — pure-Simple interpreter: unbound extern is an error, not nil
+
+Owner decision 2026-12-04. `call_hir_function`
+(`src/compiler/70.backend/backend/interpreter_calls.spl`) routes an
+`fn_.is_extern` call to `interpreter_run_abi_typed`; when that has no binding it
+used to fall through to the extern's empty body and return `Value.Nil`
+(`unregistered_extern_silent_nil` class). It now returns
+`Err(runtime_error("unbound extern function: <name> (no runtime binding)"))`.
+Externs never carry a Simple body (both parsers and `convert_decl_extern_fn`
+build an empty block; the `@extern` decorator does not set `is_extern`), so no
+body path is lost. When the symbol lookup misses, the ABI table is still tried
+with owner `""` — many bindings match by name only. Spec:
+`test/01_unit/compiler/backend/interpreter_unbound_extern_error_spec.spl`.
+Fix for a newly surfaced error: bind the extern in `interpreter_run_abi.spl`
+(pass-through to the std raw facade, pattern `interpreter_io_runtime_abi`),
+never restore the nil fall-through.
