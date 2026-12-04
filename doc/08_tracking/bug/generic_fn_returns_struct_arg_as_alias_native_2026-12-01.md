@@ -133,6 +133,52 @@ decision of 2026-11-29; fixed, see
   `pair1=33` on JIT/native: the two elements alias each other. The caller-side
   copy cannot reach this; the array-literal / bind copy sites inside the erased
   body see only `ANY`. Needs a runtime-kind copy or real instantiation.
+  **Phase 1 finding (2026-12-04, owner direction: monomorphize T, share when
+  safe).** Probe with seed `cargo-target-lcopy2`: the CONCRETE twin
+  `fn pairc(x: Memo) -> [Memo]: [x, x]` ALSO gives `pair1=33` on JIT
+  (interpreter 1). So the root cause is not (only) erasure: the array-literal
+  lowering, `lower_array_expr` (`mir/lower/lowering_expr_collection.rs:142`),
+  never calls `copy_if_value_type`, so a struct local used twice in one
+  literal stores the same pointer twice. Monomorphizing T alone would not fix
+  `pair`.
+  What exists: per-instantiation lowering IS present --
+  `queue_specialization` / `pending_specializations`
+  (`lowering_core.rs:4012-4046`, drained at `:3267`, base fn re-lowered as
+  `name$__spec_N` with `active_type_param_targets`). But (1) it is requested
+  only by `specialize_named_call` (`:4050`) when explicit generic args,
+  bounds, const generics or local overrides exist -- a plain `pair(a)` returns
+  the base name (`should_specialize` false, `:4120`); (2) the specialized body
+  keeps `param.ty == ANY` and every body `HirExpr.ty == ANY`, since
+  `type_targets` is consulted only for `T.method` resolution (`:4225`), so
+  `copy_param_if_value_type` (`:1492`) and the static lend/bind plans still
+  see ANY.
+  **Update 2026-12-04:** item (a) below is DONE in the seed (`lower_array_expr`
+  copies a value struct read from a named place; concrete `pairc` and `[a, a]`
+  now match the interpreter on JIT and native; `pair<T>` still aliases). Live
+  blocks `pairc` x 100,000 native: 300,134 -> 400,074 (+1 per call). The last
+  mention of a by-value param in a returned literal moves the entry copy
+  (`array_literal_param_moves`; bare mention is an escape for
+  `param_copy_exit_plan`, so no exit free of the moved block). The remaining +1
+  is the second element block the correct semantics requires; arrays never free
+  their elements (not added: elements may alias elsewhere). Local `[a, a]` in a
+  non-return position still copies every mention.
+  Tuple and struct-init sites were probed and have no gap (site F; bind copies).
+  Smallest viable slice (not done, ~3 coupled changes): (a) in
+  `lower_array_expr` (and tuple/struct-init/call-arg sites likewise) copy a
+  struct-typed LOCAL operand when it is used again later in the literal and
+  move on last use -- fixes the concrete case, independent of generics, ~1
+  file plus param_copy plan interplay; (b) infer T from argument types in
+  `specialize_named_call` for plain calls (arg `expr.ty` -> param
+  `type_name_hint` in `generic_params`) only when the arg is a value struct,
+  so i64/f64/text/class keep the single erased body; (c) when lowering a
+  `$__spec_N` body, substitute `active_type_param_targets` into `param.ty`,
+  the return type and body `HirExpr.ty` (a HIR-tree type-substitution walk;
+  none exists for MIR lowering today), and drop the call-site copy for such
+  calls so the entry copy is the only one. (b)+(c) are a new pass plus
+  call-site/entry-copy coordination across `lowering_core.rs`,
+  `lowering_expr_call.rs`, `lowering_expr_method.rs` and the pure-Simple twin;
+  est. 600-1000 lines plus Stage 2. Recommended order: do (a) first as its own
+  bug (it is wrong for concrete types today).
 - **`any` and unannotated parameters** also erase to ANY and still alias on
   JIT/native while the interpreter copies: `fn ident_u(x): x` gives `u=5`
   after `set_len(x): x.length = 5` on JIT/native vs `u=1 a=1` in the

@@ -1046,3 +1046,43 @@ fn any_receiver_to_int_is_option_for_text_on_both_engines() {
         "12\n7\n5\nsome 12\nnone\n",
     );
 }
+
+/// A struct local used twice in one array literal is two independent values.
+/// The array-literal lowering stored the same pointer twice on JIT/native.
+/// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+#[test]
+fn array_literal_of_struct_local_twice_holds_two_values() {
+    assert_success_parity(
+        "array_lit_struct_twice.spl",
+        "struct Memo:\n    length: i64\n\nfn pairc(x: Memo) -> [Memo]:\n    [x, x]\n\nfn main():\n    var a = Memo(length: 1)\n    var pc = pairc(a)\n    pc[0].length = 33\n    print \"c1={pc[1].length} a={a.length}\"\n    var lit = [a, a]\n    lit[0].length = 9\n    print \"l1={lit[1].length} a={a.length}\"\n",
+        "c1=1 a=1\nl1=1 a=1\n",
+    );
+}
+
+/// Negatives: a class element stays shared, scalars are unchanged.
+#[test]
+fn array_literal_class_stays_shared_and_ints_unchanged() {
+    assert_success_parity(
+        "array_lit_class_int.spl",
+        "class Box:\n    n: i64\n\nfn main():\n    val b = Box(n: 1)\n    val arr = [b, b]\n    arr[0].n = 5\n    print \"class={arr[1].n} b={b.n}\"\n    val i = 4\n    val xs = [i, i]\n    print \"ints={xs[0] + xs[1]}\"\n",
+        "class=5 b=5\nints=8\n",
+    );
+}
+
+/// A fresh `[Memo]` that dies in the caller is freed with its elements; every
+/// shape that lets it (or one element) outlive the binding must still read the
+/// same values as the interpreter: returned, stored in a field, a global or a
+/// collection, an element bound to a local, a class array, a place literal
+/// whose source is also bound.
+/// Bug: doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+#[test]
+fn fresh_struct_array_drop_and_escapes_match_interpreter() {
+    let program = "struct Memo:\n    length: i64\n\nclass Node:\n    v: i64\n\nstruct Holder:\n    items: [Memo]\n\nvar KEEP: [Memo] = []\nvar ALL: [[Memo]] = []\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn pairc(x: Memo) -> [Memo]:\n    [x, x]\n\nfn lit2(a: i64) -> [Memo]:\n    [Memo(length: a), make(a + 1)]\n\nfn k_ret(m: Memo) -> [Memo]:\n    val r = pairc(m)\n    r\n\nfn k_field(m: Memo) -> i64:\n    val r = pairc(m)\n    val h = Holder(items: r)\n    h.items[1].length\n\nfn k_elem(n: i64) -> Memo:\n    val r = lit2(n)\n    val e = r[1]\n    e\n\nfn k_place(n: i64) -> i64:\n    val m2 = Memo(length: n)\n    val r = [m2, m2]\n    r[0].length = 100\n    r[0].length + r[1].length + m2.length\n\nfn k_class(n: i64) -> i64:\n    val r = [Node(v: n), Node(v: n + 1)]\n    r[0].v + r[1].v\n\nfn main():\n    var a = Memo(length: 3)\n    var acc = 0\n    var i = 0\n    var stash: [Memo] = []\n    while i < 300:\n        val p = pairc(a)\n        p[0].length = i\n        acc = acc + p[0].length + p[1].length + p.len()\n        val q = lit2(i)\n        acc = acc + q[0].length + q[1].length\n        pairc(a)\n        stash = k_ret(a)\n        KEEP = lit2(i)\n        ALL.push(pairc(a))\n        val e = k_elem(i)\n        acc = acc + e.length + k_field(a) + k_place(i) + k_class(i)\n        val junk = [Memo(length: 9), Memo(length: 8), Memo(length: 7)]\n        acc = acc + stash[0].length + KEEP[1].length + ALL[0][1].length + junk.len()\n        i = i + 1\n    print \"acc={acc} a={a.length} all={ALL.len()}\"\n";
+    let interp = run("interpret", "fresh_array_drop.spl", program);
+    let jit = run("jit", "fresh_array_drop.spl", program);
+    assert_ran_on_jit("fresh_array_drop.spl", &jit);
+    assert_eq!(interp.code, Some(0), "interpreter: {}", interp.stderr);
+    assert_eq!(jit.code, Some(0), "jit: {}", jit.stderr);
+    assert!(interp.stdout.starts_with("acc="), "{}", interp.stdout);
+    assert_eq!(jit.stdout, interp.stdout);
+}
