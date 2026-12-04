@@ -3,15 +3,20 @@
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource
 }
-use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay}
+use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay, browser_text_input_overlay_empty}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     SimpleWebLayoutDrawIrResult,
+    SimpleWebSparseCache,
+    SimpleWebSparseUpdate,
     simple_web_layout_animation_needs_layout,
+    simple_web_layout_apply_sparse_updates,
     simple_web_layout_compose_prepared,
     simple_web_layout_empty_retained,
     simple_web_layout_prepare_retained,
-    simple_web_layout_rerender_retained
+    simple_web_layout_rerender_retained,
+    simple_web_sparse_cache_empty
 }
+use std.gc_async_mut.web.browser_session.{BrowserRenderRevisions, BrowserRenderSnapshot}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance
 }
@@ -19,7 +24,7 @@ use std.common.structural.invalidation.contracts.{
     DIRTY_INTRINSIC_MEASURE, DIRTY_LAYOUT, DIRTY_HIT_TEST, DIRTY_RESOURCE
 }
 use std.common.structural.layout.{
-    LayoutExecutionProfile, layout_execution_profile
+    ExecutionProfile, layout_execution_profile
 }
 use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.{
     StyleDifference,
@@ -54,7 +59,7 @@ val SIMPLE_WEB_LAYOUT_FIXED_POINT_CAP: i64 = 4
 
 fn _simple_web_layout_execution_profile(
     node_count: i64
-) -> LayoutExecutionProfile:
+) -> ExecutionProfile:
     layout_execution_profile(
         "hybrid_vector_gpu",
         node_count * 8,
@@ -97,15 +102,31 @@ fn _simple_web_layout_pre_frontier(
     resource_changed: bool,
     viewport_changed: bool
 ) -> WebLayoutFrontier:
+    val prior_n = prior.nodes.len()
+    var prior_index_by_id: Dict<i64, i32> = {}
+    var pi: i32 = 0
+    while pi < prior_n:
+        prior_index_by_id[prior.nodes[pi].id] = pi
+        pi = pi + 1
     var dirty_nodes: [WebLayoutDirtyNode] = []
     var invalidated_ids: [i64] = []
-    for node in current.nodes:
-        if val Some(previous) = _simple_web_layout_prior_node(prior, node.id):
+    var ci: i32 = 0
+    val cur_n = current.nodes.len()
+    while ci < cur_n:
+        val node = current.nodes[ci]
+        var prior_idx: i32 = -1
+        if ci < prior_n and prior.nodes[ci].id == node.id:
+            prior_idx = ci
+        elif prior_index_by_id.contains_key(node.id):
+            prior_idx = prior_index_by_id[node.id]
+        if prior_idx >= 0:
+            val previous = prior.nodes[prior_idx]
             if (
                 previous.style.geometry_hash == node.style.geometry_hash and
                 not viewport_changed and
                 not (resource_changed and node.text_measure_required)
             ):
+                ci = ci + 1
                 continue
             var dirty_bits = DIRTY_LAYOUT | DIRTY_HIT_TEST
             if resource_changed:
@@ -130,6 +151,7 @@ fn _simple_web_layout_pre_frontier(
                 id: node.id, dirty_bits: dirty_bits
             ))
             invalidated_ids.push(node.id)
+        ci = ci + 1
     WebLayoutFrontier(
         dirty_nodes: dirty_nodes,
         invalidated_ids: invalidated_ids,
@@ -217,6 +239,7 @@ pub class SimpleWebRenderSession:
     last_damage_rects: [i64]
     checksum_revision: i64
     checksum_cache: text
+    sparse_cache: SimpleWebSparseCache
 
     static fn create() -> SimpleWebRenderSession:
         SimpleWebRenderSession(
@@ -241,7 +264,8 @@ pub class SimpleWebRenderSession:
             last_damage_stage: "full",
             last_damage_rects: [],
             checksum_revision: -1,
-            checksum_cache: ""
+            checksum_cache: "",
+            sparse_cache: simple_web_sparse_cache_empty()
         )
 
     me render(
@@ -444,6 +468,7 @@ pub class SimpleWebRenderSession:
             # producer coordinate receipt. Full is the only truthful signal.
             self.last_damage_stage = "full"
         self.current_result = Some(result)
+        self.sparse_cache = simple_web_sparse_cache_empty()
         if dirty_stage == "full":
             self.counters.parse_count = _simple_web_render_counter_next(
                 self.counters.parse_count
@@ -482,6 +507,91 @@ pub class SimpleWebRenderSession:
         )
         result
 
+    me render_sparse_updates(
+        updates: [SimpleWebSparseUpdate],
+        revisions: BrowserRenderRevisions,
+        images: [SimpleOsHostGpuImageResource] = []
+    ) -> SimpleWebLayoutDrawIrResult:
+        if self.current_result.is_none():
+            return self.render(
+                BrowserRenderSnapshot(
+                    revisions: revisions,
+                    document_generation: 0,
+                    document_html: Some(self.document_html),
+                    resources_changed: false
+                ),
+                self.width,
+                self.height,
+                self.animation_time_ms,
+                self.scroll_y,
+                browser_text_input_overlay_empty(),
+                [],
+                images
+            )
+        if updates.len() == 0:
+            self.counters.reuse_count = _simple_web_render_counter_next(
+                self.counters.reuse_count
+            )
+            self.document_revision = revisions.document_revision
+            self.style_revision = revisions.style_revision
+            self.resource_revision = revisions.resource_revision
+            self.last_damage_stage = "none"
+            self.last_damage_rects = []
+            return self.current_result.unwrap()
+        val overlay = browser_text_input_overlay_empty()
+        val outcome = simple_web_layout_apply_sparse_updates(
+            self.current_result.unwrap(),
+            self.sparse_cache,
+            updates,
+            overlay,
+            [],
+            images
+        )
+        self.sparse_cache = outcome.cache
+        self.document_revision = revisions.document_revision
+        self.style_revision = revisions.style_revision
+        self.resource_revision = revisions.resource_revision
+        self.current_result = Some(outcome.result)
+        if outcome.used_full_fallback:
+            self.web_layout_manager_state = None
+            self.current_web_layout_snapshot = None
+            self.current_web_layout_run = None
+            self.last_damage_stage = "full"
+            self.last_damage_rects = []
+            self.counters.css_count = _simple_web_render_counter_next(
+                self.counters.css_count
+            )
+            self.counters.style_count = _simple_web_render_counter_next(
+                self.counters.style_count
+            )
+            self.counters.layout_count = _simple_web_render_counter_next(
+                self.counters.layout_count
+            )
+        else:
+            self.last_damage_stage = "local"
+            self.last_damage_rects = outcome.damage_rects
+            if outcome.style_updated:
+                self.counters.style_count = _simple_web_render_counter_next(
+                    self.counters.style_count
+                )
+            if outcome.layout_updated:
+                self.counters.layout_count = _simple_web_render_counter_next(
+                    self.counters.layout_count
+                )
+        self.counters.paint_count = _simple_web_render_counter_next(
+            self.counters.paint_count
+        )
+        self.counters.composition_revision = _simple_web_render_counter_next(
+            self.counters.composition_revision
+        )
+        self.checksum_revision = -1
+        self.checksum_cache = ""
+        self.counters.retained_node_count = outcome.result.hit_index.nodes.len().to_i64()
+        self.counters.retained_style_count = outcome.result.hit_index.styles.len().to_i64()
+        self.counters.retained_box_count = outcome.result.hit_index.boxes.bx.len().to_i64()
+        self.counters.retained_command_count = _simple_web_render_command_count(outcome.result)
+        outcome.result
+
     me composition_checksum() -> text:
         if self.current_result.is_none():
             return ""
@@ -503,6 +613,7 @@ pub class SimpleWebRenderSession:
         self.current_web_layout_run = None
         self.last_damage_stage = "full"
         self.last_damage_rects = []
+        self.sparse_cache = simple_web_sparse_cache_empty()
         self.counters.retained_node_count = 0
         self.counters.retained_style_count = 0
         self.counters.retained_box_count = 0

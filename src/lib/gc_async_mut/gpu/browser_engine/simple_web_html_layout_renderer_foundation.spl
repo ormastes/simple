@@ -8,9 +8,11 @@ use std.common.web.browser_renderer_protocol.{
     BROWSER_RENDERER_MAX_PAYLOAD_BYTES
 }
 use std.common.animation.timing.{parse_timing_function}
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{HtmlAttr}
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
-    html_tree_builder_flat_projection_with_limits
+    HtmlDirectRequest, html_tree_builder_direct_projection
 }
+use common.web.html_escape.{html_escape_core}
 use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_color_value_checked}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
@@ -1014,8 +1016,41 @@ class ClassFlags:
     has_widget_image_class: bool
     has_focused_class: bool
 
+var _hnode_attr_mask_memo: Dict<text, u32> = {}
+var _hnode_class_words_memo: Dict<text, [text]> = {}
+var _hnode_class_flags_memo: Dict<text, ClassFlags> = {}
+val _HNODE_EMPTY_WORDS: [text] = []
+
+fn _hnode_attr_mask_cached(aname: text) -> u32:
+    if _hnode_attr_mask_memo.contains_key(aname):
+        return _hnode_attr_mask_memo[aname]
+    val mask = hnode_hot_bit_for_name(aname) | hnode_attr_bloom_bit(aname)
+    if _hnode_attr_mask_memo.len() < 512:
+        _hnode_attr_mask_memo[aname] = mask
+    mask
+
+fn _hnode_class_words_cached(class_attr: text) -> [text]:
+    if class_attr == "":
+        return _HNODE_EMPTY_WORDS
+    if _hnode_class_words_memo.contains_key(class_attr):
+        return _hnode_class_words_memo[class_attr]
+    val words = split_class_words_trimmed(class_attr)
+    if _hnode_class_words_memo.len() < 512:
+        _hnode_class_words_memo[class_attr] = words
+    words
+
+fn _hnode_class_flags_cached(class_attr: text) -> ClassFlags:
+    if class_attr == "":
+        return ClassFlags(has_widget_class: false, has_icon_image_class: false, has_widget_panel_class: false, has_widget_button_class: false, has_widget_image_class: false, has_focused_class: false)
+    if _hnode_class_flags_memo.contains_key(class_attr):
+        return _hnode_class_flags_memo[class_attr]
+    val flags = class_flags_from_attr(class_attr)
+    if _hnode_class_flags_memo.len() < 512:
+        _hnode_class_flags_memo[class_attr] = flags
+    flags
+
 fn mk_node(tag: text, parent: i64) -> HNode:
-    HNode(tag: tag, text_data: "", text_trimmed: "", style_attr: "", class_attr: "", class_words: [], has_widget_class: false, has_icon_image_class: false, has_widget_panel_class: false, has_widget_button_class: false, has_widget_image_class: false, has_focused_class: false, id_attr: "", role_attr: "", type_attr: "", attr_mask: 0u32, attrs_raw: "", parent: parent, is_details_summary: false)
+    HNode(tag: tag, text_data: "", text_trimmed: "", style_attr: "", class_attr: "", class_words: _HNODE_EMPTY_WORDS, has_widget_class: false, has_icon_image_class: false, has_widget_panel_class: false, has_widget_button_class: false, has_widget_image_class: false, has_focused_class: false, id_attr: "", role_attr: "", type_attr: "", attr_mask: 0u32, attrs_raw: "", parent: parent, is_details_summary: false)
 
 fn build_child_index(nodes: [HNode]) -> HtmlChildIndex:
     val node_count = nodes.len()
@@ -1124,49 +1159,217 @@ fn attr_value_by_key(inner: text, key: text) -> text:
     decode_html_entities(inner.substring(i, j))
 
 fn split_class_words_trimmed(class_attr: text) -> [text]:
-    var word_count = 1
-    var i = 0
-    val class_len = class_attr.byte_len()
+    val class_len = class_attr.byte_len() as i32
+    var words: [text] = []
+    var i: i32 = 0
+    var start: i32 = 0
     while i < class_len:
-        if class_attr.slice(i, i + 1) == " ":
-            word_count = word_count + 1
-        i = i + 1
-    var words: [text] = [""; word_count]
-    i = 0
-    var start = 0
-    var word_i = 0
-    while i < class_len:
-        if class_attr.slice(i, i + 1) == " ":
-            words[word_i] = class_attr.substring(start, i).trim()
-            word_i = word_i + 1
+        if class_attr.byte_at(i) == 32:
+            words.push(class_attr.substring(start, i).trim())
             start = i + 1
         i = i + 1
-    words[word_i] = class_attr.substring(start, class_len).trim()
+    words.push(class_attr.substring(start, class_len).trim())
     words
 
 fn class_flags_from_attr(class_attr: text) -> ClassFlags:
-    var flags = ClassFlags(has_widget_class: false, has_icon_image_class: false, has_widget_panel_class: false, has_widget_button_class: false, has_widget_image_class: false, has_focused_class: false)
+    if class_attr == "":
+        return ClassFlags(has_widget_class: false, has_icon_image_class: false, has_widget_panel_class: false, has_widget_button_class: false, has_widget_image_class: false, has_focused_class: false)
+    val has_widget = class_attr.contains("widget-")
+    val has_icon = class_attr.contains("icon-image")
+    val has_focused = class_attr.contains("focused")
+    if not has_widget and not has_icon and not has_focused:
+        return ClassFlags(has_widget_class: false, has_icon_image_class: false, has_widget_panel_class: false, has_widget_button_class: false, has_widget_image_class: false, has_focused_class: false)
+    ClassFlags(
+        has_widget_class: has_widget,
+        has_icon_image_class: has_icon,
+        has_widget_panel_class: if has_widget: class_attr.contains("widget-panel") else: false,
+        has_widget_button_class: if has_widget: class_attr.contains("widget-button") else: false,
+        has_widget_image_class: if has_widget: class_attr.contains("widget-image") else: false,
+        has_focused_class: has_focused
+    )
+
+fn _fast_escape_attr_val(v: text) -> text:
+    if v == "":
+        return v
+    if not v.contains("&") and not v.contains("\"") and not v.contains("<") and not v.contains(">"):
+        return v
+    html_escape_core(v)
+
+fn mk_element_node_from_attrs(tag: text, parent: i64, attrs: [HtmlAttr]) -> HNode:
+    val n = attrs.len()
+    if n == 0:
+        var node = mk_node(tag, parent)
+        node.attrs_raw = tag
+        return node
+    var id_attr = ""
+    var class_attr = ""
+    var style_attr = ""
+    var role_attr = ""
+    var type_attr = ""
+    var attr_mask: u32 = 0u32
+    var raw_parts: [text] = [tag]
     var i = 0
-    val class_len = class_attr.byte_len()
-    while i < class_len:
-        val c = class_attr.slice(i, i + 1)
-        if c == "w":
-            if not flags.has_widget_class and text_matches_at(class_attr, "widget-", i):
-                flags.has_widget_class = true
-            if not flags.has_widget_panel_class and text_matches_at(class_attr, "widget-panel", i):
-                flags.has_widget_panel_class = true
-            if not flags.has_widget_button_class and text_matches_at(class_attr, "widget-button", i):
-                flags.has_widget_button_class = true
-            if not flags.has_widget_image_class and text_matches_at(class_attr, "widget-image", i):
-                flags.has_widget_image_class = true
-        elif c == "i":
-            if not flags.has_icon_image_class and text_matches_at(class_attr, "icon-image", i):
-                flags.has_icon_image_class = true
-        elif c == "f":
-            if not flags.has_focused_class and text_matches_at(class_attr, "focused", i):
-                flags.has_focused_class = true
+    while i < n:
+        val attr = attrs[i]
+        val aname = attr.name
+        val aval = attr.value
+        if aname == "id":
+            id_attr = aval
+            attr_mask = attr_mask | HNODE_ATTR_ID_BIT | hnode_attr_bloom_bit("id")
+        elif aname == "class":
+            class_attr = aval
+            attr_mask = attr_mask | HNODE_ATTR_CLASS_BIT | hnode_attr_bloom_bit("class")
+        elif aname == "style":
+            style_attr = aval
+            attr_mask = attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+        elif aname == "role":
+            role_attr = aval
+            attr_mask = attr_mask | HNODE_ATTR_ROLE_BIT | hnode_attr_bloom_bit("role")
+        elif aname == "type":
+            type_attr = aval
+            attr_mask = attr_mask | HNODE_ATTR_TYPE_BIT | hnode_attr_bloom_bit("type")
+        else:
+            attr_mask = attr_mask | _hnode_attr_mask_cached(aname)
+        raw_parts.push(" " + aname + "=\"" + _fast_escape_attr_val(aval) + "\"")
         i = i + 1
-    flags
+    val class_words: [text] = _hnode_class_words_cached(class_attr)
+    val flags: ClassFlags = _hnode_class_flags_cached(class_attr)
+    HNode(
+        tag: tag,
+        text_data: "",
+        text_trimmed: "",
+        style_attr: style_attr,
+        class_attr: class_attr,
+        class_words: class_words,
+        has_widget_class: flags.has_widget_class,
+        has_icon_image_class: flags.has_icon_image_class,
+        has_widget_panel_class: flags.has_widget_panel_class,
+        has_widget_button_class: flags.has_widget_button_class,
+        has_widget_image_class: flags.has_widget_image_class,
+        has_focused_class: flags.has_focused_class,
+        id_attr: id_attr,
+        role_attr: role_attr,
+        type_attr: type_attr,
+        attr_mask: attr_mask,
+        attrs_raw: raw_parts.join(""),
+        parent: parent,
+        is_details_summary: false
+    )
+
+fn hnode_clone(nd: HNode) -> HNode:
+    HNode(
+        tag: nd.tag,
+        text_data: nd.text_data,
+        text_trimmed: nd.text_trimmed,
+        style_attr: nd.style_attr,
+        class_attr: nd.class_attr,
+        class_words: nd.class_words,
+        has_widget_class: nd.has_widget_class,
+        has_icon_image_class: nd.has_icon_image_class,
+        has_widget_panel_class: nd.has_widget_panel_class,
+        has_widget_button_class: nd.has_widget_button_class,
+        has_widget_image_class: nd.has_widget_image_class,
+        has_focused_class: nd.has_focused_class,
+        id_attr: nd.id_attr,
+        role_attr: nd.role_attr,
+        type_attr: nd.type_attr,
+        attr_mask: nd.attr_mask,
+        attrs_raw: nd.attrs_raw,
+        parent: nd.parent,
+        is_details_summary: nd.is_details_summary,
+        ws_raw: nd.ws_raw,
+        standards_mode: nd.standards_mode,
+        legacy_widget_chrome: nd.legacy_widget_chrome,
+        generated_start: nd.generated_start
+    )
+
+fn hnode_attrs_raw_set(raw: text, name: text, value: text) -> text:
+    val key = name + "="
+    val key_len = key.byte_len()
+    val kpos = attr_key_index(raw, key, key_len)
+    val encoded = "{name}=\"{_fast_escape_attr_val(value)}\""
+    if kpos < 0:
+        return if raw == "": encoded else: "{raw} {encoded}"
+    val raw_len = raw.byte_len()
+    var val_end = kpos + key_len
+    if val_end < raw_len:
+        val q = raw.slice(val_end, val_end + 1)
+        if q == "\"" or q == "'":
+            val qend = find_from(raw, q, val_end + 1)
+            val_end = if qend >= 0: qend + 1 else: raw_len
+        else:
+            while val_end < raw_len:
+                val ch = raw.slice(val_end, val_end + 1)
+                if ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == "/":
+                    break
+                val_end = val_end + 1
+    raw.substring(0, kpos) + encoded + raw.substring(val_end, raw_len)
+
+fn hnode_apply_attr_in_place(nd: HNode, name: text, value: text) -> HNode:
+    var out = hnode_clone(nd)
+    val lname = name.lower()
+    out.attrs_raw = hnode_attrs_raw_set(out.attrs_raw, lname, value)
+    if lname == "id":
+        out.id_attr = value
+        out.attr_mask = out.attr_mask | HNODE_ATTR_ID_BIT | hnode_attr_bloom_bit("id")
+    elif lname == "class":
+        out.class_attr = value
+        out.class_words = _hnode_class_words_cached(value)
+        val flags = _hnode_class_flags_cached(value)
+        out.has_widget_class = flags.has_widget_class
+        out.has_icon_image_class = flags.has_icon_image_class
+        out.has_widget_panel_class = flags.has_widget_panel_class
+        out.has_widget_button_class = flags.has_widget_button_class
+        out.has_widget_image_class = flags.has_widget_image_class
+        out.has_focused_class = flags.has_focused_class
+        out.attr_mask = out.attr_mask | HNODE_ATTR_CLASS_BIT | hnode_attr_bloom_bit("class")
+    elif lname == "style":
+        out.style_attr = value
+        out.attr_mask = out.attr_mask | HNODE_ATTR_STYLE_BIT | hnode_attr_bloom_bit("style")
+    elif lname == "role":
+        out.role_attr = value
+        out.attr_mask = out.attr_mask | HNODE_ATTR_ROLE_BIT | hnode_attr_bloom_bit("role")
+    elif lname == "type":
+        out.type_attr = value
+        out.attr_mask = out.attr_mask | HNODE_ATTR_TYPE_BIT | hnode_attr_bloom_bit("type")
+    else:
+        out.attr_mask = out.attr_mask | _hnode_attr_mask_cached(lname)
+    out
+
+fn hnode_toggle_class_in_place(nd: HNode, cls: text) -> HNode:
+    val tok = cls.trim()
+    if tok == "":
+        return nd
+    var kept: [text] = []
+    var found = false
+    for w in nd.class_words:
+        if w == tok:
+            found = true
+        elif w != "":
+            kept.push(w)
+    if not found:
+        kept.push(tok)
+    hnode_apply_attr_in_place(nd, "class", kept.join(" "))
+
+fn hnode_set_style_prop_in_place(nd: HNode, prop: text, value: text) -> HNode:
+    val p = prop.trim().lower()
+    val decl = "{p}:{value.trim()}"
+    val cur = nd.style_attr
+    val next_style = if cur == "":
+        decl + ";"
+    elif cur.ends_with(";"):
+        cur + decl + ";"
+    else:
+        cur + ";" + decl + ";"
+    hnode_apply_attr_in_place(nd, "style", next_style)
+
+fn hnode_set_text_in_place(nd: HNode, txt: text) -> HNode:
+    var out = hnode_clone(nd)
+    val norm = if txt.byte_len() == txt.len(): txt else: text_compose_kana_voicing(txt)
+    out.text_data = norm
+    out.text_trimmed = _html_trim_ascii(norm)
+    out.ws_raw = ""
+    out
 
 fn mk_element_node(tag: text, parent: i64, inner: text) -> HNode:
     # Construct array-bearing node fields in one typed value. Mutating an
@@ -1590,13 +1793,21 @@ fn _html_in_preformatted(nodes: [HNode], parent: i32) -> bool:
 # ASCII whitespace is one byte and never a UTF-8 continuation byte, so a byte
 # scan from each end stops at the first non-space codepoint.
 fn _html_trim_ascii(s: text) -> text:
-    val n = s.byte_len()
-    var a = 0
-    var b = n
-    while a < b and _html_is_ascii_ws(s.substring(a, a + 1)):
-        a = a + 1
-    while b > a and _html_is_ascii_ws(s.substring(b - 1, b)):
-        b = b - 1
+    val n = s.byte_len() as i32
+    var a: i32 = 0
+    var b: i32 = n
+    while a < b:
+        val ch = s.byte_at(a)
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12:
+            a = a + 1
+        else:
+            break
+    while b > a:
+        val ch = s.byte_at(b - 1)
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12:
+            b = b - 1
+        else:
+            break
     if a == 0 and b == n:
         return s
     s.substring(a, b)
@@ -1642,18 +1853,23 @@ fn _parse_html_with_limits(
         requested_byte_limit
     if not _simple_web_html_source_admitted(html, byte_limit):
         return [mk_node("#root", -1)]
-    val projected = html_tree_builder_flat_projection_with_limits(
-        html, node_limit, SIMPLE_WEB_MAX_HTML_PARTS, 65536
-    )
-    var flat_to_hnode: [i32] = [-1; projected.nodes.len()]
-    var skip_subtree: [bool] = [false; projected.nodes.len()]
-    var details_has_summary: [bool] = [false; node_limit]
+    val projected = html_tree_builder_direct_projection(HtmlDirectRequest(
+        html_text: html,
+        node_limit: node_limit,
+        token_limit: SIMPLE_WEB_MAX_HTML_PARTS,
+        attr_limit: 65536
+    ))
+    val flat_len = projected.nodes.len()
+    var flat_to_hnode: [i32] = [-1; flat_len]
+    var skip_subtree: [bool] = [false; flat_len]
+    var details_has_summary: [bool] = []
     # Tag of the latest child of each flat parent, so whitespace after an
     # element is kept for the cascade to judge.
-    var prev_child_tag: [text] = [""; projected.nodes.len()]
+    var prev_child_tag: [text] = [""; flat_len]
+    var in_pre: [bool] = [false; flat_len]
     var nodes: [HNode] = []
     var i = 0
-    while i < projected.nodes.len() and nodes.len() < node_limit:
+    while i < flat_len and nodes.len() < node_limit:
         val flat = projected.nodes[i]
         val parent_skipped = (
             flat.parent >= 0 and skip_subtree[flat.parent]
@@ -1667,6 +1883,8 @@ fn _parse_html_with_limits(
         if skip:
             i = i + 1
             continue
+        val parent_pre = if flat.parent >= 0: in_pre[flat.parent] else: false
+        in_pre[i] = parent_pre or flat.tag == "pre" or flat.tag == "textarea" or flat.tag == "listing" or flat.tag == "plaintext"
         val parent = if flat.parent < 0:
             -1
         else:
@@ -1676,38 +1894,24 @@ fn _parse_html_with_limits(
             prev_child_tag[flat.parent] = flat.tag
         if flat.tag == "#text":
             val trimmed = _html_trim_ascii(flat.text_data)
-            # Whitespace after an element is kept as one collapsible space:
-            # between inline-level boxes it is one (`<canvas></canvas>\n<svg>`
-            # puts 4.45px between them in Chrome). Whether it renders at all
-            # depends on computed display, so compute_styles hides it beside
-            # block-level boxes and inside flex/grid/table containers. A
-            # newline in it is remembered (`ws_raw`): where the computed
-            # white-space keeps newlines the layout breaks the line there.
-            # Only a lone " " survived here before.
             val after_element = trimmed.len() == 0 and prev_child_tag_before != "" and prev_child_tag_before != "#text"
-            val in_preformatted = _html_in_preformatted(nodes, parent)
-            # Inside a preformatted element (`<pre>`, `<textarea>`, `<listing>`,
-            # `<plaintext>`) or when consecutive `#text` chunks follow an
-            # entity decode (such as `&#10;` / `&#x0a;`), keep the raw text
-            # chunk so newlines are never dropped between text fragments.
+            val in_preformatted = parent_pre
             val keep_text_chunk = not after_element and flat.text_data.len() > 0 and (in_preformatted or prev_child_tag_before == "#text")
-            # Inside a preformatted element the spaces keep their count
-            # (`<pre><b>a</b>  <b>b</b>` is a two-space gap); elsewhere the
-            # layout would not collapse them, so one space is stored.
             val text_data = if not after_element: flat.text_data elif in_preformatted: _html_ws_spaces(flat.text_data) else: " "
             if trimmed.len() > 0 or after_element or text_data == " " or keep_text_chunk:
                 if (nodes.len() > 0 and nodes[nodes.len() - 1].tag == "#text" and
                     nodes[nodes.len() - 1].parent == parent):
                     val previous_index = nodes.len() - 1
                     var previous = nodes[previous_index]
-                    previous.text_data = text_compose_kana_voicing(previous.text_data + text_data)
+                    val combined = previous.text_data + text_data
+                    previous.text_data = if combined.byte_len() == combined.len(): combined else: text_compose_kana_voicing(combined)
                     previous.text_trimmed = _html_trim_ascii(previous.text_data)
                     nodes[previous_index] = previous
                     flat_to_hnode[i] = previous_index
                 else:
                     var text_node = mk_node("#text", parent)
-                    text_node.text_data = text_compose_kana_voicing(text_data)
-                    text_node.text_trimmed = text_compose_kana_voicing(trimmed)
+                    text_node.text_data = if text_data.byte_len() == text_data.len(): text_data else: text_compose_kana_voicing(text_data)
+                    text_node.text_trimmed = if trimmed.byte_len() == trimmed.len(): trimmed else: text_compose_kana_voicing(trimmed)
                     if after_element:
                         text_node.ws_raw = flat.text_data
                     flat_to_hnode[i] = nodes.len() as i32
@@ -1715,19 +1919,18 @@ fn _parse_html_with_limits(
         else:
             val tag = if flat.tag == "#document": "#root" else: flat.tag
             flat_to_hnode[i] = nodes.len() as i32
-            var element = mk_element_node(
-                tag, parent, tag + flat.normalized_attrs
+            var element = mk_element_node_from_attrs(
+                tag, parent, flat.attrs
             )
             if tag == "#root":
                 element.standards_mode = html_source_has_doctype(html)
                 element.legacy_widget_chrome = simple_web_layout_uses_legacy_widget_chrome(html)
-            if (
-                tag == "summary" and parent >= 0 and
-                nodes[parent].tag == "details" and
-                not details_has_summary[parent]
-            ):
-                element.is_details_summary = true
-                details_has_summary[parent] = true
+            if tag == "summary" and parent >= 0 and nodes[parent].tag == "details":
+                if details_has_summary.len() == 0:
+                    details_has_summary = [false; node_limit]
+                if not details_has_summary[parent]:
+                    element.is_details_summary = true
+                    details_has_summary[parent] = true
             nodes.push(element)
             # ::marker synthesis (bug browser_engine_no_list_marker_boxes_
             # 2026-08-19): every <li> in a list context owns a marker box

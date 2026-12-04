@@ -179,6 +179,7 @@ pub fn html_tokenizer_tokenize_with_limits(
     # the byte array mid-character (the raw-text/entity desync class).
     val hb = text_to_bytes(html)
     val n = hb.len()
+    val is_ascii = n == (html.len() as i32)
     var retained_attrs = 0
     # Raw-text mode for script/style and RCDATA mode for textarea.
     var raw_text_tag = ""
@@ -288,8 +289,20 @@ pub fn html_tokenizer_tokenize_with_limits(
                         val _ = sink.push(_tok_char("<"))
                         pos = pos + 1
                     else:
-                        val tag_raw = bytes_to_text(hb.slice(pos + 2, gt)).trim().lower()
-                        val tag_name = _strip_tag_name(tag_raw)
+                        var ts = pos + 2
+                        while ts < gt and _is_ws_byte(hb[ts]):
+                            ts = ts + 1
+                        var te = ts
+                        var has_upper = false
+                        while te < gt:
+                            val tb = hb[te]
+                            if _is_ws_byte(tb) or tb == 47:
+                                break
+                            if tb >= 65 and tb <= 90:
+                                has_upper = true
+                            te = te + 1
+                        val tag_raw = if te > ts: bytes_to_text(hb.slice(ts, te)) else: ""
+                        val tag_name = if has_upper: tag_raw.lower() else: tag_raw
                         val _ = sink.push(_tok_end(tag_name))
                         pos = gt + 1
                 elif nextb == 63:
@@ -310,9 +323,9 @@ pub fn html_tokenizer_tokenize_with_limits(
                             gt4 > 0 and hb[gt4 - 1] == 47 and
                             _trailing_slash_self_closes(hb, pos + 1, gt4 - 1)
                         )
-                        val inner = bytes_to_text(hb.slice(pos + 1, if self_closing: gt4 - 1 else: gt4)).trim()
-                        val parsed = _parse_start_tag(
-                            inner, attr_limit - retained_attrs
+                        val inner_end = if self_closing: gt4 - 1 else: gt4
+                        val parsed = _parse_start_tag_b(
+                            html, hb, pos + 1, inner_end, attr_limit - retained_attrs, is_ascii
                         )
                         val tag_name2 = parsed.tag_name
                         val attrs2 = parsed.attrs
@@ -351,9 +364,10 @@ pub fn html_tokenizer_tokenize_with_limits(
         else:
             # Regular character data — accumulate until < or &
             val end_pos = _scan_char_data_b(hb, n, pos)
-            val char_data = bytes_to_text(hb.slice(pos, end_pos))
-            if char_data.len() > 0:
-                val _ = sink.push(_tok_char(char_data))
+            if end_pos > pos:
+                val char_data = if is_ascii: html.slice(pos, end_pos) else: bytes_to_text(hb.slice(pos, end_pos))
+                if char_data.len() > 0:
+                    val _ = sink.push(_tok_char(char_data))
             pos = end_pos
     sink.tokens.push(_tok_eof())
     HtmlTokenizeResult(tokens: sink.tokens, truncated: sink.truncated)
@@ -367,44 +381,190 @@ class _ParsedTag:
     attrs: [HtmlAttr]
     truncated: bool
 
-fn _parse_start_tag(inner: text, attr_limit: i32) -> _ParsedTag:
-    """Parse tag name and attributes from the inner content of a start tag."""
-    val n = inner.byte_len()
-    if n == 0:
+fn _attr_list_has_name(attrs: [HtmlAttr], name: text) -> bool:
+    var i = 0
+    val n = attrs.len()
+    while i < n:
+        if attrs[i].name == name:
+            return true
+        i = i + 1
+    false
+
+fn _intern_tag_b(hb: [u8], p: i32, tag_end: i32) -> text:
+    val len = tag_end - p
+    if len == 3:
+        val b0 = hb[p]
+        val b1 = hb[p + 1]
+        val b2 = hb[p + 2]
+        if b0 == 100 and b1 == 105 and b2 == 118: return "div"
+        if b0 == 105 and b1 == 109 and b2 == 103: return "img"
+    elif len == 4:
+        val b0 = hb[p]
+        val b1 = hb[p + 1]
+        val b2 = hb[p + 2]
+        val b3 = hb[p + 3]
+        if b0 == 115 and b1 == 112 and b2 == 97 and b3 == 110: return "span"
+    elif len == 1:
+        val b0 = hb[p]
+        if b0 == 112: return "p"
+        if b0 == 97: return "a"
+    elif len == 2:
+        val b0 = hb[p]
+        val b1 = hb[p + 1]
+        if b0 == 108 and b1 == 105: return "li"
+        if b0 == 116 and b1 == 100: return "td"
+        if b0 == 116 and b1 == 114: return "tr"
+        if b0 == 117 and b1 == 108: return "ul"
+    elif len == 7:
+        if hb[p] == 115 and hb[p + 1] == 101 and hb[p + 2] == 99 and hb[p + 3] == 116 and hb[p + 4] == 105 and hb[p + 5] == 111 and hb[p + 6] == 110:
+            return "section"
+    ""
+
+fn _intern_attr_b(hb: [u8], p: i32, end_pos: i32) -> text:
+    val len = end_pos - p
+    if len == 2 and hb[p] == 105 and hb[p + 1] == 100:
+        return "id"
+    elif len == 5:
+        val b0 = hb[p]
+        if b0 == 99 and hb[p + 1] == 108 and hb[p + 2] == 97 and hb[p + 3] == 115 and hb[p + 4] == 115:
+            return "class"
+        if b0 == 115 and hb[p + 1] == 116 and hb[p + 2] == 121 and hb[p + 3] == 108 and hb[p + 4] == 101:
+            return "style"
+    elif len == 4:
+        val b0 = hb[p]
+        if b0 == 116 and hb[p + 1] == 121 and hb[p + 2] == 112 and hb[p + 3] == 101:
+            return "type"
+        if b0 == 104 and hb[p + 1] == 114 and hb[p + 2] == 101 and hb[p + 3] == 102:
+            return "href"
+        if b0 == 110 and hb[p + 1] == 97 and hb[p + 2] == 109 and hb[p + 3] == 101:
+            return "name"
+        if b0 == 114 and hb[p + 1] == 111 and hb[p + 2] == 108 and hb[p + 3] == 101:
+            return "role"
+    ""
+
+fn _parse_attrs_b(src: text, hb: [u8], start_pos: i32, end_trim: i32, attr_limit: i32, is_ascii: bool) -> _ParsedAttrs:
+    """Parse attribute slice directly from UTF-8 bytes hb[start_pos..end_trim]."""
+    var attrs: [HtmlAttr] = []
+    var pos = start_pos
+    while pos < end_trim and _is_ws_byte(hb[pos]):
+        pos = pos + 1
+    if pos >= end_trim:
+        return _ParsedAttrs(attrs: attrs, truncated: false)
+    var seen_many: Dict<text, bool> = {}
+    var use_dict = false
+    while pos < end_trim:
+        val name_start = pos
+        var name_upper = false
+        while pos < end_trim:
+            val nc = hb[pos]
+            if nc == 61 or _is_ws_byte(nc):
+                break
+            if nc >= 65 and nc <= 90:
+                name_upper = true
+            pos = pos + 1
+        var attr_name = ""
+        if pos > name_start:
+            if not name_upper:
+                attr_name = _intern_attr_b(hb, name_start, pos)
+            if attr_name == "":
+                val raw_name = if is_ascii: src.slice(name_start, pos) else: bytes_to_text(hb.slice(name_start, pos))
+                attr_name = if name_upper: raw_name.lower() else: raw_name
+        var keep_attr = false
+        if attr_name.len() > 0:
+            if use_dict:
+                keep_attr = not seen_many.has(attr_name)
+            else:
+                keep_attr = not _attr_list_has_name(attrs, attr_name)
+        if keep_attr:
+            if attrs.len() >= attr_limit:
+                return _ParsedAttrs(attrs: attrs, truncated: true)
+            if use_dict:
+                seen_many[attr_name] = true
+            elif attrs.len() >= 12:
+                var si = 0
+                while si < attrs.len():
+                    seen_many[attrs[si].name] = true
+                    si = si + 1
+                seen_many[attr_name] = true
+                use_dict = true
+        while pos < end_trim and _is_ws_byte(hb[pos]):
+            pos = pos + 1
+        if pos < end_trim and hb[pos] == 61:
+            pos = pos + 1
+            while pos < end_trim and _is_ws_byte(hb[pos]):
+                pos = pos + 1
+            var attr_val = ""
+            if pos < end_trim:
+                val qc = hb[pos]
+                if qc == 34 or qc == 39:
+                    pos = pos + 1
+                    val val_start = pos
+                    var has_amp = false
+                    while pos < end_trim and hb[pos] != qc:
+                        if hb[pos] == 38:
+                            has_amp = true
+                        pos = pos + 1
+                    if keep_attr and pos > val_start:
+                        val raw_val = if is_ascii: src.slice(val_start, pos) else: bytes_to_text(hb.slice(val_start, pos))
+                        attr_val = if has_amp: _decode_character_references(raw_val) else: raw_val
+                    if pos < end_trim and hb[pos] == qc:
+                        pos = pos + 1
+                else:
+                    val val_start = pos
+                    var has_amp = false
+                    while pos < end_trim and not _is_ws_byte(hb[pos]):
+                        if hb[pos] == 38:
+                            has_amp = true
+                        pos = pos + 1
+                    if keep_attr and pos > val_start:
+                        val raw_val = if is_ascii: src.slice(val_start, pos) else: bytes_to_text(hb.slice(val_start, pos))
+                        attr_val = if has_amp: _decode_character_references(raw_val) else: raw_val
+            if keep_attr:
+                attrs.push(HtmlAttr(name: attr_name, value: attr_val))
+        else:
+            if keep_attr:
+                attrs.push(HtmlAttr(name: attr_name, value: ""))
+        while pos < end_trim and _is_ws_byte(hb[pos]):
+            pos = pos + 1
+    _ParsedAttrs(attrs: attrs, truncated: false)
+
+fn _parse_start_tag_b(src: text, hb: [u8], start: i32, end_limit: i32, attr_limit: i32, is_ascii: bool) -> _ParsedTag:
+    """Parse start-tag name and attributes directly from UTF-8 bytes hb[start..end_limit]."""
+    var p = start
+    while p < end_limit and _is_ws_byte(hb[p]):
+        p = p + 1
+    var end_trim = end_limit
+    while end_trim > p and _is_ws_byte(hb[end_trim - 1]):
+        end_trim = end_trim - 1
+    if p >= end_trim:
         return _ParsedTag(tag_name: "", attrs: [], truncated: false)
-    # Extract tag name: up to first whitespace
-    var name_end = 0
-    while name_end < n:
-        val c = inner.slice(name_end, name_end + 1)
-        if c == " " or c == "\t" or c == "\n" or c == "\r" or c == "/":
-            name_end = n  # break out
-        else:
-            name_end = name_end + 1
-    # Re-find actual end of tag name
-    var ne = 0
-    while ne < n:
-        val c2 = inner.slice(ne, ne + 1)
-        if c2 == " " or c2 == "\t" or c2 == "\n" or c2 == "\r" or c2 == "/":
-            ne = n + 1  # signal exit
-        else:
-            ne = ne + 1
-    # Since we can't break easily, do it differently
-    var tag_end = 0
-    var found_ws = false
-    while tag_end < n and not found_ws:
-        val cc = inner.slice(tag_end, tag_end + 1)
-        if cc == " " or cc == "\t" or cc == "\n" or cc == "\r":
-            found_ws = true
-        else:
-            tag_end = tag_end + 1
-    val tag_name = inner.slice(0, tag_end).lower()
-    # Parse attributes from the remainder
-    val attrs_str = if tag_end < n: inner.slice(tag_end, n).trim() else: ""
-    val parsed_attrs = _parse_attrs(attrs_str, attr_limit)
+    var tag_end = p
+    var tag_upper = false
+    while tag_end < end_trim:
+        val c = hb[tag_end]
+        if _is_ws_byte(c):
+            break
+        if c >= 65 and c <= 90:
+            tag_upper = true
+        tag_end = tag_end + 1
+    var tag_name = if not tag_upper: _intern_tag_b(hb, p, tag_end) else: ""
+    if tag_name == "":
+        val tag_raw = if is_ascii: src.slice(p, tag_end) else: bytes_to_text(hb.slice(p, tag_end))
+        tag_name = if tag_upper: tag_raw.lower() else: tag_raw
+    if tag_end >= end_trim:
+        return _ParsedTag(tag_name: tag_name, attrs: [], truncated: false)
+    val parsed_attrs = _parse_attrs_b(src, hb, tag_end, end_trim, attr_limit, is_ascii)
     _ParsedTag(
-        tag_name: tag_name, attrs: parsed_attrs.attrs,
+        tag_name: tag_name,
+        attrs: parsed_attrs.attrs,
         truncated: parsed_attrs.truncated
     )
+
+fn _parse_start_tag(inner: text, attr_limit: i32) -> _ParsedTag:
+    """Parse tag name and attributes from the inner content of a start tag."""
+    val hb = text_to_bytes(inner)
+    val n = hb.len() as i32
+    _parse_start_tag_b(inner, hb, 0, n, attr_limit, n == (inner.len() as i32))
 
 fn _is_ws(c: text) -> bool:
     """HTML whitespace: space, tab, LF, CR and form feed -- the same set as
@@ -413,15 +573,15 @@ fn _is_ws(c: text) -> bool:
 
 fn _skip_ws(s: text, start: i32) -> i32:
     """Return the first index >= start that is not whitespace."""
-    val n = s.byte_len()
+    val n = s.byte_len() as i32
     var i = start
-    var done = false
-    while i < n and not done:
-        if _is_ws(s.slice(i, i + 1)):
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 12:
             i = i + 1
         else:
-            done = true
-    i
+            return i
+    n
 
 class _ParsedAttrs:
     attrs: [HtmlAttr]
@@ -429,67 +589,11 @@ class _ParsedAttrs:
 
 fn _parse_attrs(s: text, attr_limit: i32) -> _ParsedAttrs:
     """Parse attribute string into list of HtmlAttr."""
-    var attrs: [HtmlAttr] = []
-    val n = s.byte_len()
+    val hb = text_to_bytes(s)
+    val n = hb.len() as i32
     if n == 0:
-        return _ParsedAttrs(attrs: attrs, truncated: false)
-    var seen: Dict<text, bool> = {}
-    var pos = _skip_ws(s, 0)
-    while pos < n:
-        # Read attribute name: until = or whitespace or end
-        var name_end = pos
-        var ne_done = false
-        while name_end < n and not ne_done:
-            val nc = s.slice(name_end, name_end + 1)
-            if nc == "=" or _is_ws(nc):
-                ne_done = true
-            else:
-                name_end = name_end + 1
-        val attr_name = s.slice(pos, name_end).lower()
-        val keep_attr = attr_name.len() > 0 and not seen.has(attr_name)
-        if keep_attr:
-            if attrs.len() >= attr_limit:
-                return _ParsedAttrs(attrs: attrs, truncated: true)
-            seen[attr_name] = true
-        pos = _skip_ws(s, name_end)
-        # Check for =
-        if pos < n and s.slice(pos, pos + 1) == "=":
-            pos = _skip_ws(s, pos + 1)
-            # Read value
-            var attr_val = ""
-            if pos < n:
-                val qc = s.slice(pos, pos + 1)
-                if qc == "\"" or qc == "'":
-                    pos = pos + 1
-                    val val_end = _find_char(s, qc, pos)
-                    if val_end < 0:
-                        attr_val = s.slice(pos, n)
-                        pos = n
-                    else:
-                        attr_val = s.slice(pos, val_end)
-                        pos = val_end + 1
-                else:
-                    # Unquoted value: until whitespace
-                    var uq_end = pos
-                    var uq_done = false
-                    while uq_end < n and not uq_done:
-                        if _is_ws(s.slice(uq_end, uq_end + 1)):
-                            uq_done = true
-                        else:
-                            uq_end = uq_end + 1
-                    attr_val = s.slice(pos, uq_end)
-                    pos = uq_end
-            if keep_attr:
-                attrs.push(HtmlAttr(
-                    name: attr_name,
-                    value: _decode_character_references(attr_val)
-                ))
-        else:
-            # Boolean attribute
-            if keep_attr:
-                attrs.push(HtmlAttr(name: attr_name, value: ""))
-        pos = _skip_ws(s, pos)
-    _ParsedAttrs(attrs: attrs, truncated: false)
+        return _ParsedAttrs(attrs: [], truncated: false)
+    _parse_attrs_b(s, hb, 0, n, attr_limit, n == (s.len() as i32))
 
 # =========================================================================
 # Entity parsing
@@ -802,7 +906,15 @@ fn _is_alpha_byte(c: u8) -> bool:
 
 fn _find_char(s: text, ch: text, start: i32) -> i32:
     """Find first occurrence of single char ch in s starting at start. Returns -1 if not found."""
-    val n = s.byte_len()
+    val n = s.byte_len() as i32
+    if ch.byte_len() == 1:
+        val target = ch.byte_at(0)
+        var i = start
+        while i < n:
+            if s.byte_at(i) == target:
+                return i
+            i = i + 1
+        return -1
     var i = start
     while i < n:
         if s.slice(i, i + 1) == ch:
@@ -812,42 +924,45 @@ fn _find_char(s: text, ch: text, start: i32) -> i32:
 
 fn _find_substr(s: text, needle: text, start: i32) -> i32:
     """Find first occurrence of needle in s starting at start. Returns -1 if not found."""
-    val n = s.byte_len()
-    val m = needle.byte_len()
+    val n = s.byte_len() as i32
+    val m = needle.byte_len() as i32
     if m == 0:
         return start
+    if start < 0 or start + m > n:
+        return -1
+    val b0 = needle.byte_at(0)
     val limit = n - m
     var i = start
     while i <= limit:
-        if s.slice(i, i + m) == needle:
+        if s.byte_at(i) == b0 and s.slice(i, i + m) == needle:
             return i
         i = i + 1
     -1
 
 fn _find_tag_close(s: text, start: i32) -> i32:
     """Find the closing > of a tag, respecting quoted attribute values."""
-    val n = s.byte_len()
+    val n = s.byte_len() as i32
     var i = start
-    var in_quote = ""
+    var in_quote = 0
     while i < n:
-        val c = s.slice(i, i + 1)
-        if in_quote != "":
+        val c = s.byte_at(i)
+        if in_quote != 0:
             if c == in_quote:
-                in_quote = ""
-        elif c == "\"" or c == "'":
+                in_quote = 0
+        elif c == 34 or c == 39:
             in_quote = c
-        elif c == ">":
+        elif c == 62:
             return i
         i = i + 1
     -1
 
 fn _scan_char_data(s: text, start: i32) -> i32:
     """Scan from start until < or & or end. Returns end position."""
-    val n = s.byte_len()
+    val n = s.byte_len() as i32
     var i = start
     while i < n:
-        val c = s.slice(i, i + 1)
-        if c == "<" or c == "&":
+        val c = s.byte_at(i)
+        if c == 60 or c == 38:
             return i
         i = i + 1
     n
@@ -858,26 +973,26 @@ fn _is_alpha_char(c: text) -> bool:
 
 fn _strip_tag_name(raw: text) -> text:
     """Extract just the tag name from a raw end-tag inner string."""
-    val n = raw.byte_len()
+    val n = raw.byte_len() as i32
     var end = 0
-    var done = false
-    while end < n and not done:
-        val c = raw.slice(end, end + 1)
-        if c == " " or c == "\t" or c == "\n" or c == "\r" or c == "/":
-            done = true
-        else:
-            end = end + 1
-    raw.slice(0, end).lower()
+    var has_upper = false
+    while end < n:
+        val c = raw.byte_at(end)
+        if c == 32 or c == 9 or c == 10 or c == 13 or c == 47:
+            break
+        if c >= 65 and c <= 90:
+            has_upper = true
+        end = end + 1
+    val sliced = if end == n: raw else: raw.slice(0, end)
+    if has_upper: sliced.lower() else: sliced
 
 fn _split_first_word(s: text) -> text:
     """Return the first whitespace-delimited word from s."""
-    val n = s.byte_len()
+    val n = s.byte_len() as i32
     var end = 0
-    var done = false
-    while end < n and not done:
-        val c = s.slice(end, end + 1)
-        if c == " " or c == "\t" or c == "\n" or c == "\r":
-            done = true
-        else:
-            end = end + 1
-    s.slice(0, end)
+    while end < n:
+        val c = s.byte_at(end)
+        if c == 32 or c == 9 or c == 10 or c == 13:
+            break
+        end = end + 1
+    if end == n: s else: s.slice(0, end)
