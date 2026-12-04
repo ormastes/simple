@@ -258,11 +258,31 @@ separators or `..` and equal comparisons are rejected without publishing.
   where ftgrays gives 0x2c. Moving the two FreeType points down 1/64 px in
   the probe gave Simple's mask cell for cell, which proved the AAA port
   exact before any edit.
-- forms-media 1x 1 px (unfixed): blue fringe 0xe0 vs Chrome 0xef at device
-  (111, 247), one px left of the select label `A` foot (bottom row). Cause
-  not established. Checked only: Liberation Sans `A` light-hinted points at
-  13.33 px (26.6 size 853) equal FreeType's; the label's own size was not
-  confirmed, and no LCD probe was run.
+- A `<select>` label is CLIPPED (2026-12-05), not an LCD raster bug. The
+  last 1x catalog pixel (forms-media (111, 247), blue 0xe0 vs Chrome 0xef)
+  was the `A` foot's LCD fringe one px left of the menulist inner content
+  box. Chrome: select left 99.25, 13.3333px Arial (Liberation Sans), pen
+  99.25 + 1 + 8 + 4 = 112.25 (quarter phase 1). A Skia probe of the path
+  route (light-hinted FreeType outline -> SkPath ->
+  `SkScalerContext::GenerateImageFromPath` LCD16 with the 0.2 / 1.2
+  preblend, LCD16 blend) draws 0xe0 there too and matches Chrome on every
+  other `A` pixel, so the raster is exact; a plain span at the same pen in
+  Chrome also shows 0xe0. Blink clips menulist children to the select content
+  box intersected with the inner block's content box (start pad 4, end pad
+  16 = SELECT_ARROW_WIDTH_PX - 4), pixel-snapped with LayoutUnit round, ties
+  up (lefts 99 / 99.25 / 99.5 / 99.75 cut at 112 / 112 / 113 / 113; a 50 px
+  select's `WWWW...` label stops at 124 = round(140.25 - 16)).
+  `_html_draw_ir_select_label_clip` (paint_draw_ir) narrows the label's
+  x clip; y keeps the ancestor clip; at k > 1 it takes floor / ceil (never
+  tighter than Chrome; device edges not modelled); rtl unclipped
+  (select_label_control_clip_chrome159_spec). Seed bec67a7cec4, base
+  e0a759b533e, px over tol 8: forms-media 1x 1 -> 0 (max_delta 15 -> 8);
+  every other page at 1x and all 8 at 4x stay 0. Probe trap: Skia's own
+  `drawString` LCD goes through FT_Render_Glyph (FreeType Harmony LCD) and
+  does NOT match Chrome (crossbar 0e0e0e vs 000000); use the path route.
+  Probe trap 2: the abs-positioned fractional-left selects in the probe page
+  render at other pen phases than Chrome (1598 px over tol 8 on head; not
+  investigated, base not measured), a separate gap.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
