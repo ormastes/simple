@@ -88,3 +88,18 @@ Numeric `to_int`, text `to_i64`/`to_i32`, and `try_parse_int` are unchanged.
 - Callers write `s.to_int() ?? 0`; a char code is `ch.char_code_at(0)`, never `ch.to_int()`.
 - Specs: `test/01_unit/lib/text_to_int_option_spec.spl`, parity in
   `src/compiler_rust/driver/tests/jit_error_paths_parity.rs`.
+- Seed `f43f68c218e` predates this and returns a bare `i64`: `"280".to_int().unwrap_or(7)` gives 35
+  under `run`. Use seed `~/.cache/simple-interim-seed/bec67a7cec4/` or newer.
+- An Option result is never `== nil`: test it with `.is_none()` (`json/path_ops.spl` and
+  `cli/query_sem_query.spl` were fixed on 2026-12-04).
+
+## UFCS receiver gate (2026-12-04)
+
+`x.m()` falls back to a free `fn m(p0, ..)` found by name (`try_exec_ufcs_method`,
+`interpreter_method/mod.rs`, and the nested-call fallback in `interpreter_helpers/method_dispatch.rs`).
+`ufcs_receiver_accepted` (`interpreter_call/mod.rs`) rejects a primitive receiver (int, float, bool,
+text) when `p0` is declared as a class or enum that the receiver is not. Without that check,
+`byte.to_i64().to_hex()` bound to `to_hex(color: Color)`.
+Untyped, generic, trait, and alias `p0` are not checked, and neither is an aggregate receiver.
+The nested-call dispatcher now also has the Int/UInt `to_hex`/`to_bin`/`to_oct` builtins.
+Tests: `test/01_unit/lib/int_to_hex_ufcs_spec.spl` and Rust `ufcs_receiver_type_gate_tests`.

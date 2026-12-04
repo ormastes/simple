@@ -168,6 +168,39 @@ fn value_type_matches_name(value: &Value, expected: &str) -> bool {
     matched
 }
 
+/// UFCS receiver gate: may `recv` be bound as `func`'s first argument?
+///
+/// `x.m()` falls back to a free `fn m(p0, ..)` found by NAME only, so an
+/// integer receiver used to bind to `to_hex(color: Color)` and fail later with
+/// "undefined field 'r'" (ufcs_to_hex_resolves_color_free_fn_2026-12-03.md).
+/// A primitive receiver (int/float/bool/text) is rejected when `p0` is
+/// declared as a class/struct or enum it is not; every other shape (untyped,
+/// generic, trait, alias, aggregate receiver) is accepted unchanged, so the
+/// gate only removes bindings that cannot type-check.
+pub(crate) fn ufcs_receiver_accepted(
+    func: &FunctionDef,
+    recv: &Value,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> bool {
+    if !matches!(
+        recv,
+        Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_) | Value::Bool(_) | Value::Str(_)
+    ) {
+        return true;
+    }
+    let Some(Type::Simple(name) | Type::Generic { name, .. }) = func.params.first().and_then(|p| p.ty.as_ref()) else {
+        return true;
+    };
+    if func.generic_params.iter().any(|g| g == name) {
+        return true;
+    }
+    if !classes.contains_key(name.as_str()) && !enums.contains_key(name.as_str()) {
+        return true;
+    }
+    value_type_matches_name(recv, name)
+}
+
 fn value_matches_type(value: &Value, ty: &Type) -> bool {
     match ty {
         Type::Simple(name) | Type::Generic { name, .. } => value_type_matches_name(value, name),

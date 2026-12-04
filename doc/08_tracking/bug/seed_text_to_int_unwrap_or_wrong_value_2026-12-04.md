@@ -1,7 +1,7 @@
 # Seed: `text.to_int().unwrap_or(d)` returns a wrong value (280 -> 35)
 
 - **Date:** 2026-12-04
-- **Status:** OPEN
+- **Status:** FIXED in seed `bec67a7cec4` (redeploy; no new Rust change needed)
 - **Severity:** Medium (silent wrong value in probe tools); interim-seed-only
 - **Area:** Rust interim seed builtin `text.to_int` / Option-method dispatch on its
   result. Not located in `src/lib`: `to_int` on text is a seed builtin there. No
@@ -62,3 +62,21 @@ seeds: `280, 35, 0, -5, 0, 0`. So on both seeds `text.to_int()` returns a plain
 
 Open until a seed redeploy carries the Option-returning builtin; then re-run the
 repro (every input should print 280/35/0/-5/7/7).
+
+## Resolution 2026-12-04
+
+No new Rust change was needed. The release/1.0.0 sources already return `Option`
+(#14139/#14153: `interpreter_method/string.rs`, `interpreter_helpers/method_dispatch.rs`,
+HIR `to_int` -> `parse_int` typed `i64?`). Seed f43f68c218e predated them. A seed built
+from release `286f3f83cd8` + `bec67a7cec4` is deployed at
+`~/.cache/simple-interim-seed/bec67a7cec4/simple` (features `vulkan,cuda`, sha256
+`d27edd2ef82c6046...a921d0`). bin/simple was NOT repointed.
+
+The repro above, run under `run` on the new seed, prints `280, 35, 0, -5, 7, 7`. In
+`test/01_unit/lib/text_to_int_option_spec.spl`, f43f68c218e passes 4 of 13 and the new
+seed passes 13 of 13. The spec includes the new `unwrap_or` cases.
+
+Callers in src/lib and src/app: 550 `.to_int()` lines. 17 are not handled as an Option
+right away. All 17 are numeric receivers, comments, or already typed `i64?`, so none
+expects a bare i64. Two `== nil` readers of the Option were changed to `.is_none()`:
+`src/lib/common/json/path_ops.spl:55` and `src/app/cli/query_sem_query.spl:351`.
