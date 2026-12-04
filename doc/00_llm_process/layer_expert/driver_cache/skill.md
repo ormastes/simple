@@ -78,6 +78,10 @@ Feature wikis: [cache_identity](../../feature_expert/cache_identity/skill.md),
    (`_hir_cache_store_reason`, reset at every store entry); never classify a
    store by `_hir_cache_last_reason`. **Trap:** `strace -f` cannot run HIR
    sharding — workers `PTRACE_TRACEME` and exit 127 when already traced.
+   A native refusal now carries the writer step and errno
+   (`file_atomic_write_last_error_code()` read straight after the refusal and
+   kept as an i64; decode with `file_atomic_write_error_text` only when
+   printing, never store the text across the store scratch scope).
    See `doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md`.
 
 ## Verification for this layer

@@ -2788,6 +2788,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_file_atomic_write",
     "rt_file_atomic_write_mode",
     "rt_file_atomic_write_bytes_array",
+    "rt_file_atomic_write_last_error",
     "rt_file_mode",
     "rt_file_modified",
     "rt_file_modified_time",

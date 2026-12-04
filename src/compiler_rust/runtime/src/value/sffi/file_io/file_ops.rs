@@ -566,27 +566,81 @@ pub unsafe extern "C" fn rt_file_atomic_write_mode(path: RuntimeValue, content: 
     rt_file_atomic_write_impl(path, content, Some(mode))
 }
 
-fn atomic_write_staging_file(temp_path: &Path, content: &[u8], mode: Option<i32>) -> std::io::Result<()> {
+// Failure record read back by `rt_file_atomic_write_last_error`. Same packed
+// layout and step/domain ids as the C twin in src/runtime/runtime_native.c
+// (`spl_file_atomic_write_steps` / `_domains`, 1-based, append only):
+// domain << 40 | step << 32 | code (errno or Win32 error); 0 = no failure
+// since the last atomic write began. Thread-local, so concurrent writers never
+// overwrite each other's record and no lock is taken; the success path pays one
+// cell store at entry. The interpreter lane records into this same cell.
+pub const ATOMIC_WRITE_STEP_PATH_CONTRACT: i64 = 1;
+pub const ATOMIC_WRITE_STEP_PATH_DECODE: i64 = 2;
+pub const ATOMIC_WRITE_STEP_PARENT_CREATE: i64 = 4;
+pub const ATOMIC_WRITE_STEP_PRIVATE_WRITE: i64 = 5;
+pub const ATOMIC_WRITE_STEP_TEMP_OPEN: i64 = 8;
+pub const ATOMIC_WRITE_STEP_WRITE: i64 = 10;
+pub const ATOMIC_WRITE_STEP_PRESERVE_MODE: i64 = 12;
+pub const ATOMIC_WRITE_STEP_SET_MODE: i64 = 13;
+pub const ATOMIC_WRITE_STEP_COMMIT: i64 = 14;
+pub const ATOMIC_WRITE_STEP_RENAME: i64 = 16;
+pub const ATOMIC_WRITE_STEP_CONTENT_CONTRACT: i64 = 17;
+pub const ATOMIC_WRITE_DOMAIN_CONTRACT: i64 = 1;
+pub const ATOMIC_WRITE_DOMAIN_PROVIDER: i64 = 2;
+pub const ATOMIC_WRITE_DOMAIN_CRT: i64 = 4;
+
+thread_local! {
+    static ATOMIC_WRITE_LAST_ERROR: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Clear this thread's atomic-write failure record (called at write entry).
+pub fn atomic_write_clear_last_error() {
+    ATOMIC_WRITE_LAST_ERROR.with(|cell| cell.set(0));
+}
+
+/// Record a failed atomic-write step; `code` is the OS error (0 if none).
+pub fn atomic_write_record_failure(step: i64, domain: i64, code: i64) {
+    let word = (domain << 40) | (step << 32) | (code & 0xffff_ffff);
+    ATOMIC_WRITE_LAST_ERROR.with(|cell| cell.set(word));
+}
+
+/// Record an `io::Error` for `step`: crt domain with its errno when the OS
+/// reported one, else provider/0.
+pub fn atomic_write_record_io_failure(step: i64, error: &std::io::Error) {
+    match error.raw_os_error() {
+        Some(code) => atomic_write_record_failure(step, ATOMIC_WRITE_DOMAIN_CRT, code as i64),
+        None => atomic_write_record_failure(step, ATOMIC_WRITE_DOMAIN_PROVIDER, 0),
+    }
+}
+
+/// Packed failure word of this thread's most recent atomic write; 0 after a
+/// success. C twin in src/runtime/runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_file_atomic_write_last_error() -> i64 {
+    ATOMIC_WRITE_LAST_ERROR.with(|cell| cell.get())
+}
+
+fn atomic_write_staging_file(temp_path: &Path, content: &[u8], mode: Option<i32>) -> Result<(), (i64, std::io::Error)> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(if mode.is_some() { 0o600 } else { 0o666 }); // plain writes take the umask
     // A failed exclusive open never transfers ownership of an existing path.
-    let mut file = options.open(temp_path)?;
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(content)?;
+    let mut file = options.open(temp_path).map_err(|e| (ATOMIC_WRITE_STEP_TEMP_OPEN, e))?;
+    let write_result = (|| -> Result<(), (i64, std::io::Error)> {
+        file.write_all(content).map_err(|e| (ATOMIC_WRITE_STEP_WRITE, e))?;
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode((mode as u32) & 0o7777))?;
+            file.set_permissions(std::fs::Permissions::from_mode((mode as u32) & 0o7777))
+                .map_err(|e| (ATOMIC_WRITE_STEP_SET_MODE, e))?;
         }
         #[cfg(windows)]
         if let Some(mode) = mode {
-            let mut permissions = file.metadata()?.permissions();
+            let mut permissions = file.metadata().map_err(|e| (ATOMIC_WRITE_STEP_SET_MODE, e))?.permissions();
             permissions.set_readonly(mode & 0o200 == 0);
-            file.set_permissions(permissions)?;
+            file.set_permissions(permissions).map_err(|e| (ATOMIC_WRITE_STEP_SET_MODE, e))?;
         }
-        file.sync_all()?;
+        file.sync_all().map_err(|e| (ATOMIC_WRITE_STEP_COMMIT, e))?;
         Ok(())
     })();
     drop(file);
@@ -598,6 +652,7 @@ fn atomic_write_staging_file(temp_path: &Path, content: &[u8], mode: Option<i32>
 
 unsafe fn rt_file_atomic_write_impl(path: RuntimeValue, content: RuntimeValue, mode: Option<i32>) -> i64 {
     use crate::value::collections::{rt_string_data, rt_string_len};
+    atomic_write_clear_last_error();
 
     let decode = |v: RuntimeValue| -> Option<Vec<u8>> {
         if v.is_nil() || v.0 == 0 {
@@ -616,11 +671,17 @@ unsafe fn rt_file_atomic_write_impl(path: RuntimeValue, content: RuntimeValue, m
 
     let path_bytes = match decode(path) {
         Some(b) if !b.is_empty() && !b.contains(&0) => b,
-        _ => return 0,
+        _ => {
+            atomic_write_record_failure(ATOMIC_WRITE_STEP_PATH_CONTRACT, ATOMIC_WRITE_DOMAIN_CONTRACT, 0);
+            return 0;
+        }
     };
     let content_bytes = match decode(content) {
         Some(b) => b,
-        None => return 0,
+        None => {
+            atomic_write_record_failure(ATOMIC_WRITE_STEP_CONTENT_CONTRACT, ATOMIC_WRITE_DOMAIN_CONTRACT, 0);
+            return 0;
+        }
     };
     atomic_write_path_bytes(&path_bytes, &content_bytes, mode)
 }
@@ -628,7 +689,10 @@ unsafe fn rt_file_atomic_write_impl(path: RuntimeValue, content: RuntimeValue, m
 unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode: Option<i32>) -> i64 {
     let path_str = match std::str::from_utf8(path_bytes) {
         Ok(s) => s.to_string(),
-        Err(_) => return 0,
+        Err(_) => {
+            atomic_write_record_failure(ATOMIC_WRITE_STEP_PATH_DECODE, ATOMIC_WRITE_DOMAIN_PROVIDER, 0);
+            return 0;
+        }
     };
     let target = std::path::PathBuf::from(&path_str);
 
@@ -639,8 +703,11 @@ unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode:
     });
 
     if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() && std::fs::create_dir_all(parent).is_err() {
-            return 0;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                atomic_write_record_io_failure(ATOMIC_WRITE_STEP_PARENT_CREATE, &error);
+                return 0;
+            }
         }
     }
 
@@ -650,8 +717,12 @@ unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode:
             fn rt_hosted_fs_private_atomic_write_utf8(path: *const u8, path_len: u64,
                 content: *const u8, content_len: u64, mode: i32) -> i32;
         }
-        return i64::from(rt_hosted_fs_private_atomic_write_utf8(path_bytes.as_ptr(),
-            path_bytes.len() as u64, content_bytes.as_ptr(), content_bytes.len() as u64, private_mode) != 0);
+        let ok = rt_hosted_fs_private_atomic_write_utf8(path_bytes.as_ptr(),
+            path_bytes.len() as u64, content_bytes.as_ptr(), content_bytes.len() as u64, private_mode) != 0;
+        if !ok {
+            atomic_write_record_failure(ATOMIC_WRITE_STEP_PRIVATE_WRITE, ATOMIC_WRITE_DOMAIN_PROVIDER, 0);
+        }
+        return i64::from(ok);
     }
 
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -662,14 +733,16 @@ unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode:
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
 
-    if atomic_write_staging_file(&temp_path, content_bytes, mode).is_err() {
+    if let Err((step, error)) = atomic_write_staging_file(&temp_path, content_bytes, mode) {
+        atomic_write_record_io_failure(step, &error);
         return 0;
     }
 
     #[cfg(unix)]
     if let Some(mode) = existing_mode.filter(|_| mode.is_none()) {
         use std::os::unix::fs::PermissionsExt;
-        if std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode)).is_err() {
+        if let Err(error) = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode)) {
+            atomic_write_record_io_failure(ATOMIC_WRITE_STEP_PRESERVE_MODE, &error);
             let _ = std::fs::remove_file(&temp_path);
             return 0;
         }
@@ -679,8 +752,12 @@ unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode:
     // transiently while the target is held, so retry here, never in callers.
     let attempts = if cfg!(windows) { 8 } else { 1 };
     let mut moved = false;
+    let mut rename_error = None;
     for attempt in 0..attempts {
-        moved = std::fs::rename(&temp_path, &target).is_ok();
+        match std::fs::rename(&temp_path, &target) {
+            Ok(()) => moved = true,
+            Err(error) => rename_error = Some(error),
+        }
         if moved {
             break;
         }
@@ -689,6 +766,9 @@ unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode:
         }
     }
     if !moved {
+        if let Some(error) = rename_error {
+            atomic_write_record_io_failure(ATOMIC_WRITE_STEP_RENAME, &error);
+        }
         let _ = std::fs::remove_file(&temp_path);
         return 0;
     }
@@ -698,16 +778,20 @@ unsafe fn atomic_write_path_bytes(path_bytes: &[u8], content_bytes: &[u8], mode:
 /// Byte twin of `rt_file_atomic_write`; C twin in `runtime_native.c`.
 #[no_mangle]
 pub extern "C" fn rt_file_atomic_write_bytes_array(path: RuntimeValue, data: RuntimeValue) -> bool {
+    atomic_write_clear_last_error();
     let path_ptr = rt_string_data(path);
     let path_len = rt_string_len(path);
     if path_ptr.is_null() || path_len <= 0 {
+        atomic_write_record_failure(ATOMIC_WRITE_STEP_PATH_CONTRACT, ATOMIC_WRITE_DOMAIN_CONTRACT, 0);
         return false;
     }
     let Some(bytes) = crate::value::collections::byte_array_bytes(data) else {
+        atomic_write_record_failure(ATOMIC_WRITE_STEP_CONTENT_CONTRACT, ATOMIC_WRITE_DOMAIN_CONTRACT, 0);
         return false;
     };
     let path_bytes = unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) };
     if path_bytes.contains(&0) {
+        atomic_write_record_failure(ATOMIC_WRITE_STEP_PATH_CONTRACT, ATOMIC_WRITE_DOMAIN_CONTRACT, 0);
         return false;
     }
     unsafe { atomic_write_path_bytes(path_bytes, &bytes, None) != 0 }
@@ -3906,6 +3990,48 @@ sandbox_lowering:
             );
             assert!(occupied.is_dir());
             assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), before);
+        }
+    }
+
+    #[test]
+    fn test_rt_file_atomic_write_last_error_names_step_and_errno() {
+        let step = |word: i64| (word >> 32) & 0xff;
+        let domain = |word: i64| (word >> 40) & 0xff;
+        let code = |word: i64| word & 0xffff_ffff;
+        let temp_dir = TempDir::new().unwrap();
+        unsafe {
+            assert_eq!(rt_file_atomic_write(rv_text(""), rv_text("x")), 0);
+            assert_eq!(step(rt_file_atomic_write_last_error()), ATOMIC_WRITE_STEP_PATH_CONTRACT);
+
+            let ok_path = temp_dir.path().join("ok.txt");
+            assert_eq!(rt_file_atomic_write(rv_text(ok_path.to_str().unwrap()), rv_text("x")), 1);
+            assert_eq!(rt_file_atomic_write_last_error(), 0, "success clears the record");
+
+            let occupied = temp_dir.path().join("occupied");
+            fs::create_dir(&occupied).unwrap();
+            assert_eq!(rt_file_atomic_write(rv_text(occupied.to_str().unwrap()), rv_text("x")), 0);
+            let word = rt_file_atomic_write_last_error();
+            assert_eq!(step(word), ATOMIC_WRITE_STEP_RENAME);
+            #[cfg(unix)]
+            {
+                assert_eq!(domain(word), ATOMIC_WRITE_DOMAIN_CRT);
+                assert_eq!(code(word), libc::EISDIR as i64);
+            }
+
+            #[cfg(unix)]
+            if libc::geteuid() != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let ro = temp_dir.path().join("ro");
+                fs::create_dir(&ro).unwrap();
+                fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+                let target = ro.join("f.txt");
+                assert_eq!(rt_file_atomic_write_mode(rv_text(target.to_str().unwrap()), rv_text("x"), 0o600), 0);
+                let word = rt_file_atomic_write_last_error();
+                fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(step(word), ATOMIC_WRITE_STEP_TEMP_OPEN);
+                assert_eq!(domain(word), ATOMIC_WRITE_DOMAIN_CRT);
+                assert_eq!(code(word), libc::EACCES as i64);
+            }
         }
     }
 }

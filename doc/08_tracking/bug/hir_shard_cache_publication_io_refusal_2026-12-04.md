@@ -217,3 +217,23 @@ lowering contract. `hir_cache_store_failure_reported_spec`,
 still pass. `test/02_integration/compiler/driver/hir_shard_scope_reclaim_spec.spl`
 is updated to the new contract (a blocked entry builds and runs, and the main
 summary names `io_class=native`). It needs a rebuilt pure-Simple `SIMPLE_BINARY` and was not run here.
+
+## Errno instrumentation (work/atomic-write-errno-20261204)
+
+The "Not covered: errno" gap above is closed. Every atomic-write lane (C
+`spl_file_atomic_write_data`, Rust runtime `atomic_write_path_bytes`, Rust
+interpreter `atomic_write_file` / `_mode`) clears a thread-local failure word
+when a write begins and sets it on each failure path
+(`domain << 40 | step << 32 | errno`). `rt_file_atomic_write_last_error() -> i64`
+reads it; `std.nogc_sync_mut.io.file_ops.file_atomic_write_last_error()`
+decodes it. The bool ABI is unchanged. A native refusal now prints e.g.
+`[hir-cache] store failed at write (native) step=rename errno=21 (EISDIR: is a directory)`,
+the shard note says `(io-write, native writer step=... errno=..., retried once)`,
+and a refusal the retry masked prints
+`[hir-cache] publish retry succeeded after native refusal step=...`. A P4 run
+whose seed and runtime were rebuilt from this tree names the step and errno
+directly (bootstrap rebuilds the seed when its inputs change, unless
+`SIMPLE_ALLOW_STALE_RUST_SEED=1`). An older binary interpreting this driver
+raises `unknown extern function: rt_file_atomic_write_last_error` on a native
+refusal. The OCI journal
+(`write-failed` step) is not wired: its spec pins the exact step strings.

@@ -56,6 +56,7 @@ pub use file_ops::{
     rt_file_apply_under_root_posix_mode, rt_file_apply_under_root_mode_tagged_v1,
     rt_file_fsync_cached, rt_file_rename, rt_file_read_lines, rt_file_append_text, rt_file_read_bytes,
     rt_file_write_bytes, rt_file_write_bytes_array, rt_file_atomic_write, rt_file_atomic_write_mode,
+    rt_file_atomic_write_last_error,
     rt_file_atomic_write_bytes_array, rt_file_wrap_smf_dynlib, rt_file_extract_smf_dynlib, rt_file_move,
     rt_file_lock, rt_file_unlock, rt_file_mmap_read_text, rt_file_mmap_len, rt_file_mmap_read_text_rv,
     rt_file_mmap_read_bytes, rt_file_mmap_read_bytes_rv, rt_file_read_text_at, rt_file_read_text_at_checked,

@@ -37,6 +37,7 @@
  *      src/runtime/test/rt_bootstrap_c_lane_fs_env_selfcheck.c \
  *      rn.o -lpthread -lm -ldl -o selfcheck && ./selfcheck
  */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -81,6 +82,12 @@ extern int64_t rt_fs_read_text(int64_t path_value);
 extern int64_t rt_file_mode(int64_t path_value);
 extern int64_t rt_file_atomic_write_mode(int64_t path_value, int64_t content_value, int32_t mode);
 extern int64_t rt_file_list_dir(int64_t path_value);
+/* Packed failure word of the last atomic write on this thread:
+ * domain << 40 | step << 32 | errno; 0 after a success. */
+extern int64_t rt_file_atomic_write_last_error(void);
+#define AW_STEP(word) (((word) >> 32) & 0xff)
+#define AW_DOMAIN(word) (((word) >> 40) & 0xff)
+#define AW_CODE(word) ((word) & 0xffffffff)
 
 extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
 extern int64_t rt_string_len(int64_t string);
@@ -360,6 +367,40 @@ int main(void) {
         TEXT_VALUE("/tmp/rt_selfcheck_mode.txt/nope.txt"), TEXT_VALUE("x"), 0600);
     CHECK(failed == 0,
           "rt_file_atomic_write_mode reports failure as exactly 0 in all 64 bits");
+    /* Step ids: 4 parent-create, 8 temp-open, 16 rename; domain 4 = crt. */
+    int64_t aw_err = rt_file_atomic_write_last_error();
+    CHECK(AW_STEP(aw_err) == 4 && AW_DOMAIN(aw_err) == 4 && AW_CODE(aw_err) == EEXIST,
+          "a regular file used as a parent directory is recorded as parent-create, crt, EEXIST");
+    CHECK(rt_file_atomic_write_mode(TEXT_VALUE(aw_path), TEXT_VALUE("again"), 0600) == 1
+              && rt_file_atomic_write_last_error() == 0,
+          "a successful atomic write clears the recorded failure");
+
+#if !defined(_WIN32)
+    /* Target is an existing directory: staging succeeds, rename(2) refuses. */
+    mkdir("/tmp/rt_selfcheck_atomic_dir_target", 0700);
+    CHECK(rt_file_atomic_write_mode(TEXT_VALUE("/tmp/rt_selfcheck_atomic_dir_target"),
+                                    TEXT_VALUE("x"), 0600) == 0,
+          "an atomic write over a directory fails");
+    aw_err = rt_file_atomic_write_last_error();
+    CHECK(AW_STEP(aw_err) == 16 && AW_DOMAIN(aw_err) == 4 && AW_CODE(aw_err) == EISDIR,
+          "an atomic write over a directory is recorded as rename, crt, EISDIR");
+    rmdir("/tmp/rt_selfcheck_atomic_dir_target");
+
+    /* Read-only parent: the exclusive temp open refuses with EACCES (skip as
+     * root, which bypasses directory permissions). */
+    if (geteuid() != 0) {
+        mkdir("/tmp/rt_selfcheck_atomic_ro", 0700);
+        chmod("/tmp/rt_selfcheck_atomic_ro", 0500);
+        CHECK(rt_file_atomic_write_mode(TEXT_VALUE("/tmp/rt_selfcheck_atomic_ro/f.txt"),
+                                        TEXT_VALUE("x"), 0600) == 0,
+              "an atomic write into a read-only directory fails");
+        aw_err = rt_file_atomic_write_last_error();
+        CHECK(AW_STEP(aw_err) == 8 && AW_DOMAIN(aw_err) == 4 && AW_CODE(aw_err) == EACCES,
+              "an atomic write into a read-only directory is recorded as temp-open, crt, EACCES");
+        chmod("/tmp/rt_selfcheck_atomic_ro", 0700);
+        rmdir("/tmp/rt_selfcheck_atomic_ro");
+    }
+#endif
 
     /* ---- rt_file_list_dir: entry names, no "." / ".." ---- */
     SplArray* listed = (SplArray*)(uintptr_t)rt_file_list_dir(TEXT_VALUE("/tmp/rt_selfcheck_glob"));
