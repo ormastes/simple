@@ -1381,7 +1381,18 @@ impl<'a> MirLowerer<'a> {
             }
             let callee_reg = self.lower_expr(callee)?;
 
-            let (param_types, return_type, signature_declared) = self.function_signature_for_callee(callee, args);
+            let (param_types, mut return_type, signature_declared) = self.function_signature_for_callee(callee, args);
+            // An undeclared callee (a lambda local) answers a tagged word, but
+            // the call expression is typed with the lambda's body type. When
+            // that is a raw scalar, a consumer (a `-> i64` return, an `i64`
+            // slot) takes the vreg as raw, and the closure boundary's result
+            // was never decoded: the lambda's own boxed entry then boxed the
+            // tagged word a second time (`inner(k)` returned `2 << 3`).
+            // Recording the scalar here makes codegen decode it exactly once.
+            // jit_error_paths_followups_2026-12-03.md item 13.
+            if !signature_declared && return_type == TypeId::ANY && Self::is_raw_scalar_type(expr_ty) {
+                return_type = expr_ty;
+            }
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
             self.coerce_args_for_param_slots(&param_types, args, &mut arg_regs, true)?;
 

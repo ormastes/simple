@@ -907,6 +907,26 @@ fn native_nested_lambdas_with_for_loops_keep_their_locals_apart() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n69\n8\n36\n15.0\n");
 }
 
+/// Item 13: an untyped call between two lambdas boxes the argument exactly once.
+#[test]
+fn native_untyped_lambda_call_boxes_argument_once() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_untyped_lambdas.spl");
+    fs::write(&source, "fn main():\n    val xs = [1, 2, 3, 4]\n    val outer = \\k:\n        val inner = \\j:\n            var s = 0\n            for x in xs:\n                s = s + j\n            s\n        inner(k)\n    print outer(2)\n").expect("write source");
+    let binary = dir.path().join("native_untyped_lambdas");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n");
+}
+
 /// Item 9: a closure created before the loop that captured and mutates the
 /// iterated array, invoked in the body without naming the array (directly,
 /// through a helper, or from a stored slot), still yields the entry contents.
