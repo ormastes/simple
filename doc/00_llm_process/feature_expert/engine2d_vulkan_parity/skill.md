@@ -297,9 +297,11 @@ of a comparison use the same font at the same size.
   per-quad Metal kernel has no tables, so preblended text goes to the host.
   This path has NOT been run on a Metal device; the MSL is only syntax-checked
   under a C++ shim.
-- Still bare coverage: the runtime-glsl Vulkan kernel, the legacy per-quad
-  Vulkan kernel, the CUDA v1 per-quad kernel (used now only for preblend-off
-  fallback), OpenCL and ROCm.
+- Still bare coverage: the runtime-glsl Vulkan kernel; the legacy per-quad
+  Vulkan kernel; the CUDA v1 per-quad kernel, still used by
+  `draw_font_batch_with_readback` and by the preblend-off fallback after an
+  ordered-kernel decline; OpenCL; and ROCm. Not run: the `cuda_vulkan` lane.
+  Not measured: the cost of the extra 8 KB of params per Vulkan batch.
 - Catalog evidence (seed `f43f68c218e`, nvidia ICD): the 8 pages through
   `check-chrome-catalog-pixel-diff.shs --simple-only`, at 1x (900x760) and 4x,
   are `cmp`-identical between vulkan and cpu_simd.
