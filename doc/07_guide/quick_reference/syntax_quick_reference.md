@@ -913,6 +913,15 @@ fn sum(numbers...):
 sum(1, 2, 3, 4, 5)                  # 15
 ```
 
+### text.to_int() is Option (2026-12-04)
+
+`text.to_int()` returns `i64?`: `Some(n)` for a valid integer (surrounding
+whitespace and a sign are accepted), `None` for empty/invalid/overflowing
+text. Use `s.to_int() ?? default` or `match`. It is the same parse as
+`parse_int`. Numeric `to_int` (`f64`, `i32`, enum, bool) still returns `i64`,
+and `to_i64`/`to_i32` on text keep their lenient raw behaviour. For a character
+code use `ch.char_code_at(0)`, not `ch.to_int()`.
+
 ### Lambda Syntax
 
 ```text
@@ -921,7 +930,7 @@ val double = \x: x * 2
 val add = \a, b: a + b
 
 # With type annotations
-val parse = \s: text: s.to_int()
+val parse = \s: text: s.to_int() ?? 0   # text.to_int() is i64?
 
 # Block form
 val process = \x:

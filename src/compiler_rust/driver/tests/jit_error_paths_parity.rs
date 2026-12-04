@@ -994,3 +994,15 @@ fn f64_lambda_accumulator_matches_on_both_engines() {
         "15.0\n15.0\n15.0\n",
     );
 }
+
+/// Owner decision 2026-12-04: text `.to_int()` returns `i64?` (like
+/// `parse_int`), `Some(n)` on a valid integer and `None` otherwise, on every
+/// engine. Numeric `.to_int()` stays an i64.
+#[test]
+fn text_to_int_is_option_on_both_engines() {
+    assert_success_parity(
+        "text_to_int_option.spl",
+        "fn main():\n    val a = \"42\".to_int()\n    val b = \"abc\".to_int()\n    val c = \"\".to_int()\n    val d = \"-7\".to_int()\n    val e = \"  9 \".to_int()\n    val f = \"99999999999999999999\".to_int()\n    print \"{a.is_some()} {b.is_none()} {c.is_none()} {d ?? 0} {e ?? 0} {f.is_none()}\"\n    print \"{(\"x\".to_int() ?? 5) + (\"3\".to_int() ?? 5)}\"\n    val g = 2.7\n    print \"{g.to_int()}\"\n",
+        "true true true -7 9 true\n8\n2\n",
+    );
+}

@@ -3194,7 +3194,11 @@ impl Lowerer {
                 // interpreter half is fixed (8d100a8aa81); this is the JIT
                 // half. Bug row:
                 // jit_to_i32_returns_zero_and_leaks_mistagged_value_2026-08-26.md
-                "to_int" | "to_i64" => Some(TypeId::I64),
+                "to_i64" => Some(TypeId::I64),
+                // text `to_int` is Option-returning (owner decision 2026-12-04):
+                // typed `i64?` and renamed to `parse_int` below so every lane
+                // (JIT/native/print rendering) reuses the parse_int path.
+                "to_int" => Some(self.module.types.register_optional(TypeId::I64)),
                 "to_i8" => Some(TypeId::I8),
                 "to_i16" => Some(TypeId::I16),
                 "to_i32" => Some(TypeId::I32),
@@ -3233,7 +3237,7 @@ impl Lowerer {
                 return Ok(Some(HirExpr {
                     kind: HirExprKind::MethodCall {
                         receiver: Box::new(receiver.clone()),
-                        method: method.to_string(),
+                        method: if method == "to_int" { "parse_int".to_string() } else { method.to_string() },
                         args: hir_args,
                         dispatch: DispatchMode::Static,
                         generic_args: Vec::new(),
