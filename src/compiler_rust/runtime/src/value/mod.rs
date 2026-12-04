@@ -504,6 +504,7 @@ pub use sffi::{
     rt_file_write_bytes_array,
     rt_file_atomic_write,
     rt_file_atomic_write_mode,
+    rt_file_atomic_write_last_error,
     rt_file_atomic_write_bytes_array,
     rt_file_wrap_smf_dynlib,
     rt_file_extract_smf_dynlib,

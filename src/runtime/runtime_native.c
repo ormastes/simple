@@ -19607,13 +19607,50 @@ int64_t rt_dir_glob(const uint8_t* pattern_ptr, uint64_t pattern_len) {
  * written as a wrapper around it. */
 /* Failure-only diagnostics; the public bool ABI and all publication and
  * retry rules remain unchanged. Provider-domain failures have no reliable OS
- * code at this boundary. Do not log paths or payloads (the caller owns context). */
+ * code at this boundary. Do not log paths or payloads (the caller owns context).
+ *
+ * Besides the opt-in stderr trace, every failure is recorded in a
+ * thread-local word read back by rt_file_atomic_write_last_error(): a shard
+ * worker cannot be strace'd, so the failing step and errno must travel with
+ * the bool result. The word is cleared once at entry (one thread-local store
+ * on the success path) and written only on failure paths. Thread-local, so
+ * concurrent writers never see each other's failure and no lock is needed.
+ *
+ * Packed layout, shared by the C, Rust-runtime and interpreter lanes:
+ *   bits 40..47 domain, bits 32..39 step, bits 0..31 code (errno / Win32);
+ *   0 = no failure recorded since the last atomic write began.
+ * Step and domain ids are the 1-based positions in the two tables below;
+ * std.nogc_sync_mut.io.file_ops decodes them. Append only, never reorder. */
+static const char* const spl_file_atomic_write_steps[] = {
+    "path-contract", "path-decode", "parent-alloc", "parent-create",
+    "private-write", "temp-alloc", "temp-name", "temp-open", "fdopen",
+    "write", "flush", "preserve-mode", "set-mode", "commit", "close",
+    "rename", "content-contract", "content-alloc"
+};
+static const char* const spl_file_atomic_write_domains[] = {
+    "contract", "provider", "allocation", "crt", "win32"
+};
+static _Thread_local int64_t spl_file_atomic_write_last_error = 0;
+
+static int64_t spl_file_atomic_write_id(const char* const* table, size_t n,
+                                        const char* name) {
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(table[i], name) == 0) return (int64_t)(i + 1);
+    return 0;
+}
+
 static void spl_file_atomic_write_trace_failure(
         const char* stage, const char* domain, unsigned long code) {
     int saved_errno = errno;
 #if defined(_WIN32)
     DWORD saved_last_error = GetLastError();
 #endif
+    int64_t step_id = spl_file_atomic_write_id(spl_file_atomic_write_steps,
+        sizeof(spl_file_atomic_write_steps) / sizeof(spl_file_atomic_write_steps[0]), stage);
+    int64_t domain_id = spl_file_atomic_write_id(spl_file_atomic_write_domains,
+        sizeof(spl_file_atomic_write_domains) / sizeof(spl_file_atomic_write_domains[0]), domain);
+    spl_file_atomic_write_last_error = (domain_id << 40) | (step_id << 32) |
+        (int64_t)(code & 0xffffffffUL);
     const char* enabled = getenv("SIMPLE_FILE_ATOMIC_WRITE_TRACE");
     if (enabled && enabled[0] == '1' && enabled[1] == '\0')
         fprintf(stderr, "[atomic-write] stage=%s domain=%s code=%lu\n",
@@ -19624,9 +19661,17 @@ static void spl_file_atomic_write_trace_failure(
 #endif
 }
 
+/* Packed failure word of this thread's most recent rt_file_atomic_write /
+ * rt_file_atomic_write_mode / rt_file_atomic_write_bytes_array call; 0 when
+ * it succeeded. Rust-runtime twin in value/sffi/file_io/file_ops.rs. */
+int64_t rt_file_atomic_write_last_error(void) {
+    return spl_file_atomic_write_last_error;
+}
+
 static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* content_data,
                                          size_t content_len, int64_t mode, int have_mode) {
     static atomic_uint_fast64_t sequence = 0;
+    spl_file_atomic_write_last_error = 0;
     RtCoreString* path_string = rt_core_as_string_or_data(path_value);
     if (!path_string || (!content_data && content_len != 0) || path_string->len == 0 ||
         memchr(path_string->data, '\0', (size_t)path_string->len) != NULL) {
@@ -19659,9 +19704,16 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
         else *slash = '\0';
         /* C-internal caller: `parent` IS a real NUL-terminated C string, so it
          * must be passed through the (ptr, len) `text` extern ABI explicitly. */
-        if (!rt_dir_exists((const uint8_t*)parent, (uint64_t)strlen(parent)) &&
-            !rt_dir_create_cpath(parent, true)) {
-            spl_file_atomic_write_trace_failure("parent-create", "provider", 0);
+        int parent_missing = !rt_dir_exists((const uint8_t*)parent, (uint64_t)strlen(parent));
+        /* errno is cleared after the existence probe (whose failed stat sets
+         * ENOENT on the ordinary missing-parent path) so a failed mkdir walk
+         * reports its own errno; a refusal with no syscall error stays
+         * provider/0. */
+        if (parent_missing) errno = 0;
+        if (parent_missing && !rt_dir_create_cpath(parent, true)) {
+            int parent_errno = errno;
+            spl_file_atomic_write_trace_failure("parent-create",
+                parent_errno ? "crt" : "provider", (unsigned long)parent_errno);
             free(parent);
             free(path);
             return 0;
@@ -19795,6 +19847,7 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
 
 static int64_t rt_file_atomic_write_impl(int64_t path_value, int64_t content_value,
                                          int64_t mode, int have_mode) {
+    spl_file_atomic_write_last_error = 0;
     RtCoreString* content_string = rt_core_as_string_or_data(content_value);
     if (!content_string) {
         spl_file_atomic_write_trace_failure("content-contract", "contract", 0);
@@ -19812,15 +19865,26 @@ int64_t rt_file_atomic_write(int64_t path_value, int64_t content_value) {
  * rt_file_write_bytes_array: raw for packed arrays, untagged for boxed. */
 int8_t rt_file_atomic_write_bytes_array(int64_t path, int64_t data) {
     SplArray* a = (SplArray*)(intptr_t)data;
-    if (a == NULL) return 0;
+    spl_file_atomic_write_last_error = 0;
+    if (a == NULL) {
+        spl_file_atomic_write_trace_failure("content-contract", "contract", 0);
+        return 0;
+    }
     int64_t n = rt_array_len(a);
     unsigned char* buf = (unsigned char*)rt_observed_malloc_v1((size_t)(n > 0 ? n : 1));
-    if (buf == NULL) return 0;
+    if (buf == NULL) {
+        spl_file_atomic_write_trace_failure("content-alloc", "allocation", 0);
+        return 0;
+    }
     int packed = rt_array_is_byte_packed(a);
     for (int64_t i = 0; i < n; i++) {
         int64_t v = rt_array_get(a, i);
         if (!packed) {
-            if (!rt_core_is_int(v)) { free(buf); return 0; }
+            if (!rt_core_is_int(v)) {
+                spl_file_atomic_write_trace_failure("content-contract", "contract", 0);
+                free(buf);
+                return 0;
+            }
             v = rt_core_as_int(v);
         }
         buf[i] = (unsigned char)(v & 0xFF);
