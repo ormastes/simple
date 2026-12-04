@@ -1007,10 +1007,22 @@ run through the module-static path (final design in the Fix section above).
     hidden key with `env.get`, which walks every shared layer on a miss.
 - Fix for the p7 cost (`94defad89f9`): each lookup is gated on
   `is_local(BLOCK_ENUMS)` first, as the `enumblock4` seed did (p7 equal
-  there). Seed `C:/dev/keep/seeds/simple-local-20261204-enumblock6.exe`
-  (built at `94defad89f9`, sha256 prefix `be10fabbeb48e705`). **Not yet
-  measured:** the regression suites, probes and 3-round perf on this seed
-  were stopped by the host under memory pressure before they ran.
+  there).
+- Final seed `C:/dev/keep/seeds/simple-local-20261204-enumblock6.exe`
+  (bootstrap profile, built at `4d4f303efb7`, sha256 prefix
+  `f308a9db201874e5`). A first run on it was stopped by the host under memory
+  pressure; the rerun (2 cargo jobs, 1 test thread, one seed at a time)
+  completed. 3 interleaved runs, CPU ms, lazyjit / enumblock6:
+  - group of 2: 6766 / 6312, 6984 / 6469, 7312 / 6734. Means 7021 / 6505
+    (0.93x).
+  - group of 18: 8547 / 6531, 8734 / 6500, 8984 / 6766. Means 8755 / 6599
+    (0.75x).
+  - p7: 37094 / 36125, 36344 / 38297, 37109 / 37578. Means 36849 / 37333
+    (+1.3%, pair deltas -969, +1953, +469: mixed signs, within noise).
+    `mir_hash=483848787` on all six.
+  - On this seed: 17 suites plus the lib filter green,
+    `interpreter_flattened_module_globals` keeps its 4 pre-existing
+    failures, and every reviewer probe matches (interpreter mode).
 - Interleaved suites and probes on `enumblock5`: 16 related suites plus lib
   filter green; `interpreter_flattened_module_globals` keeps its 4
   pre-existing failures; all reviewer probes match (interpreter mode).
