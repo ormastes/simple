@@ -1460,8 +1460,9 @@ pub fn rt_cuda_device_compute_capability_fn(args: &[Value]) -> Result<Value, Com
 /// Packed capability (major*10+minor) via `cuDeviceGetAttribute`. A failing
 /// driver call reports `-(CUresult)` (CUresult codes are positive, so a raw
 /// code would read as a plausible capability); no driver or no symbol reports
-/// 0, the same "no device" value the runtime stub and the C GPU loader return,
-/// so the seed and the native runtime agree and 0 never reads as success.
+/// 0, the same "no device" value the runtime's no-`cuda` stub
+/// (`rt_cuda_device_compute_capability` in `cuda_runtime.rs`) returns, so the
+/// seed and the native runtime agree and 0 never reads as success.
 #[cfg(not(feature = "cuda"))]
 fn packed_compute_capability(
     get_attr: Option<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>,

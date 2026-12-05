@@ -155,8 +155,17 @@ Notes:
 The dlopen fallback was already on release/1.0.0 (negated CUresult on driver
 failure; no driver returned -1). This lane made the no-device value agree
 across layers: the seed now returns `0` when there is no driver or no
-`cuDeviceGetAttribute` symbol, matching the `rt_cuda_device_compute_capability`
-runtime stub and the C GPU loader's unavailable value (`runtime_dynload.c`).
+`cuDeviceGetAttribute` symbol, matching the no-`cuda` runtime stub
+`rt_cuda_device_compute_capability` in `cuda_runtime.rs` (returns 0). The C GPU
+loader (`runtime_dynload.c`) only forwards the symbol and has no capability
+value of its own; its generic `SIMPLE_GPU_STATUS_UNAVAILABLE` is -1 and is a
+different API. `SIMPLE_CUDA_DRIVER_LIBRARY` is honoured only by the lib-side
+`driver_loader.spl` (`cuda_driver()`), not by the seed's dlopen, which uses the
+platform library name; the lib wrapper `cuda_device_compute_capability` now
+returns 0 before reaching the seed when `cuda_driver()` fails. So the specs
+cover the lib surface (and branch on `cuda_available()` so a CUDA host
+exercises the real query), while the seed value itself is evidenced only by
+the `cargo test` cases above.
 `0`/negative are never a capability; on a driver-present host before `cuInit(0)`,
 `-(CUDA_ERROR_NOT_INITIALIZED)` is numerically `-3`, while a missing or
 disabled driver returns `0` across both `cuda_driver()` and
