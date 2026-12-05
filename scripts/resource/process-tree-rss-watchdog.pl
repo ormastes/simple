@@ -307,6 +307,22 @@ my $identity_lost = 0;
 my ($peak_phys_footprint, $peak_single_phys_footprint, $phys_footprint_samples) = (undef, undef, 0);
 my ($peak, $samples, $child_status, $interrupted);
 $peak = $samples = $interrupted = 0;
+# Summed RSS counts a shared/copy-on-write page once per process (R9 run3:
+# peak_kib=45326808 summed vs a 34.5 GB cgroup peak). Summed RSS stays the
+# cheap per-sample trigger; a kill additionally needs a deduplicated charge
+# (confirm_charge) at or over the cap. Sources, in order: the dedicated cgroup,
+# smaps_rollup Pss, else summed RSS (fail closed).
+my ($charge_source, $charge_last, $peak_charge) = ('none', 0, 0);
+my ($charge_confirmations, $charge_vetoes, $charge_confirm_max_ms) = (0, 0, 0);
+my %charge_source_allowed = (cgroup => 1, pss => 1);
+if (defined $ENV{SIMPLE_RSS_WATCHDOG_TEST_CHARGE_SOURCES}) {
+    ($ENV{SIMPLE_RSS_WATCHDOG_TEST_MODE} // '') eq '1'
+        or die "rss-guard: charge source restriction requires private test mode\n";
+    my $sources = $ENV{SIMPLE_RSS_WATCHDOG_TEST_CHARGE_SOURCES};
+    $sources =~ /\A(?:none|(?:cgroup|pss)(?:,(?:cgroup|pss))*)\z/
+        or die "rss-guard: invalid charge source restriction\n";
+    %charge_source_allowed = map { $_ => 1 } grep { $_ ne 'none' } split /,/, $sources;
+}
 my $started = checked_monotonic_startup_time();
 my $last = {};
 my $ps_pid = 0;
@@ -1563,6 +1579,117 @@ sub observe_phys_footprint {
     return $sum >= $opt{'max-phys-footprint-kib'};
 }
 
+sub read_small_file {
+    my ($path) = @_;
+    open(my $fh, '<', $path) or return undef;
+    local $/;
+    my $text = <$fh>;
+    close($fh);
+    return $text;
+}
+
+# Dedicated cgroup v2: every live member is charged to the watchdog's own
+# cgroup, and that cgroup holds nothing else except the watchdog, its ancestor
+# chain (launcher shells, outer watchdogs: an overcount, never an undercount),
+# zombies, and children forked by a member since the snapshot. memory.stat
+# anon + shmem charges each page once. File pages are excluded: they are
+# reclaimable and charged to whichever cgroup first read them (a scoped
+# compiler measured file_mapped=0 with its binary text resident). undef =
+# not dedicated or unreadable.
+sub cgroup_charge_kib {
+    my ($all, @live) = @_;
+    return undef unless $^O eq 'linux';
+    my ($path) = (read_small_file('/proc/self/cgroup') // '') =~ m{^0::(/[^\n]*)$}m;
+    return undef if !defined($path) || $path eq '/';
+    my $dir = "/sys/fs/cgroup$path";
+    my $procs = read_small_file("$dir/cgroup.procs");
+    return undef unless defined $procs;
+    my %in = map { $_ => 1 } grep { /\A[0-9]+\z/ } split /\s+/, $procs;
+    for my $pid (@live) {
+        next if $in{$pid};
+        # Exited since the snapshot (gone, or a zombie already uncharged).
+        my $stat = read_small_file("/proc/$pid/stat");
+        next if !defined($stat) || $stat =~ /\) [ZX] /;
+        return undef;  # alive and charged elsewhere: cgroup would undercount
+    }
+    my %member = map { $_ => 1 } @live;
+    my %allowed = %member;
+    my %seen;
+    for (my $pid = $$; $pid > 0 && exists($all->{$pid}) && !$seen{$pid}++; $pid = $all->{$pid}{parent}) {
+        $allowed{$pid} = 1;
+    }
+    for my $pid (keys %in) {
+        next if $allowed{$pid};
+        if (exists $all->{$pid}) {
+            next if $all->{$pid}{zombie};
+            return undef;
+        }
+        my $stat = read_small_file("/proc/$pid/stat");
+        next unless defined $stat;  # exited: holds no memory
+        my ($parent) = $stat =~ /\) \S (\d+) /;
+        return undef unless defined($parent) && $member{$parent};
+    }
+    my $memory = read_small_file("$dir/memory.stat");
+    return undef unless defined $memory;
+    my ($anon) = $memory =~ /^anon (\d+)$/m;
+    my ($shmem) = $memory =~ /^shmem (\d+)$/m;
+    return undef unless defined($anon) && defined($shmem);
+    return int(($anon + $shmem) / 1024);
+}
+
+# Pss splits each shared page among its sharers. ~56 ms per 8 GiB process,
+# so it is read only to confirm a summed-RSS breach, never per sample.
+sub pss_charge_kib {
+    my (@live) = @_;
+    return undef unless $^O eq 'linux';
+    my $sum = 0;
+    for my $pid (@live) {
+        my $rollup = read_small_file("/proc/$pid/smaps_rollup");
+        if (!defined($rollup) || $rollup eq '') {
+            next unless -e "/proc/$pid";  # exited since the snapshot
+            return undef;
+        }
+        my ($pss) = $rollup =~ /^Pss:\s+(\d+) kB$/m;
+        return undef unless defined $pss;
+        $sum += $pss;
+    }
+    return $sum;
+}
+
+# Called only when summed RSS is at or over the enforced cap. Returns true when
+# the deduplicated charge is also over it. Without an accurate source the
+# summed RSS itself decides, exactly as before.
+sub charge_over_cap {
+    my ($all, $rss, @live) = @_;
+    my $confirm_started = monotonic_time();
+    my ($kib, $source);
+    $kib = eval { cgroup_charge_kib($all, @live) } if $charge_source_allowed{cgroup};
+    $source = 'cgroup' if defined $kib;
+    if (!defined($kib) && $charge_source_allowed{pss}) {
+        $kib = eval { pss_charge_kib(@live) };
+        $source = 'pss' if defined $kib;
+    }
+    ($kib, $source) = ($rss, 'summed-rss') unless defined $kib;
+    my $cost_ms = (monotonic_time() - $confirm_started) * 1000;
+    $charge_confirm_max_ms = $cost_ms if $cost_ms > $charge_confirm_max_ms;
+    ++$charge_confirmations;
+    ($charge_source, $charge_last) = ($source, $kib);
+    $peak_charge = $kib if $kib > $peak_charge;
+    return 1 if $kib >= $opt{'max-rss-kib'};
+    ++$charge_vetoes;
+    return 0;
+}
+
+sub charge_receipt {
+    return "charge_source=$charge_source\ncharge_metric=" .
+        ($charge_source eq 'cgroup' ? 'cgroup_memory_stat_anon_plus_shmem' :
+         $charge_source eq 'pss' ? 'smaps_rollup_pss_tree_sum' :
+         $charge_source eq 'summed-rss' ? 'proc_rss_tree_sum' : 'unconfirmed') . "\n" .
+        "charge_last_kib=$charge_last\npeak_charge_kib=$peak_charge\n" .
+        "charge_confirmations=$charge_confirmations\ncharge_vetoes=$charge_vetoes\n" .
+        sprintf("charge_confirm_max_ms=%.1f\n", $charge_confirm_max_ms);
+}
+
 sub phys_footprint_receipt {
     return "phys_footprint_cap_enforced=0\nphys_footprint_metric=disabled\n"
         unless $opt{'max-phys-footprint-kib'};
@@ -1587,7 +1714,7 @@ sub receipt {
     my $body = "status=$status\nexit_status=$code\nroot_pid=$leader\n" .
         "primary_status=$primary_status\nprimary_exit_status=$primary_code\n" .
         "max_rss_kib=$opt{'max-rss-kib'}\npeak_rss_kib=$peak\nsamples=$samples\n" .
-        phys_footprint_receipt() .
+        phys_footprint_receipt() . charge_receipt() .
         "budget_scope=$opt{'budget-scope'}\nbudget_ceiling_kib=$budget_ceiling_kib\n" .
         "aggregate_workers=" . ($opt{'aggregate-workers'} // 0) . "\n" .
         "compiler_jobs=$compiler_jobs\nhost_total_kib=$host_total_kib\n" .
@@ -1635,6 +1762,7 @@ sub receipt {
             ? ($opt{'max-rss-kib'}, $peak)
             : ($opt{'max-phys-footprint-kib'}, $peak_phys_footprint // 'unavailable');
         print STDERR "rss-guard: $status cap_kib=$cap_kib peak_kib=$peak_kib " .
+            ($status eq 'rss-cap-exceeded' ? "charge_source=$charge_source charge_kib=$charge_last " : '') .
             "(process tree killed by the enforced RSS cap, not a timeout; " .
             "cap_source=$opt{'cap-source'} cap_bound=$opt{'cap-bound'})\n";
     }
@@ -1741,7 +1869,8 @@ while (1) {
     $peak = $rss if $rss > $peak;
     my $footprint_breach = eval { observe_phys_footprint($all, @live) };
     if ($@) { ($status, $code) = ('phys-footprint-measurement-failed', 89); last }
-    if ($opt{'rss-cap-mode'} eq 'enforce' && $rss >= $opt{'max-rss-kib'}) {
+    if ($opt{'rss-cap-mode'} eq 'enforce' && $rss >= $opt{'max-rss-kib'} &&
+        charge_over_cap($all, $rss, @live)) {
         ($status, $code) = ('rss-cap-exceeded', 88); last;
     }
     if ($footprint_breach) { ($status, $code) = ('phys-footprint-cap-exceeded', 88); last }
@@ -1803,7 +1932,8 @@ if ($code == 124 || $interrupted) {
         $peak = $rss if $rss > $peak;
         my $footprint_breach = eval { observe_phys_footprint($all, @live) };
         if ($@) { ($status, $code) = ('phys-footprint-measurement-failed', 89); last }
-        if ($opt{'rss-cap-mode'} eq 'enforce' && $rss >= $opt{'max-rss-kib'}) { ($status, $code) = ('rss-cap-exceeded', 88); last }
+        if ($opt{'rss-cap-mode'} eq 'enforce' && $rss >= $opt{'max-rss-kib'} &&
+            charge_over_cap($all, $rss, @live)) { ($status, $code) = ('rss-cap-exceeded', 88); last }
         if ($footprint_breach) { ($status, $code) = ('phys-footprint-cap-exceeded', 88); last }
         sleep 0.02;
     }
