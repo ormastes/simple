@@ -273,8 +273,13 @@ fn jit_unused_lazy_module_with_unreadable_top_level_stays_deferred() {
 }
 
 /// Stdout and (traced) stderr of `simple run <entry>` on the JIT lane.
-fn jit_run(entry: &Path) -> (String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_simple"))
+fn jit_run(entry: &Path, lazy_scan: Option<&str>) -> (String, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_simple"));
+    match lazy_scan {
+        Some(mode) => cmd.env("SIMPLE_LAZY_SCAN", mode),
+        None => cmd.env_remove("SIMPLE_LAZY_SCAN"),
+    };
+    let out = cmd
         .env("SIMPLE_EXECUTION_MODE", "jit")
         .env("SIMPLE_NATIVE_BUILD_RUST_TRACE", "1")
         .arg("run")
@@ -317,8 +322,8 @@ fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
         let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
         let eager = write(dir.path(), &format!("{module}_eager.spl"), &format!("use {module}.{{um}}{main}"));
         let lazy = write(dir.path(), &format!("{module}_lazy.spl"), &format!("use lazy {module}.{{um}}{main}"));
-        let (want, _) = jit_run(&eager);
-        let (got, trace) = jit_run(&lazy);
+        let (want, _) = jit_run(&eager, None);
+        let (got, trace) = jit_run(&lazy, None);
         assert!(
             trace.lines().any(|line| line.contains("use lazy scan eager:") && line.contains(&format!("{module}.spl"))),
             "{module}: the scan loads the lazy module eagerly: {trace}"
@@ -330,4 +335,37 @@ fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
             assert_eq!(got, want, "{module}: the lazy module is loaded like the eager one");
         }
     }
+}
+
+/// `SIMPLE_LAZY_SCAN=fast` still defers a plain unused lazy module, but it
+/// does not read field defaults: a `T(...)` whose default runs code stays
+/// deferred, which `full` (the default) loads. An unknown value warns and
+/// means `full`.
+#[test]
+fn jit_lazy_scan_fast_defers_plain_module_and_skips_field_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let um = "\npub fn um() -> i64:\n    0\n";
+    write(dir.path(), "plain.spl", um);
+    write(
+        dir.path(),
+        "fdef.spl",
+        &format!("fn side() -> i64:\n    print \"RAN\"\n    1\n\nstruct A:\n    x: i64 = side()\nG = A()\n{um}"),
+    );
+    let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
+    let plain = write(dir.path(), "plain_lazy.spl", &format!("use lazy plain.{{um}}{main}"));
+    let fdef = write(dir.path(), "fdef_lazy.spl", &format!("use lazy fdef.{{um}}{main}"));
+    let deferred = |trace: &str| trace.contains("(use lazy deferred)") && trace.contains("complete=true");
+
+    let (out, trace) = jit_run(&plain, Some("fast"));
+    assert!(trace.contains("use lazy scan mode=fast"), "fast mode is traced: {trace}");
+    assert!(deferred(&trace) && out.contains("main"), "fast defers the plain module: {trace}");
+
+    let (out, trace) = jit_run(&fdef, Some("fast"));
+    assert!(deferred(&trace) && !out.contains("RAN"), "fast does not read field defaults: {out:?} {trace}");
+    for mode in [Some("full"), None, Some("bogus")] {
+        let (out, trace) = jit_run(&fdef, mode);
+        assert!(trace.contains("use lazy scan eager:") && out.contains("RAN"), "{mode:?} reads field defaults: {out:?} {trace}");
+    }
+    let (_, trace) = jit_run(&fdef, Some("bogus"));
+    assert!(trace.contains("SIMPLE_LAZY_SCAN=\"bogus\" is not `full` or `fast`"), "unknown value warns: {trace}");
 }
