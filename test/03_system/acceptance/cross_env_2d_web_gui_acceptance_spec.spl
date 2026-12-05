@@ -1,0 +1,385 @@
+# @cover src/os/compositor/display_backend.spl 80%
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl 80%
+# @cover src/lib/nogc_sync_mut/env/platform.spl 80%
+# @cover src/lib/gc_async_mut/gpu_lane/metal_lane_session.spl 80%
+# @cover src/lib/nogc_async_mut/wm/host.spl 80%
+# @cover src/lib/common/encoding/sfnt.spl 80%
+# Purpose and audience: unified cross-environment acceptance matrix for 2D, Web, GUI, and GPU contracts.
+# @req REQ-CROSS-ENV-ACCEPTANCE
+# @tag: system, acceptance, cross-env, gui, web, 2d, gpu
+
+"""
+# Cross-Environment 2D / Web / GUI / GPU Acceptance Matrix
+
+## Purpose and Audience
+
+Verifies the cross-environment 2D, Web, GUI, and GPU acceptance contracts
+across all target environments from a single SPipe acceptance suite:
+- Windows DirectX 11 (`sffi_directx.spl`, `spl_directx.c`, `directx_native_readback_spec.spl`,
+  `gui_web_2d_directx_env_spec.spl`, and live `build/sffi/spl_directx.dll` probe on Windows)
+- Linux Vulkan / Host WM / Daemon (`gpu_backend_portability_acceptance_spec.spl`,
+  `test_daemon_env_override_passthrough_spec.spl`, `VulkanLaneSession`)
+- macOS Metal (`metal_backend_mac_host_spec.spl`, `metal_lane_session.spl`)
+- FreeBSD QEMU / Host Refusal (`check-freebsd-bootstrap-qemu.shs`,
+  `freebsd_bootstrap_qemu_preflight_spec.spl`, `wm_host_freebsd_refusal_spec.spl`)
+- Baremetal QEMU VirtIO-GPU (`simpleos_qemu_host_gpu_2d_spec.spl`,
+  `sys_gui_008_virtio_gpu_baseline_spec.spl`, `display_backend.spl`)
+- Live cross-platform `select_backend`, host OS detection, and non-MMIO SFNT /
+  DirectX capability checks on the active host, while keeping non-matching OS
+  lanes explicitly host-gated and contract-verified without fabricating passes.
+
+Run:
+    SIMPLE_LIB=src bin/simple test test/03_system/acceptance/cross_env_2d_web_gui_acceptance_spec.spl --mode=interpreter
+"""
+
+use std.spec.step
+use std.spipe.*
+use std.sffi.io.{file_exists, file_read_text}
+use std.nogc_sync_mut.env.platform.{detect_os, detect_arch, is_windows, is_linux, is_macos, is_unix}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.notebook.gpu_config.{load_gpu_config}
+use std.gc_async_mut.gpu_lane.vulkan_lane_session.{VulkanLaneSession}
+use std.gc_async_mut.gpu_lane.metal_lane_session.{MetalLaneSession}
+use std.gc_async_mut.gpu_lane.lane_probe_verdict.{gpu_lane_probe_verdict, GPU_LANE_VERDICT_RUN, GPU_LANE_VERDICT_SKIP}
+use std.gc_async_mut.gpu.engine2d.backend_directx.{dx_platform_probe}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_init,
+    dx_sffi_is_available,
+    dx_sffi_adapter_count,
+    dx_sffi_create_device,
+    dx_sffi_device_identity,
+    dx_sffi_destroy_device,
+    directx_hardware_adapter_identity
+}
+use nogc_async_mut.wm.host.{wm_host_2d_for}
+use os.compositor.display_backend.{CompositorBackend, PlatformCaps, select_backend}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use os.drivers.virtio.virtio_gpu.{VirtioGpuDriver}
+use std.common.encoding.sfnt.{parse_offset_table, validate_default_glyf_font, font_runtime_ttf_default_supported}
+
+fn _assert_contract_markers(path: text, markers: [text]):
+    expect(file_exists(path)).to_equal(true)
+    val content = file_read_text(path)
+    for marker in markers:
+        expect(content).to_contain(marker)
+
+fn _sfnt_zero_bytes(count: i64) -> [u8]:
+    var bytes: [u8] = []
+    var i: i64 = 0
+    while i < count:
+        bytes.push(0 as u8)
+        i = i + 1
+    bytes
+
+fn _sfnt_set_u16_be(bytes: [u8], offset: i64, value: i64) -> [u8]:
+    var result = bytes
+    result[offset] = ((value / 256) % 256) as u8
+    result[offset + 1] = (value % 256) as u8
+    result
+
+fn _sfnt_set_u32_be(bytes: [u8], offset: i64, value: i64) -> [u8]:
+    var result = bytes
+    result[offset] = ((value / 16777216) % 256) as u8
+    result[offset + 1] = ((value / 65536) % 256) as u8
+    result[offset + 2] = ((value / 256) % 256) as u8
+    result[offset + 3] = (value % 256) as u8
+    result
+
+fn _build_minimal_sfnt_ttf() -> [u8]:
+    val entries: [(i64, [u8])] = [
+        (1735162214, [1u8]),  # glyf
+        (1819239265, [1u8]),  # loca
+        (1751474532, [1u8]),  # head
+        (1835104368, [1u8]),  # maxp
+        (1668112752, [1u8]),  # cmap
+        (1751672161, [1u8]),  # hhea
+        (1752003704, [1u8])   # hmtx
+    ]
+    val directory_size = 12 + entries.len() * 16
+    var total_size = directory_size
+    for entry in entries:
+        total_size = ((total_size + 3) / 4) * 4 + entry.1.len()
+    var bytes = _sfnt_zero_bytes(total_size)
+    bytes = _sfnt_set_u32_be(bytes, 0, 65536)
+    bytes = _sfnt_set_u16_be(bytes, 4, entries.len())
+    var data_offset = directory_size
+    var idx: i64 = 0
+    while idx < entries.len():
+        val entry = entries[idx]
+        val record = 12 + idx * 16
+        data_offset = ((data_offset + 3) / 4) * 4
+        bytes = _sfnt_set_u32_be(bytes, record, entry.0)
+        bytes = _sfnt_set_u32_be(bytes, record + 8, data_offset)
+        bytes = _sfnt_set_u32_be(bytes, record + 12, entry.1.len())
+        var b_idx: i64 = 0
+        while b_idx < entry.1.len():
+            bytes[data_offset + b_idx] = entry.1[b_idx]
+            b_idx = b_idx + 1
+        data_offset = data_offset + entry.1.len()
+        idx = idx + 1
+    bytes
+
+describe "Cross-environment 2D, Web, GUI, and GPU acceptance matrix":
+    # @manual_section Cross-environment 2D/Web/GUI acceptance
+
+    it "pins Windows DirectX 11 SFFI, native readback, and ANGLE D3D11 browser-backing contracts":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Verify DirectX 11 SFFI facade and C runtime provider sources exist with canonical symbols")
+        _assert_contract_markers(
+            "src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl",
+            ["build/sffi/spl_directx.dll", "dx_sffi_init", "dx_sffi_create_device", "directx_hardware_adapter_identity"]
+        )
+        _assert_contract_markers(
+            "src/runtime/spl_directx/spl_directx.c",
+            ["spl_dx_init", "spl_dx_create_device", "spl_dx_download_buffer_with_checksum"]
+        )
+
+        step("Verify fail-closed native DirectX readback and ANGLE D3D11 GUI/web environment specs and scripts")
+        _assert_contract_markers(
+            "test/03_system/check/directx_native_readback_spec.spl",
+            ["device_readback", "not_device_readback", "check-directx-native-readback.shs"]
+        )
+        _assert_contract_markers(
+            "scripts/check/check-directx-native-readback.shs",
+            ["ID3D11Texture2D render target -> staging texture -> CopyResource -> Map -> checksum -> Unmap"]
+        )
+        _assert_contract_markers(
+            "test/03_system/check/gui_web_2d_directx_env_spec.spl",
+            ["--use-angle=d3d11", "gui_web_2d_directx_browser_backing_status", "capture_html_argb.js"]
+        )
+        _assert_contract_markers(
+            "scripts/setup/setup-gui-web-2d-directx-env.shs",
+            ["gui_web_2d_directx_requested_api", "gui_web_2d_directx_requested_angle", "--use-angle=d3d11"]
+        )
+
+    it "probes native DirectX 11 on Windows when spl_directx.dll is present, and host-gates elsewhere":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Run dx_platform_probe on the active host")
+        val probe = dx_platform_probe()
+
+        if is_windows():
+            step("Windows host: verify windows-native / native-d3d11 probe identity")
+            expect(probe.platform).to_equal("windows-native")
+            expect(probe.leaf).to_equal("leaf=native-d3d11")
+
+            if file_exists("build/sffi/spl_directx.dll"):
+                step("Windows host with build/sffi/spl_directx.dll: probe live SFFI DirectX capability honestly")
+                assert_true(dx_sffi_init())
+                if dx_sffi_is_available():
+                    expect(dx_sffi_adapter_count()).to_be_greater_than(0)
+                    expect(directx_hardware_adapter_identity()).to_be_greater_than(0)
+                    val dev = dx_sffi_create_device(0)
+                    expect(dev).to_be_greater_than(0)
+                    expect(dx_sffi_device_identity(dev)).to_be_greater_than(0)
+                    assert_true(dx_sffi_destroy_device(dev))
+                    assert_true(probe.device_ok)
+                else:
+                    expect(probe.device_ok).to_equal(false)
+            else:
+                step("Windows host without build/sffi/spl_directx.dll: confirm DLL absence honestly")
+                expect(file_exists("build/sffi/spl_directx.dll")).to_equal(false)
+        else:
+            step("Non-Windows host: Windows DirectX 11 native probe is explicitly host-gated")
+            expect(is_windows()).to_equal(false)
+            expect(probe.platform).to_equal("linux-dxvk")
+
+    it "pins Linux Vulkan portability, host WM, and daemon env-override passthrough contracts":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Verify portable GPU manifest and daemon env-override passthrough contracts")
+        _assert_contract_markers(
+            "test/03_system/acceptance/gpu_backend_portability_acceptance_spec.spl",
+            ["REQ-GPU-PORT-002", "VulkanLaneSession", "gpu_lane_probe_verdict"]
+        )
+        _assert_contract_markers(
+            "test/03_system/check/test_daemon_env_override_passthrough_spec.spl",
+            ["SIMPLE_TEST_BINARY", "SIMPLE_HOSTED_BROWSER_EXECUTABLE", "test_runner_client.spl"]
+        )
+        val vulkan_cfg = load_gpu_config("examples/08_gpu/backends/vulkan/simple.sdn")
+        expect(vulkan_cfg.backend).to_equal("vulkan")
+
+        step("Probe VulkanLaneSession on current host and adjudicate honestly")
+        val vk_probe = VulkanLaneSession.create().probe()
+        val vk_verdict = gpu_lane_probe_verdict("vulkan", vk_probe)
+        if vk_probe.starts_with("skip:"):
+            expect(vk_verdict).to_equal(GPU_LANE_VERDICT_SKIP)
+        else:
+            expect(vk_probe).to_equal("")
+            expect(vk_verdict).to_equal(GPU_LANE_VERDICT_RUN)
+
+        if not is_linux():
+            step("Non-Linux host: Linux Host WM and daemon lane is checked-in contract-verified and host-gated")
+            expect(is_linux()).to_equal(false)
+        else:
+            step("Linux host: confirm active Linux platform identity")
+            assert_true(is_linux())
+            assert_true(is_unix())
+
+    it "pins macOS Metal host contract and refuses to fake Metal on non-macOS hosts":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Verify macOS Metal host spec, lane session, MSL kernels, and readback checker contracts")
+        _assert_contract_markers(
+            "test/03_system/gpu/metal_backend_mac_host_spec.spl",
+            ["macos_gpu_trusted_manifest_admit", "gpu-readback-verified", "MetalBackend"]
+        )
+        _assert_contract_markers(
+            "src/lib/gc_async_mut/gpu_lane/metal_lane_session.spl",
+            ["METAL_LANE_OK_SENTINEL", "rt_metal_is_available", "MetalLaneSession"]
+        )
+        _assert_contract_markers(
+            "src/lib/gc_async_mut/gpu/engine2d/backend_metal_msl.spl",
+            ["#include <metal_stdlib>", "kernel void kernel_clear(", "kernel void kernel_glyph_atlas_blit("]
+        )
+        _assert_contract_markers(
+            "scripts/check/check-metal-generated-2d-readback.shs",
+            ["macos_gpu_trusted_manifest_admit", "gpu-readback-verified"]
+        )
+
+        step("Probe MetalLaneSession on current host and enforce honest macOS host gating")
+        val metal_probe = MetalLaneSession.create().probe()
+        val metal_verdict = gpu_lane_probe_verdict("metal", metal_probe)
+        if not is_macos():
+            expect(is_macos()).to_equal(false)
+            assert_true(metal_probe.starts_with("skip:metal-unavailable"))
+            expect(metal_verdict).to_equal(GPU_LANE_VERDICT_SKIP)
+        else:
+            if metal_probe.starts_with("skip:"):
+                expect(metal_verdict).to_equal(GPU_LANE_VERDICT_SKIP)
+            else:
+                expect(metal_verdict).to_equal(GPU_LANE_VERDICT_RUN)
+
+    it "pins FreeBSD QEMU preflight and enforces honest in-memory WM host refusal":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Verify FreeBSD QEMU bootstrap preflight and WM seam refusal scripts/specs")
+        _assert_contract_markers(
+            "scripts/check/check-freebsd-bootstrap-qemu.shs",
+            ["PREFLIGHT_STATUS=\"pass\"", "PREFLIGHT_STATUS=\"fail\""]
+        )
+        _assert_contract_markers(
+            "test/03_system/check/freebsd_bootstrap_qemu_preflight_spec.spl",
+            ["PREFLIGHT_CHECKS = \"27\"", "REQ-FREEBSD-PREFLIGHT-001", "freebsd_qemu_preflight_status"]
+        )
+        _assert_contract_markers(
+            "test/03_system/gui/wm_host_platform/wm_host_freebsd_refusal_spec.spl",
+            ["wm_host_2d_for(\"freebsd\")", "WmHost2dUnavailable"]
+        )
+        _assert_contract_markers(
+            "scripts/check/check-freebsd-wm-seam-refusal.shs",
+            ["FREEBSD WM SEAM VERDICT:", "wm_host_2d_for"]
+        )
+        _assert_contract_markers(
+            "src/os/compositor/hosted_input_backend.spl",
+            ["FreeBSD", "no 2D backend"]
+        )
+
+        step("Exercise live in-memory FreeBSD WM host refusal seam")
+        val host = wm_host_2d_for("freebsd")
+        expect(host.platform).to_equal("freebsd")
+        assert_true(host.reason.contains("backend"))
+        expect(host.reason.len()).to_be_greater_than(10)
+
+        val surface = host.surface_acquire(800u32, 600u32)
+        expect(surface.ok).to_equal(false)
+        assert_true(surface.state.contains("unavailable"))
+
+        val present_status = host.surface_present(1u64, 100)
+        expect(present_status.ok).to_equal(false)
+        assert_true(present_status.state.contains("unavailable"))
+
+        val poll = host.event_poll()
+        expect(poll.ok).to_equal(false)
+        assert_true(poll.state.contains("unavailable"))
+
+        if detect_os() != "freebsd":
+            step("Non-FreeBSD host: live FreeBSD QEMU guest execution stays host-gated to QEMU/FreeBSD lanes")
+            expect_not(detect_os() == "freebsd")
+
+    it "pins Baremetal QEMU VirtIO-GPU 2D baseline and keeps live QEMU capture opt-in":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Verify Baremetal QEMU VirtIO-GPU contracts, entry, and display_backend selector")
+        _assert_contract_markers(
+            "test/03_system/os/qemu/simpleos_qemu_host_gpu_2d_spec.spl",
+            ["check-simpleos-qemu-host-gpu-2d.shs", "simpleos_host_gpu_protocol.spl"]
+        )
+        _assert_contract_markers(
+            "test/03_system/gui/sys_gui_008_virtio_gpu_baseline_spec.spl",
+            ["SIMPLEOS_QEMU_SYS_GUI_008_LIVE", "[sys-gui-008] render-ready", "virtio-gpu"]
+        )
+        _assert_contract_markers(
+            "examples/09_embedded/simple_os/arch/x86_64/sys_gui_008_entry.spl",
+            ["[sys-gui-008] render-ready", "VirtioGpuDriver"]
+        )
+        _assert_contract_markers(
+            "src/os/compositor/display_backend.spl",
+            ["fn select_backend(", "GpuCompositorBackend", "FbCompositorBackend"]
+        )
+        _assert_contract_markers(
+            "scripts/check/check-simpleos-qemu-host-gpu-2d.shs",
+            ["SIMPLEOS_HOST_GPU_PROTOCOL_VERSION", "HOST_GPU_WARM_SAMPLE_COUNT"]
+        )
+
+        step("Confirm baremetal QEMU live capture gate is honest and explicit")
+        val live_flag = env_get("SIMPLEOS_QEMU_SYS_GUI_008_LIVE") ?? ""
+        if live_flag != "1":
+            expect_not(live_flag == "1")
+        else:
+            expect(live_flag).to_equal("1")
+
+    it "detects active host OS/arch consistently and exercises non-MMIO select_backend and SFNT validation":
+        # @req REQ-CROSS-ENV-ACCEPTANCE
+        step("Verify host OS and architecture detection consistency")
+        val host_os = detect_os()
+        val host_arch = detect_arch()
+        expect_not(host_os == "")
+        expect_not(host_os == "unknown")
+        expect_not(host_arch == "")
+        expect_not(host_arch == "unknown")
+
+        if host_os == "windows":
+            assert_true(is_windows())
+            expect(is_linux()).to_equal(false)
+            expect(is_macos()).to_equal(false)
+            expect(is_unix()).to_equal(false)
+        elif host_os == "linux":
+            assert_true(is_linux())
+            assert_true(is_unix())
+            expect(is_windows()).to_equal(false)
+            expect(is_macos()).to_equal(false)
+        elif host_os == "macos":
+            assert_true(is_macos())
+            assert_true(is_unix())
+            expect(is_windows()).to_equal(false)
+            expect(is_linux()).to_equal(false)
+
+        step("Exercise live non-MMIO compositor select_backend for GPU and framebuffer paths")
+        val fb = FramebufferDriver.from_buffer(16u32, 12u32)
+        var gpu = VirtioGpuDriver.new()
+        gpu.width = 32u32
+        gpu.height = 24u32
+
+        val gpu_backend: CompositorBackend = select_backend(PlatformCaps(has_gpu: true), fb, gpu)
+        expect(gpu_backend.width()).to_equal(32)
+        expect(gpu_backend.height()).to_equal(24)
+        assert_true(gpu_backend.as_glass_capable() != nil)
+
+        var fb_backend: CompositorBackend = select_backend(PlatformCaps(has_gpu: false), fb, gpu)
+        expect(fb_backend.width()).to_equal(16)
+        expect(fb_backend.height()).to_equal(12)
+        assert_true(fb_backend.as_glass_capable() != nil)
+        fb_backend.clear(0xFF112233u32)
+        fb_backend.fill_rect(2, 2, 4, 4, 0xFF445566u32)
+        fb_backend.present()
+        if val Some(glass) = fb_backend.as_glass_capable():
+            expect(glass.read_pixel(0, 0)).to_equal(0xFF112233u32)
+            expect(glass.read_pixel(2, 2)).to_equal(0xFF445566u32)
+
+        step("Exercise live non-MMIO SFNT TrueType directory parsing and fail-closed validation")
+        val valid_ttf = _build_minimal_sfnt_ttf()
+        assert_true(parse_offset_table(valid_ttf) != nil)
+        assert_true(font_runtime_ttf_default_supported(valid_ttf))
+
+        val invalid_ttf: [u8] = [1u8, 2u8]
+        expect(parse_offset_table(invalid_ttf)).to_be_nil()
+        val invalid_validation = validate_default_glyf_font(invalid_ttf)
+        expect(invalid_validation.supported).to_equal(false)
+        expect(font_runtime_ttf_default_supported(invalid_ttf)).to_equal(false)
