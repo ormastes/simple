@@ -1,0 +1,45 @@
+# @cover src/lib/gc_async_mut/gpu_lane/cuda_resident_session.spl 20%
+# @tag: unit, gpu, cuda, resident
+"""
+Pure mapping from the KERNEL_EXEC_TIMEOUT attribute to a watchdog state, and
+the live provider's fail-safe behaviour without a CUDA device.
+Bug: doc/08_tracking/bug/cuda_resident_session_missing_mapped_memory_and_watchdog_sffi_2026-08-07.md
+"""
+
+use std.spec
+use std.gc_async_mut.gpu_lane.cuda_resident_session.{WATCHDOG_UNKNOWN, WATCHDOG_DISABLED, WATCHDOG_ENABLED, watchdog_attr_from_exec_timeout, live_watchdog_attr, resident_refusal_gate}
+use std.nogc_sync_mut.cuda.{cuda_available}
+
+describe "watchdog attribute mapping":
+    it "maps a positive timeout to ENABLED":
+        step("Verify: attribute 1 -> WATCHDOG_ENABLED")
+        # @req: REQ-CUDA-HOSTMAP-007
+        expect(watchdog_attr_from_exec_timeout(1)).to_equal(WATCHDOG_ENABLED)
+
+    it "maps zero to DISABLED":
+        step("Verify: attribute 0 -> WATCHDOG_DISABLED")
+        # @req: REQ-CUDA-HOSTMAP-007
+        expect(watchdog_attr_from_exec_timeout(0)).to_equal(WATCHDOG_DISABLED)
+
+    it "maps every negative failure code to UNKNOWN (fail-safe, never DISABLED)":
+        step("Verify: -1, -3, -100 -> WATCHDOG_UNKNOWN")
+        # @req: REQ-CUDA-HOSTMAP-008
+        expect(watchdog_attr_from_exec_timeout(-1)).to_equal(WATCHDOG_UNKNOWN)
+        expect(watchdog_attr_from_exec_timeout(-3)).to_equal(WATCHDOG_UNKNOWN)
+        expect(watchdog_attr_from_exec_timeout(-100)).to_equal(WATCHDOG_UNKNOWN)
+
+describe "live watchdog provider without a device":
+    it "reports UNKNOWN so the resident gate still refuses":
+        step("Verify: no CUDA device -> live_watchdog_attr UNKNOWN -> gate refuses")
+        # @req: REQ-CUDA-HOSTMAP-009
+        if not cuda_available():
+            expect(live_watchdog_attr(0)).to_equal(WATCHDOG_UNKNOWN)
+            expect(resident_refusal_gate(live_watchdog_attr(0), "")).to_equal("refuse:cuda-resident-watchdog-attr-unavailable")
+
+describe "live watchdog provider on a real CUDA device (todo 908)":
+    it "answers ENABLED or DISABLED, never UNKNOWN":
+        step("Verify: a working driver yields a definite watchdog state")
+        # @req: REQ-CUDA-HOSTMAP-014
+        if cuda_available():
+            val state = live_watchdog_attr(0)
+            expect(state == WATCHDOG_UNKNOWN).to_equal(false)

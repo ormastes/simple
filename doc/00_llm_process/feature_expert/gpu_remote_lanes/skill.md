@@ -123,6 +123,11 @@ assertions keep passing exactly as before). Two additions:
   binary issue on that host, not a B1 code regression; re-run to confirm on a
   freshly rebuilt self-hosted binary.
 
+### B4 mapped memory + watchdog SFFI — landed 2026-12-05
+- Externs `rt_cuda_mem_host_alloc(size, flags)`, `rt_cuda_mem_host_free`, `rt_cuda_mem_host_get_device_pointer(host_ptr, 0)`, `rt_cuda_device_get_attribute(device, attr)` in `src/lib/nogc_sync_mut/cuda/sffi.spl`; backed by `cuda_runtime.rs`, `interpreter_extern/gpu.rs` (dlopen twin, registered in `mod.rs`) and `runtime_dynload.c` GPU_CALL forwarders (-3 without CUDA). Failure is always negative.
+- `CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT` is 17 (not 75). `live_watchdog_attr(device)` in `cuda_resident_session.spl` replaces `unknown_watchdog_attr()` (kept as a test seam); no device maps to `WATCHDOG_UNKNOWN`, so the gate still refuses.
+- Specs: `test/01_unit/lib/gpu/cuda_host_mapped/`, `test/02_integration/gpu/cuda_host_mapped/`, `test/03_system/gpu_lane/cuda_resident_mapped_memory_acceptance_spec.spl`. Remaining: on-device run (todo 908) and the resident ring-polling PTX.
+
 ### B0 — landed
 - Added `rt_cuda_module_load_data_bytes_fn` to
   `src/compiler_rust/compiler/src/interpreter_extern/gpu.rs` (next to the

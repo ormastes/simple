@@ -1,6 +1,8 @@
 # CUDA resident-session design §5.3 needs 3 missing SFFI bindings: `cuMemHostAlloc`, `cuMemHostGetDevicePointer`, `cuDeviceGetAttribute`
 
-Status: OPEN (P2)
+Status: VERIFICATION-PENDING (2026-12-05) -- steps 1-2 landed (mapped-memory + watchdog SFFI, live_watchdog_attr); step 3 (resident ring-polling PTX) and the on-device run remain open, tracked by todo 908 (cuda-mapped-host-memory-on-device-run).
+Correction: CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT is 17, not 75 (75 is COMPUTE_CAPABILITY_MAJOR); the "Resume" step below named the wrong id.
+Implemented: externs rt_cuda_mem_host_alloc/free, rt_cuda_mem_host_get_device_pointer, rt_cuda_device_get_attribute in src/lib/nogc_sync_mut/cuda/sffi.spl; Rust runtime (cuda_runtime.rs), seed interpreter adapter (interpreter_extern/gpu.rs), C forwarders (runtime_dynload.c); wrappers in cuda/mod.spl; live_watchdog_attr in cuda_resident_session.spl (notebook cuda_exec uses it). Specs: test/01_unit/lib/gpu/cuda_host_mapped/, test/02_integration/gpu/cuda_host_mapped/, test/03_system/gpu_lane/cuda_resident_mapped_memory_acceptance_spec.spl.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 SFFI bindings (`cuMemHostAlloc`/`cuMemHostGetDevicePointer`/
 `cuDeviceGetAttribute` and their `rt_cuda_*` extern counterparts) are still

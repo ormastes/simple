@@ -2136,6 +2136,57 @@ GPU_CALL1(int64_t, rt_cuda_event_synchronize, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_
 GPU_CALL2(double, rt_cuda_event_elapsed_ms, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_event_elapsed_ms", -3.0, int64_t, int64_t)
 GPU_CALL4(int64_t, rt_cuda_memcpy_htod_async, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_memcpy_htod_async", -3, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL4(int64_t, rt_cuda_memcpy_dtoh_async, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_memcpy_dtoh_async", -3, int64_t, int64_t, int64_t, int64_t)
+/* Mapped host memory + device attribute (cuda_resident_session design 5.3).
+ * Same -3 unavailable sentinel as the Rust cfg(not cuda) twins. Written out
+ * directly (not via GPU_CALL1/GPU_CALL2) so the C lane rt_* extractor sees
+ * explicit non-static definitions matching cuda_runtime.rs. */
+int64_t rt_cuda_mem_host_alloc(int64_t size, int64_t flags) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_mem_host_alloc", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(size, flags);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_mem_host_free(int64_t host_ptr) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_mem_host_free", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(host_ptr);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_mem_host_get_device_pointer(int64_t host_ptr, int64_t flags) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_mem_host_get_device_pointer", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(host_ptr, flags);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_device_get_attribute(int64_t device, int64_t attribute) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_get_attribute", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(device, attribute);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
 
 /* 11 C-ABI params (module, the Simple `text` func_name as ONE NUL-terminated
  * C string, then grid/block/shared_bytes/stream/args_ptr) matching

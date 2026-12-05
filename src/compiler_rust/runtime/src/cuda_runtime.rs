@@ -288,6 +288,9 @@ mod cuda_driver {
     type CuStreamDestroy = unsafe extern "C" fn(CUstream) -> c_int;
     type CuStreamSynchronize = unsafe extern "C" fn(CUstream) -> c_int;
     type CuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> c_int;
+    type CuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int;
+    type CuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type CuMemHostGetDevicePointer = unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> c_int;
     type CuEventDestroy = unsafe extern "C" fn(CUevent) -> c_int;
     type CuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> c_int;
     type CuEventSynchronize = unsafe extern "C" fn(CUevent) -> c_int;
@@ -349,6 +352,9 @@ mod cuda_driver {
         cuStreamDestroy_v2: CuStreamDestroy,
         cuStreamSynchronize: CuStreamSynchronize,
         cuEventCreate: CuEventCreate,
+        cuMemHostAlloc: CuMemHostAlloc,
+        cuMemFreeHost: CuMemFreeHost,
+        cuMemHostGetDevicePointer_v2: CuMemHostGetDevicePointer,
         cuEventDestroy_v2: CuEventDestroy,
         cuEventRecord: CuEventRecord,
         cuEventSynchronize: CuEventSynchronize,
@@ -459,6 +465,9 @@ mod cuda_driver {
             cuStreamDestroy_v2: sym!(b"cuStreamDestroy_v2\0", CuStreamDestroy),
             cuStreamSynchronize: sym!(b"cuStreamSynchronize\0", CuStreamSynchronize),
             cuEventCreate: sym!(b"cuEventCreate\0", CuEventCreate),
+            cuMemHostAlloc: sym!(b"cuMemHostAlloc\0", CuMemHostAlloc),
+            cuMemFreeHost: sym!(b"cuMemFreeHost\0", CuMemFreeHost),
+            cuMemHostGetDevicePointer_v2: sym!(b"cuMemHostGetDevicePointer_v2\0", CuMemHostGetDevicePointer),
             cuEventDestroy_v2: sym!(b"cuEventDestroy_v2\0", CuEventDestroy),
             cuEventRecord: sym!(b"cuEventRecord\0", CuEventRecord),
             cuEventSynchronize: sym!(b"cuEventSynchronize\0", CuEventSynchronize),
@@ -672,6 +681,18 @@ mod cuda_driver {
 
     pub unsafe fn cuEventCreate(phEvent: *mut CUevent, Flags: c_uint) -> c_int {
         dispatch!(cuEventCreate(phEvent, Flags))
+    }
+
+    pub unsafe fn cuMemHostAlloc(pp: *mut *mut c_void, bytesize: usize, Flags: c_uint) -> c_int {
+        dispatch!(cuMemHostAlloc(pp, bytesize, Flags))
+    }
+
+    pub unsafe fn cuMemFreeHost(p: *mut c_void) -> c_int {
+        dispatch!(cuMemFreeHost(p))
+    }
+
+    pub unsafe fn cuMemHostGetDevicePointer_v2(pdptr: *mut CUdeviceptr, p: *mut c_void, Flags: c_uint) -> c_int {
+        dispatch!(cuMemHostGetDevicePointer_v2(pdptr, p, Flags))
     }
 
     pub unsafe fn cuEventDestroy_v2(hEvent: CUevent) -> c_int {
@@ -3354,6 +3375,128 @@ pub extern "C" fn rt_cuda_event_create(flags: i64) -> i64 {
 #[no_mangle]
 #[cfg(not(feature = "cuda"))]
 pub extern "C" fn rt_cuda_event_create(_flags: i64) -> i64 {
+    -3
+}
+
+/// Allocate pinned host memory the device can address (`cuMemHostAlloc`).
+/// `flags` is the OR of CU_MEMHOSTALLOC_PORTABLE (1), _DEVICEMAP (2) and
+/// _WRITECOMBINED (4). Returns the HOST pointer as a positive i64; negative
+/// on failure (-1 bad input, -(CUresult), -3 without CUDA).
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_mem_host_alloc(size: i64, flags: i64) -> i64 {
+    if size <= 0 || !(0..=7).contains(&flags) {
+        return -1;
+    }
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    unsafe {
+        let mut p: *mut c_void = ptr::null_mut();
+        let err = cuMemHostAlloc(&mut p, size as usize, flags as c_uint);
+        if err != 0 {
+            return -(err as i64);
+        }
+        if p.is_null() {
+            return -1;
+        }
+        p as i64
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_mem_host_alloc(_size: i64, _flags: i64) -> i64 {
+    -3
+}
+
+/// Free pinned host memory from `rt_cuda_mem_host_alloc` (`cuMemFreeHost`).
+/// Like `rt_cuda_mem_free`, this keeps no allocation table: a pointer that
+/// did not come from `rt_cuda_mem_host_alloc` is rejected by the driver
+/// (CUDA_ERROR_INVALID_VALUE, surfaced as -(CUresult)), not by this layer.
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_mem_host_free(host_ptr: i64) -> i64 {
+    if host_ptr <= 0 {
+        return -1;
+    }
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    cuda_status(unsafe { cuMemFreeHost(host_ptr as *mut c_void) })
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_mem_host_free(_host_ptr: i64) -> i64 {
+    -3
+}
+
+/// Device-side address of a DEVICEMAP host allocation
+/// (`cuMemHostGetDevicePointer`; `flags` must be 0). Positive device pointer
+/// on success, negative on failure.
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_mem_host_get_device_pointer(host_ptr: i64, flags: i64) -> i64 {
+    if host_ptr <= 0 || flags != 0 {
+        return -1;
+    }
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    unsafe {
+        let mut dptr: CUdeviceptr = 0;
+        let err = cuMemHostGetDevicePointer_v2(&mut dptr, host_ptr as *mut c_void, 0);
+        if err != 0 {
+            return -(err as i64);
+        }
+        if dptr == 0 {
+            return -1;
+        }
+        dptr as i64
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_mem_host_get_device_pointer(_host_ptr: i64, _flags: i64) -> i64 {
+    -3
+}
+
+/// `cuDeviceGetAttribute` for device ordinal `device`. Returns the attribute
+/// value (>= 0) on success; negative on failure (-1 bad input, -(CUresult),
+/// -3 without CUDA). Attributes with legitimately negative values are not
+/// representable through this entry.
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_device_get_attribute(device: i64, attribute: i64) -> i64 {
+    if device < 0 || attribute <= 0 || attribute > i32::MAX as i64 {
+        return -1;
+    }
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    unsafe {
+        let mut dev: CUdevice = 0;
+        let err = cuDeviceGet(&mut dev, device as c_int);
+        if err != 0 {
+            return -(err as i64);
+        }
+        let mut value: c_int = 0;
+        let err = cuDeviceGetAttribute(&mut value, attribute as c_int, dev);
+        if err != 0 {
+            return -(err as i64);
+        }
+        if value < 0 {
+            return -1;
+        }
+        value as i64
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_device_get_attribute(_device: i64, _attribute: i64) -> i64 {
     -3
 }
 

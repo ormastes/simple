@@ -1,0 +1,35 @@
+# @cover src/lib/nogc_sync_mut/cuda/mod.spl 10%
+# @tag: system, gpu, cuda, resident, acceptance
+"""
+Acceptance: CUDA resident-session mapped-memory + watchdog SFFI (design 5.3).
+
+REQ-CUDA-HOSTMAP-012: an operator on a GPU-less host asks to start a resident
+session; the system queries the watchdog through the real SFFI path, reports
+the capability gap as a refusal, and exposes no half-working mapped buffer.
+The on-device half (real KERNEL_EXEC_TIMEOUT value, real mapped round trip)
+is tracked by todo row `cuda-mapped-host-memory-on-device-run`.
+"""
+
+use std.spec
+use std.sffi.io.{file_read_bytes}
+use std.gc_async_mut.gpu_lane.cuda_resident_session.{live_watchdog_attr, ResidentSession, WATCHDOG_UNKNOWN}
+use std.nogc_sync_mut.cuda.{cuda_available, cuda_mem_host_alloc_mapped, cuda_mem_host_free, cuda_device_kernel_exec_timeout}
+
+describe "resident session mapped-memory and watchdog SFFI (no GPU host)":
+    it "refuses resident start and exposes no mapped buffer":
+        step("Given a host with no usable CUDA device")
+        # @req: REQ-CUDA-HOSTMAP-012
+        if not cuda_available():
+            step("When the watchdog attribute is queried through the real extern")
+            expect(cuda_device_kernel_exec_timeout(0)).to_be_less_than(0)
+            expect(live_watchdog_attr(0)).to_equal(WATCHDOG_UNKNOWN)
+            step("And a mapped host buffer is requested")
+            val host = cuda_mem_host_alloc_mapped(65536)
+            step("Then the allocation fails with a negative code and freeing it is rejected")
+            expect(host).to_be_less_than(0)
+            expect(cuda_mem_host_free(host)).to_be_less_than(0)
+            step("And a resident session start is refused rather than run")
+            val bytes = file_read_bytes("src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx")
+            var session = ResidentSession.create(bytes)
+            val reason = session.start(bytes, live_watchdog_attr(0))
+            expect(reason.starts_with("refuse:")).to_equal(true)
