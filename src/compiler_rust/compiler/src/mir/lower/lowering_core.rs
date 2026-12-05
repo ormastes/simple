@@ -414,6 +414,9 @@ pub struct MirLowerer<'a> {
     /// Functions whose every result is a fresh `Result`/`Option` around a
     /// fresh struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
+    /// Functions whose every result is a fresh `Option<[S]>` / `Result<[S], E>`
+    /// around a fresh array literal (`compute_fresh_wrapped_array_returns`).
+    pub(super) fresh_wrapped_array_returns: HashMap<String, TypeId>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
@@ -640,6 +643,7 @@ impl<'a> MirLowerer<'a> {
             fresh_struct_returns: HashMap::new(),
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_wrapped_array_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
@@ -735,6 +739,7 @@ impl<'a> MirLowerer<'a> {
             fresh_struct_returns: HashMap::new(),
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_wrapped_array_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
@@ -1470,6 +1475,50 @@ impl<'a> MirLowerer<'a> {
             .is_some_and(|fields| fields.len() == 1 && super::returned_struct_free::scalar_payload(fields[0]));
         self.copies_as_value_struct(payload)
             .then_some(super::returned_struct_free::WrappedStruct {
+                payload,
+                is_option,
+                err_gated: !is_option && !err_scalar,
+            })
+    }
+
+    /// `ty` is the builtin `Result<[S], E>` / `Option<[S]>` whose `Ok` / `Some`
+    /// payload is a releasable array ([`Self::release_array_elem`]). The
+    /// returned shape's `payload` is that ARRAY type.
+    pub(super) fn wrapped_release_array(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
+        let registry = self.type_registry?;
+        // `[S]?` is registered as an optional pointer type, not by the name
+        // `Option`; its `Some(x)` is the same builtin Option box.
+        if let Some(payload) = registry.optional_inner(ty) {
+            return self
+                .release_array_elem(payload)
+                .map(|_| super::returned_struct_free::WrappedStruct {
+                    payload,
+                    is_option: true,
+                    err_gated: false,
+                });
+        }
+        let is_option = match registry.get_type_name(ty)? {
+            "Result" => false,
+            "Option" => true,
+            _ => return None,
+        };
+        let Some(crate::hir::HirType::Enum { variants, .. }) = registry.get(ty) else {
+            return None;
+        };
+        let wanted = if is_option { "Some" } else { "Ok" };
+        let payload = variants
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .and_then(|(_, payload)| payload.as_ref())
+            .filter(|fields| fields.len() == 1)
+            .map(|fields| fields[0])?;
+        let err_scalar = variants
+            .iter()
+            .find(|(name, _)| name == "Err")
+            .and_then(|(_, payload)| payload.as_ref())
+            .is_some_and(|fields| fields.len() == 1 && super::returned_struct_free::scalar_payload(fields[0]));
+        self.release_array_elem(payload)
+            .map(|_| super::returned_struct_free::WrappedStruct {
                 payload,
                 is_option,
                 err_gated: !is_option && !err_scalar,
@@ -3247,7 +3296,7 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
-        (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
+        (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.fresh_wrapped_array_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
             // private definitions (`$dupN` dispatch).
@@ -3274,6 +3323,13 @@ impl<'a> MirLowerer<'a> {
                 &fresh_structs,
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
             );
+            let fresh_wrapped_arrays = super::returned_struct_free::compute_fresh_wrapped_array_returns(
+                &hir.functions,
+                &excluded,
+                &|ty| this.wrapped_release_array(ty),
+                &|ty| this.release_array_elem(ty),
+                &fresh_structs,
+            );
             (
                 fresh_structs,
                 fresh_arrays,
@@ -3283,6 +3339,7 @@ impl<'a> MirLowerer<'a> {
                     &|ty| this.wrapped_value_struct(ty),
                     &|def, i| this.site_j_keeps_entry_copy(def, i),
                 ),
+                fresh_wrapped_arrays,
                 super::returned_struct_free::compute_entry_copy_params(
                     &hir.functions,
                     &excluded,
@@ -3297,7 +3354,7 @@ impl<'a> MirLowerer<'a> {
                 ),
             )
         } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
         self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
@@ -3660,6 +3717,7 @@ impl<'a> MirLowerer<'a> {
                 &self.literal_lend_params,
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
+                &self.fresh_wrapped_array_returns,
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();

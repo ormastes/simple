@@ -127,6 +127,12 @@ pub(crate) struct StructReturnReleases {
     /// (a) for arrays: `HirStmt::Expr` statements (by address) that are a
     /// direct call to a fresh-array function whose value nothing reads.
     pub discarded_array_calls: HashSet<usize>,
+    /// `release_locals` bound to a `compute_fresh_wrapped_array_returns` call
+    /// (`Option<[S]>` / `Result<[S], E>` around a fresh array literal) whose
+    /// every other mention is the argument of a variant test.
+    pub wrapped_array_locals: HashSet<usize>,
+    /// (a) for wrapped arrays: discarded direct calls to such a callee.
+    pub discarded_wrapped_array_calls: HashSet<usize>,
     /// Closure-call snapshots that die with the call: callee expression
     /// (by address, a `Local` bound once to a lambda) -> argument positions
     /// whose call-site copy (`copy_if_value_type`, indirect-call arm) may be
@@ -701,6 +707,126 @@ fn def_returns_fresh_wrapped(
         .all(|p| fresh_struct_leaf(def, p, shape.payload, param_copied, &payload_ptrs))
 }
 
+/// Functions returning `Option<[S]>` / `Result<[S], E>` whose every result
+/// leaf is `Some(x)` / `nil` or `Ok(x)` / `Err(..)` (same `Err` rule as
+/// [`compute_fresh_wrapped_returns`]) where every payload `x` is a non-empty
+/// array literal of exactly the payload element type, of primitives or of
+/// elements the array alone holds (the [`compute_fresh_array_returns`] literal
+/// leaf rule). `wrapped(ty)` names the wrapper and its payload ARRAY type.
+/// The caller frees the payload only inside a variant-test branch
+/// (`emit_wrapped_array_release`), so a `None`/`Err` payload is never read.
+pub(crate) fn compute_fresh_wrapped_array_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    wrapped: &dyn Fn(TypeId) -> Option<WrappedStruct>,
+    array_elem: ArrayElemInfo<'_>,
+    fresh_structs: &HashMap<String, TypeId>,
+) -> HashMap<String, TypeId> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        let Some(shape) = wrapped(ret) else {
+            continue;
+        };
+        let Some((elem_ty, value)) = array_elem(shape.payload) else {
+            continue;
+        };
+        let prim = release_primitive_elem(elem_ty);
+        if !value && !prim {
+            continue;
+        }
+        for def in defs {
+            if def.return_type != ret
+                || !borrow_summary_def_ok_with(def, &|a| a == "representation_boundary")
+                || def.params.iter().any(|p| p.name == "self")
+            {
+                continue 'names;
+            }
+            let Some(leaves) = return_leaves(&def.body) else {
+                continue 'names;
+            };
+            for leaf in &leaves {
+                let payload = match wrapper_ctor(leaf) {
+                    Some(("Ok", [x])) if !shape.is_option => x,
+                    Some(("Some", [x])) if shape.is_option => x,
+                    Some(("Err", [x])) if !shape.is_option && (shape.err_gated || scalar_payload(x.ty)) => continue,
+                    None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => continue,
+                    _ => continue 'names,
+                };
+                let HirExprKind::Array(elems) = &payload.kind else {
+                    continue 'names;
+                };
+                let owned = !elems.is_empty()
+                    && array_elem(payload.ty).map(|(e, _)| e) == Some(elem_ty)
+                    && (prim
+                        || (0..elems.len())
+                            .all(|i| array_element_owned(elems, i, elem_ty, fresh_structs, &HashSet::new())));
+                if !owned {
+                    continue 'names;
+                }
+            }
+        }
+        fresh.insert((*name).to_string(), ret);
+    }
+    fresh
+}
+
+/// The mentions of the wrapped-array local `l` that are the argument of a
+/// variant test (`is_some` / `is_none` / `is_ok` / `is_err`): they read the
+/// box, never the payload. Everything else (`unwrap`, a pattern bind, `?`, a
+/// bare mention) stays an escape for `local_escapes_except`.
+fn variant_test_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
+    fn walk(e: &HirExpr, l: usize, out: &mut HashSet<*const HirExpr>) {
+        match &e.kind {
+            HirExprKind::BuiltinCall { name, args }
+                if VARIANT_TESTS.contains(&name.as_str())
+                    && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
+            {
+                out.insert(&args[0] as *const HirExpr);
+            }
+            // `r.is_some()` stays a `MethodCall` in HIR; on the builtin
+            // `Option`/`Result` (the only wrapper types admitted) lowering
+            // turns it into `rt_is_some` / `rt_is_none` /
+            // `rt_enum_check_variant`, which read the box only.
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if args.is_empty()
+                && matches!(method.as_str(), "is_some" | "is_none" | "is_ok" | "is_err")
+                && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
+            {
+                out.insert(&**receiver as *const HirExpr);
+            }
+            // A deferred body may outlive the frame: its mentions stay escapes.
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => return,
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            walk(c, l, out);
+        }
+    }
+    let mut out = HashSet::new();
+    visit_lists(body, &mut |list| {
+        for stmt in list {
+            for e in stmt_direct_exprs(stmt) {
+                walk(e, l, &mut out);
+            }
+        }
+    });
+    out
+}
+
 /// By-value struct parameters whose incoming block the callee provably never
 /// keeps: `name -> [Some(param type) | None]` per parameter position.
 ///
@@ -1173,6 +1299,7 @@ pub(crate) fn compute_struct_return_releases(
     lend_params: &HashMap<String, Vec<Option<TypeId>>>,
     fresh_arrays: &HashMap<String, TypeId>,
     array_elem: ArrayElemInfo<'_>,
+    wrapped_arrays: &HashMap<String, TypeId>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     let nparams = func.params.len();
@@ -1195,6 +1322,14 @@ pub(crate) fn compute_struct_return_releases(
             func.return_type == TypeId::VOID,
             &|e| fresh_call_name(e, fresh_arrays).is_some(),
             &mut plan.discarded_array_calls,
+        );
+    }
+    if releases_ok && !wrapped_arrays.is_empty() {
+        collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|e| fresh_call_name(e, wrapped_arrays).is_some(),
+            &mut plan.discarded_wrapped_array_calls,
         );
     }
     // Fresh call-argument temporaries: `f(g(x))` with `g` fresh and `f`'s
@@ -1379,6 +1514,37 @@ pub(crate) fn compute_struct_return_releases(
                         collect_returns(&list[i + 1..], &mut rets);
                         // A `break` / `continue` after the `Let` that leaves
                         // this list jumps past the list-end release.
+                        collect_loop_exits(&list[i + 1..], &mut rets);
+                        for r in rets {
+                            plan.exit_releases.entry(r).or_default().push(l);
+                        }
+                        continue;
+                    }
+                    // `Option<[S]>` / `Result<[S], E>` from a fresh wrapped-array
+                    // callee, read only by variant tests. A bound payload
+                    // (`if val`, `match`, `unwrap`, `?`) is an escape.
+                    if fresh_call_name(v, wrapped_arrays).is_some() {
+                        if local.ty != v.ty {
+                            continue;
+                        }
+                        let tests = variant_test_exempt(&func.body, l);
+                        let n_tests = tests.len();
+                        let ex = EscapeExempt {
+                            exprs: tests,
+                            let_stmt: Some(stmt as *const HirStmt),
+                        };
+                        let total: usize = func.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        let later: usize = list[i + 1..].iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        // Every mention but the `Let` is a variant test: not
+                        // even a field chain (`local_escapes_except` admits
+                        // those) may read the box's payload word.
+                        if local_escapes_except(&func.body, l, &ex) || total != later + 1 || total != n_tests + 1 {
+                            continue;
+                        }
+                        plan.release_locals.insert(l);
+                        plan.wrapped_array_locals.insert(l);
+                        let mut rets = Vec::new();
+                        collect_returns(&list[i + 1..], &mut rets);
                         collect_loop_exits(&list[i + 1..], &mut rets);
                         for r in rets {
                             plan.exit_releases.entry(r).or_default().push(l);
