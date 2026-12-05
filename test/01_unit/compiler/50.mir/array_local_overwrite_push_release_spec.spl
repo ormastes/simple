@@ -1,0 +1,269 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Array local release: fresh-literal overwrite and dead-value push (seed #14446 / #14463 twin)
+
+Two rules on top of the fresh-array release of `array_literal_release_spec`.
+
+**Overwrite (#14446).** A primitive-array local that only ever holds a fresh literal may be
+overwritten by another: `var x: [i64] = []` then `x = [a, b]`. Before, any assignment kept the
+local, so its last buffer and every replaced one leaked. Now each plain `x = [..]` statement frees
+the buffer it replaces and the scope end frees the last one. Not admitted: a non-literal value, a
+struct / class element array, an array a `for e in x` iterates, an overwrite that is not a
+statement of a block, `if` arm or loop body (a `match` arm is not entered).
+
+**Push value (#14463).** `x.push(v)` evaluates to the array itself. A push was counted as a
+harmless mention wherever it stood, so a push that is the function's result, or whose value is
+bound and returned, released the array the caller then received. A push is now counted only
+where its value is dropped: an expression statement that is not its block's last evaluation, or
+the last evaluation of an `if` arm or loop body in statement position whose own value is dead.
+
+Counts are `rt_array_free` calls in the named MIR function. Opt-in: `free_returned_structs`.
+MIR level only: not a native-build result. Narrower than the seed: `[v; n]` literals and lends to
+borrowing callees are kept.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val ARRAY_LOCAL_SOURCE = """
+struct Memo:
+    length: i64
+
+fn fresh(n: i64) -> [i64]:
+    [n]
+
+fn overwrite_once(n: i64) -> i64:
+    var x: [i64] = []
+    x = [n, n + 1]
+    x.len()
+
+fn overwrite_empty(n: i64) -> i64:
+    var x: [i64] = [n]
+    x = []
+    x.len()
+
+fn overwrite_loop(n: i64) -> i64:
+    var x: [i64] = []
+    var total = 0
+    var i = 0
+    while i < n:
+        x = [i, i + 1]
+        total = total + x[0]
+        i = i + 1
+    total
+
+fn overwrite_reads_old(n: i64) -> i64:
+    var x: [i64] = [n]
+    x = [x[0], x.len()]
+    x[1]
+
+fn overwrite_in_arms(n: i64) -> i64:
+    var x: [bool] = [true]
+    if n > 0:
+        x = [false, true]
+    else:
+        x = []
+    x.len()
+
+fn push_then_overwrite(n: i64) -> i64:
+    var x: [i64] = []
+    x.push(n)
+    x = [n]
+    x.push(n + 1)
+    x[0]
+
+fn keep_aliased(n: i64) -> i64:
+    var x: [i64] = [n]
+    val y = x
+    x = [n + 1]
+    y.len()
+
+fn keep_nonliteral_overwrite(n: i64) -> i64:
+    var x: [i64] = [n]
+    x = fresh(n)
+    x.len()
+
+fn keep_overwrite_iterated(n: i64) -> i64:
+    var x: [i64] = [n, n + 1]
+    var total = 0
+    for v in x:
+        x = [v]
+        total = total + v
+    total
+
+fn keep_struct_overwrite(n: i64) -> i64:
+    var r: [Memo] = []
+    r = [Memo(length: n)]
+    r.len()
+
+fn keep_overwrite_in_match(n: i64) -> i64:
+    var x: [i64] = [n]
+    match n:
+        case 0:
+            x = [n + 1]
+        case _:
+            x = []
+    x.len()
+
+fn push_stmt(n: i64) -> i64:
+    var x: [i64] = []
+    x.push(n)
+    x.push(n + 1)
+    x.len()
+
+fn push_loop_tail(n: i64) -> i64:
+    var x: [i64] = []
+    var i = 0
+    while i < n:
+        i = i + 1
+        x.push(i)
+    x.len()
+
+fn push_if_arms(n: i64) -> i64:
+    var x: [i64] = []
+    if n > 0:
+        x.push(n)
+    else:
+        x.push(0)
+    x.len()
+
+fn push_struct_stmt(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(Memo(length: n))
+    r.len()
+
+fn keep_implicit_return_push(n: i64) -> [i64]:
+    var x: [i64] = []
+    x.push(n)
+
+fn keep_implicit_return_push_struct(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(Memo(length: n))
+
+fn keep_push_value_returned(n: i64) -> [i64]:
+    var x: [i64] = []
+    val y = x.push(n)
+    y
+
+fn keep_push_if_value(n: i64) -> [i64]:
+    var x: [i64] = []
+    if n > 0:
+        x.push(n)
+    else:
+        x.push(0)
+
+fn keep_push_loop_value(n: i64):
+    var x: [i64] = []
+    var i = 0
+    while i < n:
+        i = i + 1
+        x.push(i)
+"""
+
+fn array_local_mir_with(enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(ARRAY_LOCAL_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: ARRAY_LOCAL_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _ARRAY_LOCAL_MIR: MirModule? = None
+var _ARRAY_LOCAL_OFF: MirModule? = None
+
+fn array_local_mir() -> MirModule:
+    if not _ARRAY_LOCAL_MIR.?:
+        _ARRAY_LOCAL_MIR = Some(array_local_mir_with(true))
+    _ARRAY_LOCAL_MIR.unwrap()
+
+fn array_local_off() -> MirModule:
+    if not _ARRAY_LOCAL_OFF.?:
+        _ARRAY_LOCAL_OFF = Some(array_local_mir_with(false))
+    _ARRAY_LOCAL_OFF.unwrap()
+
+fn array_frees_in(mir: MirModule, mir_function_name: text) -> i64:
+    """`rt_array_free` calls of the named function; -1 when missing."""
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            var array_free = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free":
+                                        array_free = array_free + 1
+                                case _: ()
+                        case _: ()
+            return array_free
+    -1
+
+fn array_frees(mir_function_name: text) -> i64:
+    array_frees_in(array_local_mir(), mir_function_name)
+
+describe "primitive-array local overwritten by a fresh literal (#14446 twin)":
+    it "frees the replaced buffer at the overwrite and the last one at scope end":
+        for name in ["overwrite_once", "overwrite_empty", "overwrite_loop", "overwrite_reads_old"]:
+            expect(array_frees(name)).to_equal(2)
+
+    it "frees at an overwrite in each if arm":
+        expect(array_frees("overwrite_in_arms")).to_equal(3)
+
+    it "frees across pushes around an overwrite":
+        expect(array_frees("push_then_overwrite")).to_equal(2)
+
+    it "keeps a local that is aliased or overwritten by a non-literal":
+        for name in ["keep_aliased", "keep_nonliteral_overwrite"]:
+            expect(array_frees(name)).to_equal(0)
+
+    it "keeps a local overwritten while a for loop iterates it":
+        expect(array_frees("keep_overwrite_iterated")).to_equal(0)
+
+    it "keeps a struct-element array that is overwritten":
+        expect(array_frees("keep_struct_overwrite")).to_equal(0)
+
+    it "keeps a local overwritten inside a match arm":
+        expect(array_frees("keep_overwrite_in_match")).to_equal(0)
+
+describe "array local grown by push: only a push whose value is dropped (#14463 twin)":
+    it "frees a local pushed as a statement, in loops and dead if arms":
+        for name in ["push_stmt", "push_loop_tail", "push_if_arms", "push_struct_stmt"]:
+            expect(array_frees(name)).to_equal(1)
+
+    it "keeps a local whose push is the function's implicit return":
+        for name in ["keep_implicit_return_push", "keep_implicit_return_push_struct"]:
+            expect(array_frees(name)).to_equal(0)
+
+    it "keeps a local whose push value is bound and returned":
+        expect(array_frees("keep_push_value_returned")).to_equal(0)
+
+    it "keeps a local whose push is a read if value or a body tail":
+        for name in ["keep_push_if_value", "keep_push_loop_value"]:
+            expect(array_frees(name)).to_equal(0)
+
+describe "overwrite release is opt-in":
+    it "emits nothing without free_returned_structs":
+        for name in ["overwrite_loop", "push_then_overwrite", "overwrite_in_arms"]:
+            expect(array_frees_in(array_local_off(), name)).to_equal(0)

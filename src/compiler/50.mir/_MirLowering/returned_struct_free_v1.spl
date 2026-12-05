@@ -200,7 +200,7 @@ fn rsf_elem_is_prim_v1(fn_: HirFunction, el: HirExpr, depth: i64) -> bool:
         case _: false
 
 fn rsf_escape_scan_v1(body: HirBlock, target_id: i64, exempt_let_id: i64) -> i64:
-    rsf_escape_scan_ex_v1(body, target_id, exempt_let_id, false)
+    rsf_escape_scan_ex_v1(body, target_id, exempt_let_id, false, false)
 
 fn rsf_unwrap_root_of_v1(expr: HirExpr, target_id: i64) -> bool:
     """`expr` is `target.unwrap()` (no arguments)."""
@@ -230,7 +230,7 @@ fn rsf_unwrap_field_chain_v1(expr: HirExpr, target_id: i64) -> bool:
             false
         case _: false
 
-fn rsf_escape_scan_ex_v1(body: HirBlock, target_id: i64, exempt_let_id: i64, allow_unwrap_cast_reads: bool) -> i64:
+fn rsf_escape_scan_ex_v1(body: HirBlock, target_id: i64, exempt_let_id: i64, allow_unwrap_cast_reads: bool, allow_overwrite: bool) -> i64:
     """Scan `body` for mentions of `target_id` outside safe `Field` chains.
 
     Returns `-1` if `target_id` escapes via assignment, rebinding (`For`/duplicate
@@ -238,7 +238,8 @@ fn rsf_escape_scan_ex_v1(body: HirBlock, target_id: i64, exempt_let_id: i64, all
     forms. Otherwise returns the non-negative count of bare `Var`/`NamedVar` nodes
     that are not skipped as direct-struct `Field` chains (when `allow_unwrap_cast_reads`
     is false) so wrapped locals (`Result`/`Option`) do not skip `.ok`/`.err`/`?.`/
-    implicit-`Option` field projections.
+    implicit-`Option` field projections. With `allow_overwrite` an assignment to
+    `target_id` is not an escape: its target is counted as a bare mention.
     """
     var bare_count: i64 = 0
     var let_seen: i64 = 0
@@ -263,7 +264,7 @@ fn rsf_escape_scan_ex_v1(body: HirBlock, target_id: i64, exempt_let_id: i64, all
                     case HirStmtKind.Assign(target, _, _):
                         match target.kind:
                             case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
-                                if symbol.id == target_id:
+                                if symbol.id == target_id and not allow_overwrite:
                                     return -1
                             case _: ()
                     case _: ()
@@ -308,6 +309,53 @@ fn rsf_escape_scan_ex_v1(body: HirBlock, target_id: i64, exempt_let_id: i64, all
             for child in hir_children_of(node):
                 work = work.push(child)
     bare_count
+
+fn rsf_expr_is_push_of_v1(expr: HirExpr, sid: i64) -> bool:
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, args, _):
+            method == "push" and args.len() == 1 and rsf_bare_symbol_v1(receiver) == sid
+        case _: false
+
+fn rsf_expr_is_array_lit_v1(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.ArrayLit(_, _): true
+        case _: false
+
+fn rsf_array_literal_elems_v1(expr: HirExpr) -> [HirExpr]:
+    match expr.kind:
+        case HirExprKind.ArrayLit(elems, _): elems
+        case _: []
+
+fn rsf_is_plain_assign_to_v1(k: HirStmtKind, sid: i64) -> bool:
+    """A plain (not compound) `sid = value` statement."""
+    match k:
+        case HirStmtKind.Assign(target, op, _):
+            not op.? and rsf_bare_symbol_v1(target) == sid
+        case _: false
+
+fn rsf_assign_value_v1(k: HirStmtKind, fallback: HirExpr) -> HirExpr:
+    match k:
+        case HirStmtKind.Assign(_, _, value): value
+        case _: fallback
+
+fn rsf_iterated_v1(body: HirBlock, sid: i64) -> bool:
+    """`for e in sid` anywhere in `body`: the loop reads the buffer across its whole body."""
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.For(_, iterable, _, _):
+                        if rsf_bare_symbol_v1(iterable) == sid:
+                            return true
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work = work.push(child)
+    false
 
 fn rsf_count_symbol_mentions_block_v1(block: HirBlock, sym_id: i64) -> i64:
     """Count all syntactic occurrences of `sym_id` (declarations + uses) in `block`."""
@@ -2648,6 +2696,81 @@ impl MirLowering:
             case _: ()
         acc
 
+    fn rsf_array_stmt_events_v1(fn_: HirFunction, blk: HirBlock, sid: i64, value_dead: bool, typed_prim: bool) -> (i64, i64):
+        """Statement-position events on an array local: (dead pushes, fresh primitive overwrites).
+
+        Dead push (seed #14463 `statement_push`): `sid.push(v)` evaluates to the array itself
+        (`lower_unresolved_array_push` returns the receiver), so it is counted only where that value is
+        dropped: an expression statement that is not its block's last evaluation, or the last evaluation of a
+        block whose own value is dead (`value_dead`). A function body's last evaluation is its result.
+
+        Fresh overwrite (seed #14446 `fresh_array_overwrite`): a plain `sid = [..]` statement whose literal is
+        empty or of primitive elements (`typed_prim`: the local's declared element type says so).
+
+        Only `if` arms, loop bodies and nested blocks in statement position are entered: a push or an
+        overwrite anywhere else stays an escape."""
+        var pushes: i64 = 0
+        var overwrites: i64 = 0
+        val n = blk.stmts.len()
+        var i = 0
+        while i < n:
+            val stmt: HirStmt = blk.stmts[i]
+            val dead = value_dead or blk.has or i + 1 < n
+            if rsf_is_plain_assign_to_v1(stmt.kind, sid):
+                val assigned: HirExpr = rsf_assign_value_v1(stmt.kind, rsf_dummy_expr_v1())
+                if rsf_expr_is_array_lit_v1(assigned):
+                    val elems = rsf_array_literal_elems_v1(assigned)
+                    if elems.len() == 0 or typed_prim or self.rsf_array_lit_mode_v1(fn_, assigned, elems) == 3:
+                        overwrites = overwrites + 1
+            match stmt.kind:
+                case HirStmtKind.Expr(stmt_expr):
+                    val stmt_events = self.rsf_array_expr_events_v1(fn_, stmt_expr, sid, dead, typed_prim)
+                    pushes = pushes + stmt_events.0
+                    overwrites = overwrites + stmt_events.1
+                case HirStmtKind.Block(nested):
+                    val nested_events = self.rsf_array_stmt_events_v1(fn_, nested, sid, dead, typed_prim)
+                    pushes = pushes + nested_events.0
+                    overwrites = overwrites + nested_events.1
+                case _: ()
+            i = i + 1
+        if blk.has:
+            val tail_events = self.rsf_array_expr_events_v1(fn_, blk.value, sid, value_dead, typed_prim)
+            pushes = pushes + tail_events.0
+            overwrites = overwrites + tail_events.1
+        (pushes, overwrites)
+
+    fn rsf_array_expr_events_v1(fn_: HirFunction, expr: HirExpr, sid: i64, dead: bool, typed_prim: bool) -> (i64, i64):
+        """`rsf_array_stmt_events_v1` for one expression in statement position (`dead`: its value is dropped)."""
+        if rsf_expr_is_push_of_v1(expr, sid):
+            if dead:
+                return (1, 0)
+            return (0, 0)
+        var blocks: [HirBlock] = []
+        match expr.kind:
+            case HirExprKind.If(_, then_, else_):
+                blocks.push(then_)
+                if val else_block = else_:
+                    blocks.push(else_block)
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    blocks.push(arm.then_)
+                if val else_block = else_:
+                    blocks.push(else_block)
+            case HirExprKind.While(_, body, _):
+                blocks.push(body)
+            case HirExprKind.Loop(body, _):
+                blocks.push(body)
+            case HirExprKind.For(_, _, body, _):
+                blocks.push(body)
+            case _: ()
+        var pushes: i64 = 0
+        var overwrites: i64 = 0
+        for inner in blocks:
+            val inner_events = self.rsf_array_stmt_events_v1(fn_, inner, sid, dead, typed_prim)
+            pushes = pushes + inner_events.0
+            overwrites = overwrites + inner_events.1
+        (pushes, overwrites)
+
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr):
         """Admit `val r = [..]` / `val r = fresh_array_fn(..)` for release at list fall-through and before
         later returns: one `Let`, every mention after it in its own list, every mention a `.len()` or a scalar
@@ -2711,8 +2834,21 @@ impl MirLowering:
                 return
         if self.array_move_let_symbols.contains(sid):
             return
-        val bare = rsf_escape_scan_v1(fn_.body, sid, sid)
-        if bare < 0 or bare != push_count + self.rsf_array_read_exempt_count_v1(fn_.body, sid, elem_layout):
+        var typed_prim = false
+        if rsf_let_type_present_v1(stmt.kind):
+            typed_prim = self.rsf_array_prim_elem_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()))
+        val events = self.rsf_array_stmt_events_v1(fn_, fn_.body, sid, false, typed_prim)
+        # A push evaluates to the array: every counted push must be one whose value is dropped (seed #14463).
+        if push_count != events.0:
+            return
+        # A primitive array filled only by fresh literals may be overwritten by another (seed #14446): each
+        # `x = [..]` frees the buffer it replaces (`maybe_free_overwritten_array_v1`). Never while a
+        # `for e in x` reads the buffer across its body.
+        var overwrites: i64 = 0
+        if elem_layout == RSF_PRIM_LAYOUT_V1 and rsf_expr_is_array_lit_v1(init_expr) and not rsf_iterated_v1(fn_.body, sid):
+            overwrites = events.1
+        val bare = rsf_escape_scan_ex_v1(fn_.body, sid, sid, false, overwrites > 0)
+        if bare < 0 or bare != push_count + overwrites + self.rsf_array_read_exempt_count_v1(fn_.body, sid, elem_layout):
             return
         val total = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
         val later = rsf_count_symbol_mentions_tail_v1(blk.stmts, stmt_index + 1, blk.has, blk.value, sid)
@@ -2722,6 +2858,8 @@ impl MirLowering:
             val inner_tree = self.rsf_array_literal_inner_v1(init_expr)
             if inner_tree.len() > 0:
                 self.array_release_inner_syms[sid] = inner_tree
+        if overwrites > 0:
+            self.array_overwrite_syms[sid] = true
         self.array_release_syms[sid] = mode
 
     fn array_binding_is_word_copy_v1(bound_local: LocalId, init_local: LocalId) -> bool:
@@ -2819,6 +2957,22 @@ impl MirLowering:
         val free_array_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), free_array_type), call_origin: MirCallOrigin.Runtime)
         _ = b.emit_call(free_array_fn, [mir_operand_copy(array)], MirType.unit())
         self.builder = b
+
+    me maybe_free_overwritten_array_v1(symbol_id: i64, local: LocalId, value_local: LocalId):
+        """`x = [..]` into a released primitive-array local (seed #14446 `release_old_array`): the scan
+        admitted every write to `x` only as a fresh literal and the `Let` registered a fresh buffer, so the
+        buffer the slot holds has no other holder. The new value is already evaluated, so the old buffer is
+        freed just before the store. Confirmed on the lowered value (`array_lit_owned`: this literal's own
+        aggregate), else the old buffer is kept."""
+        if not self.free_returned_structs or not self.array_overwrite_syms.has(symbol_id) or not self.array_release_owned.has(symbol_id):
+            return
+        if self.array_release_owned[symbol_id] or self.object_release_revoked_syms.has(symbol_id):
+            return
+        if not self.returned_struct_bound_locals.has(symbol_id) or self.returned_struct_bound_locals[symbol_id] != local.id:
+            return
+        if not self.array_lit_owned.has(value_local.id):
+            return
+        self.emit_fresh_array_release_v1(local, false)
 
     me maybe_free_discarded_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
         """A discarded call statement / loop-body value of a fresh-array function: nothing holds the array
@@ -2944,6 +3098,7 @@ impl MirLowering:
         self.array_release_owned = {}
         self.array_lit_owned = {}
         self.array_release_inner_syms = {}
+        self.array_overwrite_syms = {}
         self.literal_object_release_syms = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
@@ -3017,7 +3172,7 @@ impl MirLowering:
                                 wrapped_type_ok = self.rsf_let_type_wrapped_ok_v1(wht, wrapped_layout)
                             if wrapped_type_ok:
                                 val wrapped_reads = self.rsf_wrapped_read_count_v1(fn_.body, sid)
-                                if rsf_escape_scan_ex_v1(fn_.body, sid, sid, true) == wrapped_reads:
+                                if rsf_escape_scan_ex_v1(fn_.body, sid, sid, true, false) == wrapped_reads:
                                     val wtotal = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
                                     val wlater = rsf_count_symbol_mentions_tail_v1(blk.stmts, si + 1, blk.has, blk.value, sid)
                                     if wtotal == 1 + wlater:
