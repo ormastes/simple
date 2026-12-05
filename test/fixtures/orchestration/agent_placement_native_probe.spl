@@ -1,0 +1,75 @@
+use std.common.contracts.orchestration.agent_placement_v1.*
+use std.common.contracts.orchestration.agent_policy_resolution_v1.*
+use std.common.contracts.orchestration.placement_v1.*
+use std.common.contracts.orchestration.host_capacity_v1.*
+use std.nogc_sync_mut.orchestration.workload_store_v1.*
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded}
+use std.common.crypto.sha256.sha256_text
+
+fn agent_placement_host(id: text, devices: [text], cpu: i64, memory: i64) -> AgentPlacementHostV1:
+    val capacity = HostCapacityV1(physical_host_id: id, authority_id: "machine", boot_id: "boot",
+        provider_generation: 1, cpu_millis: cpu, memory_bytes: memory, exclusive_devices: devices)
+    val host = PlacementHostV1(pool_id: "development-linux", service_scope_id: "user", execution_os: "linux",
+        architecture: "aarch64", runtime_class: "podman-rootless", authorized: true, healthy: true,
+        draining: false, limits_enforced: true, gpu_devices: devices,
+        ledger: HostCapacityLedgerV1(capacity: capacity, revision: 1, continuity_proven: true, reservations: []))
+    AgentPlacementHostV1(pool_namespace: "caret", trust_class: "development", host: host)
+
+fn agent_placement_checks():
+    val source = file_read_regular_no_follow_bounded("test/fixtures/orchestration/caret_agent_session.sdn", 1048576).unwrap()
+    val catalog = file_read_regular_no_follow_bounded("test/fixtures/orchestration/caret_policy_catalog.sdn", 1048576).unwrap()
+    val policy = resolve_agent_policy_v1(source, catalog, "caret", "review-simple").unwrap()
+    val cpu = agent_placement_host("cpu", [], 4000, 8589934592)
+    val gpu = agent_placement_host("gpu", ["gpu-0"], 8000, 25769803776)
+    val proposal = plan_agent_placement_v1(policy, [gpu, cpu], "none", false).unwrap()
+    val plan = proposal.placement
+    assert(plan.offers[plan.selected_index].physical_host_id == "cpu")
+    assert(plan.offers[plan.selected_index].allocation.cpu_cap_millis == 2000)
+    assert(plan.offers[plan.selected_index].allocation.memory_cap_bytes == 4294967296)
+    assert(proposal.catalog_digest == sha256_text(catalog))
+    assert(cpu.host.ledger.reservations.len() == 0)
+    var other_ns = cpu
+    other_ns.pool_namespace = "other"
+    assert(plan_agent_placement_v1(policy, [other_ns], "none", false).unwrap().placement.rejected[0].reason == "host-pool-namespace-mismatch")
+    var other_trust = cpu
+    other_trust.trust_class = "untrusted"
+    assert(plan_agent_placement_v1(policy, [other_trust], "none", false).unwrap().placement.rejected[0].reason == "host-trust-class-mismatch")
+    assert(plan_agent_placement_v1(policy, [cpu, other_trust], "none", false).unwrap_err() == "duplicate-physical-host")
+    var unauthorized = cpu
+    unauthorized.host.authorized = false
+    assert(plan_agent_placement_v1(policy, [unauthorized], "none", false).unwrap().placement.rejected[0].reason == "host-not-authorized")
+    val small = agent_placement_host("small", [], 1500, 3221225472)
+    val constrained = plan_agent_placement_v1(policy, [small], "none", false).unwrap().placement
+    assert(constrained.offers[0].allocation.below_recommendation)
+    assert(constrained.offers[0].allocation.cpu_millis == 1500)
+    val tiny = agent_placement_host("tiny", [], 999, 8589934592)
+    val queued = plan_agent_placement_v1(policy, [tiny], "none", false).unwrap().placement
+    assert(queued.selected_index == -1)
+    assert(queued.rejected[0].reason == "insufficient-cpu-minimum")
+    assert(plan_agent_placement_v1(policy, [gpu], "shared", false).is_err())
+    var required_gpu = policy
+    required_gpu.profile.gpu_required = true
+    assert(plan_agent_placement_v1(required_gpu, [gpu], "none", false).is_err())
+    assert(plan_agent_placement_v1(required_gpu, [gpu], "whole-exclusive", false).unwrap().placement.offers[0].exclusive_devices == ["gpu-0"])
+    val renamed_source = source.replace("runtimeClassRef: podman-rootless", "runtimeClassRef: approved-agent")
+    val renamed_catalog = catalog.replace("podman-rootless", "approved-agent")
+    val renamed = resolve_agent_policy_v1(renamed_source, renamed_catalog, "caret", "review-simple").unwrap()
+    assert(plan_agent_placement_v1(renamed, [cpu], "none", false).unwrap().placement.selected_index == 0)
+    val root = secure_temp_dir("/tmp", "simple-agent-placement-").unwrap()
+    print "agent placement evidence: {root}"
+    val opened = controller_workload_store_open_v1(root, "controller", "a".repeat(64), 100).unwrap()
+    val submitted = controller_workload_store_submit_agent_v1(opened, "one", source, "caret", "review-simple").unwrap()
+    assert(controller_workload_store_plan_agent_v1(submitted, "one", [cpu], "none", false).is_err())
+    val pinned = controller_workload_store_pin_policy_v1(submitted, "one", catalog, "caret", "review-simple").unwrap()
+    val offered = controller_workload_store_plan_agent_v1(pinned, "one", [gpu, cpu], "none", false).unwrap()
+    assert(offered.placement.offers[offered.placement.selected_index].physical_host_id == "cpu")
+    assert(pinned.rows.len() == 0)
+    val cancelled = controller_workload_store_cancel_agent_v1(pinned, "one", sha256_text(source)).unwrap()
+    assert(controller_workload_store_plan_agent_v1(cancelled, "one", [cpu], "none", false).unwrap_err() == "desired-input-cancelled")
+    assert(controller_workload_store_plan_agent_v1(pinned, "one", [cpu], "none", false).is_err())
+    assert(controller_workload_store_close_v1(cancelled).unwrap())
+
+fn main() -> i64:
+    agent_placement_checks()
+    print "agent placement checks passed; proposal only, no reservation or execution"
+    0

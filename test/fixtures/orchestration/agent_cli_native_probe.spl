@@ -1,0 +1,56 @@
+use std.common.contracts.orchestration.agent_cli_v1.*
+use app.llm_caret.agent_plan.{AgentLaunchRequest, build_checked_agent_launch_plan_v1}
+
+fn agent_cli_checks():
+    val digest = "a".repeat(64)
+    val codex = agent_cli_capability_v1("codex", "codex-cli 0.167.0\n", digest).unwrap()
+    val claude = agent_cli_capability_v1("claude", "2.1.318 (Claude Code)", digest).unwrap()
+    val kimi = agent_cli_capability_v1("kimi", "2.5.0", digest).unwrap()
+    val task = "--dangerously-skip-permissions\n$(touch should-not-exist); 'quoted'"
+    val request = AgentCliRequestV1(mode: "noninteractive", prompt: task, model: "model-choice", resume_id: "session-one")
+    val codex_plan = agent_cli_invocation_v1(codex, request).unwrap()
+    assert(codex_plan.argv == ["exec", "resume", "--model", "model-choice", "--json", "--", "session-one", task])
+    assert(codex_plan.output_format == "jsonl")
+    assert(codex_plan.executable_digest == digest)
+    val claude_plan = agent_cli_invocation_v1(claude, request).unwrap()
+    assert(claude_plan.argv == ["--print", "--output-format", "json", "--model", "model-choice", "--resume", "session-one", "--", task])
+    val kimi_plan = agent_cli_invocation_v1(kimi, request).unwrap()
+    assert(kimi_plan.argv == ["--output-format", "stream-json", "--model", "model-choice", "--session", "session-one", "--prompt=" + task])
+    var interactive = request
+    interactive.mode = "interactive"
+    assert(agent_cli_invocation_v1(codex, interactive).unwrap().argv == ["resume", "--model", "model-choice", "--", "session-one", task])
+    assert(agent_cli_invocation_v1(claude, interactive).unwrap().argv == ["--model", "model-choice", "--resume", "session-one", "--", task])
+    assert(agent_cli_invocation_v1(kimi, interactive).unwrap_err() == "agent-cli-interactive-task-unsupported")
+    var fresh = interactive
+    fresh.resume_id = ""
+    fresh.model = ""
+    assert(agent_cli_invocation_v1(codex, fresh).unwrap().argv == ["--", task])
+    assert(agent_cli_invocation_v1(claude, fresh).unwrap().argv == ["--", task])
+    assert(agent_cli_capability_v1("gemini", "1.0.0", digest).is_err())
+    assert(agent_cli_capability_v1("codex", "codex-cli 9.0.0", digest).is_err())
+    assert(agent_cli_capability_v1("claude", "2.1.318 (Claude Code)", "not-a-digest").is_err())
+    var invalid = request
+    invalid.resume_id = "--last"
+    assert(agent_cli_invocation_v1(codex, invalid).is_err())
+    invalid = request
+    invalid.prompt = "bad\0task"
+    assert(agent_cli_invocation_v1(claude, invalid).is_err())
+    val app_request = AgentLaunchRequest(provider: "kimi_cli", agent_md_path: "agent.md", skill_path: "skill.md",
+        task_desc: task, model: "", session_id: "session-one", extra_args: [])
+    val checked = build_checked_agent_launch_plan_v1(app_request, kimi, "noninteractive").unwrap()
+    val app_plan = checked.plan
+    assert(checked.capability.executable_digest == digest)
+    assert(checked.capability.version == "2.5.0")
+    assert(checked.output_format == "jsonl")
+    assert(app_plan.provider == "kimi")
+    assert(app_plan.argv[2] == "--session")
+    assert(app_plan.argv[4] == "--prompt=" + app_plan.prompt)
+    assert(build_checked_agent_launch_plan_v1(app_request, codex, "noninteractive").is_err())
+    var extra = app_request
+    extra.extra_args = ["--output-format=json"]
+    assert(build_checked_agent_launch_plan_v1(extra, kimi, "noninteractive").is_err())
+
+fn main() -> i64:
+    agent_cli_checks()
+    print "versioned agent argv checks passed; no provider launched"
+    0
