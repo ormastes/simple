@@ -855,7 +855,8 @@ fn variant_test_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
             // On a `[S]?` receiver `r.is_some()` / `r.is_none()` stay a
             // `MethodCall` in HIR; lowering turns them into `rt_is_some` /
             // `rt_is_none` (never a user fn of that name), which read the box
-            // only. `is_ok` / `is_err` there would bind a user fn that may
+            // only (a module defining a body for one of those runtime names
+            // never reaches here: `defines_variant_test_body`). `is_ok` / `is_err` there would bind a user fn that may
             // retain the box, so they stay escapes (a named `Result` reaches
             // the `BuiltinCall` arm above).
             HirExprKind::MethodCall {
@@ -1848,6 +1849,26 @@ pub(crate) fn compute_leaf_borrow_params(
 /// Builtins that only test which variant `args[0]` holds
 /// (`is_ok`/`is_err`/`is_some`/`is_none`).
 const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
+
+/// True when the module defines a BODY for one of [`VARIANT_TESTS`].
+///
+/// Codegen binds a call by name to a source-defined body ahead of the runtime
+/// symbol (cranelift `compile_call`, the `has_defined_local_function` branch),
+/// and MIR carries no call origin, so every variant test lowering emits (and
+/// the wrapped release's own `rt_enum_check_variant` gate) then runs the user
+/// body, which may keep the box. The wrapped lanes trust those names to read
+/// the box only, so such a module frees no wrapped value. Binding the runtime
+/// first instead would break the modules that ARE the implementation
+/// (`src/runtime/simple_core/core_values.spl`,
+/// `src/os/kernel/arch/arm32/runtime_value_shims.spl`). An `extern fn`
+/// declaration is the runtime symbol itself and changes nothing. Todo 898 (c).
+pub(crate) fn defines_variant_test_body(functions: &[HirFunction], is_extern: &dyn Fn(&str) -> bool) -> bool {
+    functions.iter().any(|f| {
+        VARIANT_TESTS
+            .iter()
+            .any(|t| (f.name == *t || f.name.ends_with(&format!("__{t}"))) && !is_extern(&f.name))
+    })
+}
 
 /// Mentions of the wrapped local `l` that neither keep the wrapper nor hand
 /// out its payload block: the argument of a variant test, the argument of a

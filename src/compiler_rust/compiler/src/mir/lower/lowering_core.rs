@@ -3321,6 +3321,12 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
+        // A module defining a body for `rt_is_some` / `rt_is_none` /
+        // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
+        // trust (todo 898 c): it frees no wrapped value.
+        let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions, &|name| {
+            self.extern_fn_name_set.contains(name)
+        });
         (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.fresh_wrapped_array_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
@@ -3349,22 +3355,29 @@ impl<'a> MirLowerer<'a> {
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
                 !this.array_push_returns_header,
             );
-            let fresh_wrapped_arrays = super::returned_struct_free::compute_fresh_wrapped_array_returns(
-                &hir.functions,
-                &excluded,
-                &|ty| this.wrapped_release_array(ty),
-                &|ty| this.release_array_elem(ty),
-                &fresh_structs,
-            );
+            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed {
+                (HashMap::new(), HashMap::new())
+            } else {
+                (
+                    super::returned_struct_free::compute_fresh_wrapped_returns(
+                        &hir.functions,
+                        &excluded,
+                        &|ty| this.wrapped_value_struct(ty),
+                        &|def, i| this.site_j_keeps_entry_copy(def, i),
+                    ),
+                    super::returned_struct_free::compute_fresh_wrapped_array_returns(
+                        &hir.functions,
+                        &excluded,
+                        &|ty| this.wrapped_release_array(ty),
+                        &|ty| this.release_array_elem(ty),
+                        &fresh_structs,
+                    ),
+                )
+            };
             (
                 fresh_structs,
                 fresh_arrays,
-                super::returned_struct_free::compute_fresh_wrapped_returns(
-                    &hir.functions,
-                    &excluded,
-                    &|ty| this.wrapped_value_struct(ty),
-                    &|def, i| this.site_j_keeps_entry_copy(def, i),
-                ),
+                fresh_wrapped,
                 fresh_wrapped_arrays,
                 super::returned_struct_free::compute_entry_copy_params(
                     &hir.functions,
