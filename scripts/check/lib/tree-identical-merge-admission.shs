@@ -28,20 +28,37 @@ identical_merge_admission() (
     trap 'rm -f "$irefs"; exit 1' INT TERM HUP
     if command -v timeout >/dev/null 2>&1; then itimeout="timeout 60"; else itimeout=; fi
     GIT_TERMINAL_PROMPT=0 $itimeout git -C "$iroot" ls-remote "$iremote" refs/heads/main 'refs/heads/release/*' > "$irefs" 2>/dev/null || exit 1
+    _is_published_ref() {
+        case "$1" in
+            refs/heads/main) return 0 ;;
+            refs/heads/release/*)
+                _ver=${1#refs/heads/release/}
+                case $_ver in *.*) ;; *) return 1 ;; esac
+                case $_ver in .*|*.|*..*|*[!0-9.]*) return 1 ;; esac
+                return 0 ;;
+            *) return 1 ;;
+        esac
+    }
     # published P: prints the admitting live ref of P (tip or ancestor of
     # main / release/<x.y>); non-zero when none admits it.
     published() {
+        # Pass 1 (zero network): check locally known published tips first.
         while read -r tsha tref; do
-            case $tref in
-                refs/heads/main) ;;
-                refs/heads/release/*)
-                    tver=${tref#refs/heads/release/}
-                    case $tver in *.*) ;; *) continue ;; esac
-                    case $tver in .*|*.|*..*|*[!0-9.]*) continue ;; esac ;;
-                *) continue ;;
-            esac
+            _is_published_ref "$tref" || continue
             if [ "$tsha" = "$1" ] || GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$tsha" 2>/dev/null; then
                 echo "$tref ($tsha)"; return 0
+            fi
+        done < "$irefs"
+        # Pass 2 (shallow CI clones): fetch bounded commit metadata for missing
+        # live published tips and re-check ancestry fail-closed.
+        while read -r tsha tref; do
+            _is_published_ref "$tref" || continue
+            if ! GIT_NO_LAZY_FETCH=1 git -C "$iroot" cat-file -e "$tsha^{commit}" 2>/dev/null; then
+                GIT_TERMINAL_PROMPT=0 $itimeout git -C "$iroot" fetch --no-tags --no-write-fetch-head --quiet --filter=tree:0 --depth=64 "$iremote" "$tsha" >/dev/null 2>&1 ||
+                    GIT_TERMINAL_PROMPT=0 $itimeout git -C "$iroot" fetch --no-tags --no-write-fetch-head --quiet --depth=64 "$iremote" "$tsha" >/dev/null 2>&1 || :
+                if GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$tsha" 2>/dev/null; then
+                    echo "$tref ($tsha)"; return 0
+                fi
             fi
         done < "$irefs"
         return 1
