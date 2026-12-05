@@ -1283,14 +1283,23 @@ impl ExecCore {
             // (and reports the error) if a kept item names a name the scan
             // read or an import binds.
             // The reload is all or nothing: when a different deferred module
-            // fails it, the effect `cause` needs is lost too, so say so.
-            Some(Err((names, cause))) => match reload_eagerly(std::mem::take(&mut first_parses)) {
+            // fails it, the effects the other causes need are lost too, so
+            // name them. A cause in the file that failed is that broken file.
+            Some(Err((names, causes))) => match reload_eagerly(std::mem::take(&mut first_parses)) {
                 Ok(eager) => ast = eager,
                 Err(err) => {
-                    eprintln!(
-                        "warning: use lazy: {cause} needs its lazy module loaded at startup, but the eager reload \
-                         failed ({err}); every unused `use lazy` stays deferred and its load-time effects do not run"
-                    );
+                    let lost: Vec<&str> =
+                        causes.iter().filter(|(file, _)| !err.contains(file.as_str())).map(|(_, at)| at.as_str()).collect();
+                    if !lost.is_empty() {
+                        eprintln!(
+                            "warning: use lazy: {} need(s) a lazy module loaded at startup, but the eager reload \
+                             failed ({err}); every unused `use lazy` stays deferred and those load-time effects do \
+                             not run",
+                            lost.join(", ")
+                        );
+                    } else if trace {
+                        eprintln!("[rust-jit] use lazy eager reload failed, deferral kept: {err}");
+                    }
                     deferred_lazy_names = names;
                 }
             },

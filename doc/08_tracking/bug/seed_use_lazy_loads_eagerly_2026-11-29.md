@@ -439,9 +439,13 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   scan finds a file that needs the eager load, the whole closure is reloaded.
   If a different unused lazy module in that closure does not parse, the
   reload fails, the deferred closure is kept, and the effect the first file
-  needed does not run. The run now prints an always-on warning naming that
-  file (`path:line`) and the reload error. Reloading only the imports that
-  need it is todo 916. The scan also follows `export * from m` and
+  needed does not run. Round 8: the scan collects every cause. On a failed
+  reload it drops the causes in the file that failed; if any remain, an
+  always-on warning names all of them (`path:line`) and the reload error,
+  otherwise the failure goes to the trace only. A file with a bracket still
+  open at the end is read as broken and unused, not as a cause, so a plain
+  unused broken module prints nothing. Reloading only the imports that need
+  it is todo 916. The scan also follows `export * from m` and
   `export {A, B} from m` re-exports now; before, it skipped them.
 
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy

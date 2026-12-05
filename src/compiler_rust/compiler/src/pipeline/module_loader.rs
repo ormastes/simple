@@ -2289,15 +2289,21 @@ fn lazy_scan_full() -> bool {
     })
 }
 
+/// Why a deferred `use lazy` tree must be loaded after all: `(file, at)`
+/// pairs, `file` a display path and `at` its `file:line` (or an import).
+pub type LazyEagerCauses = Vec<(String, String)>;
+
 /// The top-level names of the part of the deferred `use lazy` trees that
 /// `closure` (the modules the load flattened) lacks: `Ok`, or `Err` with the
 /// names of the files it could read when some module there must be loaded
-/// although nothing names it (see [`scan_lazy_tree_file`]). Text only: a
-/// deferred module is never parsed.
+/// although nothing names it (see [`scan_lazy_tree_file`]), with every
+/// cause as `(file, file:line)` (display paths). Text only: a deferred module
+/// is never parsed. A file with a bracket still open at the end does not
+/// parse: it is read as broken and unused, not as a cause.
 fn scan_deferred_lazy_trees(
     imports: &[(UseStmt, PathBuf)],
     closure: &HashSet<PathBuf>,
-) -> Result<HashSet<String>, (HashSet<String>, String)> {
+) -> Result<HashSet<String>, (HashSet<String>, LazyEagerCauses)> {
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
     let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
@@ -2306,14 +2312,15 @@ fn scan_deferred_lazy_trees(
     LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
     let mut canonicalize_time = std::time::Duration::ZERO;
     let mut files = 0usize;
-    // The first file (or import) that needs the eager load, for the caller.
-    let mut cause: Option<String> = None;
+    // Every file (or import) that needs the eager load, for the caller.
+    let mut causes: Vec<(String, String)> = Vec::new();
     let mut work = Vec::new();
     for (use_stmt, dir) in imports {
         match lazy_use_target_files(use_stmt, dir) {
             Some(files) => work.extend(files),
             None => {
-                cause.get_or_insert_with(|| format!("an unresolved `use lazy` in {}", dir.display()));
+                let dir = crate::display_path::display_path(dir);
+                causes.push((dir.clone(), format!("an unresolved `use lazy` in {dir}")));
             }
         }
     }
@@ -2331,24 +2338,27 @@ fn scan_deferred_lazy_trees(
             continue;
         }
         files += 1;
+        let file = crate::display_path::display_path(&path);
         // An unscannable file forces the reload; the walk goes on so that,
         // if the reload fails, the names of the rest still guard the prune.
         let Some(scanned) = scan_lazy_tree_file(&path) else {
-            cause.get_or_insert_with(|| format!("{} (unreadable)", path.display()));
+            causes.push((file.clone(), format!("{file} (unreadable)")));
             continue;
         };
         if scanned.eager {
-            let at = format!("{}:{}", path.display(), scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
+            let at = format!("{file}:{}", scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
             if trace {
                 eprintln!("[rust-jit] use lazy scan eager: {at}");
             }
-            cause.get_or_insert(at);
+            causes.push((file, at));
+        } else if scanned.unclosed && trace {
+            eprintln!("[rust-jit] use lazy scan broken (bracket open at the end): {file}");
         }
         names.extend(scanned.names);
         work.extend(scanned.imports);
     }
     if trace {
-        let complete = cause.is_none();
+        let complete = causes.is_empty();
         let counters = LAZY_SCAN_COUNTERS.with(Cell::get);
         let total = started.elapsed();
         eprintln!(
@@ -2364,9 +2374,10 @@ fn scan_deferred_lazy_trees(
             total.saturating_sub(counters.resolve_time + canonicalize_time).as_secs_f64() * 1e3,
         );
     }
-    match cause {
-        None => Ok(names),
-        Some(cause) => Err((names, cause)),
+    if causes.is_empty() {
+        Ok(names)
+    } else {
+        Err((names, causes))
     }
 }
 
@@ -2547,6 +2558,9 @@ struct ScannedFile {
     eager: bool,
     /// The first line that forced it (`None`: an impl or the `use` lines).
     eager_line: Option<usize>,
+    /// A bracket is still open at the end: the file does not parse, so it is
+    /// read as broken (its names count), not as an effect to load.
+    unclosed: bool,
 }
 
 /// One module of a deferred `use lazy` tree, read as text: its column-0
@@ -2887,8 +2901,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             _ => eager = true,
         }
     }
-    // A bracket still open at the end: the text was not read as written.
-    eager |= depth > 0;
+    let unclosed = depth > 0;
     if eager && eager_line.is_none() {
         eager_line = Some(last_line);
     }
@@ -3004,7 +3017,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             None => eager = true,
         }
     }
-    Some(ScannedFile { names, imports, eager, eager_line })
+    Some(ScannedFile { names, imports, eager, eager_line, unclosed })
 }
 
 /// The files the eager load of `use_stmt` (in a module under `dir`) reads:
@@ -3113,9 +3126,9 @@ impl DeferredLazyLoad {
     /// lacks (read as text). `Err` (with the names it could read) when that
     /// part holds an item with an effect no name shows (a foreign `impl` the
     /// guard cannot follow, a root function, ...), or one the scan cannot
-    /// read: the caller must reload eagerly. The `Err` also names the first
-    /// file (`path:line`) or import that needs it.
-    pub fn deferred_names(&self) -> Result<HashSet<String>, (HashSet<String>, String)> {
+    /// read: the caller must reload eagerly. The `Err` also lists every
+    /// `(file, file:line)` (or import) that needs it.
+    pub fn deferred_names(&self) -> Result<HashSet<String>, (HashSet<String>, LazyEagerCauses)> {
         let with_bindings = |mut names: HashSet<String>| {
             names.extend(self.binding_names.iter().cloned());
             names
@@ -3128,7 +3141,7 @@ impl DeferredLazyLoad {
         }
         scan_deferred_lazy_trees(&self.deferred, &self.closure)
             .map(with_bindings)
-            .map_err(|(names, cause)| (with_bindings(names), cause))
+            .map_err(|(names, causes)| (with_bindings(names), causes))
     }
 }
 
@@ -5000,8 +5013,11 @@ mod tests {
         clear_module_source_text_cache();
 
         let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
-        let (names, cause) = load.deferred_names().expect_err("the unreadable line forces a reload");
-        assert!(cause.ends_with("broken.spl:1"), "the cause names the file and line: {cause}");
+        let (names, causes) = load.deferred_names().expect_err("the unreadable line forces a reload");
+        assert!(
+            matches!(causes.as_slice(), [(file, at)] if file.ends_with("broken.spl") && at.ends_with("broken.spl:1")),
+            "the cause names the file and line: {causes:?}"
+        );
         let mut names: Vec<_> = names.into_iter().collect();
         names.sort();
         assert_eq!(names, ["broken", "why", "y", "z"], "binding names and the tree's own `z`");
@@ -5012,7 +5028,7 @@ mod tests {
     #[test]
     fn deferring_load_logs_entry_and_nested_lazy_imports() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("lazy_broken.spl"), "fn broken() -> i64:\n    let = = 1\n").unwrap();
+        fs::write(temp.path().join("lazy_broken.spl"), "fn broken(:\n    nope (\n").unwrap();
         fs::write(
             temp.path().join("mid.spl"),
             "use lazy lazy_broken.{broken}\n\npub fn mid_ok() -> i64:\n    5\n",
@@ -5194,8 +5210,18 @@ mod tests {
             let imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
             assert_eq!(imported, ["a.spl"], "{label}");
         }
-        fs::write(temp.path().join("open.spl"), "G = [\n1,\n").unwrap();
-        assert!(scan_lazy_tree_file(&temp.path().join("open.spl")).expect("readable").eager, "bracket open at the end");
+        // A bracket still open at the end: broken, not an effect. Brackets
+        // after a closing `"""` count.
+        for (label, src, unclosed) in [
+            ("open at the end", "G = [\n1,\n", true),
+            ("opened after a docstring closes", "\"\"\"doc\nend\"\"\" (\n", true),
+            ("closed after a docstring closes", "\"\"\"doc\nend\"\"\" ()\nfn f() -> i64:\n    1\n", false),
+        ] {
+            let file = temp.path().join(format!("{}.spl", label.replace(' ', "_")));
+            fs::write(&file, src).unwrap();
+            let scanned = scan_lazy_tree_file(&file).expect("readable");
+            assert_eq!((scanned.unclosed, scanned.eager), (unclosed, false), "{label}");
+        }
     }
 
     /// The JIT lane's eager reload after a deferring pass reuses that pass's

@@ -41,6 +41,11 @@ fn jit_unused_lazy_import_never_parses_its_module() {
         "use lazy lazy_broken.{broken}\n\nfn main() -> i64:\n    3\n",
     );
     assert_eq!(run_jit(&entry), Ok(3), "an unused lazy import must not be loaded on the JIT lane");
+    // The scan reads it as broken (a bracket open at the end), not as an
+    // effect: no reload is tried, so nothing parses it and nothing warns.
+    let (_, trace) = jit_run(&entry, None);
+    assert!(trace.contains("(use lazy deferred)"), "deferred: {trace}");
+    assert!(!trace.contains("use lazy scan eager:") && !trace.contains("warning: use lazy"), "no reload, no warning: {trace}");
 
     // Control: the same import WITHOUT `lazy` is loaded and fails the JIT.
     let eager = write(dir.path(), "eager.spl", "use lazy_broken.{broken}\n\nfn main() -> i64:\n    3\n");
@@ -227,9 +232,7 @@ fn jit_lazy_foreign_impl_behind_comma_import_or_package_sibling_is_loaded() {
 fn jit_lazy_foreign_impl_nobody_calls_stays_deferred() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "pt.spl", PT);
-    // Brackets balanced, so the scan reads it as plain text; it still does
-    // not parse.
-    write(dir.path(), "lazy_broken.spl", "fn broken() -> i64:\n    let = = 1\n");
+    write(dir.path(), "lazy_broken.spl", BROKEN);
     write(
         dir.path(),
         "qx_ext.spl",
@@ -379,4 +382,38 @@ fn jit_lazy_scan_fast_skips_the_scan_and_defers_what_full_loads() {
     }
     let (_, trace) = jit_run(&plain, Some("bogus"));
     assert!(trace.contains("SIMPLE_LAZY_SCAN=\"bogus\" is not `full` or `fast`"), "unknown value warns: {trace}");
+}
+
+/// An effect reached through `export * from` makes the lazy tree load, as
+/// the eager closure does.
+#[test]
+fn jit_lazy_export_from_effect_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "eff.spl", "fn side() -> i64:\n    print \"RAN\"\n    1\n\nG = side()\n\npub fn effm() -> i64:\n    0\n");
+    write(dir.path(), "mid.spl", "export * from eff\n\npub fn um() -> i64:\n    0\n");
+    let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
+    let eager = write(dir.path(), "mid_eager.spl", &format!("use mid.{{um}}{main}"));
+    let lazy = write(dir.path(), "mid_lazy.spl", &format!("use lazy mid.{{um}}{main}"));
+    let (want, _) = jit_run(&eager, None);
+    let (got, trace) = jit_run(&lazy, None);
+    assert!(want.contains("RAN"), "the eager closure runs the effect: {want:?}");
+    assert!(trace.contains("use lazy scan eager:") && trace.contains("eff.spl:5"), "the scan names eff.spl: {trace}");
+    assert_eq!(got, want, "the lazy tree is loaded like the eager one");
+}
+
+/// An effectful lazy tree next to a broken unused lazy module: the eager
+/// reload fails on the broken file, so the warning names the effect it
+/// loses (eff.spl), never the broken file.
+#[test]
+fn jit_lazy_reload_failure_warns_with_the_effect_not_the_broken_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "eff.spl", "fn side() -> i64:\n    print \"RAN\"\n    1\n\nG = side()\n\npub fn effm() -> i64:\n    0\n");
+    write(dir.path(), "mid.spl", "export * from eff\n\npub fn um() -> i64:\n    0\n");
+    write(dir.path(), "brk.spl", "pub fn um() -> i64:\n    0\n\nfn broken() -> i64:\n    let = = 3\n");
+    let entry = write(dir.path(), "z.spl", "use lazy mid.{um}\nuse lazy brk.{um}\n\nfn main() -> i64:\n    print \"main\"\n    0\n");
+    let (out, trace) = jit_run(&entry, None);
+    let warning = trace.lines().find(|line| line.starts_with("warning: use lazy:")).unwrap_or_else(|| panic!("warns: {trace}"));
+    let causes = warning.split(" need(s) ").next().unwrap();
+    assert!(causes.contains("eff.spl:5") && !causes.contains("brk.spl"), "names eff.spl, not brk.spl: {warning}");
+    assert!(out.contains("main") && !out.contains("RAN"), "deferral kept: {out:?}");
 }
