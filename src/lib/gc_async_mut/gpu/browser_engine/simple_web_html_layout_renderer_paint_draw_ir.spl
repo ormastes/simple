@@ -1345,8 +1345,25 @@ fn _fl_inner_rect(st: Style, x: i32, y: i32, w: i32, h: i32) -> [i32]:
         return inner
     [if inner[0] > o[0]: inner[0] else: o[0], if inner[1] > o[1]: inner[1] else: o[1], if inner[2] < o[2]: inner[2] else: o[2], if inner[3] < o[3]: inner[3] else: o[3]]
 
+# Effects, stacking and compositing hints that give a box paint property
+# nodes (or layers) of its own.
+fn _fl_has_effects(st: Style) -> bool:
+    st.opacity_pct != 100 or st.transform_raw != "none" or st.z_index != 0 or st.contain_paint or (st.filter_raw != "" and st.filter_raw != "none") or (st.backdrop_filter_raw != "" and st.backdrop_filter_raw != "none") or (st.will_change != "" and st.will_change != "auto")
+
 fn _fl_unsupported_box(st: Style) -> bool:
-    st.opacity_pct != 100 or st.transform_raw != "none" or st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y or st.z_index != 0
+    _fl_has_effects(st) or st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y
+
+# A control's subtree holds only plain inline content: no positioned,
+# floated, effect, replaced or nested-control descendant.
+fn _fl_control_subtree_plain(nodes: [HNode], styles: [Style], root: i32) -> bool:
+    var j = root + 1
+    while j < (nodes.len() as i32) and _fl_descends(nodes, j, root):  # cpu-lane-loop-ok: one control's subtree
+        if nodes[j].tag != "#text":
+            val sj = styles[j]
+            if _fl_control_kind(nodes, j) != 0 or sj.position_fixed or sj.position_absolute or sj.position_relative or sj.position_sticky or sj.float_mode != 0 or _fl_unsupported_box(sj):
+                return false
+        j = j + 1
+    true
 
 # The paint chunks of fixed box `f`, pushed in paint order; false when the
 # box holds content the model does not cover.
@@ -1357,7 +1374,9 @@ fn _fl_build_unit(nodes: [HNode], styles: [Style], boxes: LayoutResult, f: i32) 
     val w = boxes.bw[f]
     val h = boxes.bh[f]
     val kind = _fl_control_kind(nodes, f)
-    if kind < 0 or st.opacity_pct != 100 or st.transform_raw != "none" or st.z_index != 0:
+    if kind < 0 or _fl_has_effects(st):
+        return false
+    if kind > 0 and not _fl_control_subtree_plain(nodes, styles, f):
         return false
     if w <= 0 or h <= 0:
         return true
@@ -1409,6 +1428,8 @@ fn _fl_build_unit(nodes: [HNode], styles: [Style], boxes: LayoutResult, f: i32) 
             continue
         val jk = _fl_control_kind(nodes, j)
         if jk < 0 or sj.position_absolute or sj.position_relative or sj.position_sticky or sj.float_mode != 0 or _fl_unsupported_box(sj):
+            return false
+        if jk > 0 and not _fl_control_subtree_plain(nodes, styles, j):
             return false
         val jbox = [boxes.bx[j], boxes.by[j], boxes.bx[j] + boxes.bw[j], boxes.by[j] + boxes.bh[j]]
         val jo = _fl_opaque(sj, boxes.bx[j], boxes.by[j], boxes.bw[j], boxes.bh[j])

@@ -96,6 +96,12 @@ went from agree to disagree; 12554 -> 11353 px in total.
   chunks were not derived), fixed boxes with overflow clips, images, tables,
   lists, transforms, opacity, `z-index`, and positioned content painted after
   the first fixed box.
+- **cc-side reasons are not modelled.** A fixed input with
+  `will-change:transform` or any `filter` is gray in Chrome even alone (cc
+  `kWillChangeTransform` / `kPixelOrColorEffect`). Boxes with effects,
+  filters, `contain:paint`, `will-change`, and controls with positioned,
+  floated or replaced descendants switch the model off: 336 px on each of
+  the two probes, as on base.
 - **Whole-px geometry.** Sparsity and containment use the engine's whole-px
   boxes; a box placed by a fractional `right` can sit a px off Chrome's
   bounds, which matters only within a few hundred px^2 of the 10000 px^2
