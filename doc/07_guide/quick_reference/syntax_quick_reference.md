@@ -317,7 +317,10 @@ use lazy app.tools.heavy.*          # glob
     `@export` are skipped, since none of them runs at load on the JIT lane); a
     deprecated `std.ffi` import; an unreadable file; or `use` lines that do
     not parse. If that eager load fails (a deferred module that does not
-    parse), the deferred closure is kept;
+    parse), the deferred closure is kept and a warning names the file that
+    asked for the load and the error. The reload is all or nothing: when a
+    different unused lazy module is the one that fails, the effect the first
+    file needed does not run either (todo 916);
   - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0` (the tree is then not
     scanned).
 

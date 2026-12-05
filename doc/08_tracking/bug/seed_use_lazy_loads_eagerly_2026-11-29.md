@@ -435,6 +435,15 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   no longer keeps the text of files it only read. That cost is the price of
   the guarantees; a cross-run scan cache (todo 915) is what would remove it.
 
+  **Known limit: the eager reload is all or nothing (round 7).** When the
+  scan finds a file that needs the eager load, the whole closure is reloaded.
+  If a different unused lazy module in that closure does not parse, the
+  reload fails, the deferred closure is kept, and the effect the first file
+  needed does not run. The run now prints an always-on warning naming that
+  file (`path:line`) and the reload error. Reloading only the imports that
+  need it is todo 916. The scan also follows `export * from m` and
+  `export {A, B} from m` re-exports now; before, it skipped them.
+
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
   target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
   identical to base when the import is loaded in place (8577 items / 7466
