@@ -101,19 +101,59 @@ fn _emu_stamp_run(mut core: RenderBackend, x0: i32, y0: i32, x1: i32, y1: i32, c
     core.draw_rect_filled(left.to_i32(), top.to_i32(),
                          (right - left).to_i32(), (bottom - top).to_i32(), color)
 
-# Flush one constant-x segment of the 8-way symmetric midpoint circle: the
-# four (cx +- x, cy +- y) points form VERTICAL runs at a constant column and
-# the four (cx +- y, cy +- x) points form HORIZONTAL runs at a constant row.
-fn _emu_circle_flush(mut core: RenderBackend, cx: i32, cy: i32, x: i32, y0: i32, y1: i32, color: u32):
-    val n = y1 - y0 + 1
-    core.draw_rect_filled(cx + x, cy + y0, 1, n, color)
-    core.draw_rect_filled(cx - x, cy + y0, 1, n, color)
-    core.draw_rect_filled(cx + x, cy - y1, 1, n, color)
-    core.draw_rect_filled(cx - x, cy - y1, 1, n, color)
-    core.draw_rect_filled(cx + y0, cy + x, n, 1, color)
-    core.draw_rect_filled(cx - y1, cy + x, n, 1, color)
-    core.draw_rect_filled(cx + y0, cy - x, n, 1, color)
-    core.draw_rect_filled(cx - y1, cy - x, n, 1, color)
+# reason: pixel coordinates in the same i32 surface space as every draw_* call on RenderBackend
+@allow(primitive_api)
+pub fn emu_circle_outline_spans(cx: i32, cy: i32, r: i32) -> [i32]:
+    """The midpoint circle outline (r > 0) as packed runs, in painter order.
+
+    `out[4k..4k+4]` is x, y, w, h of run k. y advances by exactly 1 every
+    iteration while x holds constant across a run of them, so each
+    constant-x segment gives 8 runs: the four (cx +- x, cy +- y) points form
+    VERTICAL runs at a constant column and the four (cx +- y, cy +- x) points
+    form HORIZONTAL runs at a constant row. `emu_draw_circle` paints these one
+    rect at a time; the Vulkan backend paints them as one rect list.
+    """
+    var segs: [i32] = []
+    var x: i32 = r
+    var y: i32 = 0
+    var d: i32 = 1 - r
+    var y0: i32 = 0
+    var y_last: i32 = -1
+    while x >= y:
+        y_last = y
+        val x_cur = x
+        y = y + 1
+        if d < 0:
+            d = d + 2 * y + 1
+        else:
+            x = x - 1
+            d = d + 2 * (y - x) + 1
+        if x != x_cur:
+            segs.push(x_cur)
+            segs.push(y0)
+            segs.push(y_last)
+            y0 = y
+    if y_last >= y0:
+        segs.push(x)
+        segs.push(y0)
+        segs.push(y_last)
+    var out: [i32] = []
+    var s: i64 = 0
+    while s + 2 < segs.len().to_i64():
+        val sx = segs[s]
+        val sy0 = segs[s + 1]
+        val sy1 = segs[s + 2]
+        val n = sy1 - sy0 + 1
+        out.push(cx + sx); out.push(cy + sy0); out.push(1); out.push(n)
+        out.push(cx - sx); out.push(cy + sy0); out.push(1); out.push(n)
+        out.push(cx + sx); out.push(cy - sy1); out.push(1); out.push(n)
+        out.push(cx - sx); out.push(cy - sy1); out.push(1); out.push(n)
+        out.push(cx + sy0); out.push(cy + sx); out.push(n); out.push(1)
+        out.push(cx - sy1); out.push(cy + sx); out.push(n); out.push(1)
+        out.push(cx + sy0); out.push(cy - sx); out.push(n); out.push(1)
+        out.push(cx - sy1); out.push(cy - sx); out.push(n); out.push(1)
+        s = s + 3
+    out
 
 # Flush one constant-y segment of the midpoint ellipse (region 1: x advances
 # every iteration) as four horizontal runs.
@@ -264,32 +304,14 @@ fn emu_draw_circle(mut core: RenderBackend, cx: i32, cy: i32, r: i32, color: u32
         core.draw_rect_filled(cx, cy, 1, 1, color)
         return
 
-    # Identical midpoint recurrence; only the OUTPUT is batched. y advances by
-    # exactly 1 every iteration while x holds constant across a run of them, so
-    # each constant-x segment contributes one vertical run per (cx +- x, cy +- y)
-    # family and one horizontal run per (cx +- y, cy +- x) family — 8 rects per
-    # segment instead of 8 dispatches per iteration. Pixel set is unchanged.
-    var x: i32 = r
-    var y: i32 = 0
-    var d: i32 = 1 - r
-    var y0: i32 = 0
-    var y_last: i32 = -1
-
-    while x >= y:
-        y_last = y
-        val x_cur = x
-        y = y + 1
-        if d < 0:
-            d = d + 2 * y + 1
-        else:
-            x = x - 1
-            d = d + 2 * (y - x) + 1
-        if x != x_cur:
-            _emu_circle_flush(core, cx, cy, x_cur, y0, y_last, color)
-            y0 = y
-
-    if y_last >= y0:
-        _emu_circle_flush(core, cx, cy, x, y0, y_last, color)
+    # Identical midpoint recurrence; only the OUTPUT is batched: 8 rects per
+    # constant-x segment instead of 8 dispatches per iteration. Pixel set is
+    # unchanged.
+    val spans = emu_circle_outline_spans(cx, cy, r)
+    var k: i64 = 0
+    while k + 3 < spans.len().to_i64():
+        core.draw_rect_filled(spans[k], spans[k + 1], spans[k + 2], spans[k + 3], color)
+        k = k + 4
 
 # ============================================================================
 # Circle Filled — Per-row exact distance test (Metal-exact)
