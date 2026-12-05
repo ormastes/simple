@@ -4231,9 +4231,10 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// `T -> struct` bindings read off the static types of a plain call's
-    /// arguments, for the non-`mut` parameters declared `T` whose body keeps an
-    /// entry copy (`site_j_keeps_entry_copy`; otherwise a specialization would
-    /// change nothing). Empty when the callee is not a free generic fn, has
+    /// arguments, for the non-`mut` parameters declared `T` (or left
+    /// unannotated, an implicit type variable keyed `$name`) whose body keeps
+    /// an entry copy (`site_j_keeps_entry_copy`; otherwise a specialization
+    /// would change nothing). Empty when the callee is not a free fn, has
     /// co-compiled duplicates or a borrow summary (it must not be redirected),
     /// or the argument types disagree.
     pub(super) fn infer_value_struct_targets(
@@ -4243,8 +4244,7 @@ impl<'a> MirLowerer<'a> {
         recover: bool,
     ) -> HashMap<String, TypeId> {
         let mut targets: HashMap<String, TypeId> = HashMap::new();
-        if base_func.generic_params.is_empty()
-            || base_func.params.first().is_some_and(|p| p.name == "self")
+        if base_func.params.first().is_some_and(|p| p.name == "self")
             || self.private_dup_overloads.contains_key(base_func.name.as_str())
             || self.borrow_summary.contains(&base_func.name)
         {
@@ -4252,17 +4252,15 @@ impl<'a> MirLowerer<'a> {
         }
         let mut useful = false;
         for (i, param) in base_func.params.iter().enumerate() {
-            let (Some(arg), Some(hint)) = (args.get(i), param.type_name_hint.as_deref()) else {
+            let (Some(arg), Some(key)) = (args.get(i), super::generic_type_subst::param_target_key(base_func, param))
+            else {
                 continue;
             };
-            if param.ty != TypeId::ANY || param.is_mutable() || !base_func.generic_params.iter().any(|g| g == hint) {
-                continue;
-            }
             let arg_ty = if recover { self.recover_receiver_type(arg).unwrap_or(arg.ty) } else { arg.ty };
             if !self.copies_as_value_struct(arg_ty) {
                 continue;
             }
-            if targets.insert(hint.to_string(), arg_ty).is_some_and(|prev| prev != arg_ty) {
+            if targets.insert(key, arg_ty).is_some_and(|prev| prev != arg_ty) {
                 return HashMap::new();
             }
             useful |= self.site_j_keeps_entry_copy(base_func, i);

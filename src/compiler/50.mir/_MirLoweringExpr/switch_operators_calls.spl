@@ -31,6 +31,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
 use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
@@ -11303,6 +11304,15 @@ impl MirLowering:
                 if pair_index < supplied_semantic_arity: in_range_pair_indices = in_range_pair_indices.push(pair_index)
             direct_pair_text_indices = in_range_pair_indices
             direct_text_pointer_bridge = true
+        # Generic free fn with a value-struct `T`: call its `$__spec_N` clone (generic_struct_spec_v1.spl);
+        # the clone's entry copy replaces the call-site copy for the substituted parameters.
+        var generic_spec_link_name = ""
+        var generic_spec_skip: [i64] = []
+        if is_direct and self.generic_spec_active and not has_named_arguments and named_slots.len() == 0 and not is_thread_boundary and args.len() > 0:
+            val spec_source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+            val (spec_link, spec_skip) = self.generic_spec_plan_v1(direct_symbol, self.provider_callable_symbol_name(direct_symbol, spec_source_name), args)
+            generic_spec_link_name = spec_link
+            generic_spec_skip = spec_skip
         var direct_arg_index = 0
         # Indices of args this call coerced from an unsuffixed int literal
         # into a declared float slot (lower_int_literal_for_float_slot, via
@@ -11426,7 +11436,8 @@ impl MirLowering:
             # A struct bound to a callee `T` parameter: the callee's entry copy
             # cannot see it through the erased slot (#13438 twin).
             if is_direct and not has_named_arguments and named_slots.len() == 0 and not is_thread_boundary:
-                arg_local = self.copy_struct_arg_for_generic_param_v1(direct_symbol, direct_arg_index - 1, arg_value, arg_local)
+                if not int_list_contains(generic_spec_skip, direct_arg_index - 1):
+                    arg_local = self.copy_struct_arg_for_generic_param_v1(direct_symbol, direct_arg_index - 1, arg_value, arg_local)
             var boundary_transfer_mode = MirTransferMode.Copy
             var boundary_transfer_payload = MirTransferPayload.InlineCopy
             var boundary_runtime_classify = true
@@ -11743,7 +11754,7 @@ impl MirLowering:
                 return_type = declared_signature.return_type
             val func_operand = if resolved_name != "":
                 MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str(resolved_name),
+                    MirConstValue.Str(if generic_spec_link_name != "": generic_spec_link_name else: resolved_name),
                     MirType(kind: MirTypeKind.FuncPtr(direct_signature))
                 ), call_origin: self.provider_callable_call_origin_v1(direct_symbol))
             else:

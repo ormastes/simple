@@ -1609,6 +1609,8 @@ fn apply_authored_style_metadata(
     st.text_decoration_skip_ink_none = previous.text_decoration_skip_ink_none
     st.min_width_milli = previous.min_width_milli
     st.max_width_milli = previous.max_width_milli
+    st.inherit_font_size_thirds = previous.inherit_font_size_thirds
+    st.font_size_thirds = _authored_font_size_thirds(st, previous, table)
     # A UA form control's `normal` line height is stood in for by the 1.2
     # ratio sized for its 13.333px font (FORM_CONTROL_UA_LINE_HEIGHT_RATIO). Once
     # the author changes the font size it is the face's own `normal` (Chrome
@@ -1802,6 +1804,37 @@ fn apply_decls(st: Style, decls: text, em_base: i32) -> Style:
 # 13.333 px (`Simple` in a default field ends on column 43, 42 at 13 px).
 val FORM_CONTROL_UA_FONT_SIZE_PX: i32 = 13
 val FORM_CONTROL_UA_FONT_SIZE_MILLI: i32 = 13333
+# The same size exactly, in 1/3 px (`Style.font_size_thirds`): 40/3 px, which
+# device-scales to exactly 40 px at 3x as Chrome's float size does.
+val FORM_CONTROL_UA_FONT_SIZE_THIRDS: i32 = 40
+
+# `thirds` (a `Style.font_size_thirds`) when it is still the size the style
+# carries (whole px + milli), else 0: a tag default or a declaration that
+# changed the size leaves no stale exact third behind.
+fn font_size_thirds_of(thirds: i32, font_size: i32, font_size_milli: i32) -> i32:
+    if thirds <= 0:
+        return 0
+    val milli = (thirds as i64) * 1000 / 3
+    if milli == font_milli_of(font_size, font_size_milli) as i64 and font_size == font_milli_round_px(milli as i32): thirds else: 0
+
+# The exact third after the authored declarations: an authored `font-size`
+# or a `font` shorthand with a size replaces it (an authored `13.333px` is
+# 13.333, not 40/3, even though both store milli 13333), `inherit` takes
+# the parent's, and anything else keeps the tag default.
+fn _authored_font_size_thirds(st: Style, previous: Style, table: [text]) -> i32:
+    var thirds = previous.font_size_thirds
+    val font_pos = decl_tbl_last_index(table, "font")
+    val size_pos = decl_tbl_last_index(table, "font-size")
+    val font_v = decl_tbl_get(table, "font").trim().lower()
+    val size_v = decl_tbl_get(table, "font-size").trim().lower()
+    val font_sets = font_pos >= 0 and (font_v == "inherit" or parse_font_shorthand_size_milli(font_v) > 0)
+    val size_sets = size_pos >= 0 and size_v != ""
+    val last_v = if size_sets and (not font_sets or size_pos > font_pos): size_v elif font_sets: font_v else: ""
+    if last_v == "inherit":
+        thirds = previous.inherit_font_size_thirds
+    elif last_v != "":
+        thirds = 0
+    font_size_thirds_of(thirds, st.font_size, st.font_size_milli)
 # `normal` as a unitless ratio sentinel (-12 == 1.2), which resolves to the 15 px
 # line box Chrome reports at 13 px. The plain `normal` sentinel (0) is NOT used:
 # `style_line_h`'s fallback is `9 * (fs / 8)`, which yields 9 px at fs=13.
@@ -1814,6 +1847,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
     var display_v = st.display
     var font_size_v = st.font_size
     var font_size_milli_v = st.font_size_milli
+    var font_size_thirds_v = st.font_size_thirds
     var font_family_v = st.font_family
     var pad_l_v = st.pad_l
     var pad_t_v = st.pad_t
@@ -2025,6 +2059,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
         display_v = if tag == "textarea": "inline-block" else: "inline"
         font_size_v = FORM_CONTROL_UA_FONT_SIZE_PX
         font_size_milli_v = FORM_CONTROL_UA_FONT_SIZE_MILLI
+        font_size_thirds_v = FORM_CONTROL_UA_FONT_SIZE_THIRDS
         line_height_v = FORM_CONTROL_UA_LINE_HEIGHT_RATIO
         if tag == "textarea":
             font_family_v = "monospace"
@@ -2057,6 +2092,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
         # Form controls do not inherit `font` from their ancestors.
         font_size_v = FORM_CONTROL_UA_FONT_SIZE_PX
         font_size_milli_v = FORM_CONTROL_UA_FONT_SIZE_MILLI
+        font_size_thirds_v = FORM_CONTROL_UA_FONT_SIZE_THIRDS
         line_height_v = FORM_CONTROL_UA_LINE_HEIGHT_RATIO
         font_family_v = "sans-serif"
         bold_v = false
@@ -2108,6 +2144,7 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
     st.fg = fg_v
     st.font_size = font_size_v
     st.font_size_milli = font_size_milli_v
+    st.font_size_thirds = font_size_thirds_of(font_size_thirds_v, font_size_v, font_size_milli_v)
     st.font_family = font_family_v
     st.line_height_px = line_height_v
     st.border_box = border_box_v

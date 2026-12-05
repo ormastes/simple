@@ -1,0 +1,113 @@
+"""
+## Purpose and audience
+Purpose: Pin form-control labels in the UA control font at device scale 3
+to Chrome 159. The UA font is 13.333333 px (40/3); Chrome multiplies the
+float size, so at 3x it is exactly 40.0 px (font-cache key 4000, 26.6 size
+2560). Simple stored it as 13333 milli-px and scaled that, 39.999 px (key
+3999, 26.6 size 2559), so every UA label at 3x was one 1/64 px short: 109 px
+over tolerance on PAGE (`doc/08_tracking/bug/ua_control_font_size_milli_3x_2026-12-05.md`).
+An authored `font-size:13.333px` is NOT 40/3: Chrome keeps it at 39.999 px
+at 3x, so a rule that snapped milli 13333 up to 40 px moves that button's
+cells off Chrome (AC-2's second half fails under such a snap: 51 px over
+tolerance, measured with a probe that forced 40000 for every 13333).
+Audience: `Style.font_size_thirds` (set by the UA form-control defaults,
+cleared by an authored `font-size` / sized `font`), the Draw IR
+`font-size-thirds` prop, and its device scaling (`draw_ir_device_scale.spl`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=3 --window-size=300,400`, 2026-12-05). Each
+cell is one the 39.999 px label missed by more than 8 levels (AC-1, the
+first half of AC-2) or a 40 px snap of the authored 13.333px label misses
+(second half of AC-2).
+
+AC-3 (4x) guards the phase-cell cache: the UA label (53333 milli) and an
+authored 13.333px one (53332) share a 26.6 size but not an atlas cell.
+
+Not covered: an authored `font-size:13.333333px` (also 40.0 px in Chrome,
+still 39.999 here; SZ's top-right button) and an `em` child of a control.
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-UA-CONTROL-FONT-EXACT-THIRD-001 — the UA form-control font is exactly 40/3 px at every device scale (40.0 px at 3x); an authored 13.333px stays as authored.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+# @cover src/lib/common/ui/draw_ir_device_scale.spl 1%
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 160
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><button class=\"a\" style=\"left:99px;top:20px\">Alpha</button><button class=\"a\" style=\"left:20px;top:60px\">B</button><input type=\"submit\" value=\"Go\" class=\"a\" style=\"left:150px;top:60px\"><button class=\"a\" style=\"left:220px;top:20px\"></button><div class=\"a\" style=\"top:120px;left:5px\">x</div></body></html>"
+
+# UA-font button (top-left) above an authored `font-size:13.333px` one.
+val SZ: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><button class=\"a\" style=\"left:10px;top:10px\">Alpha</button><button class=\"a\" style=\"left:10px;top:50px;font-size:13.333px\">Alpha</button><button class=\"a\" style=\"left:10px;top:90px;font-size:13.3333px\">Alpha</button><button class=\"a\" style=\"left:110px;top:10px;font-size:13.333333px\">Alpha</button><div class=\"a\" style=\"left:110px;top:50px;font:13.333px Arial\">Alpha</div><div class=\"a\" style=\"left:110px;top:90px;font:13.333333px Arial\">Alpha</div><div class=\"a\" style=\"top:130px;left:5px\">x</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "(x,y)=(r,g,b)" per cell: Chrome's value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+# PAGE at 3x: Alpha (4), B (2), Go (4).
+val PAGE_PTS: [[i32]] = [[359, 82], [361, 82], [371, 103], [369, 104], [102, 205], [102, 206], [496, 197], [489, 199], [483, 200], [497, 203]]
+val PAGE_RGB: [[i32]] = [[209, 186, 179], [179, 179, 179], [0, 0, 22], [126, 126, 134], [224, 179, 104], [112, 52, 7], [7, 44, 82], [231, 239, 239], [0, 29, 67], [231, 216, 186]]
+
+# SZ at 3x: the UA button (4), then the authored 13.333px button (4).
+val UA_PTS: [[i32]] = [[92, 52], [94, 52], [104, 73], [102, 74]]
+val UA_RGB: [[i32]] = [[209, 186, 179], [179, 179, 179], [0, 0, 22], [126, 126, 134]]
+val AUTHORED_PTS: [[i32]] = [[92, 172], [94, 172], [104, 193], [102, 194]]
+val AUTHORED_RGB: [[i32]] = [[239, 239, 239], [239, 239, 239], [0, 22, 44], [134, 141, 156]]
+
+# SZ at 4x: the authored 13.333px button (3) and the 13.333px Arial div (2).
+# At 4x the UA label is 53333 milli and the authored ones 53332, one 26.6
+# size (3413): the phase-cell cache once handed the second size the first
+# size's cell, which was never placed, so its glyphs fell back to whole px.
+val K4_PTS: [[i32]] = [[111, 221], [115, 235], [111, 244], [479, 209], [484, 232]]
+val K4_RGB: [[i32]] = [[104, 104, 104], [58, 58, 58], [28, 28, 28], [111, 111, 111], [255, 255, 255]]
+
+describe "UA control font is exactly 40/3 px at device scale 3 (Chrome 159)":
+    it "AC-1: 3x UA labels (Alpha, B, Go) are drawn at 40.0 px":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 3, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 3 * CSS_H * 3) as i64)
+        expect(_cells(px, CSS_W * 3, PAGE_PTS, PAGE_RGB)).to_equal(_want(PAGE_PTS, PAGE_RGB))
+
+    it "AC-2: on one page the UA button is 40.0 px and an authored 13.333px one stays 39.999 px":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(SZ, CSS_W, CSS_H, 3, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 3 * CSS_H * 3) as i64)
+        expect(_cells(px, CSS_W * 3, UA_PTS, UA_RGB)).to_equal(_want(UA_PTS, UA_RGB))
+        expect(_cells(px, CSS_W * 3, AUTHORED_PTS, AUTHORED_RGB)).to_equal(_want(AUTHORED_PTS, AUTHORED_RGB))
+
+    it "AC-3: at 4x the authored 13.333px labels keep their own phase cells beside the UA one":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(SZ, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        expect(_cells(px, CSS_W * 4, K4_PTS, K4_RGB)).to_equal(_want(K4_PTS, K4_RGB))

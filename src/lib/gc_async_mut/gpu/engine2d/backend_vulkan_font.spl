@@ -342,6 +342,86 @@ fn _vulkan_font_oracle_coverage_table(packed: [u8], color: u32) -> [i64]:
         return engine2d_gray_preblend(color)
     []
 
+fn _vulkan_font_oracle_draw_quad(oracle: SoftwareBackend, batch: FontRenderBatch, q: FontRenderQuad,
+                                 dst_x: i32, dst_y: i32, width: i32, height: i32, coverage_table: [i64]):
+    val x0 = dst_x.to_i64()
+    val y0 = dst_y.to_i64()
+    val x1 = x0 + q.width.to_i64()
+    val y1 = y0 + q.height.to_i64()
+    val cx0 = if x0 < 0: 0 else: x0
+    val cy0 = if y0 < 0: 0 else: y0
+    val cx1 = if x1 > width.to_i64(): width.to_i64() else: x1
+    val cy1 = if y1 > height.to_i64(): height.to_i64() else: y1
+    if cx1 > cx0 and cy1 > cy0 and batch.atlas_width > 0 and batch.atlas_height > 0:
+        val cw = (cx1 - cx0) as i32
+        val ch = (cy1 - cy0) as i32
+        val ax = q.atlas_x + ((cx0 - x0) as i32)
+        val ay = q.atlas_y + ((cy0 - y0) as i32)
+        val atlas_w = batch.atlas_width.to_i64()
+        var has_lcd = false
+        if (ax >= 0 and ay >= 0 and ax.to_i64() + cw.to_i64() <= atlas_w and
+                (ay.to_i64() + ch.to_i64()) * atlas_w <= batch.atlas_pixels.len()):
+            var row = 0
+            while row < ch and not has_lcd:
+                val start = (ay + row).to_i64() * atlas_w + ax.to_i64()
+                var col = 0
+                while col < cw:
+                    if (((batch.atlas_pixels[start + col.to_i64()] as i64) + 1) & 0xFFFFFF) > 1:
+                        has_lcd = true
+                        break
+                    col = col + 1
+                row = row + 1
+        if has_lcd:
+            val s_rgb = engine2d_lcd_s32_tables(q.color)
+            val src_r = ((q.color >> 16) & 0xFFu32).to_i64()
+            val src_g = ((q.color >> 8) & 0xFFu32).to_i64()
+            val src_b = (q.color & 0xFFu32).to_i64()
+            val solid_ok = s_rgb[255] == 32 and s_rgb[511] == 32 and s_rgb[767] == 32
+            val solid = 0xFF000000u32 | (q.color & 0x00FFFFFFu32)
+            var out: [u32] = [0u32; cw.to_i64() * ch.to_i64()]
+            var all_opaque = true
+            var row = 0
+            while row < ch and all_opaque:
+                var col = 0
+                val out_row = row.to_i64() * cw.to_i64()
+                val dst_row = (cy0 + row.to_i64()) * width.to_i64() + cx0
+                val atlas_row = (ay + row).to_i64() * atlas_w + ax.to_i64()
+                while col < cw:
+                    val i = out_row + col.to_i64()
+                    val d = oracle.buf[dst_row + col.to_i64()]
+                    if ((d >> 24) & 0xFFu32) != 0xFFu32:
+                        all_opaque = false
+                        break
+                    val cell = batch.atlas_pixels[atlas_row + col.to_i64()]
+                    if cell == 0u32 or cell == 0x00FFFFFFu32:
+                        out[i] = d
+                    elif cell == 0xFFFFFFFFu32 and solid_ok:
+                        out[i] = solid
+                    else:
+                        val a = ((cell >> 24) & 0xFFu32).to_i64()
+                        var cr = a
+                        var cg = a
+                        var cb = a
+                        if (cell & 0x00FFFFFFu32) != 0x00FFFFFFu32:
+                            cr = ((cell >> 16) & 0xFFu32).to_i64()
+                            cg = ((cell >> 8) & 0xFFu32).to_i64()
+                            cb = (cell & 0xFFu32).to_i64()
+                        val dr = ((d >> 16) & 0xFFu32).to_i64()
+                        val dg = ((d >> 8) & 0xFFu32).to_i64()
+                        val db = (d & 0xFFu32).to_i64()
+                        val r = dr + (((src_r - dr) * s_rgb[cr]) >> 5)
+                        val g = dg + (((src_g - dg) * s_rgb[256 + cg]) >> 5)
+                        val b = db + (((src_b - db) * s_rgb[512 + cb]) >> 5)
+                        out[i] = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+                    col = col + 1
+                row = row + 1
+            if all_opaque:
+                oracle.draw_image(cx0 as i32, cy0 as i32, cw, ch, out)
+                return
+    val glyph_pixels = font_atlas_subrect_pixels_preblended(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+        q.atlas_x, q.atlas_y, q.width, q.height, q.color, coverage_table)
+    oracle.draw_image_blend(dst_x, dst_y, q.width, q.height, glyph_pixels)
+
 fn vulkan_font_atlas_replacement_status(old_present: bool, old_freed: bool, fresh_freed: bool) -> text:
     if not old_present or old_freed:
         "replace"
@@ -2296,6 +2376,12 @@ impl VulkanBackend:
             vulkan_timing_add(VK_T_FONT_PACKED_PARAMS, _t_packed)
             val pool_index = self.pending_font_params.len()
             val use_packed_pool = self.frame_batching_enabled and not self.font_oracle_mode
+            if not use_packed_pool and self.pending_compute_command > 0:
+                val pre_oracle_flush = self._flush_pending_compute_at("composite_font_batch.pre_oracle")
+                if pre_oracle_flush <= 0:
+                    return _vulkan_font_evidence(pipeline, "failed",
+                        if pre_oracle_flush < 0: "pre-oracle-completion-unknown" else: "pre-oracle-submit-failed",
+                        self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             if packed.len() == 0 or packed.len() > VULKAN_FONT_PACKED_POOL_BYTES:
                 return _vulkan_font_evidence(pipeline, "rejected", "invalid-packed-font-params", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             var packed_params: i64 = 0
@@ -2406,9 +2492,7 @@ impl VulkanBackend:
                 for q in batch.quads:
                     val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
                     val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
-                    val glyph_pixels = font_atlas_subrect_pixels_preblended(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
-                        q.atlas_x, q.atlas_y, q.width, q.height, q.color, _vulkan_font_oracle_coverage_table(packed, q.color))
-                    oracle.draw_image_blend(dst_x.?, dst_y.?, q.width, q.height, glyph_pixels)
+                    _vulkan_font_oracle_draw_quad(oracle, batch, q, dst_x.?, dst_y.?, width, height, _vulkan_font_oracle_coverage_table(packed, q.color))
                 packed_oracle_ns = vulkan_font_elapsed_ns(oracle_started, clock.now_micros() * 1000)
             val queue_started = clock.now_micros() * 1000
             val ended = vulkan_sffi_end_compute(packed_command)
@@ -2482,6 +2566,12 @@ impl VulkanBackend:
         var before_bytes: [u8] = []
         var before: [u32] = []
         var oracle = SoftwareBackend.create()
+        if self.font_oracle_mode and self.pending_compute_command > 0:
+            val pre_oracle_flush = self._flush_pending_compute_at("composite_font_batch.pre_oracle_legacy")
+            if pre_oracle_flush <= 0:
+                return _vulkan_font_evidence(pipeline, "failed",
+                    if pre_oracle_flush < 0: "pre-oracle-completion-unknown" else: "pre-oracle-submit-failed",
+                    self.d_font_atlas, self.d_font_params, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
         if self.font_oracle_mode:
             val initial_evidence_started = clock.now_micros() * 1000
             before_bytes = _vulkan_font_download(framebuffer, byte_count)

@@ -1,0 +1,365 @@
+# Specialize a generic FREE function per VALUE-STRUCT `T` (twin of seed #14298; owner
+# decision 2026-12-05, which reverses the 2026-10-31 "one erased body" note for this case only).
+#
+# `fn pair<T>(x: T) -> [T]: [x, x]` keeps ONE erased body for every `T` except a value struct. A plain
+# call whose argument's static type is a value struct bound to a non-`mut` parameter declared `T` that
+# keeps its entry copy calls a clone `name$__spec_N`, keyed (fn, struct). The clone types that parameter,
+# its reads, the `[elem]` literals and the return type with the struct, so the entry copy and the array
+# literal snapshot apply; the call site skips `copy_struct_arg_for_generic_param_v1` for the substituted
+# parameters so the entry copy is the only copy. Class, scalar, text and every other `T` keep the erased
+# body. Lambda bodies are not descended (own local numbering): a capture stays erased.
+#
+# Only active inside `lower_module_emit_all_v1` for a whole-module (non-archive) emission: the registry
+# is per module and the clones are drained after the module function loop.
+# Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+
+fn gss_same_struct(t: HirType, st: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Named(a, _):
+            match st.kind:
+                case HirTypeKind.Named(b, _): a.id == b.id
+                case _: false
+        case _: false
+
+fn gss_any_mentions(ts: [HirType], name: text) -> bool:
+    for t in ts:
+        if gss_mentions(t, name):
+            return true
+    false
+
+fn gss_mentions(t: HirType, name: text) -> bool:
+    """True when the type parameter `name` occurs anywhere in `t`."""
+    match t.kind:
+        case HirTypeKind.TypeParam(n, _): n == name
+        case HirTypeKind.Array(e, _): gss_mentions(e, name)
+        case HirTypeKind.Slice(e): gss_mentions(e, name)
+        case HirTypeKind.Optional(e): gss_mentions(e, name)
+        case HirTypeKind.Ref(e, _): gss_mentions(e, name)
+        case HirTypeKind.Ptr(e, _): gss_mentions(e, name)
+        case HirTypeKind.Isolated(e): gss_mentions(e, name)
+        case HirTypeKind.Unique(e): gss_mentions(e, name)
+        case HirTypeKind.Shared(e): gss_mentions(e, name)
+        case HirTypeKind.Weak(e): gss_mentions(e, name)
+        case HirTypeKind.Tuple(es): gss_any_mentions(es, name)
+        case HirTypeKind.Union(ms): gss_any_mentions(ms, name)
+        case HirTypeKind.Named(_, targs): gss_any_mentions(targs, name)
+        case HirTypeKind.Dict(k, v): gss_mentions(k, name) or gss_mentions(v, name)
+        case HirTypeKind.Result(o, e): gss_mentions(o, name) or gss_mentions(e, name)
+        case HirTypeKind.Function(ps, r, _): gss_any_mentions(ps, name) or gss_mentions(r, name)
+        case HirTypeKind.Projection(b, _): gss_mentions(b, name)
+        case _: false
+
+fn gss_type_substitutable(t: HirType, name: text) -> bool:
+    """`name` is absent, bare, or only under array element positions: the shapes `gss_subst_type` rewrites."""
+    if not gss_mentions(t, name):
+        return true
+    match t.kind:
+        case HirTypeKind.TypeParam(_, _): true
+        case HirTypeKind.Array(e, _): gss_type_substitutable(e, name)
+        case _: false
+
+fn gss_subst_type(t: HirType, name: text, st: HirType) -> HirType:
+    match t.kind:
+        case HirTypeKind.TypeParam(n, _):
+            if n == name:
+                return st
+            t
+        case HirTypeKind.Array(e, size):
+            HirType(kind: HirTypeKind.Array(gss_subst_type(e, name, st), size), span: t.span)
+        case _: t
+
+fn gss_ids_has(ids: [i64], id: i64) -> bool:
+    for v in ids:
+        if v == id:
+            return true
+    false
+
+fn gss_retyped(e: HirExpr, kind: HirExprKind, t: HirType) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: t, span: e.span, is_uninit_marker: e.is_uninit_marker, bracket_slice: e.bracket_slice, arrow_update: e.arrow_update)
+
+fn gss_rekinded(e: HirExpr, kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: e.has_type_, type_: e.type_, span: e.span, is_uninit_marker: e.is_uninit_marker, bracket_slice: e.bracket_slice, arrow_update: e.arrow_update)
+
+fn gss_exprs(es: [HirExpr], ids: [i64], name: text, st: HirType) -> [HirExpr]:
+    var out: [HirExpr] = []
+    for e in es:
+        out = out.push(gss_expr(e, ids, name, st))
+    out
+
+fn gss_args(args: [HirCallArg], ids: [i64], name: text, st: HirType) -> [HirCallArg]:
+    var out: [HirCallArg] = []
+    for a in args:
+        out = out.push(HirCallArg(has_name: a.has_name, name: a.name, value: gss_expr(a.value, ids, name, st), span: a.span))
+    out
+
+fn gss_opt_block(b: HirBlock?, ids: [i64], name: text, st: HirType) -> HirBlock?:
+    if val present = b:
+        return Some(gss_block(present, ids, name, st))
+    None
+
+fn gss_block(b: HirBlock, ids: [i64], name: text, st: HirType) -> HirBlock:
+    var stmts: [HirStmt] = []
+    for s in b.stmts:
+        stmts = stmts.push(gss_stmt(s, ids, name, st))
+    val value = if b.has: gss_expr(b.value, ids, name, st) else: b.value
+    HirBlock(stmts: stmts, has: b.has, value: value, span: b.span, unsafe_caps: b.unsafe_caps)
+
+fn gss_stmt(s: HirStmt, ids: [i64], name: text, st: HirType) -> HirStmt:
+    match s.kind:
+        case HirStmtKind.Expr(e):
+            HirStmt(kind: HirStmtKind.Expr(gss_expr(e, ids, name, st)), span: s.span)
+        case HirStmtKind.Let(symbol, type_, init):
+            var let_type = type_
+            if gss_mentions(type_, name) and gss_type_substitutable(type_, name):
+                let_type = gss_subst_type(type_, name, st)
+            HirStmt(kind: HirStmtKind.Let(symbol, let_type, gss_expr(init, ids, name, st)), span: s.span)
+        case HirStmtKind.Assign(target, op, value):
+            HirStmt(kind: HirStmtKind.Assign(gss_expr(target, ids, name, st), op, gss_expr(value, ids, name, st)), span: s.span)
+        case HirStmtKind.Block(block):
+            HirStmt(kind: HirStmtKind.Block(gss_block(block, ids, name, st)), span: s.span)
+        case _: s
+
+fn gss_expr(e: HirExpr, ids: [i64], name: text, st: HirType) -> HirExpr:
+    """`e` with reads of the substituted parameters (`ids`) and `[elem]` literals retyped to `st`.
+    Forms not listed keep their erased types (the previous, fail-safe behavior)."""
+    match e.kind:
+        case HirExprKind.Var(sym):
+            if gss_ids_has(ids, sym.id):
+                return gss_retyped(e, e.kind, st)
+            e
+        case HirExprKind.NamedVar(sym, _):
+            if gss_ids_has(ids, sym.id):
+                return gss_retyped(e, e.kind, st)
+            e
+        case HirExprKind.ArrayLit(elements, elem_type):
+            val items = gss_exprs(elements, ids, name, st)
+            var all_struct = items.len() > 0
+            for item in items:
+                if not (item.has_type_ and gss_same_struct(item.type_, st)):
+                    all_struct = false
+            if all_struct:
+                val array_type = HirType(kind: HirTypeKind.Array(st, None), span: e.span)
+                return gss_retyped(e, HirExprKind.ArrayLit(items, Some(array_type)), array_type)
+            gss_rekinded(e, HirExprKind.ArrayLit(items, elem_type))
+        case HirExprKind.Call(callee, args, type_args):
+            gss_rekinded(e, HirExprKind.Call(callee, gss_args(args, ids, name, st), type_args))
+        case HirExprKind.MethodCall(receiver, method, args, resolution):
+            gss_rekinded(e, HirExprKind.MethodCall(gss_expr(receiver, ids, name, st), method, gss_args(args, ids, name, st), resolution))
+        case HirExprKind.Field(base, field, resolved):
+            gss_rekinded(e, HirExprKind.Field(gss_expr(base, ids, name, st), field, resolved))
+        case HirExprKind.Index(base, index):
+            gss_rekinded(e, HirExprKind.Index(gss_expr(base, ids, name, st), gss_expr(index, ids, name, st)))
+        case HirExprKind.Binary(op, left, right):
+            gss_rekinded(e, HirExprKind.Binary(op, gss_expr(left, ids, name, st), gss_expr(right, ids, name, st)))
+        case HirExprKind.Unary(op, operand):
+            gss_rekinded(e, HirExprKind.Unary(op, gss_expr(operand, ids, name, st)))
+        case HirExprKind.NullCoalesce(left, right):
+            gss_rekinded(e, HirExprKind.NullCoalesce(gss_expr(left, ids, name, st), gss_expr(right, ids, name, st)))
+        case HirExprKind.TupleLit(elements):
+            gss_rekinded(e, HirExprKind.TupleLit(gss_exprs(elements, ids, name, st)))
+        case HirExprKind.StructLit(lit_type, fields):
+            var new_fields: [(text, HirExpr)] = []
+            for field in fields:
+                new_fields = new_fields.push((field.0, gss_expr(field.1, ids, name, st)))
+            gss_rekinded(e, HirExprKind.StructLit(lit_type, new_fields))
+        case HirExprKind.Return(value):
+            if val present = value:
+                return gss_rekinded(e, HirExprKind.Return(Some(gss_expr(present, ids, name, st))))
+            e
+        case HirExprKind.Block(block):
+            gss_rekinded(e, HirExprKind.Block(gss_block(block, ids, name, st)))
+        case HirExprKind.If(cond, then_, else_):
+            gss_rekinded(e, HirExprKind.If(gss_expr(cond, ids, name, st), gss_block(then_, ids, name, st), gss_opt_block(else_, ids, name, st)))
+        case HirExprKind.While(cond, body, label):
+            gss_rekinded(e, HirExprKind.While(gss_expr(cond, ids, name, st), gss_block(body, ids, name, st), label))
+        case HirExprKind.Loop(body, label):
+            gss_rekinded(e, HirExprKind.Loop(gss_block(body, ids, name, st), label))
+        case HirExprKind.For(var_, iter, body, label):
+            gss_rekinded(e, HirExprKind.For(var_, gss_expr(iter, ids, name, st), gss_block(body, ids, name, st), label))
+        case _: e
+
+fn gss_clone_function(fn_: HirFunction, spec_symbol: SymbolId, spec_name: text, tp_name: text, st: HirType, param_indices: [i64]) -> HirFunction:
+    """The `$__spec_` clone: `tp_name` bound to `st` in the listed parameters, the body and the return type."""
+    var ids: [i64] = []
+    var params: [HirParam] = []
+    var index = 0
+    while index < fn_.params.len():
+        var param: HirParam = fn_.params[index]
+        if gss_ids_has(param_indices, index):
+            param.type_ = st
+            ids = ids.push(param.symbol.id)
+        params = params.push(param)
+        index = index + 1
+    var type_params: [HirTypeParam] = []
+    for tp in fn_.type_params:
+        if tp.name != tp_name:
+            type_params = type_params.push(tp)
+    var clone: HirFunction = fn_
+    clone.symbol = spec_symbol
+    clone.name = spec_name
+    clone.params = params
+    clone.type_params = type_params
+    clone.return_type = gss_subst_type(fn_.return_type, tp_name, st)
+    clone.body = gss_block(fn_.body, ids, tp_name, st)
+    clone
+
+impl MirLowering:
+    me generic_spec_arg_type_v1(arg_value: HirExpr) -> HirType?:
+        """Static value-struct type of a call argument. The HIR carries no expression types here, so a
+        variable read takes the type its MIR local was bound with (parameter or typed `val`)."""
+        if arg_value.has_type_ and self.rsf_value_struct_layout_key_v1(arg_value.type_) != "":
+            return Some(arg_value.type_)
+        var symbol_id = -1
+        match arg_value.kind:
+            case HirExprKind.Var(sym): symbol_id = sym.id
+            case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
+            case HirExprKind.StructLit(lit_type, _):
+                if self.rsf_value_struct_layout_key_v1(lit_type) != "":
+                    return Some(lit_type)
+            case _: ()
+        if symbol_id >= 0:
+            val local = self.find_local(symbol_id)
+            if local.id >= 0:
+                val local_type: HirType? = self.find_local_hir_type(local.id)
+                if val present = local_type:
+                    if self.rsf_value_struct_layout_key_v1(present) != "":
+                        return Some(present)
+        None
+
+    me generic_spec_plan_v1(callee_symbol: SymbolId, call_name: text, args: [HirCallArg]) -> (text, [i64]):
+        """`(link name of the $__spec_ clone, argument indices whose own call-site copy is skipped)` for a
+        plain call of a generic free fn with a value-struct `T`; `("", [])` keeps the erased call."""
+        val no_skip: [i64] = []
+        if not self.generic_spec_active or callee_symbol.id < 0 or call_name == "":
+            return ("", no_skip)
+        var callee_fn: HirFunction? = None
+        var same_name_count = 0
+        val module_functions: [HirFunction] = self.lower_emit_fn_values
+        for candidate in module_functions:
+            if candidate.symbol.id == callee_symbol.id:
+                callee_fn = Some(candidate)
+        if not callee_fn.?:
+            return ("", no_skip)
+        val fn_: HirFunction = callee_fn.unwrap()
+        if fn_.is_method or fn_.is_extern or fn_.is_async or fn_.is_mutable or fn_.is_gpu_kernel or fn_.has_suspension:
+            return ("", no_skip)
+        if fn_.params.len() != args.len() or fn_.type_params.len() == 0:
+            return ("", no_skip)
+        for other in module_functions:
+            if other.name == fn_.name:
+                same_name_count = same_name_count + 1
+        if same_name_count != 1:
+            return ("", no_skip)
+        # Static type of every argument that is a value struct.
+        var arg_has: [bool] = []
+        var arg_types: [HirType] = []
+        for arg in args:
+            if arg.has_name:
+                return ("", no_skip)
+            val known: HirType? = self.generic_spec_arg_type_v1(arg.value)
+            if val known_type = known:
+                arg_has = arg_has.push(true)
+                arg_types = arg_types.push(known_type)
+            else:
+                arg_has = arg_has.push(false)
+                arg_types = arg_types.push(fn_.return_type)
+        # Pass 1: the one `T` bound to a value struct; any second binding refuses.
+        var tp_name = ""
+        var st: HirType = fn_.return_type
+        var found = false
+        var index = 0
+        while index < fn_.params.len():
+            val param = fn_.params[index]
+            match param.type_.kind:
+                case HirTypeKind.TypeParam(pname, pbounds):
+                    if pbounds.len() > 0:
+                        return ("", no_skip)
+                    if arg_has[index]:
+                        if not found:
+                            tp_name = pname
+                            st = arg_types[index]
+                            found = true
+                        elif pname != tp_name or not gss_same_struct(arg_types[index], st):
+                            return ("", no_skip)
+                case _: ()
+            index = index + 1
+        if not found:
+            return ("", no_skip)
+        for tp in fn_.type_params:
+            if tp.name == tp_name and tp.bounds.len() > 0:
+                return ("", no_skip)
+        # Pass 2: every `T`-declared parameter holds that struct; no other parameter mentions `T`.
+        var indices: [i64] = []
+        index = 0
+        while index < fn_.params.len():
+            val param = fn_.params[index]
+            var is_exact = false
+            match param.type_.kind:
+                case HirTypeKind.TypeParam(pname, _):
+                    if pname == tp_name:
+                        is_exact = true
+                case _: ()
+            if is_exact:
+                if not (arg_has[index] and gss_same_struct(arg_types[index], st)):
+                    return ("", no_skip)
+                indices = indices.push(index)
+            elif gss_mentions(param.type_, tp_name):
+                return ("", no_skip)
+            index = index + 1
+        if not gss_type_substitutable(fn_.return_type, tp_name):
+            return ("", no_skip)
+        val layout_key = self.rsf_value_struct_layout_key_v1(st)
+        val key = "{fn_.symbol.id}|{layout_key}"
+        if self.generic_spec_keys.has(key):
+            val known = self.generic_spec_keys[key]
+            if known < 0:
+                return ("", no_skip)
+            return ("{call_name}$__spec_{known}", indices)
+        # First request for (fn, struct): clone, then admit only when every substituted parameter keeps its entry copy.
+        val spec_number = self.generic_spec_fns.len()
+        val spec_name = "{fn_.name}$__spec_{spec_number}"
+        val spec_symbol = self.symbols.define(spec_name, SymbolKind.Function, None, Span.empty(), Visibility.Private, false, None)
+        val clone = gss_clone_function(fn_, spec_symbol, spec_name, tp_name, st, indices)
+        for param_index in indices:
+            if not self.rsf_param_keeps_entry_copy_v1(clone, param_index, layout_key):
+                var refused = self.generic_spec_keys
+                refused[key] = -1
+                self.generic_spec_keys = refused
+                return ("", no_skip)
+        var admitted = self.generic_spec_keys
+        admitted[key] = spec_number
+        self.generic_spec_keys = admitted
+        self.generic_spec_fns = self.generic_spec_fns.push(clone)
+        self.generic_spec_call_names = self.generic_spec_call_names.push("{call_name}$__spec_{spec_number}")
+        ("{call_name}$__spec_{spec_number}", indices)
+
+    me generic_spec_begin_v1(archive_function_symbols: [i64]?):
+        """Arm specialization for one whole-module emission; an archive shard emits a subset, so it stays off."""
+        self.generic_spec_keys = {}
+        self.generic_spec_fns = []
+        self.generic_spec_call_names = []
+        self.generic_spec_active = not archive_function_symbols.?
+
+    me generic_spec_drain_v1():
+        """Lower every requested clone (a clone body may request more) and publish it under its link name."""
+        var done = 0
+        while done < self.generic_spec_fns.len():
+            val spec_fn: HirFunction = self.generic_spec_fns[done]
+            var mir_fn = self.lower_function(spec_fn)
+            mir_fn.name = self.generic_spec_call_names[done] + ""
+            var bldr = self.builder
+            var bldr_module = bldr.module
+            var functions = bldr_module.functions
+            functions[mir_fn.symbol] = mir_fn
+            bldr_module.functions = functions
+            bldr.module = bldr_module
+            self.builder = bldr
+            done = done + 1
+        self.generic_spec_active = false

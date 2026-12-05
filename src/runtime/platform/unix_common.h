@@ -193,6 +193,12 @@ void rt_dir_list_free(const char** entries, int64_t count) {
  * `text` is not NUL-terminated. See rt_text_arg_to_path in runtime.c. */
 bool rt_dir_remove_all_cpath(const char* path) {
     if (!path) return false;
+    /* Refuse a non-directory ROOT (Rust seed and core-C parity); a root
+     * symlink is still unlinked unfollowed (FTW_PHYS), as before. */
+    struct stat root_metadata;
+    if (lstat(path, &root_metadata) == 0 && !S_ISDIR(root_metadata.st_mode) &&
+            !S_ISLNK(root_metadata.st_mode))
+        return false;
     return nftw(path, unlink_cb, 64, FTW_DEPTH | FTW_PHYS) == 0;
 }
 

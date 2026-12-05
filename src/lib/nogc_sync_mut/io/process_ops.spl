@@ -1160,6 +1160,16 @@ pub fn _resolve_posix_tool(cmd: text, args: [text]) -> (text, [text]):
         if script_shell == "cmd.exe":
             return (cmd, args)
         return _shebang_shell_invocation(script_shell, script_prefix, cmd, args)
+    if unix == "sh" or unix == "bash":
+        val sh = _windows_posix_shell_path()
+        if sh == "cmd.exe":
+            return (cmd, args)
+        if unix == "bash":
+            val sh_norm = sh.replace("\\", "/")
+            val bash_exe = sh_norm.substring(0, sh_norm.rfind("/") + 1) + "bash.exe"
+            if file_exists(bash_exe):
+                return (bash_exe, args)
+        return (sh, args)
     if not unix.starts_with("/bin/") and not unix.starts_with("/usr/bin/"):
         return (cmd, args)
     val parts = unix.split("/")
@@ -1243,6 +1253,98 @@ fn _test_child_env_scrub_restore(saved: TestChildEnvScrubSave):
     _test_child_env_scrub_put_back("SIMPLE_RUNTIME_MODE", saved.runtime_mode)
     _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, saved.marker)
 
+struct WindowsPosixPathSave:
+    changed: bool
+    prev: text?
+    msys_changed: bool
+    prev_msys: text?
+
+fn _windows_posix_path_empty_save() -> WindowsPosixPathSave:
+    WindowsPosixPathSave(changed: false, prev: None, msys_changed: false, prev_msys: None)
+
+fn _windows_posix_shell_bin_dirs() -> [text]:
+    val sh = _windows_posix_shell_path()
+    if sh == "cmd.exe":
+        return []
+    val sh_norm = sh.replace("\\", "/")
+    val slash = sh_norm.rfind("/")
+    if slash <= 0:
+        return []
+    val dir = sh_norm.substring(0, slash)
+    var dirs: [text] = [host_path_native(dir)]
+    if (sh_norm.ends_with("/bin/sh.exe") or sh_norm.ends_with("/bin/bash.exe")) and
+       not sh_norm.ends_with("/usr/bin/sh.exe") and not sh_norm.ends_with("/usr/bin/bash.exe"):
+        val root = sh_norm.substring(0, slash - 4)
+        val usr_bin = root + "/usr/bin"
+        if is_dir(usr_bin):
+            dirs = dirs.push(host_path_native(usr_bin))
+    dirs
+
+fn _is_windows_posix_tool_path(native_cmd: text) -> bool:
+    if not _is_windows_platform():
+        return false
+    val sh = _windows_posix_shell_path()
+    if sh == "cmd.exe":
+        return false
+    val native_norm = native_cmd.replace("\\", "/").lower()
+    val sh_norm = sh.replace("\\", "/").lower()
+    if native_norm == sh_norm:
+        return true
+    if native_norm.ends_with("/sh.exe") or native_norm.ends_with("/bash.exe"):
+        return true
+    val slash = sh_norm.rfind("/")
+    if slash > 0:
+        val sh_dir = sh_norm.substring(0, slash + 1)
+        if native_norm.starts_with(sh_dir):
+            return true
+    false
+
+fn _windows_path_has_dir(path_val: text, target_dir: text) -> bool:
+    val target_norm = target_dir.replace("\\", "/").lower()
+    for raw_seg in path_val.split(";"):
+        val seg = raw_seg.trim().replace("\"", "").replace("\\", "/").lower()
+        if seg == target_norm:
+            return true
+    false
+
+fn _windows_posix_path_take(native_cmd: text) -> WindowsPosixPathSave:
+    if not _is_windows_posix_tool_path(native_cmd):
+        return _windows_posix_path_empty_save()
+    val dirs = _windows_posix_shell_bin_dirs()
+    val prev = env_get("PATH")
+    val cur = prev ?? ""
+    var prefix: [text] = []
+    for d in dirs:
+        if not _windows_path_has_dir(cur, d):
+            prefix = prefix.push(d)
+    var path_changed = false
+    if prefix.len() > 0:
+        val updated = if cur != "": prefix.join(";") + ";" + cur else: prefix.join(";")
+        val _ = env_set_process("PATH", updated)
+        path_changed = true
+    val prev_msys = env_get("MSYS")
+    var msys_changed = false
+    if (prev_msys ?? "") == "":
+        val _ = env_set_process("MSYS", "winsymlinks:nativestrict")
+        msys_changed = true
+    if not path_changed and not msys_changed:
+        return _windows_posix_path_empty_save()
+    WindowsPosixPathSave(changed: path_changed, prev: prev, msys_changed: msys_changed, prev_msys: prev_msys)
+
+fn _windows_posix_path_restore(saved: WindowsPosixPathSave):
+    if saved.changed:
+        match saved.prev:
+            case Some(value):
+                val _ = env_set_process("PATH", value)
+            case None:
+                val _ = env_remove_process("PATH")
+    if saved.msys_changed:
+        match saved.prev_msys:
+            case Some(value):
+                val _ = env_set_process("MSYS", value)
+            case None:
+                val _ = env_remove_process("MSYS")
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_run_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
     val tool: (text, [text]) = _resolve_posix_tool(cmd, args)
@@ -1250,6 +1352,7 @@ pub fn _process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
     val native_arguments: [text] = tool.1
     val scrub_env = _test_child_env_scrub_active()
     val saved_env = if scrub_env: _test_child_env_scrub_take() else: _test_child_env_scrub_empty_save()
+    val saved_posix_path = _windows_posix_path_take(native_command)
     val result: (text, text, i64) = if _is_windows_platform():
         # On Windows the C rt_process_run popen()s a POSIX single-quoted command
         # line through cmd.exe and decodes _pclose's raw code with `>> 8`, so every
@@ -1262,6 +1365,7 @@ pub fn _process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
     else:
         unsafe(capabilities: [ffi]):
             rt_process_run(native_command, native_arguments)
+    _windows_posix_path_restore(saved_posix_path)
     if scrub_env:
         _test_child_env_scrub_restore(saved_env)
     result
@@ -1287,8 +1391,11 @@ pub fn process_run_bounded_spec_child(cmd: text, args: [text], timeout_ms: i64, 
     val tool: (text, [text]) = _resolve_posix_tool(cmd, args)
     val native_command: text = host_path_native(tool.0 + "")
     val native_arguments: [text] = tool.1
-    unsafe(capabilities: [ffi]):
+    val saved_posix_path = _windows_posix_path_take(native_command)
+    val result = unsafe(capabilities: [ffi]):
         rt_process_run_bounded(native_command, native_arguments, timeout_ms, max_output_bytes)
+    _windows_posix_path_restore(saved_posix_path)
+    result
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_is_running_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_is_running_raw(pid: i64) -> bool:
@@ -1298,10 +1405,13 @@ pub fn _process_is_running_raw(pid: i64) -> bool:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_async_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_spawn_async_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
+    val native_command = host_path_native(rcmd)
     val scrub_env = _test_child_env_scrub_active()
     val saved_env = if scrub_env: _test_child_env_scrub_take() else: _test_child_env_scrub_empty_save()
+    val saved_posix_path = _windows_posix_path_take(native_command)
     val pid = unsafe(capabilities: [ffi]):
-        rt_process_spawn_async_value(host_path_native(rcmd), rargs)
+        rt_process_spawn_async_value(native_command, rargs)
+    _windows_posix_path_restore(saved_posix_path)
     if scrub_env:
         _test_child_env_scrub_restore(saved_env)
     pid
@@ -1330,8 +1440,12 @@ fn _process_tree_support_raw() -> i64:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_session_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_spawn_session_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
-    unsafe(capabilities: [ffi]):
-        rt_process_spawn_session_value(host_path_native(rcmd), rargs)
+    val native_command = host_path_native(rcmd)
+    val saved_posix_path = _windows_posix_path_take(native_command)
+    val pid = unsafe(capabilities: [ffi]):
+        rt_process_spawn_session_value(native_command, rargs)
+    _windows_posix_path_restore(saved_posix_path)
+    pid
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_session_wait_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_session_wait_raw(pid: i64, timeout_ms: i64) -> i64:
@@ -1377,8 +1491,12 @@ fn _session_forget(pid: i64):
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_piped_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_spawn_piped_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
-    unsafe(capabilities: [ffi]):
-        rt_process_spawn_piped(host_path_native(rcmd), rargs)
+    val native_command = host_path_native(rcmd)
+    val saved_posix_path = _windows_posix_path_take(native_command)
+    val pid = unsafe(capabilities: [ffi]):
+        rt_process_spawn_piped(native_command, rargs)
+    _windows_posix_path_restore(saved_posix_path)
+    pid
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_write_stdin_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_write_stdin_raw(pid: i64, data: text) -> bool:
@@ -3249,6 +3367,9 @@ fn _windows_posix_shell_path_uncached() -> text:
         "C:/Program Files/Git/bin/sh.exe",
         "C:/Program Files (x86)/Git/usr/bin/sh.exe",
         "C:/Program Files (x86)/Git/bin/sh.exe",
+        "C:/dev/tool/msys2/usr/bin/sh.exe",
+        "C:/dev/tool/Git/usr/bin/sh.exe",
+        "C:/dev/tool/Git/bin/sh.exe",
         "C:/msys64/usr/bin/sh.exe",
         "C:/cygwin64/bin/sh.exe"
     ]
@@ -3731,9 +3852,11 @@ pub fn process_spawn_piped_split_result(cmd: text, args: [text]) -> Result<i64, 
     if cmd == "": return Err("empty_process_command")
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
     val native = host_path_native(rcmd)
+    val saved_posix_path = _windows_posix_path_take(native)
     var pid: i64 = -1
     unsafe(capabilities: [ffi]):
         pid = rt_process_spawn_piped_split_v1(native, str_len(native), rargs)
+    _windows_posix_path_restore(saved_posix_path)
     if pid <= 0: return Err("process_spawn_failed")
     Ok(pid)
 

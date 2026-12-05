@@ -19,8 +19,22 @@
 use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
 use std::collections::{HashMap, HashSet};
 
-/// Local index -> concrete struct type for every parameter of `func`
-/// declared as a type parameter bound in `targets` to a value struct.
+/// The key under which a parameter takes part in value-struct specialization:
+/// its declared type parameter (`x: T`), or, for an unannotated parameter
+/// (`fn f(x)`, an implicit type variable), the synthetic `$<name>`. `mut`,
+/// `self`, `any`-declared and concretely typed parameters have none.
+pub(super) fn param_target_key(func: &HirFunction, p: &crate::hir::LocalVar) -> Option<String> {
+    if p.ty != TypeId::ANY || p.is_mutable() || p.name == "self" {
+        return None;
+    }
+    match p.type_name_hint.as_deref() {
+        Some(h) => func.generic_params.iter().any(|g| g == h).then(|| h.to_string()),
+        None => Some(format!("${}", p.name)),
+    }
+}
+
+/// Local index -> concrete struct type for every parameter of `func` whose
+/// `param_target_key` is bound in `targets` to a value struct.
 pub(super) fn struct_param_types(
     func: &HirFunction,
     targets: &HashMap<String, TypeId>,
@@ -28,13 +42,10 @@ pub(super) fn struct_param_types(
 ) -> HashMap<usize, TypeId> {
     let mut out = HashMap::new();
     for (i, p) in func.params.iter().enumerate() {
-        if p.ty != TypeId::ANY || p.is_mutable() {
-            continue;
-        }
-        let Some(&ty) = p.type_name_hint.as_deref().and_then(|h| targets.get(h)) else {
+        let Some(&ty) = param_target_key(func, p).and_then(|k| targets.get(&k)) else {
             continue;
         };
-        if func.generic_params.iter().any(|g| Some(g.as_str()) == p.type_name_hint.as_deref()) && is_value_struct(ty) {
+        if is_value_struct(ty) {
             out.insert(i, ty);
         }
     }
