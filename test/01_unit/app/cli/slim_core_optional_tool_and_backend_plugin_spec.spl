@@ -27,6 +27,8 @@ use compiler.backend.static_backend_registry.{
     active_static_backend_table_v1
 }
 
+use std.io_runtime.{file_write, dir_create_all}
+
 extern fn rt_file_read_text(path: text) -> text?
 
 describe "Slim-core optional tool dispatch (CORE-08, CORE-15)":
@@ -38,7 +40,7 @@ describe "Slim-core optional tool dispatch (CORE-08, CORE-15)":
             "fix-dbs", "doc", "ast-link", "trace", "counterpart",
             "check-capsule", "watch-daemon", "test-daemon", "lint",
             "fmt", "fix", "duplicate-check", "leak-check", "orchestrator",
-            "os", "simpleos", "dynsmf-status", "build-progress", "provider", "test"
+            "os", "simpleos", "dynsmf-status", "build-progress", "provider", "test", "smf-run"
         ]
         for cmd in optional_cmds:
             expect(optional_tool_is_registered_v1(cmd)).to_equal(true)
@@ -121,6 +123,23 @@ describe "Slim-core optional tool dispatch (CORE-08, CORE-15)":
         expect(msg).to_contain("CORE-E-OPTIONAL-TOOL")
         expect(msg).to_contain("simple_test_runner")
         expect(OPTIONAL_TOOL_UNINSTALLED_EXIT_CODE).to_equal(2)
+
+    it "provides a real smf-run tool entry that resolves from a sibling dir and gates the explicit command":
+        expect(optional_tool_find_spec_v1("smf-run").unwrap().script_fallback).to_equal("src/app/smf_run/main.spl")
+        expect(optional_tool_refusal_message_v1("smf-run")).to_contain("CORE-E-OPTIONAL-TOOL")
+        val names = optional_tool_candidate_names_v1("smf_run")
+        expect(names[0]).to_start_with("simple_smf_run")
+        expect(names[1]).to_start_with("simple-smf-run")
+        expect(names.len()).to_equal(3)
+        val probe_dir = "build/slim_smf_run_probe"
+        dir_create_all(probe_dir)
+        file_write(probe_dir + "/" + names[0], "stub")
+        expect(optional_tool_resolve_executable_v1("smf-run", probe_dir, "", "")).to_equal(probe_dir + "/" + names[0])
+        expect(optional_tool_resolve_executable_v1("smf-run", "/nonexistent_exe_dir_xyz", "", "")).to_equal("")
+        val tool = rt_file_read_text("src/app/smf_run/main.spl") ?? ""
+        expect(tool).to_contain("moduleloader_execute_smf(args[0])")
+        val main_help = rt_file_read_text("src/app/cli/_CliMain/main_and_help.spl") ?? ""
+        expect(main_help).to_contain("if cli_execution_intent_rejected_v1(): return 1\n        return optional_tool_dispatch_v1(\"smf-run\"")
 
     it "cuts optional suite static imports from main_and_help and app.io while keeping core commands":
         val main_help = rt_file_read_text("src/app/cli/_CliMain/main_and_help.spl") ?? ""
