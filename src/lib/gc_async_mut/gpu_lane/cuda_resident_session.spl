@@ -47,10 +47,10 @@
 #     programs run strictly sequentially through the same session, output
 #     ORDER across programs is still deterministic and verified by the
 #     system spec.
-#   - The watchdog attribute is read via `watchdog_attr_fn` (defaults to
-#     `unknown_watchdog_attr`, which always returns -1/"unknown" since no
-#     SFFI binding exists) -- callers needing the real hardware check must
-#     supply a `watchdog_attr_fn` once that SFFI lands. Unknown is treated
+#   - The watchdog attribute comes from `live_watchdog_attr(device)`
+#     (cuDeviceGetAttribute KERNEL_EXEC_TIMEOUT via rt_cuda_device_get_attribute);
+#     `unknown_watchdog_attr` stays as the always-unknown test seam. Without
+#     a CUDA device the query fails (-3) and maps to unknown. Unknown is treated
 #     as REFUSE by default (fail-safe), never as an implicit "assume no
 #     watchdog".
 #
@@ -62,6 +62,7 @@ use std.nogc_sync_mut.test_runner.gpu_mailbox.{
     MailboxArena, ARENA_SIZE, service_trigger, ServiceOutcome, ResultRecord,
     drain_log, drain_records}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.cuda.sffi.{rt_cuda_device_get_attribute}
 use std.gc_async_mut.gpu_lane.cuda_lane_session.{CudaLaneSession}
 use std.gc_async_mut.gpu_lane.cuda_vm_executor.{
     CudaVmExecutor, step_budget_from_env}
@@ -183,13 +184,27 @@ pub val WATCHDOG_ENABLED: i64 = 1
 # for step_budget_from_env et al.). Still externally importable as plain
 # `fn`, so this does not change what's usable from outside the module.
 fn unknown_watchdog_attr() -> i64:
-    """Default watchdog-attribute provider on this build: no
-    `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT)` SFFI
-    binding exists (grep-confirmed against
-    `src/lib/nogc_sync_mut/cuda/sffi.spl`), so the real hardware value is
-    unknowable from pure Simple today. ALWAYS returns WATCHDOG_UNKNOWN.
-    Filed as a bug rather than silently guessing "no watchdog"."""
+    """Test-seam watchdog provider: ALWAYS returns WATCHDOG_UNKNOWN (the
+    fail-safe "cannot ask the device" answer). Production callers use
+    `live_watchdog_attr`, which queries the real device."""
     WATCHDOG_UNKNOWN
+
+fn watchdog_attr_from_exec_timeout(value: i64) -> i64:
+    """Map a `cuDeviceGetAttribute(KERNEL_EXEC_TIMEOUT)` result to a
+    watchdog state: > 0 -> WATCHDOG_ENABLED, 0 -> WATCHDOG_DISABLED, any
+    negative (query failed / no CUDA, e.g. -3) -> WATCHDOG_UNKNOWN."""
+    if value > 0:
+        return WATCHDOG_ENABLED
+    if value == 0:
+        return WATCHDOG_DISABLED
+    WATCHDOG_UNKNOWN
+
+fn live_watchdog_attr(device: i64) -> i64:
+    """Real watchdog provider: asks the driver for
+    CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT (17). Without a CUDA device the
+    extern returns -3, which maps to WATCHDOG_UNKNOWN, so the fail-safe
+    refusal is unchanged on GPU-less hosts."""
+    watchdog_attr_from_exec_timeout(rt_cuda_device_get_attribute(device, 17))
 
 fn resident_refusal_gate(watchdog_attr: i64, force_env_value: text) -> text:
     """Pure refusal-gate decision (design §5.3): "" means "proceed", any
@@ -339,7 +354,7 @@ pub class ResidentSession:
 export CommandRing, RING_SLOTS, RING_SLOT_BYTES, RING_TOTAL_BYTES
 export DOORBELL_CLEAR, DOORBELL_RUNG, CMD_SHUTDOWN, SGP_OFFSET_SHUTDOWN
 export WATCHDOG_UNKNOWN, WATCHDOG_DISABLED, WATCHDOG_ENABLED
-export unknown_watchdog_attr, resident_refusal_gate
+export unknown_watchdog_attr, live_watchdog_attr, watchdog_attr_from_exec_timeout, resident_refusal_gate
 export InteractiveServicer
 export ResidentSession, ResidentProgramResult
 export ARENA_SIZE

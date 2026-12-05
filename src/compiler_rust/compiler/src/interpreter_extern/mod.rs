@@ -1156,6 +1156,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_cuda_ctx_destroy", gpu::rt_cuda_ctx_destroy_fn);
     insert_simple!("rt_cuda_ctx_synchronize", gpu::rt_cuda_ctx_synchronize_fn);
     insert_simple!("rt_cuda_event_create", gpu::rt_cuda_event_create_fn);
+    insert_simple!("rt_cuda_mem_host_alloc", gpu::rt_cuda_mem_host_alloc_fn);
+    insert_simple!("rt_cuda_mem_host_free", gpu::rt_cuda_mem_host_free_fn);
+    insert_simple!("rt_cuda_mem_host_get_device_pointer", gpu::rt_cuda_mem_host_get_device_pointer_fn);
+    insert_simple!("rt_cuda_device_get_attribute", gpu::rt_cuda_device_get_attribute_fn);
     insert_simple!("rt_cuda_event_record", gpu::rt_cuda_event_record_fn);
     insert_simple!("rt_cuda_event_synchronize", gpu::rt_cuda_event_synchronize_fn);
     insert_simple!("rt_cuda_event_elapsed_ns", gpu::rt_cuda_event_elapsed_ns_fn);

@@ -23,11 +23,10 @@
 #      `probe().starts_with("skip:")` convention established by B1/B2/B3's
 #      own specs.
 #
-# KNOWN GAP (see cuda_resident_session.spl module docstring and the filed
-# bug doc/08_tracking/bug/cuda_resident_session_missing_mapped_memory_and_watchdog_sffi_2026-08-07.md):
-# there is no `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT)`
-# SFFI binding in this repo, so `ResidentSession.start` on a REAL host
-# always gets `WATCHDOG_UNKNOWN` from `unknown_watchdog_attr()` and the
+# WATCHDOG INPUT (bug doc/08_tracking/bug/cuda_resident_session_missing_mapped_memory_and_watchdog_sffi_2026-08-07.md):
+# `ResidentSession.start` is fed by `live_watchdog_attr(0)`, a real
+# `cuDeviceGetAttribute(KERNEL_EXEC_TIMEOUT)` query. On a host with no CUDA
+# device it yields `WATCHDOG_UNKNOWN` and the
 # fail-safe gate refuses (`refuse:cuda-resident-watchdog-attr-unavailable`)
 # unless the operator explicitly sets `CUDA_RESIDENT_FORCE=1`. Section 4's
 # live path below therefore only proceeds on a host where
@@ -52,7 +51,7 @@ use std.gc_async_mut.gpu_lane.cuda_resident_session.{
     CommandRing, RING_SLOTS, DOORBELL_CLEAR, DOORBELL_RUNG,
     SGP_OFFSET_SHUTDOWN,
     WATCHDOG_UNKNOWN, WATCHDOG_DISABLED, WATCHDOG_ENABLED,
-    unknown_watchdog_attr, resident_refusal_gate,
+    unknown_watchdog_attr, live_watchdog_attr, resident_refusal_gate,
     InteractiveServicer, ResidentSession}
 
 val _SVMG_KERNEL_PTX: text = "src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx"
@@ -94,10 +93,10 @@ describe "cuda resident session -- watchdog-device refusal gate (host-independen
         expect(resident_refusal_gate(WATCHDOG_DISABLED, "1")).to_equal("")
         expect(resident_refusal_gate(WATCHDOG_UNKNOWN, "1")).to_equal("")
 
-    it "documents the SFFI gap: unknown_watchdog_attr() always returns WATCHDOG_UNKNOWN on this build":
-        step("Verify: documents the SFFI gap: unknown_watchdog_attr() always returns WATCHDOG_UNKNOWN on this build")
+    it "keeps unknown_watchdog_attr() as the always-unknown test seam":
+        step("Verify: keeps unknown_watchdog_attr() as the always-unknown test seam")
         # @req: REQ-GPU_LANE-CudaResiSess-001
-        step("No cuDeviceGetAttribute binding exists yet -- confirmed by grep against src/lib/nogc_sync_mut/cuda/sffi.spl")
+        step("The real query is live_watchdog_attr(); this seam never asks the device")
         expect(unknown_watchdog_attr()).to_equal(WATCHDOG_UNKNOWN)
 
 describe "cuda resident session -- 8-slot command ring / doorbell protocol (host-independent, ALWAYS runs)":
@@ -252,8 +251,8 @@ describe "cuda resident session -- >=3 programs through ONE resident session (Ta
         val kernel_bytes = file_read_bytes(_SVMG_KERNEL_PTX)
         assert_true(kernel_bytes.len() > 0)
 
-        step("Decide the watchdog-attribute input for start(): real query is unavailable (SFFI gap, see module docstring), so use the documented default provider")
-        val watchdog_attr = unknown_watchdog_attr()
+        step("Decide the watchdog-attribute input for start(): ask the real device through live_watchdog_attr (unknown without a device, which refuses)")
+        val watchdog_attr = live_watchdog_attr(0)
 
         var session = ResidentSession.create(kernel_bytes)
         val start_result = session.start(kernel_bytes, watchdog_attr)
