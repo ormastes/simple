@@ -64,15 +64,24 @@ Fix (`mir_lowering_stmts.spl`):
 - The slot is an ordinary mutable local, so loop back-edges and `if` merges
   read the current value's presence.
 
-Spec: 11 `var` cases in
-`test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`:
-- `is_none`/`unwrap`, `is_some`, `== nil` and `??`;
+- Consumers that ignore the bit get the handle it describes,
+  `presence_word_as_option_handle`: `bit ? Some(word) : nil`. Wired at:
+  - `ensure_option_handle` (return, argument, Optional binding or store);
+  - the flat enum-match scrutinee;
+  - every Option method except `is_some`/`is_none`/`unwrap`.
+
+  Without this, a `var` reassigned `5` and then returned, matched or
+  `unwrap_or`-ed would have lost the handle it used to hold. A returned or
+  annotated `d.get` word was already misread (runtime classifier plus a
+  second decode); this fixes that too.
+
+Spec: `test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`
+has 17 new cases, 19 in total:
+- `var` × `is_none`/`unwrap`, `is_some`, `== nil` and `??`;
 - reassignment from `d.get`, from an int, from `nil` and from an unknown optional;
-- a loop body, one `if` arm, and a `val` snapshot.
+- a loop body, one `if` arm, and a `val` snapshot;
+- return, match and `unwrap_or` after `x = 5`;
+- a returned `val`, an annotated `val`, and a bit-less `var` assigned `d.get`.
 
-All checks are MIR-shape checks. There is no native execution of a stored-3
-case yet.
-
-Still open: a `var` bound without a bit (`var x: i64? = nil`) and later
-assigned `d.get(k)` loses the bit at that write. `ensure_option_handle` sends
-the decoded word to `normalize_option_handle`, so a stored 3 reads as None.
+All checks are MIR-shape checks on the seed (diagnostic). There is no native
+execution of a stored-3 case yet.

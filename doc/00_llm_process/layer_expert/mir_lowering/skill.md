@@ -1529,9 +1529,13 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   construction. Never remap or erase a var's `presence_word_locals` entry
   after its binding: the maps are flow-insensitive, and a reader lowered
   before the write (a loop body) would disagree with one lowered after it.
-- Open: a `var` bound WITHOUT a bit (`var x: i64? = nil`) and later assigned
-  `d.get(k)` still loses the bit at that write (`ensure_option_handle` ->
-  `normalize_option_handle`).
+- Consumers that do NOT read the bit get the handle it describes,
+  `presence_word_as_option_handle` (`switch_operators_calls.spl`):
+  `bit ? Some(word) : nil`. Wired at `ensure_option_handle` (returns,
+  arguments, Optional-typed stores and bindings), the `lower_enum_match_flat`
+  scrutinee, and every Option method except `is_some`/`is_none`/`unwrap`. The
+  runtime classifier used to read a present 3 as nil there and decode the
+  already-decoded word again.
 ## 2026-12-04 — pure-Simple twin, slice 5: owned nested class-literal fields (todo 611)
 
 - A released literal-bound local (`val o = Outer(inner: Pt(..), n: ..)`) also

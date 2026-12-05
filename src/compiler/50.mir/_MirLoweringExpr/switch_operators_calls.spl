@@ -877,8 +877,63 @@ impl MirLowering:
         self.builder = b
         out
 
+    me presence_word_as_option_handle(local: LocalId) -> LocalId:
+        """A decoded int payload-or-nil word with a presence bit (`d.get(k)`,
+        a `var` holding one) as the canonical Option handle, for a consumer
+        that does not read the bit: `bit ? Some(word) : nil`. The word alone
+        cannot answer (a present 3 IS the nil word) and is already decoded,
+        so the runtime classifiers would misread it. Any other local is
+        returned unchanged.
+        doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
+        val bit = self.presence_word_bit(local.id)
+        if bit < 0 or self.is_decoded_text_option_local(local.id):
+            return local
+        if val word_ty = self.local_mir_type_of(local):
+            if not self.mir_type_is_integer(word_ty):
+                return local
+        else:
+            return local
+        var option_type = HirType(kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())), span: Span.empty())
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    match found.kind:
+                        case HirTypeKind.Optional(inner):
+                            match inner.kind:
+                                case HirTypeKind.Int(_, _): option_type = found
+                                case _: return local
+                        case HirTypeKind.Int(_, _): ()
+                        case _: return local
+            case None: ()
+        var b = self.builder
+        val some_block = b.new_block(Some("presence_handle_some"))
+        val none_block = b.new_block(Some("presence_handle_none"))
+        val merge_block = b.new_block(Some("presence_handle_merge"))
+        val result = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(LocalId(id: bit)), some_block, none_block)
+        b.switch_to_block(some_block)
+        self.builder = b
+        val some_handle = self.emit_option_handle_with_disc(local, option_type, 0)
+        var b_some = self.builder
+        b_some.emit_copy(result, some_handle)
+        b_some.terminate_goto(merge_block)
+        b_some.switch_to_block(none_block)
+        val nil_word = b_some.emit_const_int(3)
+        b_some.emit_copy(result, nil_word)
+        b_some.terminate_goto(merge_block)
+        b_some.switch_to_block(merge_block)
+        self.builder = b_some
+        self.option_value_locals[result.id] = true
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, option_type, 2, 0)
+        result
+
     me ensure_option_handle(local: LocalId, option_type: HirType) -> LocalId:
         """Promote a typed Optional value to the canonical enum-id-1 handle."""
+        if self.presence_word_bit(local.id) >= 0:
+            val from_presence = self.presence_word_as_option_handle(local)
+            if from_presence.id != local.id:
+                return from_presence
         if self.option_value_locals.has(local.id):
             self.mark_runtime_value_local(local.id)
             self.remember_local_hir_type(local.id, option_type, 2, 0)
@@ -4774,7 +4829,9 @@ impl MirLowering:
         """Lower `match e: case Variant(x): ...` for enum patterns. Dispatches on
         _sffi_enum_discriminant(e) compared to each variant's index; binds a single
         i64 payload via rt_enum_payload(e). Mirrors emit_if_chain_dispatch."""
-        val scrut_local = self.lower_expr(scrutinee)
+        # A presence-bit word (`d.get(k)`, a `var` holding one) is matched as
+        # the handle its bit describes; the word alone reads a present 3 as nil.
+        val scrut_local = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
         # Bare unit-variant arms lower_match_case reclassified from HIR
         # Bindings (expr_dispatch.spl): HIR defined each symbol as a binding
         # of the whole subject, so a body that names it reads the subject,
