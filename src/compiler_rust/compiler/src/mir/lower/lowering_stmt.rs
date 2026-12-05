@@ -2424,6 +2424,31 @@ impl<'a> MirLowerer<'a> {
                     }
                 }
 
+                let text_registry = self.type_registry;
+                let is_text_ty = |ty: crate::hir::TypeId| {
+                    text_registry
+                        .and_then(|registry| registry.get(ty))
+                        .is_some_and(|ty| match ty {
+                            HirType::String => true,
+                            HirType::Struct { name, .. } => name == "String" || name == "text" || name == "str",
+                            _ => false,
+                        })
+                };
+                // `for x in s.chars()` walks exactly what `for x in s` walks
+                // (the pure-Simple desugar rewrites it so, Pattern F of
+                // `collection_desugar.spl`): lower it as the text loop, whose
+                // `rt_string_chars` array is fresh and released at loop exit
+                // on the JIT lane (todo 878). Lowered as a method call, the
+                // array came back unowned and was never freed.
+                let iterable = match &iterable.kind {
+                    HirExprKind::MethodCall { receiver, method, args, .. }
+                        if method == "chars" && args.is_empty() && is_text_ty(receiver.ty) =>
+                    {
+                        &**receiver
+                    }
+                    _ => iterable,
+                };
+
                 // For loops use index-based iteration over collections
                 // 1. Evaluate iterable once
                 // 2. Get length
@@ -2480,14 +2505,7 @@ impl<'a> MirLowerer<'a> {
                 // NOT fixable at the desugar level: `collection_desugar.spl`
                 // Pattern F rewrites `for x in s.chars()` -> `for x in s`, the
                 // opposite direction, and would undo it.
-                let iterable_is_text = self
-                    .type_registry
-                    .and_then(|registry| registry.get(iterable.ty))
-                    .is_some_and(|ty| match ty {
-                        HirType::String => true,
-                        HirType::Struct { name, .. } => name == "String" || name == "text" || name == "str",
-                        _ => false,
-                    });
+                let iterable_is_text = is_text_ty(iterable.ty);
 
                 // Normalize the iterable for index-based iteration. Dicts are
                 // converted to an array of (key, value) tuples at runtime
@@ -2529,6 +2547,10 @@ impl<'a> MirLowerer<'a> {
                 // or an inlined example (`emit_for_snapshot_releases`).
                 // Text and dict iterables are fresh arrays already. AOT lanes
                 // keep the in-place walk: they have no release for the copy.
+                // The `rt_string_chars` array of a text iterable has no other
+                // holder, so the JIT lane releases it the same way, uncopied
+                // (todo 878). A dict's entries array is not released: the
+                // `rt_for_iterable` pass-through is not told apart statically.
                 // Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 2)
                 let iterable_is_array_place = !iterable_is_text
                     && (list_items_field.is_some()
@@ -2558,6 +2580,8 @@ impl<'a> MirLowerer<'a> {
                         });
                         dest
                     })?)
+                } else if self.block_array_release && iterable_is_text {
+                    Some(collection_reg)
                 } else {
                     None
                 };

@@ -268,3 +268,32 @@ fn body_that_calls_a_method_on_owner_walks_a_released_copy() {
         (0, 0)
     );
 }
+
+/// Todo 878: `for ch in s.chars()` iterates a fresh array nothing else can
+/// reach; the loop frees it where it exits (no copy is needed).
+#[test]
+fn loop_over_text_chars_releases_the_fresh_array() {
+    let src = "fn f(s: text) -> i64:\n    var n = 0\n    for ch in s.chars():\n        n = n + ch.len()\n    n\n";
+    assert_eq!(jit_copy_free(src), (0, 1));
+    // AOT lowering never releases.
+    assert_eq!(calls_in(&lower(src, false), "rt_array_free"), 0);
+}
+
+#[test]
+fn loop_over_text_chars_releases_on_return_and_break() {
+    let ret = "fn f(s: text) -> i64:\n    for ch in s.chars():\n        if ch == \"x\":\n            return 1\n    0\n";
+    assert_eq!(jit_copy_free(ret), (0, 2));
+    let brk = "fn f(s: text) -> i64:\n    var n = 0\n    for ch in s.chars():\n        if ch == \"x\":\n            break\n        n = n + 1\n    n\n";
+    assert_eq!(jit_copy_free(brk), (0, 1));
+}
+
+/// A `chars` method of a user type, or a `chars()` result bound to a name,
+/// is not a fresh text iterable: nothing is released.
+#[test]
+fn loop_over_other_chars_shapes_releases_nothing() {
+    let user = "class Word:\n    w: [text]\n    fn chars() -> [text]:\n        self.w\n\nfn f(o: Word) -> i64:\n    var n = 0\n    for ch in o.chars():\n        n = n + 1\n    n\n";
+    assert_eq!(jit_copy_free(user), (0, 0));
+    let named = "fn f(s: text) -> i64:\n    val cs = s.chars()\n    var n = 0\n    for ch in cs:\n        n = n + 1\n    n + cs.len()\n";
+    assert_eq!(jit_copy_free(named).1, 0);
+}
+
