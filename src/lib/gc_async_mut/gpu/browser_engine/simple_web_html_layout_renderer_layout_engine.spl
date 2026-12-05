@@ -718,7 +718,16 @@ fn legacy_panel_fill(nodes: [HNode], i: i32) -> bool:
 # where the initial `auto` keeps it).
 fn style_has_authored_min_height(st: Style) -> bool:
     for entry in st.box_geometry_raw_tokens:
-        if entry.starts_with("min-height=") and not entry.ends_with("=auto") and entry.byte_len() > 11:
+        var raw = ""
+        if entry.starts_with("min-height="):
+            raw = entry.substring(11, entry.byte_len())
+        elif entry.starts_with("min-block-size="):
+            raw = entry.substring(15, entry.byte_len())
+        var v = raw.trim().lower()
+        if v.ends_with("!important"):
+            v = v.substring(0, v.byte_len() - 10).trim()
+        # `auto` and the CSS-wide keywords all compute to the initial `auto`.
+        if v != "" and v != "auto" and v != "initial" and v != "unset" and v != "revert" and v != "revert-layer":
             return true
     false
 
@@ -780,6 +789,9 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
     # Per item, for the exact shrink: the frame (padding + border, milli px)
     # its inner base excludes, and the LayoutUnit rest of a min-height floor.
     var frame_milli: [i32] = []
+    # Per item: the automatic minimum (milli px) of a FLEXIBLE `flex-basis`
+    # item, -1 when it has none.
+    var auto_min_m: [i32] = []
     var floor_frac: [i32] = []
     var fixed = 0
     var items = 0
@@ -798,6 +810,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             floor = floor.push(-1)
             frame_milli = frame_milli.push(0)
             floor_frac = floor_frac.push(0)
+            auto_min_m = auto_min_m.push(-1)
         else:
             val kh = resolve_percent_height_px(kst.height_px, content_height_limit)
             val rst = if kh > 0 and kh != kst.height_px: style_with_percent_height(kst, kh, content_height_limit) else: kst
@@ -811,15 +824,26 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             if kbase >= 0 and rst.height_px > 0 and not flex_item_zero_basis(rst) and rst.flex_basis_px <= 0:
                 kfrac = item_outer_frac_milli(nodes, styles, rst, nodes[c].has_widget_class or nodes[c].has_icon_image_class or rst.border_box)
                 base_frac_sum = base_frac_sum + (kfrac as i64)
-            # A `flex-basis` base is never under the automatic minimum
-            # (`flex:0 0 10px;height:10.5px` around a 30 px child is 10.5).
+            # The automatic minimum of a `flex-basis` item (Flexbox 4.5).
+            # Free space is shared from the flex BASE size and the minimum
+            # only clamps the result (9.7): two `flex:1 1 20px` items in
+            # 100 px are 50 / 50 even when one has `height:30px` around a
+            # 54 px child. Only an item that cannot flex at all takes the
+            # minimum as its size here (`flex:0 0 10px;height:10.5px` around
+            # a 30 px child is 10.5); a flexible one keeps its base and is
+            # clamped by the freeze pass in the grow branch and by its shrink
+            # floor.
+            var kmin_m = -1
             if kbase >= 0 and rst.flex_basis_px > 0 and rst.height_px >= rst.flex_basis_px:
                 val kmin_w = iw - resolve_horizontal_margin(rst.margin_l, rst.margin_l_pct, iw) - resolve_horizontal_margin(rst.margin_r, rst.margin_r_pct, iw)
                 val kmin = col_flex_basis_auto_min_milli(nodes, styles, child_index, c, rst, 0, 0, if kmin_w < 1: 1 else: kmin_w, viewport_w, viewport_h, 0)
-                if kmin >= 0:
+                if kmin >= 0 and rst.flex_grow <= 0 and rst.flex_shrink <= 0:
                     kbase = kmin / 1000
                     kfrac = kmin % 1000
                     base_frac_sum = base_frac_sum + (kfrac as i64)
+                elif kmin >= 0:
+                    kmin_m = kmin
+            auto_min_m = auto_min_m.push(kmin_m)
             if kbase < 0:
                 val k_ml = resolve_horizontal_margin(rst.margin_l, rst.margin_l_pct, iw)
                 val k_mr = resolve_horizontal_margin(rst.margin_r, rst.margin_r_pct, iw)
@@ -894,6 +918,43 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
     if main < 0 or main == sum:
         return []
     var target: [i32] = [-1; n]
+    # Min violations (Flexbox 9.7 step 4d): a grower whose share leaves it
+    # under its automatic minimum is frozen there and the others share what
+    # is left. A frozen item becomes an inflexible one at its minimum, placed
+    # like any `flex:0 0` item. When the minimums use the space up exactly
+    # the remaining growers stay at their base; past it the line shrinks.
+    var gmin_any = false
+    if main > sum:
+        var gmin_changed = true
+        while gmin_changed:
+            gmin_changed = false
+            var gmin_total = 0
+            k = 0
+            while k < n:
+                if base[k] >= 0:
+                    gmin_total = gmin_total + grow[k]
+                k = k + 1
+            k = 0
+            while k < n and gmin_total > 0 and main > sum:
+                if base[k] >= 0 and grow[k] > 0 and auto_min_m[k] >= 0:
+                    val gmin_grown = ((base[k] as i64) * 1000 + (base_frac[k] as i64)) + ((main - sum) as i64) * 1000 * (grow[k] as i64) / (gmin_total as i64)
+                    if gmin_grown < (auto_min_m[k] as i64):
+                        sum = sum + auto_min_m[k] / 1000 - base[k]
+                        base[k] = auto_min_m[k] / 1000
+                        base_frac_sum = base_frac_sum + ((auto_min_m[k] % 1000 - base_frac[k]) as i64)
+                        base_frac[k] = auto_min_m[k] % 1000
+                        gmin_total = gmin_total - grow[k]
+                        grow[k] = 0
+                        gmin_changed = true
+                        gmin_any = true
+                k = k + 1
+    if gmin_any and main == sum:
+        k = 0
+        while k < n:
+            if base[k] >= 0 and grow[k] > 0:
+                target[k] = base[k]
+            k = k + 1
+        return target
     if main > sum:
         var grow_total = 0
         k = 0
@@ -984,6 +1045,12 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                     k = k + 1
             g_col_target_milli = exact
         return target
+    # A flexible `flex-basis` item never shrinks under its automatic minimum.
+    k = 0
+    while k < n:
+        if auto_min_m[k] >= 0 and floor[k] >= 0 and floor[k] < (auto_min_m[k] + 999) / 1000:
+            floor[k] = (auto_min_m[k] + 999) / 1000
+        k = k + 1
     var frozen: [bool] = [false; n]
     var changed = true
     while changed:

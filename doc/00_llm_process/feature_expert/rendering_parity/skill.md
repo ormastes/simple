@@ -1036,12 +1036,21 @@ separators or `..` and equal comparisons are rejected without publishing.
       loop really shrank gets an exact target: an item left at its base is
       not a flexed item (an empty sibling stays 0 px, a `flex:0 0 N` one
       keeps its automatic minimum; ACs 23-24, 3480 / 56000 -> 0 / 0).
-    - The automatic minimum is one helper (`col_flex_basis_auto_min_milli`)
-      used for the flex BASE too, so a `flex:0 0 10px;height:10.5px` item
-      around a 30 px child counts 10.5 and the grower beside it shrinks to
-      10.5. An authored `min-height` switches it off, an explicit
-      `min-height:0` included (read from the raw geometry tokens; the
-      style value alone cannot tell 0 from auto). The trial rolls back
+    - The automatic minimum is one helper (`col_flex_basis_auto_min_milli`).
+      It becomes the flex BASE only for an item that cannot flex at all
+      (`flex:0 0 10px;height:10.5px` around a 30 px child counts 10.5 and
+      the grower beside it shrinks to 10.5). For a flexible item the free
+      space is shared from the flex base and the minimum only clamps
+      (Flexbox 9.7): two `flex:1 1 20px` in 100 px are 50 / 50 even when
+      one has `height:30px` around a 54 px child (raising its base gave
+      55 / 45); in 50 px that item is frozen at 30 and the other is 20; in
+      45 px the other shrinks to 15 (ACs 27-28, 10800 / 172800 -> 0 / 0).
+      A frozen grower becomes an inflexible item at its minimum; a
+      flexible one also takes the minimum as its shrink floor. An authored
+      `min-height` or `min-block-size` switches the minimum off, an
+      explicit 0 included; `auto` and the CSS-wide keywords do not (read
+      from the raw geometry tokens, `!important` stripped; the style value
+      alone cannot tell 0 from auto). The trial rolls back
       floats and the inline-entry state.
     - A bottom-anchored absolute box with a fractional height starts that
       fraction higher (`bottom:0;height:50%` in 61 px spans 30.5..61):
