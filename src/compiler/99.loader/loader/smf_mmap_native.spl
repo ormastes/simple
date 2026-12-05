@@ -32,6 +32,7 @@ use compiler.loader.smf_mmap_native.{
 }
 
 use std.string_core.{char_from_code}
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
 
 # ============================================================================
 # Constants (libc values)
@@ -86,12 +87,19 @@ fn native_mmap_read_string(address: i64, offset: i64, max_length: i64) -> text:
         return ""
     val max_len = if max_length == 0: 4096 else: max_length
     val mapped = native_mmap_read_bytes(address, offset, max_len)
-    var bounded: [u8] = []
-    for byte in mapped:
-        if byte == 0u8:
+    val n = mapped.len()
+    if n == 0:
+        return ""
+    if not mapped.contains(0u8):
+        return str_from_utf8_lossy(mapped)
+    var nul_pos = 0
+    while nul_pos < n:
+        if mapped[nul_pos] == 0u8:
             break
-        bounded.push(byte)
-    str_from_utf8_lossy(bounded)
+        nul_pos = nul_pos + 1
+    if nul_pos == 0:
+        return ""
+    str_from_utf8_lossy(mapped[0..nul_pos])
 
 @unsafe(reason: "caller owns mapped-address extent and lifetime", capabilities: [raw_ptr])
 fn native_madvise(address: i64, size: i64, advice: i64) -> bool:
@@ -237,12 +245,16 @@ fn str_from_utf8_lossy_legacy_nul(bytes: [u8]) -> text:
 
 pub fn str_from_utf8_lossy(bytes: [u8]) -> text:
     """Convert bytes to string, replacing invalid UTF-8."""
-    # Build bounded scalar chunks, then join those chunks once. The previous
-    # `result = result + scalar` loop recopied the whole growing prefix on every
-    # iteration and was quadratic for long SMF strings. A fixed 64-scalar chunk
-    # bounds prefix copying, while retaining only O(n / 64) builder texts.
-    # Keeping char_from_code preserves the original cross-engine conversion.
+    # Fast path for NUL-free valid UTF-8: validate and convert in native code
+    # in O(n) without a per-byte Simple scan or char_from_code concatenation.
+    # Embedded NUL or invalid UTF-8 falls through to the exact legacy/lossy paths.
     val byte_count = bytes.len()
+    if byte_count == 0:
+        return ""
+    if utf8_bytes_valid(bytes):
+        val converted = bytes_to_text(bytes)
+        if converted.byte_len() == byte_count and not converted.contains("\0"):
+            return converted
     var scan = 0
     while scan < byte_count:
         if bytes[scan] == 0u8:
