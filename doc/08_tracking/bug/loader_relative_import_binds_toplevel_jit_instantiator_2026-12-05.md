@@ -1,6 +1,6 @@
 # Loader relative `use .jit_instantiator.*` lowers with the tier-root twin in native MIR (2026-12-05)
 
-Status: root cause fixed in MIR (`declared_field_hir_type_of_owner`); the import-spelling workaround stays in place until a native build confirms the fix.
+Status: root cause fixed in MIR (`declared_field_hir_type_of_owner`). The #14395 import-spelling workaround is INERT: the spec example with the absolute spelling fails the same way without this fix. It is left in place (harmless) until a native build confirms the fix.
 
 ## Symptom
 P4rel lane P3b (release/1.0.0 55315d8552f, built by a P3a builder from 5cdbf19f94d):
@@ -67,7 +67,8 @@ Cost is the same dictionary probes as before, O(1), with no new state.
 Reproduction: `test/01_unit/compiler/50.mir/tier_twin_field_owner_method_spec.spl`.
 It lowers both twins, a services module and a collapsed importer on one `MirLowering`,
 in three module orders. Before the fix, the inner-first and the root-before-importer
-orders failed with the exact P3b message. After the fix all orders pass.
+orders failed with the exact P3b message. The absolute `use compiler.loader.loader.jit_instantiator.*`
+spelling failed too, so the workaround does not avoid the bug. After the fix all 9 examples pass.
 This is seed evidence, so it is diagnostic only. No native build has run yet.
 
 ## Workaround (landed)

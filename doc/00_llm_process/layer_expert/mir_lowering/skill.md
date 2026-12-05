@@ -108,6 +108,17 @@ impl or class drops its methods from `module.functions`. The bootstrap flat-stor
    twice): the seed interpreter silently nil-fills omitted struct-init fields,
    so a drifted copy crashes with `method has not found on type nil` — native
    path only. Always call `MirLowering.new_for_target`.
+5. **Bare layout rows are last-writer-wins on the shared lowering (2026-12-05).**
+   The native driver lowers every module on ONE `MirLowering`, so
+   `struct_field_order[<bare leaf>]` and its sibling rows hold whichever
+   same-named struct/class was lowered last. Read a struct owner's
+   declaration row (`declared_struct_layout_key(composite_layout_key(sym))`)
+   and a class owner's class identity (`mir_class_identity_raw`). Struct
+   rows are never keyed by class identity. Read the bare leaf only when
+   the owner has no declaration row and the leaf is not in
+   `struct_field_order_conflict_warned`. Repro for the tier-twin
+   `JitInstantiator` case:
+   `test/01_unit/compiler/50.mir/tier_twin_field_owner_method_spec.spl`.
 
 ## `lower_type` wildcard arm — verify new `HirTypeKind` variants get real arms
 
