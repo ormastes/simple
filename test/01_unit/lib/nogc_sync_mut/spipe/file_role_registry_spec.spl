@@ -1,0 +1,58 @@
+# Purpose: verify SPipe file-role & skill policy registry resolution, precedence, and conflict rules.
+# @req REQ-SUE-002 REQ-SUE-003 REQ-SUE-009
+
+use std.spec.*
+use std.io.{file_read}
+use std.nogc_sync_mut.spipe.file_role_registry.{
+    FileRoleRule, spipe_default_file_role_registry, spipe_load_file_role_registry_from_sdn,
+    spipe_normalize_workspace_path, spipe_resolve_file_role, spipe_check_rule_conflicts
+}
+
+describe "spipe file_role_registry":
+    it "loads canonical config/spipe/file_tool_policy.sdn without errors":
+        val raw = file_read("config/spipe/file_tool_policy.sdn")
+        val loaded = spipe_load_file_role_registry_from_sdn(raw)
+        expect(loaded.is_ok()).to_equal(true)
+        val reg = loaded.unwrap()
+        expect(reg.stores.len()).to_be_greater_than(3)
+        expect(reg.routes.len()).to_be_greater_than(15)
+        expect(reg.skill_rules.len()).to_be_greater_than(5)
+
+    it "prioritizes registered stores even through alias or renamed paths":
+        val reg = spipe_default_file_role_registry()
+        val direct = spipe_resolve_file_role(reg, "doc/08_tracking/test/test_db.sdn", "runs |id|", "")
+        expect(direct.role).to_equal("testdb")
+        expect(direct.protected_store).to_equal(true)
+        expect(direct.skill).to_equal("testdb-readonly-query")
+        val aliased = spipe_resolve_file_role(reg, "/tmp/copy_with_other_name.txt", "runs |id|", "doc/08_tracking/test/test_db.sdn")
+        expect(aliased.role).to_equal("testdb")
+        expect(aliased.protected_store).to_equal(true)
+        expect(aliased.replacement_command).to_contain("test query")
+
+    it "prioritizes longest compound suffixes and fixture/sidecar guards":
+        val reg = spipe_default_file_role_registry()
+        expect(spipe_resolve_file_role(reg, "notebooks/demo.snb.sdn", "", "").kind).to_equal("sdn.notebook")
+        expect(spipe_resolve_file_role(reg, "ui/main.ui.sdn", "", "").kind).to_equal("sdn.ui")
+        expect(spipe_resolve_file_role(reg, "test/a.sdn.fixture", "", "").kind).to_equal("fixture.sdn")
+        expect(spipe_resolve_file_role(reg, "src/zero.spl.t", "", "").kind).to_equal("fixture.zero_blob")
+        expect(spipe_resolve_file_role(reg, "doc/08_tracking/test/test_db.sdn.csm", "", "").kind).to_equal("sdn.seal_sidecar")
+        expect(spipe_resolve_file_role(reg, "build/app.smf", "SMF\x00", "").kind).to_equal("binary.smf")
+
+    it "disambiguates POSIX .shs vs Simple .shs and rejects binary .sdn downgrade":
+        val reg = spipe_default_file_role_registry()
+        val posix = spipe_resolve_file_role(reg, ".claude/hooks/read_analysis_hint.shs", "#!/bin/sh\necho ok\n", "")
+        expect(posix.dialect).to_equal("posix_shell")
+        val spl_shs = spipe_resolve_file_role(reg, "scripts/tool.shs", "fn main():\n    print 1\n", "")
+        expect(spl_shs.dialect).to_equal("simple_shell")
+        val corrupt_sdn = spipe_resolve_file_role(reg, "bad.sdn", "ELF\x00bin", "")
+        expect(corrupt_sdn.kind).to_equal("sdn.corrupt_binary")
+
+    it "rejects path traversal and detects conflicting required rules":
+        expect(spipe_normalize_workspace_path("../etc/passwd").is_err()).to_equal(true)
+        val reg = spipe_default_file_role_registry()
+        val bad_desc = spipe_resolve_file_role(reg, "doc/../secret.sdn", "", "")
+        expect(bad_desc.role).to_equal("invalid_path")
+        val r1 = FileRoleRule(rule_id: "r1", file_role: "testdb", intent: "inspect_case", skill: "s1", reader: "testdb", required_operation: "q1", access: "managed", on_reader_unavailable: "block")
+        val r2 = FileRoleRule(rule_id: "r2", file_role: "testdb", intent: "inspect_case", skill: "s2", reader: "sdn", required_operation: "q2", access: "managed", on_reader_unavailable: "block")
+        val conflicts = spipe_check_rule_conflicts([r1, r2], "testdb", "inspect_case")
+        expect(conflicts).to_equal(["r1", "r2"])

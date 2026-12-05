@@ -1,13 +1,13 @@
 #!/bin/sh
-# read_analysis_hint.shs — PreToolUse(Read) HINT. FAIL-OPEN.
+# read_analysis_hint.shs — PreToolUse(Read) role-aware router + large-file hint.
 #
-# When a Read targets a large file (> READ_HINT_LINES lines, default 200) and
-# no offset/limit window was given, add context suggesting
-# simple_ctx_execute_file(path, language, code) — the file stays in the
-# sandbox and only the printed summary returns. Reading in order to Edit is
-# still the right call; the hint says so.
-#
-# Fail-open: missing file, unreadable input, anything odd -> exit 0 silently.
+# 1. Role-aware routing runs BEFORE windowed/line-count checks so small (3-line)
+#    or offset/limit reads of protected stores cannot bypass policy.
+# 2. SPIPE_ENFORCE_MODE controls protected store behavior:
+#      managed      -> deny raw Read with copyable one-shot replacement command
+#      hook_guided  -> emit additionalContext hint with replacement command (default)
+#      observe_only -> silent (diagnostic observation only)
+# 3. Ordinary files retain the unwindowed > READ_HINT_LINES (default 200) hint.
 #
 # Selftest: sh .claude/hooks/read_analysis_hint.shs --selftest
 
@@ -16,10 +16,63 @@ HOOK_DIR=$(dirname "$0")
 . "$HOOK_DIR/ctx_common.shs" || exit 0
 LIMIT=${READ_HINT_LINES:-200}
 
+ctx_role_replacement() {
+    p=$1
+    ROLE_KIND=""
+    ROLE_CMD=""
+    case "$p" in
+        */test_db.sdn|test_db.sdn)
+            ROLE_KIND="protected_testdb"
+            ROLE_CMD="bin/simple test query '<path>::<case>' --limit 20 --format table"
+            return 0 ;;
+        */bug_db.sdn|bug_db.sdn|*/bug/db/*.sdn)
+            ROLE_KIND="protected_bugdb"
+            ROLE_CMD="simple sdn rows $p bugs --limit 20 --format json"
+            return 0 ;;
+        */feature_db.sdn|feature_db.sdn)
+            ROLE_KIND="protected_featuredb"
+            ROLE_CMD="simple sdn rows $p features --limit 20 --format json"
+            return 0 ;;
+        */sdn_seal_policy.sdn|sdn_seal_policy.sdn)
+            ROLE_KIND="guided_sdn_policy"
+            ROLE_CMD="simple sdn rows $p seal_policy --format json"
+            return 0 ;;
+        *.csm)
+            ROLE_KIND="guided_csm"
+            ROLE_CMD="simple inspect $p --format json"
+            return 0 ;;
+        *.snb.sdn|*.ui.sdn)
+            ROLE_KIND="guided_compound_sdn"
+            ROLE_CMD="simple inspect $p --format json"
+            return 0 ;;
+    esac
+    return 1
+}
+
 ctx_decide() {
     path=$1
     windowed=$2
     [ -n "$path" ] || return 0
+    mode=${SPIPE_ENFORCE_MODE:-hook_guided}
+
+    if ctx_role_replacement "$path"; then
+        if [ "$mode" = "observe_only" ]; then
+            return 0
+        fi
+        case "$ROLE_KIND" in
+            protected_*)
+                if [ "$mode" = "managed" ]; then
+                    ctx_emit_deny "Protected Simple store ($ROLE_KIND) requires typed reader instead of raw Read. Run: $ROLE_CMD"
+                    return 0
+                fi
+                ctx_emit_hint "Role-aware route ($ROLE_KIND): prefer typed reader instead of raw Read. Run: $ROLE_CMD"
+                return 0 ;;
+            guided_*)
+                ctx_emit_hint "Role-aware route ($ROLE_KIND): open safely with: $ROLE_CMD"
+                return 0 ;;
+        esac
+    fi
+
     [ "$windowed" = "1" ] && return 0
     [ -f "$path" ] || return 0
     lines=$(wc -l < "$path" 2>/dev/null) || return 0
@@ -41,9 +94,21 @@ if [ "${1:-}" = "--selftest" ]; then
     [ -z "$out" ] || { echo "selftest FAIL: missing file must be silent"; fail=1; }
     out=$(ctx_decide "" 0)
     [ -z "$out" ] || { echo "selftest FAIL: empty path must be silent"; fail=1; }
-    # Wire format: a Windows path arrives JSON-escaped (C:\\dev\\x). It must
-    # decode to C:\dev\x and then resolve for [ -f ]. Only meaningful where
-    # cygpath exists (Git Bash / MSYS / Cygwin).
+
+    # Role-aware routing before line-count/window checks (3-line & windowed protected DBs).
+    tdir=$(mktemp -d) || exit 1
+    small_db="$tdir/test_db.sdn"
+    printf 'runs |id,state|\n    r1,passed\n' > "$small_db"
+    out=$(SPIPE_ENFORCE_MODE=hook_guided ctx_decide "$small_db" 1)
+    case "$out" in *'"additionalContext"'*'simple test query'*) ;; *) echo "selftest FAIL: 3-line windowed test_db not hinted"; fail=1 ;; esac
+    out=$(SPIPE_ENFORCE_MODE=managed ctx_decide "$small_db" 1)
+    case "$out" in *'"permissionDecision":"deny"'*'simple test query'*) ;; *) echo "selftest FAIL: managed mode did not deny raw Read of test_db"; fail=1 ;; esac
+    out=$(SPIPE_ENFORCE_MODE=observe_only ctx_decide "$small_db" 0)
+    [ -z "$out" ] || { echo "selftest FAIL: observe_only must stay silent"; fail=1; }
+    out=$(SPIPE_ENFORCE_MODE=hook_guided ctx_decide "$tdir/store.sdn.csm" 1)
+    case "$out" in *'"additionalContext"'*'simple inspect'*) ;; *) echo "selftest FAIL: .csm sidecar not guided"; fail=1 ;; esac
+    rm -rf "$tdir"
+
     if command -v cygpath >/dev/null 2>&1; then
         wpath=$(cygpath -w "$big")
         HOOK_INPUT=$(printf '{"tool_input":{"file_path":"%s"}}' "$(printf '%s' "$wpath" | sed 's/\\/\\\\/g')")
@@ -52,11 +117,10 @@ if [ "${1:-}" = "--selftest" ]; then
         ctx_posix_path "$p"; out=$(ctx_decide "$CTX_PATH" 0)
         case "$out" in *'"additionalContext"'*) ;; *) echo "selftest FAIL: windows path read not hinted"; fail=1 ;; esac
     fi
-    # Without a launchable simple-mcp the hint would be misleading: silent.
     out=$(CTX_HINTS_FORCE= CLAUDE_PROJECT_DIR="$(dirname "$big")/no-such-project" ctx_decide "$big" 0)
     [ -z "$out" ] || { echo "selftest FAIL: hint emitted without simple-mcp launcher"; fail=1; }
     rm -f "$big"
-    [ "$fail" -eq 0 ] && echo "PASS — read_analysis_hint selftest: 1 hinted (+windows path), 4 silent"
+    [ "$fail" -eq 0 ] && echo "PASS — read_analysis_hint selftest: big/role-aware/managed/csm/windows ok"
     exit "$fail"
 fi
 

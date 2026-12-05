@@ -1,0 +1,194 @@
+# Purpose: system SSpec covering all 9 scenarios for SPipe skill usage enforcement, Caret runtime evidence, and typed file tools.
+# @req REQ-SUE-001 REQ-SUE-002 REQ-SUE-003 REQ-SUE-004 REQ-SUE-005 REQ-SUE-006 REQ-SUE-007 REQ-SUE-008 REQ-SUE-009 REQ-SUE-010 REQ-SUE-011 REQ-SUE-012
+# architecture: doc/04_architecture/app/spipe/skill_usage_enforcement_file_tools.md
+# design: doc/05_design/app/spipe/skill_usage_enforcement_file_tools.md
+
+use std.spec.*
+use std.io.{file_read}
+use std.nogc_sync_mut.spipe.file_role_registry.{spipe_default_file_role_registry, spipe_resolve_file_role}
+use std.nogc_sync_mut.spipe.hook_event.{spipe_hook_normalize_v2, spipe_hook_decision_to_json}
+use std.nogc_sync_mut.spipe.skill_enforcement.{
+    SkillOperationReceiptV2, spipe_bind_child_assignment, spipe_acknowledge_child_bind,
+    spipe_evaluate_file_access, spipe_validate_obligation, spipe_status_skills_tree
+}
+use std.nogc_sync_mut.spipe.testdb_reader_bridge.{spipe_bridge_test_query_outcome}
+use std.common.sdn.query.{sdn_query_tables, sdn_query_rows, file_inspect_render}
+use app.inspect.main.{inspect_file_static}
+use app.llm_caret.observer.skill_enforcement_journal.{
+    SkillDeliveryState, SkillAccessMode, SkillEvidenceVerdict,
+    SkillAssignmentEntry, SkillJournalEvent,
+    skill_journal_new, skill_journal_add_assignment, skill_journal_append_event,
+    skill_journal_inspector_rows, skill_journal_summary
+}
+
+"""
+# SPipe Skill Usage Enforcement & Typed File Tools
+
+**Requirements:** doc/02_requirements/feature/skill_usage_enforcement.md
+**Plan:** doc/03_plan/sys_test/skill_usage_enforcement.md
+**Design:** doc/05_design/app/spipe/skill_usage_enforcement_file_tools.md
+**Research:** doc/04_architecture/app/spipe/skill_usage_enforcement_file_tools.md
+
+## Overview
+
+This system specification verifies the three-owner architecture for opening Simple
+files through typed readers and enforcing SPipe skill usage across main and
+delegated child agents:
+
+- **Simple** identifies file roles/dialects and runs read-only typed readers (`simple inspect`, `simple sdn`, `bin/simple test query`).
+- **SPipe** resolves policy from `config/spipe/file_tool_policy.sdn`, binds main/child assignments, and mediates access (`managed`, `hook_guided`, `observe_only`).
+- **Caret** records an append-only runtime evidence journal (`SkillEnforcementJournal`) keeping assignment, delivery, observed invocation, and verified reader execution distinct.
+
+## Syntax and Usage
+
+```simple
+val reg = spipe_default_file_role_registry()
+val desc = spipe_resolve_file_role(reg, "doc/08_tracking/test/test_db.sdn", "", "")
+```
+
+## Examples
+
+1. Delegated TestDB lookup binds child assignment, executes `testdb-readonly-query`, and credits only the child.
+2. Managed mode intercepts short (3-line), windowed (`offset`/`limit`), and aliased protected DB reads before line-count checks.
+3. Caret journal replays out-of-order events idempotently and includes `Unknown` rows in the coverage denominator.
+"""
+describe "SPipe skill usage enforcement & typed file tools":
+    # @manual: show
+    # @manual_section show
+    it "Scenario 1: delegates a TestDB lookup, enforces the skill by file role, and credits only the child":
+        # @req REQ-SUE-001 REQ-SUE-005 REQ-SUE-010 REQ-SUE-011
+        # @capture(api)
+        step("Resolve file role for TestDB and bind the child assignment")
+        val reg = spipe_default_file_role_registry()
+        val desc = spipe_resolve_file_role(reg, "doc/08_tracking/test/test_db.sdn", "", "")
+        expect(desc.skill).to_equal("testdb-readonly-query")
+        var assign = spipe_bind_child_assignment("a-s1", "run-s1", "main", "codex-c1", 1, 2, "TestDB", "verify", reg.policy_digest, [desc.skill], ["spipe_file_inspect"], true)
+        assign = spipe_acknowledge_child_bind(assign, "codex-c1")
+
+        step("Bridge trusted TestDB execution and verify child-only obligation credit")
+        val bridged = spipe_bridge_test_query_outcome(0, "case1 passed\ncase2 failed\ncase3 passed\n", "", "doc/08_tracking/test/test_db.sdn", "snap-18", "inv-s1", "idem-s1", "run-s1", "main", "codex-c1", 1, 2)
+        val (ok_child, _) = spipe_validate_obligation(bridged.receipt, "codex-c1", 1, "query_case_attempts", true)
+        val (ok_parent, _) = spipe_validate_obligation(bridged.receipt, "main", 1, "query_case_attempts", true)
+        expect(ok_child).to_equal(true)
+        expect(ok_parent).to_equal(false)
+
+    # @manual: show
+    # @manual_section show
+    it "Scenario 2: keeps simultaneous same-provider child calls distinct and replay-idempotent":
+        # @req REQ-SUE-004 REQ-SUE-011
+        # @capture(protocol)
+        step("Dispatch simultaneous calls from two Codex children")
+        val e1 = spipe_hook_normalize_v2("codex", "PreToolUse", "Read", "run-s2", "main", "codex-a", 1, 1, 1, ".", "simple", "doc/08_tracking/test/test_db.sdn", false, 0, 0, "", "verify", "TestDB")
+        val e2 = spipe_hook_normalize_v2("codex", "PreToolUse", "Read", "run-s2", "main", "codex-b", 1, 1, 1, ".", "simple", "doc/08_tracking/test/test_db.sdn", false, 0, 0, "", "verify", "TestDB")
+        expect(e1.invocation_id != e2.invocation_id).to_equal(true)
+
+        step("Replay one event in Caret journal and confirm coverage stays unchanged")
+        var j = skill_journal_new()
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "as-a", run_id: "run-s2", parent_id: "main", agent_id: "codex-a", generation: 1, attempt: 1, provider: "codex", module_name: "TestDB", skill: "testdb-readonly-query", required: true, access_mode: SkillAccessMode.Managed, delivery: SkillDeliveryState.Bound, policy_rule: "testdb_case_lookup", policy_digest: "d", superseded: false))
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "as-b", run_id: "run-s2", parent_id: "main", agent_id: "codex-b", generation: 1, attempt: 1, provider: "codex", module_name: "BugDB", skill: "sdn-readonly-query", required: true, access_mode: SkillAccessMode.Managed, delivery: SkillDeliveryState.Bound, policy_rule: "bugdb_lookup", policy_digest: "d", superseded: false))
+        val ev_a = SkillJournalEvent(seq: 1, timestamp_ms: 100, invocation_id: "inv-a", idempotency_key: "idem-a", run_id: "run-s2", parent_id: "main", agent_id: "codex-a", generation: 1, attempt: 1, provider: "codex", module_name: "TestDB", skill: "testdb-readonly-query", skill_revision: "1", policy_rule: "r", policy_digest: "d", tool_or_op: "query_case_attempts", file_or_symbol_id: "test_db.sdn", snapshot: "s1", decision_or_status: "completed", latency_ms: 2, evidence_source: "trusted_reader", replacement_command: "", debug_reason: "")
+        j = skill_journal_append_event(j, ev_a)
+        j = skill_journal_append_event(j, ev_a)
+        val sum = skill_journal_summary(j, "run-s2", true)
+        expect(sum.verified_count).to_equal(1)
+        expect(sum.duplicate_events_ignored).to_equal(1)
+
+    # @manual: show
+    # @manual_section show
+    it "Scenario 3: enforces managed route on 3-line, windowed, and aliased protected DBs":
+        # @req REQ-SUE-002 REQ-SUE-003 REQ-SUE-006
+        # @capture(text)
+        step("Evaluate raw windowed Read on a 3-line aliased protected store")
+        val reg = spipe_default_file_role_registry()
+        var assign = spipe_bind_child_assignment("a-s3", "run-s3", "main", "c3", 1, 1, "TestDB", "verify", reg.policy_digest, ["testdb-readonly-query"], ["spipe_file_inspect"], true)
+        assign = spipe_acknowledge_child_bind(assign, "c3")
+        val ev = spipe_hook_normalize_v2("claude", "PreToolUse", "Read", "run-s3", "main", "c3", 1, 1, 1, ".", "simple", "tmp/alias_copy.txt", true, 0, 3, "doc/08_tracking/test/test_db.sdn", "verify", "TestDB")
+        val dec = spipe_evaluate_file_access(reg, ev, Some(assign), "managed", "runs |id|\n  1\n")
+        expect(dec.decision).to_equal("deny")
+        expect(dec.replacement_command).to_contain("bin/simple test query")
+        expect(spipe_hook_decision_to_json(dec)).to_contain("\"file_role\":\"testdb\"")
+
+    # @manual: show
+    # @manual_section show
+    it "Scenario 4: records unknown on hook timeout/exit and requires fresh evidence on resumed attempt":
+        # @req REQ-SUE-004 REQ-SUE-005 REQ-SUE-011 REQ-SUE-012
+        # @capture(log)
+        step("Record hook timeout on generation 1 attempt 1")
+        var j = skill_journal_new()
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "as-1", run_id: "run-s4", parent_id: "main", agent_id: "kimi-c", generation: 1, attempt: 1, provider: "kimi", module_name: "TestDB", skill: "testdb-readonly-query", required: true, access_mode: SkillAccessMode.HookGuided, delivery: SkillDeliveryState.Delivered, policy_rule: "testdb_case_lookup", policy_digest: "d", superseded: false))
+        j = skill_journal_append_event(j, SkillJournalEvent(seq: 1, timestamp_ms: 10, invocation_id: "i1", idempotency_key: "k1", run_id: "run-s4", parent_id: "main", agent_id: "kimi-c", generation: 1, attempt: 1, provider: "kimi", module_name: "TestDB", skill: "testdb-readonly-query", skill_revision: "1", policy_rule: "r", policy_digest: "d", tool_or_op: "Read", file_or_symbol_id: "test_db.sdn", snapshot: "", decision_or_status: "hook_timeout", latency_ms: 500, evidence_source: "diagnostic_hook", replacement_command: "", debug_reason: "hook_timeout"))
+        expect(skill_journal_inspector_rows(j, "run-s4", true)[0].verdict).to_equal(SkillEvidenceVerdict.Unknown)
+
+        step("Resume child at generation 2 and confirm generation 1 receipt cannot satisfy generation 2")
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "as-2", run_id: "run-s4", parent_id: "main", agent_id: "kimi-c", generation: 2, attempt: 1, provider: "kimi", module_name: "TestDB", skill: "testdb-readonly-query", required: true, access_mode: SkillAccessMode.HookGuided, delivery: SkillDeliveryState.Restored, policy_rule: "testdb_case_lookup", policy_digest: "d", superseded: false))
+        val rows = skill_journal_inspector_rows(j, "run-s4", true)
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].generation).to_equal(2)
+        expect(rows[0].verdict).to_equal(SkillEvidenceVerdict.Pending)
+
+    # @manual: show
+    # @manual_section show
+    it "Scenario 5: rejects planned_only exit 0 and manual claims while allowing legitimate empty queries":
+        # @req REQ-SUE-007 REQ-SUE-010
+        # @capture(exec)
+        step("Reject planned_only and manual_claim receipts")
+        val planned = SkillOperationReceiptV2(receipt_id: "p1", invocation_id: "i1", idempotency_key: "k1", run_id: "run-s5", parent_id: "main", child_id: "c5", generation: 1, attempt: 1, skill: "sdn-readonly-query", operation: "rows", file_path: "a.sdn", snapshot: "s1", status: "planned_only", returned_count: 0, evidence_source: "trusted_reader", original_exit_code: 0)
+        val (ok_p, _) = spipe_validate_obligation(planned, "c5", 1, "rows", false)
+        expect(ok_p).to_equal(false)
+
+        step("Bridge empty TestDB exit 1 to valid existence-check completion")
+        val bridged = spipe_bridge_test_query_outcome(1, "", "", "doc/08_tracking/test/test_db.sdn", "s1", "i2", "k2", "run-s5", "main", "c5", 1, 1)
+        val (ok_e, _) = spipe_validate_obligation(bridged.receipt, "c5", 1, "query_case_attempts", false)
+        expect(ok_e).to_equal(true)
+        expect(bridged.original_exit_code).to_equal(1)
+
+    # @manual_section detail
+    it "Scenario 6: preserves buffer version and multi-byte outline inspection":
+        # @req REQ-SUE-009
+        # @capture(text)
+        step("Inspect unsaved Simple source containing non-ASCII identifiers statically")
+        val src = "fn café_helper() -> i64:\n    42\n"
+        val res = inspect_file_static("src/app/demo_unicode.spl", src, "")
+        expect(res.status).to_equal("completed")
+        expect(res.rows[0][1]).to_contain("café_helper")
+
+    # @manual_section detail
+    it "Scenario 7: rejects stale pagination cursors when SDN changes between pages":
+        # @req REQ-SUE-008
+        # @capture(api)
+        step("Read page 1 of seal_policy, mutate document, and expect stale_snapshot on page 2")
+        val doc_v1 = file_read("config/check/sdn_seal_policy.sdn")
+        val p1 = sdn_query_rows(doc_v1, "config/check/sdn_seal_policy.sdn", "seal_policy", "", "", "glob,algo", 2, "", "s7")
+        expect(p1.truncated).to_equal(true)
+        val p2_stale = sdn_query_rows(doc_v1 + "\n    extra.sdn, xxh3\n", "config/check/sdn_seal_policy.sdn", "seal_policy", "", "", "glob,algo", 2, p1.next_cursor, "s7")
+        expect(p2_stale.status).to_equal("stale_snapshot")
+
+    # @manual_section detail
+    it "Scenario 8: classifies compound suffixes, POSIX .shs, fixtures, binary .sdn, and unknown text safely":
+        # @req REQ-SUE-002 REQ-SUE-009
+        # @capture(text)
+        step("Inspect each distinct format with zero execution or reseal side effects")
+        expect(inspect_file_static("demo.snb.sdn", "cells: []\n", "").kind).to_equal("sdn.notebook")
+        expect(inspect_file_static("app.ui.sdn", "root: {}\n", "").kind).to_equal("sdn.ui")
+        expect(inspect_file_static("hook.shs", "#!/bin/sh\necho hi\n", "").kind).to_equal("shell.script")
+        expect(inspect_file_static("f.sdn.fixture", "raw\n", "").kind).to_equal("fixture.sdn")
+        expect(inspect_file_static("bad.sdn", "ELF\x00data", "").status).to_equal("corrupt")
+        expect(inspect_file_static("README.unknown", "plain line\n", "").kind).to_equal("text.unknown")
+
+    # @manual: show
+    # @manual_section show
+    it "Scenario 9: reconstructs the same Caret summary on out-of-order replay and refuses pane-only attribution":
+        # @req REQ-SUE-011
+        # @capture(log)
+        step("Replay events out of order and check unknown coverage denominator")
+        var j = skill_journal_new()
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "a1", run_id: "run-s9", parent_id: "", agent_id: "main", generation: 1, attempt: 1, provider: "claude", module_name: "verify", skill: "verify", required: true, access_mode: SkillAccessMode.HookGuided, delivery: SkillDeliveryState.Preloaded, policy_rule: "r0", policy_digest: "d", superseded: false))
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "a2", run_id: "run-s9", parent_id: "main", agent_id: "codex-c", generation: 1, attempt: 2, provider: "codex", module_name: "TestDB", skill: "testdb-readonly-query", required: true, access_mode: SkillAccessMode.Managed, delivery: SkillDeliveryState.Bound, policy_rule: "r1", policy_digest: "d", superseded: false))
+        j = skill_journal_add_assignment(j, SkillAssignmentEntry(assignment_id: "a3", run_id: "run-s9", parent_id: "main", agent_id: "agy-c", generation: 1, attempt: 1, provider: "antigravity", module_name: "docs", skill: "markdown-outline", required: true, access_mode: SkillAccessMode.ObserveOnly, delivery: SkillDeliveryState.Unknown, policy_rule: "r2", policy_digest: "d", superseded: false))
+        j = skill_journal_append_event(j, SkillJournalEvent(seq: 2, timestamp_ms: 20, invocation_id: "iv2", idempotency_key: "ik2", run_id: "run-s9", parent_id: "main", agent_id: "codex-c", generation: 1, attempt: 2, provider: "codex", module_name: "TestDB", skill: "testdb-readonly-query", skill_revision: "1", policy_rule: "r1", policy_digest: "d", tool_or_op: "query_case_attempts", file_or_symbol_id: "test_db.sdn", snapshot: "s18", decision_or_status: "completed", latency_ms: 3, evidence_source: "trusted_reader", replacement_command: "", debug_reason: ""))
+        j = skill_journal_append_event(j, SkillJournalEvent(seq: 1, timestamp_ms: 10, invocation_id: "iv1", idempotency_key: "ik1", run_id: "run-s9", parent_id: "main", agent_id: "agy-c", generation: 1, attempt: 1, provider: "antigravity", module_name: "docs", skill: "markdown-outline", skill_revision: "1", policy_rule: "r2", policy_digest: "d", tool_or_op: "pane_text", file_or_symbol_id: "README.md", snapshot: "", decision_or_status: "completed", latency_ms: 1, evidence_source: "pane_only", replacement_command: "", debug_reason: ""))
+        val sum = skill_journal_summary(j, "run-s9", true)
+        expect(sum.required_count).to_equal(3)
+        expect(sum.verified_count).to_equal(1)
+        expect(sum.unknown_count).to_equal(1)
+        expect(sum.coverage_denominator).to_equal(3)

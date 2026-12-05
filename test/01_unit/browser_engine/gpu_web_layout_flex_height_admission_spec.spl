@@ -1,0 +1,37 @@
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-004 — the GPU layout lane does not admit boxes whose CPU layout keeps LayoutUnit fractions it cannot: a percent height, a flex container with a definite height, and a flex container that centres or end-aligns its items.
+"""
+# @tag: unit, browser_engine, layout, gpu
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/layout/adapter.spl 80%
+use std.spec.*
+use std.common.structural.layout.{layout_execution_profile, LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.adapter.{web_layout_adapt_cpu_oracle}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_draw_ir_result}
+
+fn flex_page(container: text, item: text) -> text:
+    "<div style=\"height:61px\"><div style=\"" + container + "\"><div style=\"width:30px;" + item + "\"></div><div style=\"width:30px;height:21px\"></div></div></div>"
+
+# The UNSUPPORTED_TRACK bit of the first node whose display is `display`.
+fn fence_flag(page: text, display: text) -> i64:
+    val browser = simple_web_layout_render_html_draw_ir_result(page, 320, 240)
+    val execution = layout_execution_profile("serial_cpu", 50, 0, 0, 0, 0, 0, 0, 0)
+    val snapshot = web_layout_adapt_cpu_oracle(browser, 1, execution, 4).snapshot
+    for node in snapshot.nodes:
+        if node.semantics.display == display:
+            return node.semantics.gpu_admission_flags & LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK
+    -1
+
+describe "gpu_web layout flex cross-axis and percent-height admission":
+    it "admits a plain auto-height flex row":
+        expect(fence_flag(flex_page("display:flex", "height:10px"), "flex")).to_equal(0)
+
+    it "rejects a flex container that centres or end-aligns its items":
+        expect(fence_flag(flex_page("display:flex;align-items:center", "height:10px"), "flex")).to_equal(LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK)
+        expect(fence_flag(flex_page("display:flex;align-items:flex-end", "height:10px"), "flex")).to_equal(LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK)
+
+    it "rejects a flex container with a definite or percent height":
+        expect(fence_flag(flex_page("display:flex;height:30px", "height:10px"), "flex")).to_equal(LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK)
+        expect(fence_flag(flex_page("display:flex;height:50%", "height:10px"), "flex")).to_equal(LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK)
+
+    it "rejects a percent-height grid":
+        expect(fence_flag("<div style=\"height:61px\"><div style=\"display:grid;height:50%;grid-template-columns:40px 40px\"><div></div><div></div></div></div>", "grid")).to_equal(LAYOUT_GPU_ADMISSION_UNSUPPORTED_TRACK)

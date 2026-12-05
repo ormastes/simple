@@ -1,12 +1,22 @@
 # SDN CLI entrypoint.
-# Startup-light CLI surface for source-mode help and readiness probes.
+# Native query/inspection CLI (`tables`, `schema`, `keys`, `get`, `rows`, `next`,
+# `check`, `to-json`, `fmt`, read-only `shell`) plus shared log-mode contracts.
 
-use std.cli.cli_util (get_cli_args)
+use std.cli.cli_util.{get_cli_args}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
+use std.io.{file_read, file_exists}
 use std.log.{error}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.query.{
+    FileInspectResult, sdn_query_tables, sdn_query_schema, sdn_query_keys,
+    sdn_query_get, sdn_query_rows, file_inspect_render
+}
 
 val TOOL_NAME = "SDN CLI"
-val TOOL_VERSION = "0.1.0"
+val TOOL_VERSION = "0.2.0"
+
+extern fn stdin_read_char() -> text
 
 fn main() -> i64:
     val raw_args = get_cli_args()
@@ -26,7 +36,8 @@ fn main() -> i64:
             print "{TOOL_NAME} v{TOOL_VERSION}"
         return 0
 
-    if args.len() == 0:
+    val pos_args = _sdn_positional_args(args)
+    if pos_args.len() == 0:
         if log_opts.log_mode == "json":
             print "{\"command\":\"sdn\",\"status\":\"ready\",\"tool\":\"{TOOL_NAME}\",\"version\":\"{TOOL_VERSION}\"}"
         else:
@@ -34,10 +45,10 @@ fn main() -> i64:
             if progress != "":
                 print progress
             print "{TOOL_NAME} v{TOOL_VERSION}"
-            print "Ready for SDN command planning."
+            print "Ready for SDN queries."
         return 0
 
-    val op = args[0]
+    val op = pos_args[0]
     if not sdn_is_command(op):
         val message = "Unknown SDN command: {op}"
         if log_opts.log_mode == "json":
@@ -47,7 +58,7 @@ fn main() -> i64:
         return 1
 
     val required = sdn_required_arg_count(op)
-    if args.len() - 1 < required:
+    if pos_args.len() - 1 < required:
         val message = "Command {op} requires {required} argument(s)"
         if log_opts.log_mode == "json":
             print "{\"command\":\"sdn\",\"status\":\"error\",\"message\":\"{message}\"}"
@@ -55,14 +66,154 @@ fn main() -> i64:
             error("sdn", message)
         return 1
 
-    if log_opts.log_mode == "json":
-        print "{\"command\":\"sdn\",\"status\":\"planned\",\"operation\":\"{op}\",\"args\":{args.len() - 1}}"
-    else:
-        val progress = render_progress(log_opts.progress, 1, 1, "sdn-plan")
-        if progress != "":
-            print progress
-        print "SDN operation: {op}"
-        print "Argument count: {args.len() - 1}"
+    val fmt = _sdn_flag_val(args, "--format", if log_opts.log_mode == "json": "json" else: "table")
+    val plan_only = _sdn_has_flag(args, "--plan-only")
+    val file_path = pos_args[1]
+
+    if plan_only:
+        if log_opts.log_mode == "json":
+            print "{\"command\":\"sdn\",\"status\":\"planned\",\"operation\":\"{op}\",\"args\":{pos_args.len() - 1}}"
+        else:
+            print "SDN operation (planned_only): {op}"
+        return 0
+
+    if op == "set" or op == "from-json":
+        val msg = if op == "set": "SDN query CLI is read-only; use the owning domain mutation API for set" else: "from-json is unsupported on the read-only SDN query CLI"
+        if fmt == "json":
+            print "{\"status\":\"unsupported\",\"command\":\"sdn\",\"operation\":\"" + op + "\",\"diagnostic\":\"" + msg + "\"}"
+        else:
+            error("sdn", msg)
+        return 1
+
+    if not file_exists(file_path):
+        val msg = "File not found: " + file_path
+        if fmt == "json":
+            print "{\"status\":\"unavailable\",\"command\":\"sdn\",\"operation\":\"" + op + "\",\"diagnostic\":\"" + msg + "\"}"
+        else:
+            error("sdn", msg)
+        return 1
+
+    val content = file_read(file_path)
+    if op == "shell":
+        return _run_readonly_shell(file_path, content, fmt)
+
+    if op == "check":
+        match parse(content):
+            case Ok(_):
+                if fmt == "json":
+                    print "{\"status\":\"completed\",\"operation\":\"check\",\"path\":\"" + file_path + "\"}"
+                else:
+                    print "OK: " + file_path
+                return 0
+            case Err(e):
+                if fmt == "json":
+                    print "{\"status\":\"corrupt\",\"operation\":\"check\",\"diagnostic\":\"" + e.replace("\"", "\\\"") + "\"}"
+                else:
+                    error("sdn", e)
+                return 1
+
+    if op == "to-json" or op == "fmt":
+        match parse(content):
+            case Ok(v):
+                if op == "fmt":
+                    print sdn_encode_canonical(v)
+                else:
+                    val res = sdn_query_get(content, file_path, ".")
+                    print res.value_json
+                return 0
+            case Err(e):
+                error("sdn", e)
+                return 1
+
+    val res = _dispatch_query_op(op, pos_args, args, file_path, content)
+    print file_inspect_render(res, fmt)
+    if res.status == "completed" or res.status == "empty_completed":
+        return 0
+    1
+
+fn _dispatch_query_op(op: text, pos_args: [text], all_args: [text], file_path: text, content: text) -> FileInspectResult:
+    if op == "tables":
+        return sdn_query_tables(content, file_path)
+    if op == "keys":
+        return sdn_query_keys(content, file_path)
+    if op == "schema":
+        return sdn_query_schema(content, file_path, pos_args[2])
+    if op == "get":
+        return sdn_query_get(content, file_path, pos_args[2])
+    val table_name = pos_args[2]
+    val eq_col = _sdn_pair_flag_first(all_args, "--eq")
+    val eq_val = _sdn_pair_flag_second(all_args, "--eq")
+    val cols = _sdn_flag_val(all_args, "--columns", "")
+    val limit = _to_i64(_sdn_flag_val(all_args, "--limit", "50"), 50)
+    val cursor = _sdn_flag_val(all_args, "--cursor", "")
+    val scope = _sdn_flag_val(all_args, "--scope", "cli")
+    sdn_query_rows(content, file_path, table_name, eq_col, eq_val, cols, limit, cursor, scope)
+
+fn _read_shell_line() -> text:
+    var out = ""
+    while true:
+        val ch = stdin_read_char()
+        if ch == "" or ch == "\n":
+            return out
+        if ch != "\r":
+            out = out + ch
+    out
+
+fn _run_readonly_shell(file_path: text, content: text, initial_fmt: text) -> i64:
+    var mode = initial_fmt
+    var last_cursor = ""
+    var last_table = ""
+    var last_eq_col = ""
+    var last_eq_val = ""
+    var last_cols = ""
+    var last_limit: i64 = 50
+    print "SDN read-only shell: " + file_path + " (.help for commands)"
+    while true:
+        val line = _read_shell_line().trim()
+        if line == "" or line == ".quit" or line == ".exit":
+            break
+        if line == ".help":
+            print ".info .tables .schema TABLE .keys .get PATH .rows TABLE ... .next .mode FMT .quit"
+            continue
+        if line == ".info":
+            print file_inspect_render(sdn_query_tables(content, file_path), mode)
+            continue
+        if line == ".tables":
+            print file_inspect_render(sdn_query_tables(content, file_path), mode)
+            continue
+        if line == ".keys":
+            print file_inspect_render(sdn_query_keys(content, file_path), mode)
+            continue
+        if line.starts_with(".mode "):
+            mode = line.slice(6, line.byte_len()).trim()
+            print "mode=" + mode
+            continue
+        if line.starts_with(".schema "):
+            val tbl = line.slice(8, line.byte_len()).trim()
+            print file_inspect_render(sdn_query_schema(content, file_path, tbl), mode)
+            continue
+        if line.starts_with(".get "):
+            val q = line.slice(5, line.byte_len()).trim()
+            print file_inspect_render(sdn_query_get(content, file_path, q), mode)
+            continue
+        if line.starts_with(".rows "):
+            val parts = line.split(" ")
+            if parts.len() >= 2:
+                last_table = parts[1]
+                last_eq_col = _sdn_pair_flag_first(parts, "--eq")
+                last_eq_val = _sdn_pair_flag_second(parts, "--eq")
+                last_cols = _sdn_flag_val(parts, "--columns", "")
+                last_limit = _to_i64(_sdn_flag_val(parts, "--limit", "50"), 50)
+                val res = _dispatch_query_op("rows", ["rows", file_path, last_table], parts, file_path, content)
+                last_cursor = res.next_cursor
+                print file_inspect_render(res, mode)
+            continue
+        if line == ".next" and last_cursor != "" and last_table != "":
+            val res = sdn_query_rows(content, file_path, last_table, last_eq_col, last_eq_val, last_cols, last_limit, last_cursor, "cli")
+            last_cursor = res.next_cursor
+            print file_inspect_render(res, mode)
+            continue
+        print "Unknown shell command (read-only): " + line
     0
 
 fn print_help():
@@ -71,16 +222,22 @@ fn print_help():
     print "Usage: simple sdn <command> [args]"
     print ""
     print "Commands:"
-    print "  check <file>                Validate an SDN file"
-    print "  to-json <file>              Convert SDN to JSON"
-    print "  from-json <file>            Convert JSON to SDN"
-    print "  get <file> <path>           Get a value at path"
-    print "  set <file> <path> <value>   Set a value at path"
-    print "  fmt <file>                  Format an SDN file"
+    print "  tables <file>                     List tables in an SDN file"
+    print "  schema <file> <table>             Inspect table columns in declaration order"
+    print "  keys <file>                       List top-level keys and value types"
+    print "  get <file> <path>                 Get value at jq-like path (.a.b[0])"
+    print "  rows <file> <table> [opts]        Query table rows (--eq col val --columns a,b --limit N)"
+    print "  next <file> <table> --cursor TOK  Continue paginated query"
+    print "  shell <file>                      Open read-only interactive SDN shell"
+    print "  check <file>                      Validate an SDN file"
+    print "  to-json <file>                    Convert SDN to JSON"
+    print "  fmt <file>                        Format canonical SDN"
     print ""
     print "Options:"
-    print "  -h, --help                  Show this help message"
-    print "  -v, --version               Show version information"
+    print "  --format table|json|jsonl|sdn     Output format"
+    print "  --plan-only                       Emit planned status without executing"
+    print "  -h, --help                        Show this help message"
+    print "  -v, --version                     Show version information"
     print ""
     print "Shared log options:"
     for line in log_options_help():
@@ -93,15 +250,75 @@ fn print_help_with_progress(progress_mode: text):
     print_help()
 
 fn sdn_is_command(op: text) -> bool:
-    op == "check" or op == "to-json" or op == "from-json" or
+    op == "tables" or op == "schema" or op == "keys" or op == "rows" or op == "next" or
+        op == "shell" or op == "check" or op == "to-json" or op == "from-json" or
         op == "get" or op == "set" or op == "fmt"
 
 fn sdn_required_arg_count(op: text) -> i64:
-    if op == "get":
+    if op == "schema" or op == "get" or op == "rows" or op == "next":
         return 2
     if op == "set":
         return 3
     1
+
+fn _sdn_has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+fn _sdn_flag_val(args: [text], flag: text, default_val: text) -> text:
+    val prefix = flag + "="
+    var i = 0
+    while i < args.len():
+        if args[i].starts_with(prefix):
+            return args[i].slice(prefix.byte_len(), args[i].byte_len())
+        if args[i] == flag and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    default_val
+
+fn _sdn_pair_flag_first(args: [text], flag: text) -> text:
+    var i = 0
+    while i + 2 < args.len():
+        if args[i] == flag:
+            return args[i + 1]
+        i = i + 1
+    ""
+
+fn _sdn_pair_flag_second(args: [text], flag: text) -> text:
+    var i = 0
+    while i + 2 < args.len():
+        if args[i] == flag:
+            return args[i + 2]
+        i = i + 1
+    ""
+
+fn _sdn_positional_args(args: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--eq":
+            i = i + 3
+            continue
+        if a == "--format" or a == "--columns" or a == "--limit" or a == "--cursor" or a == "--scope":
+            i = i + 2
+            continue
+        if a.starts_with("--"):
+            i = i + 1
+            continue
+        out.push(a)
+        i = i + 1
+    out
+
+fn _to_i64(value: text, default_value: i64) -> i64:
+    if value == "":
+        return default_value
+    for ch in value:
+        if ch < "0" or ch > "9":
+            return default_value
+    int(value)
 
 fn sdn_is_log_option(arg: text) -> bool:
     arg == "--human" or arg == "--llm" or arg == "--json" or

@@ -1,6 +1,6 @@
-# SPipe hook event normalization.
+# SPipe hook event normalization (v1 preserved + typed v2 with child/compact phases).
 
-struct HookEvent:
+pub struct HookEvent:
     id: text
     client: text
     phase: text
@@ -13,7 +13,43 @@ struct HookEvent:
     prompt_excerpt: text
     raw_payload: text
 
-fn spipe_hook_normalize(provider: text, event: text, raw_payload: text, tool_name: text, cwd: text, repo: text, files_csv: text, diff: text, prompt_excerpt: text) -> HookEvent:
+pub struct HookEventV2:
+    schema_version: i64
+    invocation_id: text
+    idempotency_key: text
+    run_id: text
+    parent_id: text
+    child_id: text
+    generation: i64
+    attempt: i64
+    client: text
+    phase: text
+    event: text
+    tool_name: text
+    cwd: text
+    repo: text
+    files: [text]
+    windowed: bool
+    offset: i64
+    limit: i64
+    alias_target: text
+    stage: text
+    module_name: text
+    evidence_source: text
+
+pub struct HookDecisionV2:
+    decision: text
+    access_mode: text
+    file_role: text
+    matched_rule: text
+    policy_digest: text
+    required_skill: text
+    required_operation: text
+    replacement_command: text
+    reason: text
+    diagnostic_only: bool
+
+pub fn spipe_hook_normalize(provider: text, event: text, raw_payload: text, tool_name: text, cwd: text, repo: text, files_csv: text, diff: text, prompt_excerpt: text) -> HookEvent:
     val client = spipe_hook_normalize_provider(provider)
     HookEvent(
         id: _hook_id(client, event, tool_name),
@@ -29,12 +65,16 @@ fn spipe_hook_normalize(provider: text, event: text, raw_payload: text, tool_nam
         raw_payload: raw_payload
     )
 
-fn spipe_hook_normalize_provider(provider: text) -> text:
+pub fn spipe_hook_normalize_provider(provider: text) -> text:
     val p = provider.to_lower().trim()
     if p.contains("claude"):
         return "claude"
     if p.contains("codex") or p.contains("openai") or p.contains("gpt"):
         return "codex"
+    if p.contains("antigravity") or p == "agy" or p.starts_with("agy-") or p.starts_with("agy_"):
+        return "antigravity"
+    if p.contains("kimi") or p.contains("moonshot"):
+        return "kimi"
     if p.contains("gemini") or p.contains("google"):
         return "gemini"
     if p.contains("cursor"):
@@ -43,14 +83,20 @@ fn spipe_hook_normalize_provider(provider: text) -> text:
         return "generic"
     p
 
-fn spipe_hook_phase(client: text, event: text) -> text:
-    val e = event.to_lower()
+pub fn spipe_hook_phase(client: text, event: text) -> text:
+    val e = event.to_lower().trim()
     if e == "pretooluse" or e == "tool_start" or e == "pre_tool":
         return "pre_tool"
     if e == "posttooluse" or e == "tool_finish" or e == "post_tool":
         return "post_tool"
     if e == "posttoolusefailure" or e == "tool_error" or e == "tool_failure":
         return "post_tool"
+    if e == "subagentstart" or e == "subagent_start" or e == "child_start":
+        return "child_start"
+    if e == "subagentstop" or e == "subagent_stop" or e == "child_stop":
+        return "child_stop"
+    if e == "precompact" or e == "context_compact" or e == "session_resume":
+        return "context_compact"
     if e == "userpromptsubmit" or e == "prompt_submit":
         return "pre_prompt"
     if e == "sessionstart" or e == "session_start":
@@ -67,7 +113,7 @@ fn spipe_hook_phase(client: text, event: text) -> text:
         return "post_edit"
     "generic"
 
-fn spipe_hook_render(event: HookEvent) -> text:
+pub fn spipe_hook_render(event: HookEvent) -> text:
     var parts: [text] = []
     parts.push("@hook v=1 id=\"{event.id}\" client={event.client} phase={event.phase} event=\"{event.event}\"")
     if event.tool_name != "":
@@ -84,20 +130,108 @@ fn spipe_hook_render(event: HookEvent) -> text:
         parts.push("@raw_payload present=true")
     parts.join("\n")
 
-fn spipe_hook_event(provider: text, event: text, raw_payload: text, tool_name: text, cwd: text, repo: text, files_csv: text, diff: text, prompt_excerpt: text) -> text:
+pub fn spipe_hook_event(provider: text, event: text, raw_payload: text, tool_name: text, cwd: text, repo: text, files_csv: text, diff: text, prompt_excerpt: text) -> text:
     spipe_hook_render(spipe_hook_normalize(provider, event, raw_payload, tool_name, cwd, repo, files_csv, diff, prompt_excerpt))
 
-fn spipe_hook_rules(provider: text) -> text:
+pub fn spipe_hook_rules(provider: text) -> text:
     val p = spipe_hook_normalize_provider(provider)
     if p == "claude":
-        return "PreToolUse=pre_tool\nPostToolUse=post_tool\nPostToolUseFailure=post_tool\nUserPromptSubmit=pre_prompt\nSessionStart=session_start\nSessionEnd=session_end\nStop=session_end"
+        return "SessionStart=session_start\nSubagentStart=child_start\nSubagentStop=child_stop\nPreCompact=context_compact\nPreToolUse=pre_tool\nPostToolUse=post_tool\nPostToolUseFailure=post_tool\nUserPromptSubmit=pre_prompt\nSessionEnd=session_end\nStop=session_end"
     if p == "codex":
-        return "session_start=session_start\ntool_start=pre_tool\ntool_finish=post_tool\nturn_finish=post_turn\nsession_end=session_end"
+        return "SessionStart=session_start\nSubagentStart=child_start\nSubagentStop=child_stop\nPreToolUse=pre_tool\nPostToolUse=post_tool\nsession_start=session_start\ntool_start=pre_tool\ntool_finish=post_tool\nturn_finish=post_turn\nsession_end=session_end"
+    if p == "antigravity":
+        return "session_start=session_start\nchild_start=child_start\nchild_stop=child_stop\npre_tool=pre_tool\npost_tool=post_tool\npre_prompt=pre_prompt\nsession_end=session_end"
+    if p == "kimi":
+        return "session_start=session_start\nsubagent_start=child_start\nsubagent_stop=child_stop\npre_tool=pre_tool\npost_tool=post_tool\ncontext_compact=context_compact\nsession_end=session_end"
     if p == "gemini":
         return "session_start=session_start\ntool_start=pre_tool\ntool_finish=post_tool\nprompt_submit=pre_prompt\nsession_end=session_end"
     if p == "cursor":
         return "prompt_submit=pre_prompt\ntool_start=pre_tool\ntool_finish=post_tool\npre_edit=pre_edit\npost_edit=post_edit"
-    "pre_tool=pre_tool\npost_tool=post_tool\npre_prompt=pre_prompt\npost_edit=post_edit\npre_commit=pre_commit"
+    "pre_tool=pre_tool\npost_tool=post_tool\nchild_start=child_start\nchild_stop=child_stop\npre_prompt=pre_prompt\npost_edit=post_edit\npre_commit=pre_commit"
+
+pub fn spipe_hook_normalize_v2(
+    provider: text,
+    event: text,
+    tool_name: text,
+    run_id: text,
+    parent_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64,
+    seq: i64,
+    cwd: text,
+    repo: text,
+    files_csv: text,
+    windowed: bool,
+    offset: i64,
+    limit: i64,
+    alias_target: text,
+    stage: text,
+    module_name: text
+) -> HookEventV2:
+    val client = spipe_hook_normalize_provider(provider)
+    val phase = spipe_hook_phase(client, event)
+    val agent_part = if child_id != "": child_id else: (if parent_id != "": parent_id else: "main")
+    val r_part = if run_id != "": run_id else: "run0"
+    val inv_id = client + ":" + r_part + ":" + agent_part + ":g" + generation.to_text() + ":a" + attempt.to_text() + ":s" + seq.to_text() + ":" + event.replace(" ", "_") + ":" + tool_name.replace(" ", "_")
+    val idem_key = r_part + "|" + agent_part + "|" + generation.to_text() + "|" + attempt.to_text() + "|" + seq.to_text() + "|" + phase
+    HookEventV2(
+        schema_version: 2,
+        invocation_id: inv_id,
+        idempotency_key: idem_key,
+        run_id: run_id,
+        parent_id: parent_id,
+        child_id: child_id,
+        generation: generation,
+        attempt: attempt,
+        client: client,
+        phase: phase,
+        event: event,
+        tool_name: tool_name,
+        cwd: cwd,
+        repo: repo,
+        files: _csv(files_csv),
+        windowed: windowed,
+        offset: offset,
+        limit: limit,
+        alias_target: alias_target,
+        stage: stage,
+        module_name: module_name,
+        evidence_source: "diagnostic_hook"
+    )
+
+pub fn spipe_hook_render_v2(event: HookEventV2) -> text:
+    var parts: [text] = []
+    parts.push("@hook v=2 invocation_id=\"{event.invocation_id}\" idempotency_key=\"{event.idempotency_key}\" client={event.client} phase={event.phase} event=\"{event.event}\"")
+    parts.push("@identity run=\"{event.run_id}\" parent=\"{event.parent_id}\" child=\"{event.child_id}\" generation={event.generation} attempt={event.attempt} evidence_source={event.evidence_source}")
+    if event.tool_name != "":
+        parts.push("@tool name=\"{event.tool_name}\" windowed={event.windowed} offset={event.offset} limit={event.limit}")
+    if event.files.len() > 0:
+        parts.push("@files " + event.files.join(" "))
+    if event.alias_target != "":
+        parts.push("@alias target=\"{event.alias_target}\"")
+    if event.stage != "" or event.module_name != "":
+        parts.push("@scope stage=\"{event.stage}\" module=\"{event.module_name}\"")
+    parts.join("\n")
+
+fn _json_q(s: text) -> text:
+    var out = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "").replace("\t", " ")
+    "\"" + out + "\""
+
+pub fn spipe_hook_decision_to_json(d: HookDecisionV2) -> text:
+    val diag = if d.diagnostic_only: "true" else: "false"
+    "{" +
+        "\"decision\":" + _json_q(d.decision) + "," +
+        "\"access_mode\":" + _json_q(d.access_mode) + "," +
+        "\"file_role\":" + _json_q(d.file_role) + "," +
+        "\"matched_rule\":" + _json_q(d.matched_rule) + "," +
+        "\"policy_digest\":" + _json_q(d.policy_digest) + "," +
+        "\"required_skill\":" + _json_q(d.required_skill) + "," +
+        "\"required_operation\":" + _json_q(d.required_operation) + "," +
+        "\"replacement_command\":" + _json_q(d.replacement_command) + "," +
+        "\"reason\":" + _json_q(d.reason) + "," +
+        "\"diagnostic_only\":" + diag +
+    "}"
 
 fn _hook_id(client: text, event: text, tool_name: text) -> text:
     var key = client + ":" + event

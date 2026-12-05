@@ -1,0 +1,156 @@
+# Universal read-only file inspector (`simple inspect FILE [--format ...]`).
+# Resolves file role via SPipe policy registry and builds a static outline
+# with zero code execution, database mutation, or .csm reseal side effects.
+
+use std.cli.cli_util.{get_cli_args}
+use std.io.{file_read, file_exists}
+use std.nogc_sync_mut.spipe.file_role_registry.{
+    FileRoleDescriptor, spipe_default_file_role_registry, spipe_resolve_file_role
+}
+use std.common.sdn.query.{
+    FileInspectResult, sdn_compute_snapshot_token, sdn_query_tables, sdn_query_keys, file_inspect_render
+}
+
+fn _flag_val(args: [text], flag: text, default_val: text) -> text:
+    val prefix = flag + "="
+    var i = 0
+    while i < args.len():
+        if args[i].starts_with(prefix):
+            return args[i].slice(prefix.byte_len(), args[i].byte_len())
+        if args[i] == flag and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    default_val
+
+fn _first_positional(args: [text]) -> text:
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--format" or a == "--alias":
+            i = i + 2
+            continue
+        if a.starts_with("-"):
+            i = i + 1
+            continue
+        return a
+    ""
+
+fn _bounded_probe(content: text) -> text:
+    if content.byte_len() <= 512:
+        return content
+    content.slice(0, 512)
+
+fn _outline_rows_for_content(desc: FileRoleDescriptor, content: text) -> [[text]]:
+    var rows: [[text]] = []
+    if desc.kind == "sdn.seal_sidecar":
+        val assoc = if desc.normalized_path.ends_with(".csm"): desc.normalized_path.slice(0, desc.normalized_path.byte_len() - 4) else: desc.normalized_path
+        val state = if content.trim() == "": "empty_valid_sidecar" else: "populated"
+        rows.push(["associated_sdn", assoc])
+        rows.push(["sidecar_state", state])
+        rows.push(["seal_action", "read_only_never_reseals"])
+        return rows
+    if desc.kind == "binary.smf" or desc.kind == "binary.swbc" or desc.kind == "binary.unknown" or desc.kind == "sdn.corrupt_binary":
+        rows.push(["bytes", content.byte_len().to_text()])
+        rows.push(["execution", "disabled_static_only"])
+        return rows
+    var count: i64 = 0
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t == "":
+            continue
+        if desc.role == "markdown" and t.starts_with("#"):
+            rows.push(["heading", t])
+            count = count + 1
+        elif (desc.role == "simple_source" or desc.kind == "simple.spec") and (t.starts_with("fn ") or t.starts_with("pub fn ") or t.starts_with("struct ") or t.starts_with("pub struct ") or t.starts_with("describe ") or t.starts_with("it ")):
+            rows.push(["symbol", t])
+            count = count + 1
+        elif desc.role == "shell.script" or desc.kind == "shell.script":
+            if t.starts_with("#!") or t.contains("()") or t.starts_with("fn "):
+                rows.push(["script_item", t])
+                count = count + 1
+        if count >= 25:
+            break
+    if rows.len() == 0:
+        rows.push(["kind", desc.kind])
+        rows.push(["dialect", desc.dialect])
+        rows.push(["reader", desc.reader])
+        rows.push(["access_mode", desc.access_mode])
+    rows
+
+pub fn inspect_file_static(path: text, content: text, alias_target: text) -> FileInspectResult:
+    val reg = spipe_default_file_role_registry()
+    val probe = _bounded_probe(content)
+    val desc = spipe_resolve_file_role(reg, path, probe, alias_target)
+    val snap = sdn_compute_snapshot_token(content)
+
+    if desc.role == "invalid_path":
+        return FileInspectResult(
+            status: "denied", kind: desc.kind, operation: "inspect", path: path, snapshot: snap,
+            columns: [], rows: [], value_json: "null", returned: 0, truncated: false,
+            next_cursor: "", receipt_id: "op-inspect-denied", original_exit_code: 1,
+            diagnostic: desc.explain, next_commands: []
+        )
+
+    if desc.kind == "sdn.corrupt_binary":
+        return FileInspectResult(
+            status: "corrupt", kind: desc.kind, operation: "inspect", path: path, snapshot: snap,
+            columns: [], rows: [], value_json: "null", returned: 0, truncated: false,
+            next_cursor: "", receipt_id: "op-inspect-corrupt", original_exit_code: 1,
+            diagnostic: "corrupt SDN: binary header detected; never downgraded to generic text",
+            next_commands: []
+        )
+
+    if desc.reader == "sdn" and desc.kind != "sdn.notebook" and desc.kind != "sdn.ui":
+        val tbl_res = sdn_query_tables(content, desc.normalized_path)
+        if tbl_res.status == "corrupt":
+            return tbl_res
+        if tbl_res.returned > 0:
+            return FileInspectResult(
+                status: "completed", kind: desc.kind, operation: "inspect", path: desc.normalized_path,
+                snapshot: tbl_res.snapshot, columns: ["table", "columns", "rows"], rows: tbl_res.rows,
+                value_json: "null", returned: tbl_res.returned, truncated: false, next_cursor: "",
+                receipt_id: tbl_res.receipt_id, original_exit_code: 0, diagnostic: desc.explain,
+                next_commands: [desc.replacement_command] + tbl_res.next_commands
+            )
+        val key_res = sdn_query_keys(content, desc.normalized_path)
+        return FileInspectResult(
+            status: key_res.status, kind: desc.kind, operation: "inspect", path: desc.normalized_path,
+            snapshot: key_res.snapshot, columns: key_res.columns, rows: key_res.rows,
+            value_json: "null", returned: key_res.returned, truncated: false, next_cursor: "",
+            receipt_id: key_res.receipt_id, original_exit_code: 0, diagnostic: desc.explain,
+            next_commands: [desc.replacement_command]
+        )
+
+    val outline = _outline_rows_for_content(desc, content)
+    FileInspectResult(
+        status: "completed", kind: desc.kind, operation: "inspect", path: desc.normalized_path,
+        snapshot: snap, columns: ["item", "detail"], rows: outline, value_json: "null",
+        returned: outline.len(), truncated: false, next_cursor: "",
+        receipt_id: "op-inspect-" + snap, original_exit_code: 0, diagnostic: desc.explain,
+        next_commands: [desc.replacement_command]
+    )
+
+pub fn inspect_run(args: [text]) -> i64:
+    if args.len() == 0 or args[0] == "-h" or args[0] == "--help":
+        print "Usage: simple inspect <file> [--format table|json|jsonl|sdn] [--alias PATH]"
+        return 0
+    val fmt = _flag_val(args, "--format", "table")
+    val alias_target = _flag_val(args, "--alias", "")
+    val path = _first_positional(args)
+    if path == "":
+        print "simple inspect: missing <file>"
+        return 1
+    if not file_exists(path):
+        print "{\"status\":\"unavailable\",\"operation\":\"inspect\",\"path\":\"" + path + "\",\"diagnostic\":\"file not found\"}"
+        return 1
+    val content = file_read(path)
+    val res = inspect_file_static(path, content, alias_target)
+    print file_inspect_render(res, fmt)
+    if res.status == "completed" or res.status == "empty_completed":
+        return 0
+    1
+
+fn main() -> i64:
+    inspect_run(get_cli_args())
+
+export inspect_file_static, inspect_run
