@@ -24,7 +24,7 @@ use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession, cuda_result_name}
 use std.gpu.engine2d.backend_cuda_lcd.{CudaFontLcdState, CUDA_FONT_LCD_ARTIFACT_IDENTITY}
 use std.gc_async_mut.cuda.{cuda_available, cuda_init, cuda_device_count, cuda_device_name, cuda_memcpy_htod, cuda_memcpy_dtoh, cuda_launch_kernel, CUDA_SUCCESS}
 use std.common.gpu.font_atlas_composite.{font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_destination_origin}
-use std.gpu.engine2d.helpers_text.{text_transparent_blit_buffer}
+use std.gpu.engine2d.helpers_text.{TextBlitCache}
 use std.gpu.engine2d.backend_emu.{emu_draw_gradient_rect}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_batch_atlas_owner_identity}
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
@@ -543,6 +543,7 @@ class CudaBackend:
     mirror_current: bool
     last_probe: BackendProbeResult
     ctx_retry: bool   # caller named CUDA: retry a transient cuCtxCreate OOM; candidate-iterating auto probes set false
+    text_cache: TextBlitCache  # per-backend bounded label cache
 
     static fn create() -> CudaBackend:
         CudaBackend(
@@ -587,7 +588,8 @@ class CudaBackend:
             device_current: false,
             mirror_current: true,
             last_probe: BackendProbeResult.unavailable("cuda", "not probed"),
-            ctx_retry: true
+            ctx_retry: true,
+            text_cache: TextBlitCache.new()
         )
 
     me init_with_session(width: i32, height: i32, session: CudaSession) -> bool:
@@ -1553,7 +1555,7 @@ impl RenderBackend for CudaBackend:
             self.mirror.draw_text(x, y, text_val, color, font_size)
             self._finish_cpu_path_op("draw_text")
             return
-        val text_buf = text_transparent_blit_buffer(text_val, color, font_size)
+        val text_buf = self.text_cache.transparent_blit_buffer(text_val, color, font_size)
         if text_buf.is_empty():
             return
         # The nonzero kernel copies glyph pixels; SoftwareBackend blends a
