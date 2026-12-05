@@ -308,8 +308,8 @@ use lazy app.tools.heavy.*          # glob
     literals (numbers, plain strings, `true` / `false` / `None` / `nil`, a
     unary minus, list / tuple / dict brackets, earlier literal globals, and
     `T(...)` of a struct or class of the same module with no `new` /
-    `__init__` / `init` / `constructor` member, decorator or (under the
-    default `full` scan) field default that runs code, whose arguments
+    `__init__` / `init` / `constructor` member, decorator or field default
+    that runs code, whose arguments
     are these or the module's function names); a column-0
     line the scan does not recognise (a bodiless `mod a.b` only declares `b`;
     any other top-level statement (a call, `print`, a compound assignment),
@@ -321,12 +321,17 @@ use lazy app.tools.heavy.*          # glob
   - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0` (the tree is then not
     scanned).
 
-  `SIMPLE_LAZY_SCAN` sets how much of that tree the scan reads. `full` (the
-  default) also reads struct and class field defaults: a field default that
-  runs code makes `T(...)` of that type count as code. `fast` skips field
-  defaults, so it drops that check: a module whose only effect is such a
-  default stays deferred, where an eager `use` would run the default. Any
-  other value prints a warning and means `full`.
+  `SIMPLE_LAZY_SCAN=full` (the default) does all of the above.
+  `SIMPLE_LAZY_SCAN=fast` is an opt-in for speed: it skips the tree scan and
+  guards only the names the `use lazy` line binds. It drops every check that
+  needs the scan, so an unused lazy module stays deferred, and its load-time
+  effects do not run, even when it has a foreign `impl` or trait default
+  method reached by method name, a root or runtime-named function, a global
+  initializer that runs code, a `T(...)` whose type has a construction hook
+  or a field default that runs code, a `literal fn`, an inline `mod` body, or
+  text the scan cannot read. It also stops guarding the top-level names of
+  that tree, so code that names one of them without importing it no longer
+  forces the eager load. Any other value prints a warning and means `full`.
 
   A nested module's lazy target is still read for signature types. On the
   JIT lane a module's top-level statements other than bare `NAME = value`
