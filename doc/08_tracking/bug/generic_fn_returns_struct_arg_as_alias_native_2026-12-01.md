@@ -221,13 +221,56 @@ decision of 2026-11-29; fixed, see
   `lowering_expr_call.rs`, `lowering_expr_method.rs` and the pure-Simple twin;
   est. 600-1000 lines plus Stage 2. Recommended order: do (a) first as its own
   bug (it is wrong for concrete types today).
-- **`any` and unannotated parameters** also erase to ANY and still alias on
-  JIT/native while the interpreter copies: `fn ident_u(x): x` gives `u=5`
-  after `set_len(x): x.length = 5` on JIT/native vs `u=1 a=1` in the
-  interpreter. Deliberately left out of this fix (existing native code may
-  depend on it; no Stage 2 run here).
-- **Indirect / closure calls** (`val f = \x: x; f(b)`) still alias
-  (`lambda=7` vs interpreter `1`).
+- **`any`, unannotated and closure parameters -- CLOSED statically 2026-12-05
+  (owner: no struct header word / runtime-kind copy ABI).** All three were
+  "JIT/native alias, interpreter copies"; each is now settled where the type is
+  statically known, never by a runtime kind test:
+  1. **Unannotated param** (`fn ident_u(x): x`) is an implicit type variable:
+     `param_target_key` (`mir/lower/generic_type_subst.rs`) keys it `$name`, so
+     `infer_value_struct_targets` / `struct_param_types` treat it exactly like
+     `x: T` and a value-struct argument goes through the existing
+     `$__spec_N` path (entry copy in the specialization). i64/f64/text/class/
+     unknown arguments keep the one erased body. `ident_u(a)` mutated through
+     the result and `set_len_u(a)` now leave `a` alone.
+  2. **Closure / indirect call** (`val f = \x: x; f(b)`): at an indirect call
+     whose signature is not declared (a lambda local) or whose slot is ANY, a
+     value-struct argument is snapshotted at the call site
+     (`copy_if_value_type`, `lowering_expr_call.rs`). Class/int/text and
+     declared-typed slots are untouched. Cost: the copy is owned by nobody
+     (+1 block per call, documented leak, never a free, so no double-free
+     risk). Not covered: a `fn` value called by global name
+     (`function_value_globals` arm) and a closure stored in a field/element
+     called as a method.
+  3. **`any` param** (`fn set_len(x: any)`) in SAFE code: a call that passes a
+     value struct to an `any`-declared slot is a compile error
+     `E-ANY-VALUE-STRUCT` (HIR `lower_call`, next to the None-to-non-optional
+     check; same-module/flattened-unit callees, free fns). Inside `unsafe` the
+     old aliasing stays by contract. `SIMPLE_ANY_VALUE_STRUCT=warn` downgrades
+     it to a warning. In non-strict JIT the error makes the module fall back to
+     the interpreter (which copies), so no wrong result either way.
+  Break count for the error in `src/`: 0 sites found. Whole-tree lowering is
+  not reachable from the seed (`compile` stops on unrelated semantic errors;
+  `native-build` lowers per module so a cross-module `any` callee is not seen),
+  so this is a lower bound: `any`-param declarations are 437 in 81 files
+  (420 free fns, 17 methods; 77 json, 63 yaml, 54 spipe_knowledge, 40 itf, ...
+  value-node helpers, not struct consumers), the warning mode printed 0 hits
+  over the `compile`/`native-build` runs of cli main, bootstrap_main, mcp main,
+  test_runner_main, native_build_main, lsp main and three json/yaml specs
+  (several of those fell back before full lowering). A cross-module call in a
+  per-module native build is NOT caught (callee param kind is not visible);
+  a semantic pass in the pure-Simple checker is the full home.
+  Evidence: `jit_error_paths_parity.rs` `unannotated_param_copies_a_value_struct_like_the_interpreter`,
+  `closure_call_copies_a_value_struct_argument`,
+  `value_struct_to_any_param_is_rejected_in_safe_code_only` (red 0/3 -> green
+  3/3; 91/91 in the file). Live blocks (`LD_PRELOAD` shim, native, 100,000
+  calls, base seed `177306fb0314` -> new `ca6fa8d07ac7`): unannotated 14 -> 100,014
+  (values 1000000/a=5 -> 800000/a=1 = interpreter; equals the explicit
+  `<T>` twin 100,014, the concrete twin frees to 13), closure 16 -> 100,016
+  (values b=9 -> b=1), `any` in `unsafe` 10 -> 10 (still aliases, a=5).
+  Open: the returned copy of a specialization is not released by the caller
+  (same as explicit generics); the pure-Simple twin has none of this (Stage 2
+  not run); the interpreter returns nil for `val n = ident_u(4)` (scalar
+  through an unannotated identity) while JIT answers 4.
 - **Callee HIR not visible.** A generic callee not in `hir_functions_by_name`,
   or a name with co-compiled duplicates, gets no copy. An imported generic fn
   IS visible (probed above).

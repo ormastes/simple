@@ -1161,3 +1161,47 @@ fn generic_fresh_struct_array_drop_and_escapes_match_interpreter() {
     assert_eq!(interp.stdout, "acc=439950 a=3 all=300\n");
     assert_eq!(jit.stdout, interp.stdout);
 }
+
+/// An unannotated parameter is an implicit type variable: a value struct
+/// passed to it is instantiated like `T`, so the entry copy applies and the
+/// callee can neither alias nor mutate the caller's value on JIT/native.
+/// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+#[test]
+fn unannotated_param_copies_a_value_struct_like_the_interpreter() {
+    assert_success_parity(
+        "unannotated_struct.spl",
+        "struct Memo:\n    length: i64\n\nfn ident_u(x):\n    x\n\nfn set_len_u(x):\n    x.length = 5\n    0\n\nfn main():\n    var a = Memo(length: 1)\n    var u = ident_u(a)\n    u.length = 7\n    print \"u={u.length} a={a.length}\"\n    set_len_u(a)\n    print \"a={a.length}\"\n",
+        "u=7 a=1\na=1\n",
+    );
+}
+
+/// A value struct handed to a closure (an indirect call whose parameter is
+/// unannotated) is snapshotted at the call site, as the interpreter does at
+/// bind. Class, int and text arguments stay as they were.
+#[test]
+fn closure_call_copies_a_value_struct_argument() {
+    assert_success_parity(
+        "lambda_struct.spl",
+        "struct Memo:\n    length: i64\n\nclass Box:\n    n: i64\n\nfn main():\n    var b = Memo(length: 1)\n    val f = \\x: x\n    var c = f(b)\n    c.length = 9\n    print \"c={c.length} b={b.length}\"\n    val k = Box(n: 1)\n    val g = \\y: y\n    val kk = g(k)\n    kk.n = 4\n    print \"class={k.n}\"\n    print \"int={f(3) + 1}\"\n",
+        "c=9 b=1\nclass=4\nint=4\n",
+    );
+}
+
+/// Safe code may not hand a value struct to an `any` parameter: the erased
+/// slot has no static type to copy by, so JIT/native would alias it. Inside
+/// `unsafe` the old aliasing stays.
+#[test]
+fn value_struct_to_any_param_is_rejected_in_safe_code_only() {
+    let safe = "struct Memo:\n    length: i64\n\nfn set_len(x: any):\n    x.length = 5\n\nfn main():\n    var a = Memo(length: 1)\n    set_len(a)\n    print \"a={a.length}\"\n";
+    let jit = run("jit", "any_struct_safe.spl", safe);
+    assert_ne!(jit.code, Some(0), "safe code must be rejected; stdout: {}", jit.stdout);
+    assert!(
+        jit.stderr.contains("value struct") && jit.stderr.contains("`any`"),
+        "diagnostic missing: {}",
+        jit.stderr
+    );
+    let in_unsafe = "struct Memo:\n    length: i64\n\nfn set_len(x: any):\n    x.length = 5\n\nfn main():\n    var a = Memo(length: 1)\n    unsafe:\n        set_len(a)\n    print \"a={a.length}\"\n";
+    let jit = run("jit", "any_struct_unsafe.spl", in_unsafe);
+    assert_eq!(jit.code, Some(0), "unsafe keeps the old aliasing: {}", jit.stderr);
+    assert_eq!(jit.stdout, "a=5\n");
+}
