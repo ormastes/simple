@@ -323,7 +323,14 @@ separators or `..` and equal comparisons are rejected without publishing.
   `engine2d_stroked_rrect_corner_blocks` walks the four corners on a
   6k x 6k proxy box with the real box's blitter flags. Disabled buttons and
   text fields keep the old path (unmeasured / aliased). Not modelled: a
-  corner straddling a raster tile edge.
+  corner straddling a raster tile edge. At 2x and 3x (2026-12-05,
+  button_frame_dpr2_dpr3_chrome159_spec) the frames of `<button>`,
+  `<input type=submit>` and an empty `<button>` (the whole-mask blitter at
+  2x) have 0 px over tolerance 8 against Chrome, max delta 2, including the
+  1.5 px inset at k = 3. The LABELS at 2x/3x are off (Alpha 255 / 515 px)
+  because LCD glyphs of 48 device px or less are light-hinted at every
+  scale while Chrome drops hinting above DSF 1:
+  `doc/08_tracking/bug/lcd_text_hinted_at_dpr2_dpr3_2026-12-05.md`.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
@@ -433,7 +440,14 @@ separators or `..` and equal comparisons are rejected without publishing.
   through one AAA fill: summing convex parts or subtracting an inner oval
   left 17 px a part at 4x (`engine2d_stroked_rrect_path`, `_fcc_mark_path`).
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
-  before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
+  before it). Before 2026-12-05 a page whose only text was form-control
+  labels (`<input>` value, `<select>` option, `<textarea>`) had no flow text,
+  so the 1x router (`_simple_web_engine2d_render_html_pixels_resolved`) sent
+  it to the software raster lane and its labels came out GRAY (R = G = B,
+  535 px off Chrome). That is why older probe pages carry a dummy
+  `<div>x</div>`. Such pages now take the Draw IR lane
+  (`_simple_web_engine2d_control_label_document`,
+  control_only_page_lcd_label_chrome159_spec). In the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.
 - Chrome's tiled CPU raster is already ported: `draw_ir_box_effects.spl`
   (`_E2D_TILE_PITCH` 254, `_e2d_path_clip_open` = SkEdgeClipper). Any AAA
