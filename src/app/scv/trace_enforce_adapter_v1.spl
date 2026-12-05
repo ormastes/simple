@@ -1,0 +1,60 @@
+#![allow(primitive_api)] # SCV trace enforcement adapter exposes exit codes, counts, and freeze/landing flags
+"""SCV record/freeze enforcement adapter using the Carbon DOD traceability kernel."""
+# @req REQ-TRC-SCV-001
+
+use std.common.traceability.enforce_types_v1.{
+    TraceEnforceDeltaV1, TraceEnforceVerdictV1, TraceLegacyBaselineEntryV1,
+    trace_enforce_diagnostics_sdn_v1
+}
+use std.common.traceability.enforce.prefix_table_v1.{trace_default_prefix_table_v1}
+use std.common.traceability.enforce.registry_index_v1.{
+    TraceRegistryIndexV1, trace_registry_index_empty_v1
+}
+use std.common.traceability.enforce.delta_eval_v1.{trace_enforce_eval_delta_v1}
+
+pub struct ScvTraceGateResultV1:
+    verdict: TraceEnforceVerdictV1
+    freeze_allowed: bool
+    preview_incomplete: bool
+    sdn_report: text
+
+pub fn scv_trace_enforce_eval_v1(
+    index: TraceRegistryIndexV1,
+    baseline: [TraceLegacyBaselineEntryV1],
+    delta: TraceEnforceDeltaV1,
+    is_freeze: bool
+) -> ScvTraceGateResultV1:
+    """Evaluate SCV changed-path delta (works with or without .git).
+
+    On freeze (`is_freeze == true`), any violation (`exit_code == 1`) or missing index
+    (`exit_code == 2`) blocks freeze. On private preview (`is_freeze == false`), a missing
+    index marks `preview_incomplete = true` explicitly rather than reporting clean.
+    """
+    val table = trace_default_prefix_table_v1()
+    val verdict = trace_enforce_eval_delta_v1(table, index, baseline, delta, is_freeze)
+    val incomplete = verdict.exit_code == 2
+    val allowed = verdict.exit_code == 0
+    val sdn = trace_enforce_diagnostics_sdn_v1(verdict)
+    ScvTraceGateResultV1(
+        verdict: verdict,
+        freeze_allowed: allowed,
+        preview_incomplete: incomplete,
+        sdn_report: sdn
+    )
+
+pub fn scv_trace_enforce_cli_paths_v1(changed_paths: [text], is_freeze: bool, index_available: bool) -> i64:
+    val index = trace_registry_index_empty_v1(index_available)
+    val delta = TraceEnforceDeltaV1(
+        snapshot_id: "scv:delta",
+        base_snapshot_id: "scv:base",
+        added_paths: changed_paths,
+        modified_paths: [],
+        deleted_paths: [],
+        renamed_pairs: [],
+        policy_or_schema_changed: false
+    )
+    val res = scv_trace_enforce_eval_v1(index, [], delta, is_freeze)
+    print res.sdn_report
+    res.verdict.exit_code
+
+export ScvTraceGateResultV1, scv_trace_enforce_eval_v1, scv_trace_enforce_cli_paths_v1

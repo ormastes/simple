@@ -1,0 +1,85 @@
+"""Caret GUI Traceability Explorer & Evidence Panel HTML renderer."""
+# @req REQ-CARET-TRC-V2-001 REQ-CARET-TRC-V2-002
+
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.selection_v1.{TraceRevisionPinModeV1}
+use std.common.traceability.coverage_v1.{trace_coverage_format_v1}
+use app.editor.trace_view_host.{TraceEvidenceBundleV2, view_host_render_evidence_lines_v2}
+use app.llm_caret.workbench.gui_a11y.{a11y_attrs}
+use app.traceability.query_scenario_matrix_v1.{cell_hit_status_name}
+
+fn _esc(value: text) -> text:
+    var out = value.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out
+
+fn _overlay_chips(declared: bool, changed: bool, executed: bool, failed: bool, arch_viol: bool) -> text:
+    var chips = ""
+    if declared:
+        chips = chips + "<span class='ov-chip ov-declared'>[D] Declared</span>"
+    if changed:
+        chips = chips + "<span class='ov-chip ov-changed'>[&Delta;] Changed</span>"
+    if executed:
+        chips = chips + "<span class='ov-chip ov-observed'>[&bull;] Observed</span>"
+    if failed:
+        chips = chips + "<span class='ov-chip ov-failed'>[&times;] Failed</span>"
+    if arch_viol:
+        chips = chips + "<span class='ov-chip ov-arch'>[!] ArchViolation</span>"
+    chips
+
+pub fn render_gui_trace_sidebar_v2(bundle: TraceEvidenceBundleV2, tree_items: [text]) -> text:
+    val pin_text = if bundle.selection.pin_mode == TraceRevisionPinModeV1.PinnedSnapshot: "Pinned" else: "Follow"
+    val comp_text = if bundle.page_complete == TracePageCompletenessV1.Partial: "Partial (" + bundle.next_cursor + ")" else: "Complete"
+    var rows = ""
+    for item in tree_items:
+        val sel_attr = if item == bundle.selection.entity_id: " aria-selected='true' class='trace-node selected'" else: " aria-selected='false' class='trace-node'"
+        rows = rows + "<li role='treeitem'" + sel_attr + ">" + _esc(item) + "</li>"
+    "<section class='trace-sidebar' data-pin='" + pin_text + "' data-completeness='" + _esc(comp_text) + "'>" +
+    "<div role='tablist' class='left-tabs'><button role='tab' aria-selected='false'>Agents</button><button role='tab' aria-selected='true'>Trace</button></div>" +
+    "<div class='trace-scope'><span>Snapshot: " + _esc(bundle.selection.snapshot_id) + "</span><span>" + pin_text + "</span><span>" + _esc(comp_text) + "</span></div>" +
+    "<ul role='tree' class='trace-tree'>" + rows + "</ul></section>"
+
+pub fn render_gui_evidence_panel_v2(bundle: TraceEvidenceBundleV2) -> text:
+    val lines = view_host_render_evidence_lines_v2(bundle)
+    var banner = ""
+    if not bundle.source_present:
+        banner = "<div role='alert' class='trace-banner source-missing'>Source blob missing for snapshot " + _esc(bundle.selection.snapshot_id) + "</div>"
+    elif bundle.stale_banner != "":
+        banner = "<div role='status' class='trace-banner stale'>STALE: " + _esc(bundle.stale_banner) + "</div>"
+
+    var cov_html = ""
+    for c in bundle.coverage:
+        cov_html = cov_html + "<li>" + _esc(trace_coverage_format_v1(c)) + "</li>"
+    if cov_html == "":
+        cov_html = "<li>Not reported</li>"
+
+    var matrix_html = ""
+    for mat in bundle.matrices:
+        var cells_html = ""
+        for cell in mat.cells:
+            var mods_html = ""
+            for m in cell.modules:
+                mods_html = mods_html + "<div class='mdsoc-mod'>" + _esc(m.canonical_id) + " " + _overlay_chips(m.declared, m.changed, m.executed, m.failed_check, m.arch_violation) + "</div>"
+            cells_html = cells_html + "<tr><td>" + _esc(cell.feature_id) + "</td><td>" + _esc(cell.layer_id) + "</td><td>" + _esc(cell_hit_status_name(cell.hit_status)) + "</td><td>" + mods_html + "</td></tr>"
+        matrix_html = matrix_html + "<table role='grid' class='mdsoc-grid' data-unique-modules='" + mat.unique_executed_ids.len().to_text() + "'><thead><tr><th>Feature</th><th>Layer</th><th>Capture</th><th>Modules</th></tr></thead><tbody>" + cells_html + "</tbody></table>"
+
+    var diag_html = ""
+    for d in bundle.diagnostics:
+        diag_html = diag_html + "<div class='trace-diag'><strong>" + _esc(d.code) + "</strong> <span class='diag-path'>" + _esc(d.path) + "</span> " + _esc(d.message) + " <button type='button' class='repair-btn' data-action='" + _esc(d.repair_action) + "' data-target='" + _esc(d.repair_target) + "'>" + _esc(d.repair_action) + "</button></div>"
+
+    var summary_html = ""
+    for l in lines:
+        summary_html = summary_html + "<li>" + _esc(l) + "</li>"
+
+    "<section id='evidence-workspace' class='evidence-panel' aria-readonly='true'" + a11y_attrs("region", "Traceability Evidence") + ">" +
+    "<div role='tablist' class='right-tabs'><button role='tab' aria-selected='false'>Session</button><button role='tab' aria-selected='true'>Evidence</button><button type='button' class='back-btn' data-back-depth='" + bundle.selection.back_stack.len().to_text() + "'>Back</button></div>" +
+    banner +
+    "<ul class='evidence-summary'>" + summary_html + "</ul>" +
+    "<h3>Coverage</h3><ul class='coverage-list'>" + cov_html + "</ul>" +
+    "<h3>Scenario MDSOC Matrix</h3>" + matrix_html +
+    "<h3>Diagnostics &amp; Repair</h3>" + diag_html +
+    "</section>"
+
+export render_gui_trace_sidebar_v2, render_gui_evidence_panel_v2

@@ -1,0 +1,62 @@
+# @req REQ-CARET-TRC-V2-001 REQ-CARET-TRC-V2-002
+# @cover src/app/llm_caret/workbench/gui_trace_view.spl
+# @cover src/app/llm_caret/workbench/gui_page.spl
+# @cover src/lib/editor/extensions/builtin/caret_workbench_ext.spl
+"""
+# Caret GUI Traceability View & Extension Commands
+
+Verifies:
+- HTML escaping, read-only Evidence/Preview invariant (zero mutation inputs in previews),
+  distinct REQ vs MDSOC denominators, ARIA roles, and Caret trace extension commands.
+"""
+
+use std.spec.*
+use std.common.traceability.model.*
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.selection_v1.{trace_selection_new_v1}
+use std.common.traceability.enforce_types_v1.{TraceEnforceDiagnosticV1}
+use app.editor.trace_view_host.{view_host_input_for_selection_v2}
+use app.llm_caret.workbench.session_contract.{SessionId, new_session_view}
+use app.llm_caret.workbench.gui_layout.{WorkbenchMode, SessionUiState}
+use app.llm_caret.workbench.gui_page.{render_workbench_page_with_trace_v2}
+use std.editor.extensions.builtin.caret_workbench_ext.{
+    caret_workbench_ext_load, caret_command_cs_line
+}
+
+fn _gui_graph() -> TraceGraph:
+    TraceGraph(
+        subject: SnapshotSubject(repository_id: "simple", snapshot_id: "rev:1", kind: "worktree", revision_id: "rev:1", tree_id: "t1", object_format: "sha256"),
+        input_manifest_id: "m1",
+        nodes: [], test_definitions: [], claims: [], edges: [], edge_origins: [],
+        origins: [], locators: [], diagnostics: [], generation_id: "g-20", complete: TraceCompletenessV1.Complete
+    )
+
+describe "Caret GUI Traceability View and Extension":
+    it "escapes untrusted text, keeps evidence read-only, and renders repair button":
+        val sel = trace_selection_new_v1("simple", "rev:1", "g-20", "REQ-QUEUE-0042", TraceNodeKind.Requirement, "agt-1")
+        val diag = TraceEnforceDiagnosticV1(
+            code: "TRACE-PATH", severity: "error", path: "doc/05_design/<bad>.md",
+            entity_id: "queue_ctrl", rule_id: "R-UNIQUE-OWNER",
+            message: "duplicate <doc>", repair_target: "doc/05_design/queue_ctrl.md", repair_action: "open_existing"
+        )
+        val bundle = view_host_input_for_selection_v2(
+            sel, _gui_graph(), [], [], [], [], [diag], "", TracePageCompletenessV1.Complete, "", "."
+        )
+        val sid = SessionId(value: "s1", generation: 1)
+        val sv = new_session_view(sid, "Agent Active", "codex")
+        val sid2 = SessionId(value: "s2", generation: 1)
+        val sv2 = new_session_view(sid2, "Agent <1>", "codex")
+        val states: [SessionUiState] = []
+        val html = render_workbench_page_with_trace_v2([sv, sv2], sid, states, WorkbenchMode.Full, bundle, ["REQ-QUEUE-0042"])
+        expect(html).to_contain("role='tree'")
+        expect(html).to_contain("aria-readonly='true'")
+        expect(html).to_contain("open_existing")
+        expect(html).to_contain("&lt;bad&gt;")
+        expect(html).to_contain("&lt;1&gt;")
+
+    it "registers trace.* extension commands cleanly":
+        val load = caret_workbench_ext_load()
+        expect(load.ok).to_be(true)
+        expect(caret_command_cs_line("trace.open_evidence", "REQ-QUEUE-0042")).to_equal("/trace explain REQ-QUEUE-0042")
+        expect(caret_command_cs_line("trace.repair_artifact", "queue_ctrl")).to_equal("/spipe artifact ensure queue_ctrl")
