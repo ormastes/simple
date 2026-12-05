@@ -35,6 +35,8 @@ use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
@@ -295,20 +297,58 @@ val USER_VARIANT_RES_SOURCE = [
     ""
 ].join("\n")
 
-fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
+fn lower_source_to_hir(src: text) -> HirModule:
     val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, Module> = {}
     modules["app.main"] = ast
     val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
     val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
     var lowering = hirlowering_for_module("app.main", surfaces)
-    val hir = lowering.lower_module(ast)
+    lowering.lower_module(ast)
+
+fn lower_hir_to_mir(hir: HirModule, enabled: bool) -> MirModule:
     var providers: Dict<text, HirModule> = {}
     providers["app.main"] = hir
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.free_returned_structs = enabled
     mir_lowering.prescan_module_struct_names(providers, "app.main")
     mir_lowering.lower_module(hir)
+
+fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
+    lower_hir_to_mir(lower_source_to_hir(src), enabled)
+
+fn resolve_free_variant_expr(expr: HirExpr, free_fns: Dict<text, SymbolId>) -> HirExpr:
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, args, _):
+            if free_fns.has(method):
+                var out = expr
+                out.kind = HirExprKind.MethodCall(receiver, method, args, MethodResolution.FreeFunction(free_fns[method]))
+                return out
+            expr
+        case _: expr
+
+fn resolve_free_variant_methods(module: HirModule) -> HirModule:
+    var free_fns: Dict<text, SymbolId> = {}
+    for fn_def in module.functions.values():
+        if fn_def.name == "is_ok" or fn_def.name == "is_err" or fn_def.name == "is_some" or fn_def.name == "is_none":
+            free_fns[fn_def.name] = fn_def.symbol
+    var updated_fns: Dict<SymbolId, HirFunction> = {}
+    for fn_def in module.functions.values():
+        var updated_fn = fn_def
+        if fn_def.name.starts_with("probe_") and fn_def.body.has:
+            var updated_body = fn_def.body
+            updated_body.value = resolve_free_variant_expr(fn_def.body.value, free_fns)
+            updated_fn.body = updated_body
+        updated_fns[updated_fn.symbol] = updated_fn
+    var out = module
+    out.functions = updated_fns
+    out
+
+fn lower_resolved_source_to_mir(src: text, enabled: bool) -> MirModule:
+    val raw_hir = lower_source_to_hir(src)
+    val (resolved_tuple, _) = resolve_methods_quiet(raw_hir)
+    val hir = resolve_free_variant_methods(resolve_methods_module_owner ?? resolved_tuple)
+    lower_hir_to_mir(hir, enabled)
 
 var _WA_MIR_ON: MirModule? = nil
 var _WA_MIR_OFF: MirModule? = nil
@@ -535,3 +575,13 @@ describe "freeing dropped or variant-tested fresh Option/Result array returns":
         val mir = user_variant_mir()
         expect(releases_in(mir, "probe_ok")).to_equal([0, 0, 0])
         expect(releases_in(mir, "probe_err")).to_equal([0, 0, 0])
+
+    it "keeps a Result<[S], E> / Option<[S]> when is_ok / is_err / is_some / is_none resolves to a user fn":
+        val res_mir = lower_resolved_source_to_mir(USER_VARIANT_RES_SOURCE, true)
+        expect(variant_probe(res_mir, "probe_res_ok", "is_ok", "rt_enum_discriminant")).to_equal("user=1 builtin=0 rel=[0, 0, 0]")
+        expect(variant_probe(res_mir, "probe_res_err", "is_err", "rt_enum_discriminant")).to_equal("user=1 builtin=0 rel=[0, 0, 0]")
+        expect(releases_in(res_mir, "probe_named_some")).to_equal([0, 0, 0])
+        expect(releases_in(res_mir, "probe_named_none")).to_equal([0, 0, 0])
+        val opt_mir = lower_resolved_source_to_mir(USER_VARIANT_OPT_SOURCE, true)
+        expect(releases_in(opt_mir, "probe_some")).to_equal([0, 0, 0])
+        expect(releases_in(opt_mir, "probe_none")).to_equal([0, 0, 0])
