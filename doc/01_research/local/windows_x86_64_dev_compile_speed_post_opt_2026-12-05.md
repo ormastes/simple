@@ -79,7 +79,7 @@ Changes in PR 3 span **21 source files** under `src/app/cli/` and `src/compiler/
 ### 5.1 Windows Runtime Object & Cache Fast Paths (`runtime_object_cache_windows.spl`, `runtime_object_cache.spl`, `runtime_mingw_archive.spl`)
 - **In-memory cache material & key memoization** (`runtime_object_cache_material_v1`, `runtime_object_cache_key_v1`) avoiding redundant SHA-256 passes.
 - **Zero-key early return in `runtime_windows_cache_publish_batch_v1`** and thin `runtime_cached_file_sha256_v1` alias delegating to `#14270`'s `runtime_windows_settled_sha256_v1` (`3 s` Windows racy-stat settle window).
-- **Versioned `clang-<N>` recognition & Mingw archive improvements** (`_rt_win_is_versioned_clang_exe_v1` in `runtime_object_cache_windows.spl`, `_mingw_driver_is_clang` in `shared_linking.spl`, `_stage4_driver_is_gnu_clang` in `stage4_symbol_closure.spl`, `runtime_mingw_build_bundle_archive_v1` in `runtime_mingw_archive.spl`).
+- **Versioned `clang-<N>` recognition & Mingw archive path normalization** (`_rt_win_is_versioned_clang_exe_v1` in `runtime_object_cache_windows.spl`, `_mingw_driver_is_clang` in `shared_linking.spl`, `_stage4_driver_is_gnu_clang` in `stage4_symbol_closure.spl`, and `string_rfind` path handling in `runtime_mingw_archive.spl`).
 
 ### 5.2 Linker, Tool Discovery, COFF & Version Memoization (`tools.spl`, `llvm_version.spl`, `mold.spl`, `coff_object.spl`, `llvm_native_link*.spl`, `io_compat.spl`, `simpleos_native_guards.spl`, `llvm_capability.spl`, `driver_aot_native_output.spl`)
 - **Tool discovery & capability memoization** (`tools.spl`, `llvm_version.spl`, `mold.spl`, `llvm_capability.spl`, `io_compat.spl`): eliminates repeated `sh.exe -c "which ld.lld"` shell-outs on Windows and redundant `clang --version` / `clang-23` probe work per build.
@@ -129,7 +129,7 @@ Detailed single-run phase trace on Cycle 5 (`simple-stage4-opt.exe`):
 - `test/01_unit/compiler/backend/dev_compile_speed_cache_spec.spl`: **7/7 passed** (`EXIT=0`)
 - `test/01_unit/compiler/backend/runtime_object_cache_windows_gnu_spec.spl`: **12/12 passed** (`EXIT=0`)
 - `test/01_unit/app/cli/bootstrap_pure_native_build_route_spec.spl`: **15/15 passed** (`EXIT=0`)
-- `test/01_unit/compiler/driver/build_vs_go_fast_paths_spec.spl`: **6/7 passed, 1 failed** (`EXIT=1`) — all 3 overlapping rebased `#14270` checks passed (`settled sha256 & whole-bundle warm cache lookup`, `Windows simple_entry cache`, `COFF __module_init scan without nm`), plus coordinator bypass, incremental `sha256`, and `cc_hint`; only `caches llc version probes on disk` failed with seed limitation `semantic: unknown extern function: rt_fd_stat_snapshot_v1`.
+- `test/01_unit/compiler/driver/build_vs_go_fast_paths_spec.spl`: **7/7 passed** (`EXIT=0`) — after gating `descriptor_stat_snapshot_into_v1` (`rt_fd_stat_snapshot_v1`) behind `process_runtime_is_aot_native_v1()`, honoring `SIMPLE_TOOL_PROBE_NOCACHE`, locking `_tool_runs` hit-only memoization, and tightening POSIX proc-memo row-count equality (`llvm_version.spl`, `tools.spl`, `native_build_warm_receipt.spl`), all 7 checks pass.
 
 ### Additional Targeted Unit, Integration & Check Runs (Pre-final-rebase Code Base, Same Unmodified Files)
 - **PASS**:

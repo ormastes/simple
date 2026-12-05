@@ -9,7 +9,7 @@
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
 use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_read_bytes, file_exists, file_read_text, file_is_regular_no_follow, file_modified_time}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
-use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_runtime_is_aot_native_v1}
 use std.io_runtime.{host_os, dir_create_all, dir_list_optional, file_rename, file_size_raw, time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
@@ -59,8 +59,20 @@ pub fn tool_probe_locations(base_name: text) -> [text]:
 
 val _TOOL_RUNS_MEMO_SCHEMA_V1 = "simple-tool-runs-stat-v2"
 val _TOOL_RUNS_RACY_MARGIN_NS_V1: i64 = 3000000000
-var _TOOL_RUNS_MEMO_SIGS_V1: [text] = []
-var _TOOL_RUNS_MEMO_VALS_V1: [bool] = []
+var _TOOL_RUNS_MEMO_OK_V1: Dict<text, bool> = {}
+
+fn _tool_runs_memo_has_ok_v1(key: text) -> bool:
+    val held = _find_tool_cache_lock_acquire()
+    val hit = _TOOL_RUNS_MEMO_OK_V1.contains_key(key)
+    _find_tool_cache_lock_release(held)
+    hit
+
+fn _tool_runs_memo_put_ok_v1(key: text):
+    if transient_array_scope_state_v1() != 0:
+        return
+    val held = _find_tool_cache_lock_acquire()
+    _TOOL_RUNS_MEMO_OK_V1[key] = true
+    _find_tool_cache_lock_release(held)
 
 fn _tool_runs_cache_root_v1() -> text:
     val explicit = rt_env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? ""
@@ -78,7 +90,7 @@ fn _tool_runs_cache_root_v1() -> text:
 fn _tool_runs_stat_meta_v1(cmd: text) -> (text, i64, i64):
     if cmd == "":
         return ("", 0, 0)
-    if host_os() == "windows":
+    if host_os() == "windows" or not process_runtime_is_aot_native_v1():
         if not file_is_regular_no_follow(cmd):
             return ("", 0, 0)
         val sz = file_size_raw(cmd)
@@ -136,7 +148,7 @@ fn _tool_runs(cmd: text) -> bool:
     (2026-08-31). Any probe here must run the binary, never just stat it.
     Uses process_run directly (no shell) to avoid cmd.exe quoting issues.
     """
-    val cache_disabled = (rt_env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
+    val cache_disabled = (rt_env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0" or (rt_env_get("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
     val norm = cmd.replace("\\", "/")
     val ref_ns = time_now_unix_micros() * 1000
     val now_horizon = ref_ns - _TOOL_RUNS_RACY_MARGIN_NS_V1
@@ -144,11 +156,8 @@ fn _tool_runs(cmd: text) -> bool:
     val stat_sig = if raw_sig != "" and mt_ns < now_horizon and ct_ns < now_horizon: raw_sig else: ""
     if stat_sig != "":
         val mem_key = "{norm}\t{stat_sig}"
-        var mi = 0
-        while mi < _TOOL_RUNS_MEMO_SIGS_V1.len():
-            if _TOOL_RUNS_MEMO_SIGS_V1[mi] == mem_key:
-                return _TOOL_RUNS_MEMO_VALS_V1[mi]
-            mi = mi + 1
+        if _tool_runs_memo_has_ok_v1(mem_key):
+            return true
         val croot = _tool_runs_cache_root_v1()
         val norm_hash = sha256_text(norm)
         if croot != "" and norm_hash.len() == 64:
@@ -162,21 +171,17 @@ fn _tool_runs(cmd: text) -> bool:
                     if lines.len() >= 5 and lines[0] == _TOOL_RUNS_MEMO_SCHEMA_V1 and lines[1] == norm:
                         val saved_ref = _tool_runs_parse_pos_i64_v1(lines[2])
                         val saved_horizon = saved_ref - _TOOL_RUNS_RACY_MARGIN_NS_V1
-                        if saved_ref > 0 and mt_ns < saved_horizon and ct_ns < saved_horizon and lines[3] == stat_sig and (lines[4] == "1" or lines[4] == "0"):
-                            val ok_val = lines[4] == "1"
-                            _TOOL_RUNS_MEMO_SIGS_V1.push(mem_key)
-                            _TOOL_RUNS_MEMO_VALS_V1.push(ok_val)
-                            return ok_val
+                        if saved_ref > 0 and mt_ns < saved_horizon and ct_ns < saved_horizon and lines[3] == stat_sig and lines[4] == "1":
+                            _tool_runs_memo_put_ok_v1(mem_key)
+                            return true
     val (out, err, code) = process_run(cmd, ["--version"])
     val ok = code == 0
-    if not cache_disabled and stat_sig != "":
-        _TOOL_RUNS_MEMO_SIGS_V1.push("{norm}\t{stat_sig}")
-        _TOOL_RUNS_MEMO_VALS_V1.push(ok)
+    if not cache_disabled and ok and stat_sig != "":
+        _tool_runs_memo_put_ok_v1("{norm}\t{stat_sig}")
         val croot = _tool_runs_cache_root_v1()
         val norm_hash = sha256_text(norm)
         if croot != "" and norm_hash.len() == 64 and dir_create_all(croot + "/keys"):
-            val ok_tok = if ok: "1" else: "0"
-            val body = "{_TOOL_RUNS_MEMO_SCHEMA_V1}\n{norm}\n{ref_ns}\n{stat_sig}\n{ok_tok}\n"
+            val body = "{_TOOL_RUNS_MEMO_SCHEMA_V1}\n{norm}\n{ref_ns}\n{stat_sig}\n1\n"
             val seal = sha256_text(body)
             if seal.len() == 64:
                 val mpath = "{croot}/keys/tool-runs-{norm_hash}.v1"

@@ -7,8 +7,9 @@
 # Policy: warn on too-new, error on too-old, error on mismatch
 
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
-use std.nogc_sync_mut.io.process_ops.{process_run}
-use std.io_runtime.{host_os, env_get_nullable, file_exists, file_read_nullable, file_write, file_delete, file_rename, dir_create_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_runtime_is_aot_native_v1}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_modified_time}
+use std.io_runtime.{host_os, env_get_nullable, file_exists, file_read_nullable, file_write, file_delete, file_rename, file_size_raw, dir_create_all, getpid, time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
@@ -175,7 +176,20 @@ fn _tool_ver_cache_base_v1() -> text:
         return tmp.replace("\\", "/") + "/simple-tool-version-v1"
     "/tmp/simple-tool-version-v1"
 
+fn _tool_ver_cache_disabled_v1() -> bool:
+    (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0" or
+        (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
+
 fn _tool_ver_stat_v1(path: text) -> [i64]:
+    if host_os() == "windows" or not process_runtime_is_aot_native_v1():
+        if not file_is_regular_no_follow(path):
+            return []
+        val sz = file_size_raw(path)
+        val mt_s = file_modified_time(path)
+        if sz <= 0 or mt_s <= 0:
+            return []
+        val mt_ns = mt_s * 1000000000
+        return [0, 0, 0, sz, mt_ns, mt_ns]
     val fd = file_open(path, 0)
     if fd < 0:
         return []
@@ -211,7 +225,7 @@ fn _tool_ver_stat_line_v1(stat_words: [i64]) -> text:
     "{stat_words[0]}\t{stat_words[1]}\t{stat_words[2]}\t{stat_words[3]}\t{stat_words[4]}\t{stat_words[5]}"
 
 fn _tool_ver_memo_load_v1(path: text, stat_words: [i64]) -> LlvmVersionInfo:
-    if stat_words.len() != 6 or (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0":
+    if stat_words.len() != 6 or _tool_ver_cache_disabled_v1():
         return LlvmVersionInfo.unknown()
     val norm = path.replace("\\", "/")
     val norm_key = sha256_text(norm)
@@ -250,7 +264,7 @@ fn _tool_ver_memo_load_v1(path: text, stat_words: [i64]) -> LlvmVersionInfo:
 fn _tool_ver_memo_store_v1(path: text, ref_ns: i64, stat_words: [i64], ver: LlvmVersionInfo):
     if stat_words.len() != 6 or not ver.is_known():
         return
-    if (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0":
+    if _tool_ver_cache_disabled_v1():
         return
     val norm = path.replace("\\", "/")
     val norm_key = sha256_text(norm)
@@ -287,14 +301,16 @@ fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
     """Detect LLVM/Clang version directly from an already-resolved tool path."""
     if path == "":
         return LlvmVersionInfo.unknown()
-    if _TOOL_VERSION_PROC_MEMO.contains_key(path):
+    val cache_disabled = _tool_ver_cache_disabled_v1()
+    if not cache_disabled and _TOOL_VERSION_PROC_MEMO.contains_key(path):
         return _TOOL_VERSION_PROC_MEMO[path]
     val ref_ns = time_now_unix_micros() * 1000
-    val stat_words = _tool_ver_stat_v1(path)
-    val cached = _tool_ver_memo_load_v1(path, stat_words)
-    if cached.is_known():
-        _TOOL_VERSION_PROC_MEMO[path] = cached
-        return cached
+    val stat_words = if not cache_disabled: _tool_ver_stat_v1(path) else: []
+    if not cache_disabled:
+        val cached = _tool_ver_memo_load_v1(path, stat_words)
+        if cached.is_known():
+            _TOOL_VERSION_PROC_MEMO[path] = cached
+            return cached
     var ver = LlvmVersionInfo.unknown()
     if host_os() == "windows":
         val low = path.to_lower()
@@ -307,7 +323,7 @@ fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
     else:
         val (out, err, code) = process_run(path, ["--version"])
         ver = _parse_tool_version_output(out, err, code)
-    if ver.is_known():
+    if not cache_disabled and ver.is_known():
         _TOOL_VERSION_PROC_MEMO[path] = ver
         _tool_ver_memo_store_v1(path, ref_ns, stat_words, ver)
     ver
