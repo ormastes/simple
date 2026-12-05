@@ -1328,6 +1328,18 @@ pub fn native_build_peak_record_path_v1(parent_dir: text, label: text, producer:
     val sep = if base.ends_with("/") or base.ends_with("\\"): "" else: "/"
     "{base}{sep}{label}.{key}.peak_kib"
 
+# Scope persisted MIR worker `.peak_kib` records by explicit `SIMPLE_MIR_SHARD_COUNT`
+# (`> 0`) so raising `SIMPLE_MIR_SHARD_COUNT` (e.g. `8 -> 64` to shrink per-worker
+# module claims on 7-24 GiB hosts) is not deadlocked (`threads=0`) by a prior
+# coarser-shard high-water mark (`mir-shard.<key>.peak_kib`). Unset/0 preserves
+# the historical `mir-shard` label.
+# reason: maps integer MIR shard count to persisted peak-record label
+@allow(primitive_api)
+pub fn native_build_mir_peak_label_v1(configured_mir_shards: i64) -> text:
+    if configured_mir_shards > 0:
+        return "mir-shard-n{configured_mir_shards}"
+    "mir-shard"
+
 # Read a persisted worker peak record in KiB (0 when missing or malformed).
 # reason: reads persisted KiB peak record from disk
 @allow(primitive_api)
@@ -1408,7 +1420,8 @@ fn native_build_recorded_mir_worker_peaks_v1(args: [text]) -> [i64]:
     val producer = native_build_peak_producer_v1()
     if producer == "":
         return []
-    val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: ["mir-shard"]
+    val configured_mir_shards = (env_get("SIMPLE_MIR_SHARD_COUNT") ?? "").to_i64() ?? 0
+    val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: [native_build_mir_peak_label_v1(configured_mir_shards)]
     native_build_recorded_worker_peaks_for_labels_v1(root, producer, labels)
 
 fn shard_ledger_queue_dir(args: [text], prefix: text, label: text) -> text:
@@ -1598,7 +1611,9 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # the compiler binary): a redeployed compiler, whose footprint may differ
     # (BuildSession memory model), starts from static + live observation.
     val producer = native_build_peak_producer_v1()
-    val peak_record = if producer == "": "" else: native_build_peak_record_path_v1(native_build_path_parent_v1(queue_dir), label, producer)
+    val configured_mir_shards = if label == "mir-shard": ((env_get("SIMPLE_MIR_SHARD_COUNT") ?? "").to_i64() ?? 0) else: 0
+    val peak_label = if label == "mir-shard": native_build_mir_peak_label_v1(configured_mir_shards) else: label
+    val peak_record = if producer == "": "" else: native_build_peak_record_path_v1(native_build_path_parent_v1(queue_dir), peak_label, producer)
     val old_dataset_cap = native_build_env_saved_v1("SIMPLE_GLOBAL_DATASET_MAX_BYTES")
     val budget_knob = if label == "mir-shard": "SIMPLE_MIR_SHARD_WORKER_KB" else: "SIMPLE_HIR_SHARD_WORKER_KB"
     val static_kib = if label == "mir-shard": native_build_mir_worker_budget_kb_v1() else: native_build_hir_worker_budget_kb_v1()
