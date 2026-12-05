@@ -2,12 +2,14 @@
 
 use std.spec.{describe, it, expect}
 use std.common.contracts.container.runtime_v1.{
-    RuntimeIdentityV1, RUNTIME_PHASE_PREPARED, RUNTIME_STATUS_REJECTED,
-    RUNTIME_STATUS_BLOCKED}
+    RuntimeIdentityV1, RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_CREATED,
+    RUNTIME_PHASE_RUNNING, RUNTIME_PHASE_EXITED, RUNTIME_PHASE_DESTROYED,
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED}
 use std.nogc_async_mut.container.providers.macos.native_sandbox_provider_v1.{
     MacOsNativeSandboxProviderV1, MACOS_NATIVE_SANDBOX_ENGINE_V1}
 use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
-    MacWorkerSessionV1, mac_worker_encode_request_v1, MAC_WORKER_SUBMIT_V1}
+    MacWorkerSessionV1, MacWorkerReceiptV1, mac_worker_encode_request_v1,
+    mac_worker_encode_receipt_v1, MAC_WORKER_SUBMIT_V1}
 
 fn _identity(pod_uid: text) -> RuntimeIdentityV1:
     RuntimeIdentityV1(pod_uid: pod_uid, attempt: 1, provider_generation: 1,
@@ -125,3 +127,53 @@ describe "macos native sandbox provider":
         val submit = provider.command_v1(MAC_WORKER_SUBMIT_V1, _image())
         expect(submit.operation.status).to_equal(RUNTIME_STATUS_BLOCKED)
         expect(submit.frame.len()).to_equal(0)
+
+    it "advances lifecycle only from authenticated sandbox-active worker receipts":
+        val id = _identity("pod-life")
+        var provider = MacOsNativeSandboxProviderV1.prepare(id)
+        val _prov = provider.provision_worker_v1(_key(), _nonce())
+        val c_frame = mac_worker_encode_receipt_v1(id, _key(), _nonce(), 1,
+            MacWorkerReceiptV1(phase: "created", exit_code: -1, native_pid: 901,
+                sandbox_active: true, payload: [])).unwrap()
+        val r_frame = mac_worker_encode_receipt_v1(id, _key(), _nonce(), 2,
+            MacWorkerReceiptV1(phase: "running", exit_code: -1, native_pid: 901,
+                sandbox_active: true, payload: [])).unwrap()
+        val e_frame = mac_worker_encode_receipt_v1(id, _key(), _nonce(), 3,
+            MacWorkerReceiptV1(phase: "exited", exit_code: 37, native_pid: 901,
+                sandbox_active: true, payload: [])).unwrap()
+        val d_frame = mac_worker_encode_receipt_v1(id, _key(), _nonce(), 4,
+            MacWorkerReceiptV1(phase: "destroyed", exit_code: 37, native_pid: 901,
+                sandbox_active: true, payload: [])).unwrap()
+
+        val c_op = provider.apply_worker_receipt_v1(c_frame, "org.simple.appsandbox.test1", false)
+        expect(c_op.status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_CREATED)
+        val r_op = provider.apply_worker_receipt_v1(r_frame, "org.simple.appsandbox.test1", false)
+        expect(r_op.status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_RUNNING)
+        val e_op = provider.apply_worker_receipt_v1(e_frame, "org.simple.appsandbox.test1", false)
+        expect(e_op.status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_EXITED)
+        expect(provider.state_for().exit_code).to_equal(37)
+        val d_op = provider.apply_worker_receipt_v1(d_frame, "org.simple.appsandbox.test1", false)
+        expect(d_op.status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_DESTROYED)
+
+    it "refuses inactive-sandbox and forged worker receipts without advancing state":
+        val id = _identity("pod-refuse")
+        var provider = MacOsNativeSandboxProviderV1.prepare(id)
+        val _prov = provider.provision_worker_v1(_key(), _nonce())
+        val inactive = mac_worker_encode_receipt_v1(id, _key(), _nonce(), 1,
+            MacWorkerReceiptV1(phase: "created", exit_code: -1, native_pid: 902,
+                sandbox_active: false, payload: [])).unwrap()
+        val bad1 = provider.apply_worker_receipt_v1(inactive, "org.simple.appsandbox.test2", false)
+        expect(bad1.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(bad1.reason).to_equal("macos-native-sandbox-inactive")
+        expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_PREPARED)
+        var forged = mac_worker_encode_receipt_v1(id, _key(), _nonce(), 2,
+            MacWorkerReceiptV1(phase: "created", exit_code: -1, native_pid: 902,
+                sandbox_active: true, payload: [])).unwrap()
+        forged[forged.len() - 1] = forged[forged.len() - 1] ^ 1
+        val bad2 = provider.apply_worker_receipt_v1(forged, "org.simple.appsandbox.test2", false)
+        expect(bad2.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_PREPARED)

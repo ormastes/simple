@@ -1,0 +1,374 @@
+# Darwin App Sandbox owner (outside sosix/macos/ variant gate).
+#
+# Executes one synchronous child inside a per-run uniquely identified `.app`
+# bundle (`org.simple.appsandbox.<24-hex-digest>`) with `com.apple.security.app-sandbox`
+# (zero network or temporary-exception entitlements) and an inheriting child
+# workload (`com.apple.security.app-sandbox` + `com.apple.security.inherit`).
+#
+# All new Darwin owner logic lives here; `sosix/macos/app_container_v1.spl`
+# retains only the two required SOSIX facade entrypoints.
+
+use std.platform.{is_macos}
+use std.common.contracts.sosix.containment_v1.{SosixContainExitCodeV1, SosixContainFlagV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1, SosixAppSandboxResultV1}
+use std.nogc_sync_mut.io.env_ops.{env_get, home}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, file_exists, file_copy, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_write_bytes, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_walk, is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes, process_bounded_timed_out}
+
+const _DARWIN_WALL_MAX_MS: i64 = 600000
+const _DARWIN_SCOPE_MAX_BYTES: i64 = 48
+const _DARWIN_FAILED_EXIT: i64 = -1
+const _DARWIN_OUTPUT_CAP: i64 = 1048576
+
+pub struct DarwinDirMappingV1:
+    host_dir: text
+    staged_dir: text
+
+fn _darwin_refusal(reason: text) -> SosixAppSandboxResultV1:
+    SosixAppSandboxResultV1(
+        reason: reason,
+        exit_code: SosixContainExitCodeV1(_DARWIN_FAILED_EXIT),
+        timed_out: SosixContainFlagV1(false))
+
+fn _darwin_path_valid(value: text) -> bool:
+    if not value.starts_with("/") or value.byte_len() > 4096 or value.ends_with("/"):
+        return false
+    for index in 0..value.len():
+        val code = value.char_code_at(index)
+        if code < 32 or code == 127:
+            return false
+    true
+
+fn _darwin_scope_valid(scope: text) -> bool:
+    if scope == "" or scope.byte_len() > _DARWIN_SCOPE_MAX_BYTES:
+        return false
+    for ch in scope.chars():
+        if not ((ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+                (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" or ch == "."):
+            return false
+    true
+
+fn _darwin_contains_nul(values: [text]) -> bool:
+    for value in values:
+        if value.contains("\0"):
+            return true
+    false
+
+fn _darwin_run_tool(program: text, arguments: [text], timeout_ms: i64) -> Result<text, text>:
+    val (out_bytes, err_bytes, status) = process_run_bounded_bytes(
+        program, arguments, timeout_ms, _DARWIN_OUTPUT_CAP)
+    val stdout = bytes_to_text_checked(out_bytes).unwrap_or("")
+    val stderr = bytes_to_text_checked(err_bytes).unwrap_or("")
+    if status != 0:
+        return Err("command failed: {program}, status={status}: {stderr}")
+    Ok(stdout)
+
+pub fn darwin_appsandbox_macho_executable_v1(path: text) -> Result<bool, text>:
+    if not _darwin_path_valid(path) or not file_is_regular_no_follow(path):
+        return Err("Mach-O executable must be a regular non-symlink file: {path}")
+    val headers = _darwin_run_tool("/usr/bin/otool", ["-hv", path], 30000)?
+    var count: i64 = 0
+    for line in headers.split("\n"):
+        var fields: [text] = []
+        val normalized = line.replace("\t", " ")
+        for field in normalized.split(" "):
+            if field != "":
+                fields.push(field)
+        if fields.len() == 0:
+            continue
+        if fields[0] == "MH_MAGIC" or fields[0] == "MH_MAGIC_64" or fields[0] == "MH_CIGAM" or fields[0] == "MH_CIGAM_64":
+            if fields.len() < 8 or fields[4] != "EXECUTE":
+                return Err("Mach-O header is not EXECUTE: {path}")
+            count = count + 1
+    if count <= 0:
+        return Err("Not a Mach-O executable: {path}")
+    Ok(true)
+
+fn _darwin_run_tool_combined(program: text, arguments: [text], timeout_ms: i64) -> Result<text, text>:
+    val (out_bytes, err_bytes, status) = process_run_bounded_bytes(
+        program, arguments, timeout_ms, _DARWIN_OUTPUT_CAP)
+    val stdout = bytes_to_text_checked(out_bytes).unwrap_or("")
+    val stderr = bytes_to_text_checked(err_bytes).unwrap_or("")
+    if status != 0:
+        return Err("command failed: {program}, status={status}: {stderr}")
+    Ok(stdout + stderr)
+
+pub fn darwin_app_sandbox_find_worker_v1() -> text:
+    val env_worker = env_get("SIMPLE_MACOS_SANDBOX_WORKER").trim()
+    val candidates = [
+        env_worker,
+        "/tmp/simple-mac-lanes/lane3-appsandbox/bin/macos_sandbox_worker",
+        "bin/macos_sandbox_worker"
+    ]
+    for candidate in candidates:
+        if candidate != "" and file_exists(candidate) and file_is_regular_no_follow(candidate):
+            if darwin_appsandbox_macho_executable_v1(candidate).is_ok():
+                return candidate
+    ""
+
+pub fn darwin_app_sandbox_find_host_v1() -> text:
+    val env_host = env_get("SIMPLE_MACOS_SANDBOX_HOST").trim()
+    val candidates = [
+        env_host,
+        "/tmp/simple-mac-lanes/lane3-appsandbox/bin/macos_sandbox_host",
+        "bin/macos_sandbox_host"
+    ]
+    for candidate in candidates:
+        if candidate != "" and file_exists(candidate) and file_is_regular_no_follow(candidate):
+            if darwin_appsandbox_macho_executable_v1(candidate).is_ok():
+                return candidate
+    ""
+
+fn _darwin_dirs_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
+    if readonly_dirs.len() + writable_dirs.len() == 0:
+        return "app-sandbox-request-invalid"
+    var granted: [text] = []
+    for dir in readonly_dirs + writable_dirs:
+        if not _darwin_path_valid(dir):
+            return "app-sandbox-request-invalid"
+        if not is_dir(dir) or not dir_is_real_no_follow(dir):
+            return "app-sandbox-request-invalid"
+        if granted.contains(dir):
+            return "app-sandbox-request-invalid"
+        granted.push(dir)
+    if not granted.contains(directory):
+        return "app-sandbox-directory-not-granted"
+    ""
+
+fn _darwin_request_reason(request: SosixAppSandboxRequestV1) -> text:
+    if not _darwin_scope_valid(request.scope):
+        return "app-sandbox-scope-invalid"
+    if not _darwin_path_valid(request.program) or not file_exists(request.program):
+        return "app-sandbox-request-invalid"
+    if darwin_appsandbox_macho_executable_v1(request.program).is_err():
+        return "app-sandbox-request-invalid"
+    if _darwin_contains_nul(request.args):
+        return "app-sandbox-request-invalid"
+    if not _darwin_path_valid(request.stdout_path) or not _darwin_path_valid(request.stderr_path):
+        return "app-sandbox-request-invalid"
+    if request.stdout_path == request.stderr_path:
+        return "app-sandbox-request-invalid"
+    val wall = request.wall.value
+    if wall < 1 or wall > _DARWIN_WALL_MAX_MS:
+        return "app-sandbox-request-invalid"
+    if not _darwin_path_valid(request.directory):
+        return "app-sandbox-request-invalid"
+    val user_home = home()
+    if user_home == "" or not user_home.starts_with("/"):
+        return "app-sandbox-home-missing"
+    _darwin_dirs_reason(request.readonly_dirs, request.writable_dirs, request.directory)
+
+fn _darwin_plist(body: text) -> text:
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n{body}</dict></plist>\n"
+
+fn _darwin_write_plist(path: text, contents: text) -> Result<bool, text>:
+    if file_exists(path):
+        return Err("plist path already exists: {path}")
+    if not file_write_bytes(path, text_to_utf8_bytes(contents)):
+        return Err("failed to write plist: {path}")
+    _darwin_run_tool("/usr/bin/plutil", ["-lint", path], 30000)?
+    Ok(true)
+
+fn _darwin_parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return "/"
+    path.substring(0, idx)
+
+pub fn darwin_appsandbox_copy_tree_v1(src_dir: text, dst_dir: text) -> Result<bool, text>:
+    if not dir_create_all(dst_dir):
+        return Err("failed to create staged workspace dir: {dst_dir}")
+    val prefix = src_dir + "/"
+    for entry in dir_walk(src_dir):
+        if entry == src_dir:
+            continue
+        if not entry.starts_with(prefix):
+            continue
+        val rel = entry.substring(prefix.len(), entry.len())
+        if rel == "" or rel.contains(".."):
+            continue
+        val target = dst_dir + "/" + rel
+        if is_dir(entry):
+            if dir_is_real_no_follow(entry):
+                if not dir_create_all(target):
+                    return Err("failed to create staged subdir: {target}")
+        elif file_is_regular_no_follow(entry):
+            val parent = _darwin_parent_dir(target)
+            if not dir_create_all(parent):
+                return Err("failed to create staged parent: {parent}")
+            if not file_copy(entry, target):
+                return Err("failed to copy staged file: {entry}")
+    Ok(true)
+
+pub fn darwin_appsandbox_rewrite_path_v1(value: text, mappings: [DarwinDirMappingV1]) -> text:
+    for m in mappings:
+        if value == m.host_dir:
+            return m.staged_dir
+        val prefix = m.host_dir + "/"
+        if value.starts_with(prefix):
+            return m.staged_dir + "/" + value.substring(prefix.len(), value.len())
+    value
+
+pub fn darwin_appsandbox_verify_bundle_v1(app_dir: text, workload_dst: text) -> Result<bool, text>:
+    _darwin_run_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", app_dir], 30000)?
+    val ent_out = _darwin_run_tool_combined(
+        "/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", app_dir], 30000)?
+    if not ent_out.contains("com.apple.security.app-sandbox"):
+        return Err("app-sandbox-entitlement-missing")
+    if ent_out.contains("com.apple.security.network") or ent_out.contains("temporary-exception"):
+        return Err("app-sandbox-forbidden-entitlement")
+    if workload_dst != "":
+        _darwin_run_tool("/usr/bin/codesign", ["--verify", "--strict", workload_dst], 30000)?
+        val wl_out = _darwin_run_tool_combined(
+            "/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", workload_dst], 30000)?
+        if not wl_out.contains("com.apple.security.app-sandbox") or not wl_out.contains("com.apple.security.inherit"):
+            return Err("app-sandbox-inherit-entitlement-missing")
+    Ok(true)
+
+pub fn darwin_appsandbox_seal_readonly_v1(ro_root: text):
+    if is_dir(ro_root):
+        val _sealed = _darwin_run_tool("/bin/chmod", ["-R", "a-w", ro_root], 30000)
+
+pub fn darwin_appsandbox_unseal_tree_v1(ro_root: text):
+    if is_dir(ro_root):
+        val _unseal = _darwin_run_tool("/bin/chmod", ["-R", "u+w", ro_root], 30000)
+
+pub fn darwin_appsandbox_stage_bundle_v1(staging: text, bundle_id: text, launcher_src: text,
+        workload_src: text) -> Result<text, text>:
+    val app_dir = staging + "/SimpleSandbox.app"
+    val macos_dir = app_dir + "/Contents/MacOS"
+    if not dir_create_all(macos_dir):
+        return Err("app-sandbox-stage-dir-failed")
+    val launcher_dst = macos_dir + "/SimpleLauncher"
+    val workload_dst = macos_dir + "/SimpleWorkload"
+    _darwin_run_tool("/bin/cp", [launcher_src, launcher_dst], 30000)?
+    _darwin_run_tool("/bin/cp", [workload_src, workload_dst], 30000)?
+    _darwin_run_tool("/bin/chmod", ["755", launcher_dst, workload_dst], 30000)?
+    darwin_appsandbox_macho_executable_v1(launcher_dst)?
+    darwin_appsandbox_macho_executable_v1(workload_dst)?
+    val info = _darwin_plist(
+        "<key>CFBundleIdentifier</key><string>{bundle_id}</string>\n" +
+        "<key>CFBundleExecutable</key><string>SimpleLauncher</string>\n" +
+        "<key>CFBundlePackageType</key><string>APPL</string>\n" +
+        "<key>CFBundleVersion</key><string>1</string>\n" +
+        "<key>CFBundleShortVersionString</key><string>1.0</string>\n" +
+        "<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n" +
+        "<key>LSUIElement</key><true/>\n")
+    _darwin_write_plist(app_dir + "/Contents/Info.plist", info)?
+    val host_ent = staging + "/launcher.entitlements.plist"
+    val work_ent = staging + "/workload.entitlements.plist"
+    _darwin_write_plist(host_ent, _darwin_plist("<key>com.apple.security.app-sandbox</key><true/>\n"))?
+    _darwin_write_plist(work_ent, _darwin_plist(
+        "<key>com.apple.security.app-sandbox</key><true/>\n<key>com.apple.security.inherit</key><true/>\n"))?
+    _darwin_run_tool("/usr/bin/codesign",
+        ["--force", "--sign", "-", "--options", "runtime", "--entitlements", work_ent, workload_dst], 30000)?
+    _darwin_run_tool("/usr/bin/codesign", ["--verify", "--strict", workload_dst], 30000)?
+    _darwin_run_tool("/usr/bin/codesign",
+        ["--force", "--sign", "-", "--options", "runtime", "--entitlements", host_ent, app_dir], 30000)?
+    darwin_appsandbox_verify_bundle_v1(app_dir, workload_dst)?
+    Ok(app_dir)
+
+pub fn darwin_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppSandboxResultV1:
+    if not is_macos():
+        return _darwin_refusal("app-sandbox-unimplemented-macos")
+    val refused = _darwin_request_reason(request)
+    if refused != "":
+        return _darwin_refusal(refused)
+    val worker_bin = darwin_app_sandbox_find_worker_v1()
+    if worker_bin == "":
+        return _darwin_refusal("app-sandbox-worker-binary-missing")
+    val digest = sha256_text("darwin-appsandbox-v1:{request.scope}:{getpid()}:{time_now_monotonic_ms()}")
+    val bundle_id = "org.simple.appsandbox." + digest[0:24]
+    val container_root = home() + "/Library/Containers/" + bundle_id
+    if is_dir(container_root) or file_exists(container_root):
+        return _darwin_refusal("app-sandbox-container-exists")
+    val staging_res = secure_temp_dir("/private/tmp", "simple-appsandbox-")
+    if staging_res.is_err():
+        return _darwin_refusal("app-sandbox-stage-dir-failed")
+    val staging = staging_res.unwrap()
+    val data_root = container_root + "/Data"
+    val ro_root = data_root + "/ro"
+    val rw_root = data_root + "/rw"
+    var mappings: [DarwinDirMappingV1] = []
+    var rw_mappings: [DarwinDirMappingV1] = []
+    var reason = ""
+    var exit_code: i64 = _DARWIN_FAILED_EXIT
+    var timed_out = false
+
+    val app_res = darwin_appsandbox_stage_bundle_v1(staging, bundle_id, worker_bin, request.program)
+    if app_res.is_err():
+        reason = "app-sandbox-codesign-failed"
+
+    if reason == "":
+        var idx: i64 = 0
+        for ro_dir in request.readonly_dirs:
+            val staged = ro_root + "/d" + idx.to_text()
+            if darwin_appsandbox_copy_tree_v1(ro_dir, staged).is_err():
+                reason = "app-sandbox-stage-ro-failed"
+                break
+            mappings.push(DarwinDirMappingV1(host_dir: ro_dir, staged_dir: staged))
+            idx = idx + 1
+        if reason == "" and request.readonly_dirs.len() > 0:
+            darwin_appsandbox_seal_readonly_v1(ro_root)
+
+    if reason == "":
+        var idx: i64 = 0
+        for rw_dir in request.writable_dirs:
+            val staged = rw_root + "/d" + idx.to_text()
+            if darwin_appsandbox_copy_tree_v1(rw_dir, staged).is_err():
+                reason = "app-sandbox-stage-rw-failed"
+                break
+            val mapping = DarwinDirMappingV1(host_dir: rw_dir, staged_dir: staged)
+            mappings.push(mapping)
+            rw_mappings.push(mapping)
+            idx = idx + 1
+
+    if reason == "":
+        val app_dir = app_res.unwrap()
+        val launcher_exe = app_dir + "/Contents/MacOS/SimpleLauncher"
+        val workload_exe = app_dir + "/Contents/MacOS/SimpleWorkload"
+        val staged_cwd = darwin_appsandbox_rewrite_path_v1(request.directory, mappings)
+        var launch_args: [text] = ["--run-workload", workload_exe, staged_cwd]
+        for arg in request.args:
+            launch_args.push(darwin_appsandbox_rewrite_path_v1(arg, mappings))
+        val (out_bytes, err_bytes, raw_exit) = process_run_bounded_bytes(
+            launcher_exe, launch_args, request.wall.value, _DARWIN_OUTPUT_CAP)
+        val _w_out = file_write_bytes(request.stdout_path, out_bytes)
+        val _w_err = file_write_bytes(request.stderr_path, err_bytes)
+        val err_text = bytes_to_text_checked(err_bytes).unwrap_or("")
+        if process_bounded_timed_out(raw_exit, err_text):
+            timed_out = true
+            reason = "app-sandbox-timeout"
+            exit_code = _DARWIN_FAILED_EXIT
+        else:
+            exit_code = raw_exit
+        for m in rw_mappings:
+            if is_dir(m.staged_dir):
+                val _synced = darwin_appsandbox_copy_tree_v1(m.staged_dir, m.host_dir)
+
+    darwin_appsandbox_unseal_tree_v1(ro_root)
+    if is_dir(container_root):
+        val _rm_container = dir_remove_all(container_root)
+    if is_dir(staging):
+        val _rm_stage = dir_remove_all(staging)
+    var teardown_err = ""
+    if is_dir(container_root) or is_dir(staging):
+        teardown_err = "app-sandbox-teardown-failed"
+    if teardown_err != "":
+        reason = if reason == "": teardown_err else: reason + "; " + teardown_err
+    SosixAppSandboxResultV1(
+        reason: reason,
+        exit_code: SosixContainExitCodeV1(exit_code),
+        timed_out: SosixContainFlagV1(timed_out))
+
+export DarwinDirMappingV1
+export darwin_app_sandbox_run_v1, darwin_app_sandbox_find_worker_v1, darwin_app_sandbox_find_host_v1
+export darwin_appsandbox_macho_executable_v1, darwin_appsandbox_stage_bundle_v1, darwin_appsandbox_verify_bundle_v1
+export darwin_appsandbox_copy_tree_v1, darwin_appsandbox_rewrite_path_v1
+export darwin_appsandbox_seal_readonly_v1, darwin_appsandbox_unseal_tree_v1
