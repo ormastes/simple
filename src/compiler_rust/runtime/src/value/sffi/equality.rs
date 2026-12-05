@@ -34,7 +34,19 @@ pub extern "C" fn rt_native_eq(a: i64, b: i64) -> i64 {
         return rt_value_eq(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu)) as i64;
     }
 
-    if (au & tags::TAG_MASK) == tags::TAG_HEAP && (bu & tags::TAG_MASK) == tags::TAG_HEAP {
+    // Both heap-tagged, or one heap-tagged against an inline int/float:
+    // defer to value_eq so a boxed u8/u64 lane (array-sourced) equals the
+    // same inline integer (generic-T splat lane), and a boxed float equals
+    // the same inline float. value_eq rejects forged/unregistered heap
+    // words and tag mismatches. A heap word against TAG_SPECIAL (nil, bool,
+    // symbol) is always unequal in value_eq, so answer 0 here without the
+    // registry probe -- `handle == nil` is a hot path.
+    let ta = au & tags::TAG_MASK;
+    let tb = bu & tags::TAG_MASK;
+    let numeric = |t: u64| t == tags::TAG_INT || t == tags::TAG_FLOAT;
+    let route = (ta == tags::TAG_HEAP && (tb == tags::TAG_HEAP || numeric(tb)))
+        || (tb == tags::TAG_HEAP && numeric(ta));
+    if route {
         return rt_value_eq(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu)) as i64;
     }
     0
@@ -61,7 +73,8 @@ pub extern "C" fn rt_native_neq(a: i64, b: i64) -> i64 {
 /// an ASCII digit-range check (`ch >= "0" and ch <= "9"`) returned false for
 /// most digits, which surfaced as MODINIT001 lint false positives.
 ///
-/// Dispatch mirrors `rt_native_eq`: both sides tagged-heap -> semantic value
+/// Dispatch mirrors the original `rt_native_eq` (`==` now also routes a
+/// heap word against an inline int/float): both sides tagged-heap -> semantic value
 /// compare (content, via `value_compare`, which handles strings); otherwise a
 /// raw signed integer compare, which is what the inline `icmp` arm would have
 /// emitted.
@@ -748,6 +761,49 @@ mod tests {
             rt_value_compare(RuntimeValue::from_float(3.0), RuntimeValue::from_int(2)),
             1
         );
+    }
+
+    #[test]
+    fn test_native_eq_boxed_u64_lane_equals_inline_int_lane() {
+        // fixedvec_splat (inline int via generic T) vs fixedvec_from_array
+        // (boxed u8): same number, mixed representation must compare equal.
+        let boxed = RuntimeValue::from_u64(13).to_raw() as i64;
+        let inline = RuntimeValue::from_int(13).to_raw() as i64;
+        let other = RuntimeValue::from_int(14).to_raw() as i64;
+        // Guard against vacuity: the u64 side must really be heap-boxed.
+        assert_eq!(boxed as u64 & tags::TAG_MASK, tags::TAG_HEAP);
+        assert_eq!(inline as u64 & tags::TAG_MASK, tags::TAG_INT);
+        assert_eq!(rt_native_eq(boxed, inline), 1);
+        assert_eq!(rt_native_eq(inline, boxed), 1);
+        assert_eq!(rt_native_eq(boxed, other), 0);
+        assert_eq!(rt_native_neq(inline, boxed), 0);
+        let neg = RuntimeValue::from_int(-13).to_raw() as i64;
+        assert_eq!(rt_native_eq(boxed, neg), 0);
+    }
+
+    #[test]
+    fn test_native_eq_heap_against_special_and_float_stays_strict() {
+        // Mixed routing must not loosen `==`: a heap word against nil/bool
+        // is unequal (no registry probe), a boxed uint against an inline
+        // float of the same magnitude is unequal, and a forged heap word
+        // against an inline int is rejected.
+        let boxed = RuntimeValue::from_u64(13).to_raw() as i64;
+        let text = crate::value::collections::rt_string_new(b"13".as_ptr(), 2).to_raw() as i64;
+        let nil = RuntimeValue::NIL.to_raw() as i64;
+        let yes = RuntimeValue::from_bool(true).to_raw() as i64;
+        let f13 = RuntimeValue::from_float(13.0).to_raw() as i64;
+        let i13 = RuntimeValue::from_int(13).to_raw() as i64;
+        assert_eq!(nil as u64 & tags::TAG_MASK, tags::TAG_SPECIAL);
+        assert_eq!(rt_native_eq(boxed, nil), 0);
+        assert_eq!(rt_native_eq(nil, boxed), 0);
+        assert_eq!(rt_native_eq(text, nil), 0);
+        assert_eq!(rt_native_neq(text, nil), 1);
+        assert_eq!(rt_native_eq(boxed, yes), 0);
+        assert_eq!(rt_native_eq(boxed, f13), 0);
+        assert_eq!(rt_native_eq(text, i13), 0);
+        let forged = (0x10u64 | tags::TAG_HEAP) as i64;
+        assert_eq!(rt_native_eq(forged, i13), 0);
+        assert_eq!(rt_native_eq(forged, nil), 0);
     }
 
     #[test]
