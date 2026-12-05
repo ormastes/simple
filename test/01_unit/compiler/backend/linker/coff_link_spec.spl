@@ -109,6 +109,28 @@ fn _cl_object(symbol_name: text, section_number: i64) -> [u8]:
     bytes = bytes.push(0)
     _cl_u32(bytes, 4)
 
+fn _cl_tls_directory_object() -> [u8]:
+    # One 40-byte PE32+ directory and one long external symbol named _tls_used.
+    val template = _cl_set_section_name(_cl_object("", 1), ".rdata")
+    var bytes: [u8] = template[0:60]
+    bytes[8] = 100
+    bytes[36] = 40
+    bytes[56] = 0x40
+    bytes[59] = 0x40
+    for i in 0..36:
+        bytes.push(0)
+    bytes = _cl_u32(bytes, 0x708123)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u32(bytes, 4)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u16(bytes, 1)
+    bytes = _cl_u16(bytes, 0)
+    bytes.push(2)
+    bytes.push(0)
+    bytes = _cl_u32(bytes, 14)
+    bytes = _cl_ascii(bytes, "_tls_used", 9)
+    bytes.push(0)
+
 fn _cl_comdat_object(symbol_name: text, opcode: i64) -> [u8]:
     # One IMAGE_COMDAT_SELECT_ANY section plus its external key symbol.
     var bytes: [u8] = []
@@ -684,6 +706,54 @@ describe "internal freestanding Windows linker":
             [], inconsistent)
         expect(bad_aslr.is_err()).to_equal(true)
         expect(bad_aslr.unwrap_err()).to_contain("high-entropy")
+    it "records the maximum emitted TLS contribution alignment in the directory":
+        step("link absent, explicitly aligned, default-aligned and no-pad TLS data")
+        val masks = [-1, 0x10, 0x60, 0, 0x60]
+        val expected = [0x708123, 0x108123, 0x608123, 0x508123, 0x108123]
+        for i in 0..masks.len():
+            var objects = [_cl_object("_start", 1), _cl_tls_directory_object()]
+            if masks[i] >= 0:
+                var first = _cl_set_section_name(_cl_object("first", 1), ".tls$A")
+                first[58] = 0x10
+                var last = _cl_set_section_name(_cl_object("last", 1), ".tls$Z")
+                last[58] = masks[i] as u8
+                if i == 4: last[56] = last[56] | 8
+                objects.push(first)
+                objects.push(last)
+            val image = coff_link_amd64(CoffLinkRequest(
+                objects: objects, archives: [], entry: "_start")).unwrap()
+            val inspected = pe_inspect(image).unwrap()
+            val tls = inspected.data_directories[9]
+            expect(tls.size).to_equal(40)
+            var flags: i64 = -1
+            for section in inspected.sections:
+                if section.name == ".rdata":
+                    flags = _cl_read_u32(image, section.raw_pointer + tls.rva -
+                        section.virtual_address + 36)
+            expect(flags).to_equal(expected[i])
+
+    it "aligns an over-aligned TLS member relative to the copied template":
+        step("place an 8192-byte-aligned member after a byte at PE alignment 512")
+        var first = _cl_set_section_name(_cl_object("first", 1), ".tls$A")
+        first[58] = 0x10
+        var last = _cl_set_section_name(_cl_object("last", 1), ".tls$Z")
+        last[58] = 0xe0
+        val request = CoffLinkRequest(objects: [_cl_object("_start", 1),
+            _cl_tls_directory_object(), first, last], archives: [], entry: "_start")
+        var policy = PeImagePolicy.default()
+        policy.file_alignment = 512
+        policy.section_alignment = 512
+        val image = coff_link_amd64_retained_image_policy(
+            request, [], policy, 0x140000000).unwrap()
+        val inspected = pe_inspect(image).unwrap()
+        var member_offset: i64 = -1
+        for section in inspected.sections:
+            if section.name == ".tls":
+                member_offset = section.virtual_size - 1
+                expect(section.virtual_address % 8192).to_be_greater_than(0)
+                expect(image[section.raw_pointer + member_offset]).to_equal(0xc3)
+        expect(member_offset).to_equal(8192)
+
     it "attaches TLS metadata only to a complete file-backed directory":
         var directory: [u8] = []
         while directory.len() < 48: directory = directory.push(0)
