@@ -85,3 +85,63 @@ has 17 new cases, 19 in total:
 
 All checks are MIR-shape checks on the seed (diagnostic). There is no native
 execution of a stored-3 case yet.
+
+## Follow-up (2026-12-05): consumer audit
+
+The earlier fixes covered the Option methods, `var` bindings, `ensure_option_handle`
+and `match`. This pass checked every other consumer of an int presence word.
+Each consumer was lowered for a `val`, a `var`, an inline `.ok`, and a control
+that uses an `i64?` parameter.
+
+Broken on base, fixed here:
+
+| Consumer | Base | Fix |
+|---|---|---|
+| array literal, `push` (both forms), index store, dict value, generic `T` argument | the decoded word was stored as if it were a runtime value (it is marked as one) | `box_runtime_value` boxes the handle |
+| tuple literal element | raw word stored | `presence_word_as_option_handle` |
+| closure capture | raw word captured; the lifted body expects a handle | `presence_word_as_option_handle` |
+| inline `.ok` in a container | boxed as a plain int (`rt_value_int_wide`), not as an Option | `box_runtime_value` boxes the handle |
+| `x == 3`, `x != 3` | `rt_is_some(word)` | bit and word, no runtime call |
+| `x == Some(3)`, `x == d.get(k2)` | `rt_is_none(word)` | the presence side reads its bit (`scalar_optional_is_none_v1`) |
+| `.?` as a value or a condition, and a bare `if x:` | `rt_is_some(word)` | the bit |
+| narrowed `x + 1` and `g(x)` into an `i64` param | `rt_unwrap_or_self(word)` | the word is the payload (`rt_unwrap_or_trap` still goes through the handle) |
+
+The value-keeping sites go through `presence_optional_value_handle`. It boxes
+only while the word is still typed `i64?`. The `if val` / `while val` binder
+also carries a bit, but it is typed by its payload and is present on that
+edge, so it stays the plain int. A first ungated version boxed the binder in
+`xs.push(v)`, `[v]`, `(v, 1)` and a capture of `v`. That changed every
+`if val v = d.get(k): xs.push(v)` in the compiler, even for an `i64?` param
+source. Two spec cases now guard against it: they are red on that version and
+green on base and on this fix.
+
+Already correct, now guarded by spec cases:
+- typed `i64?` arguments;
+- struct and class constructor fields and field stores;
+- return, `if val`, `match`, `!= nil` and `??`.
+
+Not fixed, recorded:
+
+- String interpolation (`"{x}"`) renders the raw word, so an absent value
+  prints as `3`. There is no defined native rendering of an Optional:
+  - an `i64?` param renders as a bool/int pair;
+  - boxing the word would print a handle address;
+  - the seed interpreter prints `Option::Some(<enum@..>)` even for an
+    absent key.
+
+  This needs a rendering decision first.
+- `for v in x` over an optional does not lower, even for an `i64?` param.
+- A float payload whose bits equal 3 is not covered. Only integer words take
+  these paths.
+- An argument to a generic-class method (`Bx<i64?>.put(hit)`) is still the raw
+  word, while an `i64?` local passes its handle. These arguments do not go
+  through `lower_method_call_arg`'s typed paths; `b.put(5)` is passed unboxed
+  too. Not traced further.
+
+Spec: `test/01_unit/compiler/50.mir/presence_word_consumers_spec.spl` has 18
+cases. Most check both a `val` and a `var` binding.
+- Base: 5/18 pass. The 5 are guards for paths that were already correct
+  (3 already-covered consumers, 2 binder cases).
+- This fix: 18/18. All checks are
+MIR-shape checks on the seed (diagnostic). There is no native execution of a
+stored-3 case yet.

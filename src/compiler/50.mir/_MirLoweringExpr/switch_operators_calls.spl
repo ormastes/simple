@@ -929,6 +929,38 @@ impl MirLowering:
         self.remember_local_hir_type(result.id, option_type, 2, 0)
         result
 
+    me presence_scalar_word_bit(local: LocalId) -> i64:
+        """The presence bit of an INTEGER payload-or-nil word (`d.get(k)` over
+        ints, a `var` holding one, an inline `.ok`/`.err`), or -1. Such a word
+        is its own decoded payload and only the bit says whether it is
+        present. A decoded text word and any non-integer slot answer -1."""
+        val bit = self.presence_word_bit(local.id)
+        if bit < 0 or self.is_decoded_text_option_local(local.id):
+            return -1
+        if val word_ty = self.local_mir_type_of(local):
+            if self.mir_type_is_integer(word_ty):
+                return bit
+        -1
+
+    me presence_optional_value_handle(local: LocalId) -> LocalId:
+        """For a consumer that KEEPS a value (container element, dict value,
+        tuple slot, generic argument, closure capture): an int presence word
+        whose own type is still `i64?` becomes the handle its bit describes.
+        The `if val` / `while val` binder carries a bit too but is typed by its
+        payload and is present on that edge, so it stays the plain int; so does
+        any local without a registered Optional type."""
+        if self.presence_scalar_word_bit(local) < 0:
+            return local
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    match found.kind:
+                        case HirTypeKind.Optional(_):
+                            return self.presence_word_as_option_handle(local)
+                        case _: ()
+            case None: ()
+        local
+
     me ensure_option_handle(local: LocalId, option_type: HirType) -> LocalId:
         """Promote a typed Optional value to the canonical enum-id-1 handle."""
         if self.presence_word_bit(local.id) >= 0:
@@ -1139,6 +1171,15 @@ impl MirLowering:
         val payload_type = inner_type ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
         if not hir_type_is_plain_scalar(payload_type):
             return local
+        # A presence-bit int word (`d.get(k)`, a `var` holding one) is
+        # already its decoded payload: a None-tolerant read takes it as is
+        # (rt_unwrap_or_self read nothing new). A trapping read must trap on
+        # the BIT, not on the word (a present 3 is the nil word), so it goes
+        # through the handle the bit describes.
+        if self.presence_scalar_word_bit(local) >= 0:
+            if unwrap_symbol == "rt_unwrap_or_self":
+                return local
+            return self.option_scalar_payload_via(self.presence_word_as_option_handle(local), unwrap_symbol)
         var b = self.builder
         val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str(unwrap_symbol),
@@ -1345,15 +1386,22 @@ impl MirLowering:
         """`o == x` / `o != x` with `o` a scalar Optional local and `x` a
         provably plain scalar: present AND payload equal (negated for `!=`).
         A raw Eq compared the Option HANDLE word with `x` and was always
-        false; unwrapping alone would make None equal to the integer 3."""
-        var b = self.builder
-        val is_some_fn = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_is_some"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
-        ), call_origin: MirCallOrigin.Runtime)
-        val present_res = b.emit_call(is_some_fn, [mir_operand_copy(optional_local)], MirType.bool())
-        self.builder = b
-        val present = present_res ?? optional_local
+        false; unwrapping alone would make None equal to the integer 3.
+        A presence-bit word (`d.get(k)`) answers presence from its bit and is
+        its own payload: rt_is_some read a present 3 as nil."""
+        var present = optional_local
+        val word_bit = self.presence_scalar_word_bit(optional_local)
+        if word_bit >= 0:
+            present = LocalId(id: word_bit)
+        else:
+            var b = self.builder
+            val is_some_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_is_some"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val present_res = b.emit_call(is_some_fn, [mir_operand_copy(optional_local)], MirType.bool())
+            self.builder = b
+            present = present_res ?? optional_local
         val payload = self.option_scalar_payload_of(optional_local)
         var b_eq = self.builder
         val same = b_eq.emit_binop(MirBinOp.Eq, mir_operand_copy(payload), mir_operand_copy(plain_local), MirType.bool())
@@ -1365,20 +1413,32 @@ impl MirLowering:
         self.builder = b_eq
         result
 
-    me lower_scalar_optional_eq_optional(left_local: LocalId, right_local: LocalId, negate: bool) -> LocalId:
-        """`a == b` / `a != b` on two scalar Optional locals: both absent, or
-        both present with equal payloads (negated for `!=`). A raw Eq
-        compared the two Option HANDLE words, i.e. allocation identity."""
+    me scalar_optional_is_none_v1(local: LocalId) -> LocalId:
+        """Bool local: the scalar Optional `local` is absent. A presence-bit
+        word answers from its bit (`!bit`, no runtime call); anything else is
+        classified by rt_is_none."""
+        val word_bit = self.presence_scalar_word_bit(local)
         var b = self.builder
+        if word_bit >= 0:
+            val absent = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(LocalId(id: word_bit)), MirType.bool())
+            self.builder = b
+            return absent
         val is_none_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_is_none"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
-        val left_none_res = b.emit_call(is_none_fn, [mir_operand_copy(left_local)], MirType.bool())
-        val right_none_res = b.emit_call(is_none_fn, [mir_operand_copy(right_local)], MirType.bool())
+        val none_res = b.emit_call(is_none_fn, [mir_operand_copy(local)], MirType.bool())
         self.builder = b
-        val left_none = left_none_res ?? left_local
-        val right_none = right_none_res ?? right_local
+        none_res ?? local
+
+    me lower_scalar_optional_eq_optional(left_local: LocalId, right_local: LocalId, negate: bool) -> LocalId:
+        """`a == b` / `a != b` on two scalar Optional locals: both absent, or
+        both present with equal payloads (negated for `!=`). A raw Eq
+        compared the two Option HANDLE words, i.e. allocation identity.
+        A presence-bit word side (`d.get(k)`) is absent by its bit, never by
+        its word (a present 3 is the nil word)."""
+        val left_none = self.scalar_optional_is_none_v1(left_local)
+        val right_none = self.scalar_optional_is_none_v1(right_local)
         val left_payload = self.option_scalar_payload_of(left_local)
         val right_payload = self.option_scalar_payload_of(right_local)
         var b_eq = self.builder
@@ -10728,7 +10788,9 @@ impl MirLowering:
                         MirConstValue.Str("rt_closure_set_capture"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
                     ), call_origin: MirCallOrigin.Runtime)
-                    var capture_value = self.lambda_binding_local(capture_syms[set_i])
+                    # A presence-bit int word is captured as the Option handle
+                    # its bit describes: the lifted body has no bit to read.
+                    var capture_value = self.presence_optional_value_handle(self.lambda_binding_local(capture_syms[set_i]))
                     if runtime_any_abi and self.lookup_local_type(capture_value).kind == MirTypeKind.F64:
                         capture_value = self.box_runtime_value(capture_value)
                     var set_b = self.builder
