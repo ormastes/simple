@@ -1,0 +1,69 @@
+"""
+## Purpose and audience
+Purpose: Pin the computed `vertical-align` of table parts and the
+sole-text-run test that table column edges rely on (Chrome 159 html.css):
+- `thead, tbody, tfoot { vertical-align: middle }` and `tr, td, th {
+  vertical-align: inherit }`: a plain `<td>` is `middle` (a `<tr>` straight
+  in a `<table>` sits in the parser's implicit `<tbody>`), `<tr valign=top>`
+  hands `top` to its cells, an authored `vertical-align` beats `valign`.
+- `valign=` maps to `vertical-align` on table parts only.
+- Text and captions keep the initial `baseline`.
+- `table_cell_sole_text_run` rejects a block with its own min-width or
+  max-width: its text run is not the cell's max-content width then.
+Audience: web renderer cascade and table layout.
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-008 — a table cell aligns its content per the UA sheet's vertical-align, and only a plain block's sole text run gives the cell's exact column width.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_style.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    HNode, parse_html, build_child_index, extract_css_vw, compute_styles
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{table_cell_sole_text_run}
+
+val PAGE: text = "<!doctype html><html><head><style>td{{padding:0}}</style></head><body><table><caption id=cap>C</caption><tr><td id=plain>A</td><td id=base style=\"vertical-align:baseline\">B</td><td id=vbot valign=bottom>C</td><td id=both style=\"vertical-align:middle\" valign=top>D</td></tr><tr valign=top><td id=rowtop>E</td></tr></table><table><tbody valign=bottom><tr><td id=bodybot>F</td></tr></tbody></table><div id=div valign=top>G</div><table><tr><td id=cmin><p style=\"min-width:100px\">Alpha</p></td><td id=cmax><p style=\"max-width:20px\">Alpha</p></td><td id=cplain><p>Alpha</p></td></tr></table></body></html>"
+
+fn _index_of(nodes: [HNode], id: text) -> i32:
+    var i = 0
+    while i < nodes.len():
+        if nodes[i].id_attr == id:
+            return i as i32
+        i = i + 1
+    -1
+
+fn _valigns(ids: [text]) -> text:
+    val nodes = parse_html(PAGE)
+    val rules = extract_css_vw(PAGE, 400, false)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, rules, child_index, false, true)
+    var out = ""
+    for id in ids:
+        val i = _index_of(nodes, id)
+        out = out + id + "=" + (if i >= 0: styles[i].vertical_align else: "?") + " "
+    out
+
+fn _sole_runs(ids: [text]) -> text:
+    val nodes = parse_html(PAGE)
+    val rules = extract_css_vw(PAGE, 400, false)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, rules, child_index, false, true)
+    var out = ""
+    for id in ids:
+        val i = _index_of(nodes, id)
+        val run = if i >= 0: table_cell_sole_text_run(nodes, styles, child_index, i) else: -2
+        out = out + id + "=" + (if run >= 0: "run" else: "none") + " "
+    out
+
+describe "Table parts take vertical-align from the UA sheet and valign (Chrome 159)":
+    it "AC-1: td inherits the implicit tbody's middle; valign and authored values":
+        expect(_valigns(["plain", "base", "vbot", "both", "rowtop", "bodybot"])).to_equal("plain=middle base=baseline vbot=bottom both=middle rowtop=top bodybot=bottom ")
+
+    it "AC-2: captions, text and non-table elements keep baseline":
+        expect(_valigns(["cap", "div"])).to_equal("cap=baseline div=baseline ")
+
+describe "A cell's sole text run is its width only for a plain block (Chrome 159)":
+    it "AC-3: min-width / max-width on the block reject the run":
+        expect(_sole_runs(["cmin", "cmax", "cplain"])).to_equal("cmin=none cmax=none cplain=run ")
