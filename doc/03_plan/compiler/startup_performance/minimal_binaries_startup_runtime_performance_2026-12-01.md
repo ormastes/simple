@@ -768,6 +768,137 @@ objects, oracle, controllers, raw samples, packed variant and corpus
 checks). Formal release qualification and current compiler activation
 remain unmeasured.
 
+### 8.10 Recorded A11 CSR breadth-first search and capacity companion (2026-12-05)
+
+**Historical native component diagnostics, not current release
+qualification.** The retained Linux x86-64 pure-Simple P1 and genuine
+three-unit runtime composition from §8.8 compiled the exact A11 kernel
+from `b374ee3bd0394f970c7e441e9b161b1db013b4d9` in 4.25 s. Kernel
+source SHA-256
+`7652ad03e17c485fa648ef5da6267fe8a51449401594e32c393f85cf15f67846`;
+object SHA-256
+`0e6832951fc137c432ad8a059ef15d4ca1e1856cd36163ca6bbbab166a92a110`.
+
+The prepared graph contains two disconnected components, a ring edge
+in each row and seeded random edges for degree greater than one. The timed boundary includes distance
+and queue allocation/initialization and BFS; it excludes graph
+construction, full distance validation and output formatting. The exact
+C/Rust traversal bodies are unchanged (O3; genuine C runtime O2).
+Simple uses growing generic word arrays; C and Rust reserve dense
+i32 scratch capacity n. All 108 timed observations (nine rotated per
+language/shape, one warmup, separate process per shape, guest CPU41)
+passed independent Python deque shortest-distance-vector checks;
+both input CSR arrays remained unchanged on Simple calls. Untimed
+one/eight-vertex and invalid-source controls passed.
+
+| Vertices / Degree | Simple | C | Rust |
+|---|---:|---:|---:|
+| 1,000 / 8 | 0.2511 ms | 0.0168 ms | 0.0170 ms |
+| 100,000 / 1 | 11.0795 ms | 0.4986 ms | 0.5602 ms |
+| 100,000 / 8 | 36.5939 ms | 4.1119 ms | 4.5482 ms |
+| 100,000 / 16 | 57.6161 ms | 6.6883 ms | 8.4496 ms |
+
+The sparse degree-one case exposes substantial per-vertex work even
+without many edges. The generic kernel disassembly has static call
+sites for eleven array lengths, eight bounds checks, six gets, three
+pushes, two sets, and five wide-integer boxing calls. These counts are
+not dynamic profiles or measured individual causal costs.
+
+**Capacity-aware allocation companion:** the independent variant keeps
+the same valid CSR algorithm and ordering, initializes n distances
+to -1 and n queue slots to zero in bulk, then uses head/tail indices.
+Marking a vertex before it is enqueued bounds the queue at n.
+All array accesses remain checked. C/Rust still reserve n and
+the Simple queue is initialized (not uninitialized capacity).
+An interleaved same-process four-lane comparison used the one object
+containing both Simple versions, SHA-256
+`10f359eb8ba8854a1b8e7cd2efeb164519503eb44e0b5533471b48b3d757db4f`,
+nine rotated trials per language/shape (144 timed observations),
+CPU41, exact full distance vectors per call and invalid-source
+controls. Median kernel times:
+
+| Vertices / Degree | Simple generic | Simple capacity | C | Rust |
+|---|---:|---:|---:|---:|
+| 1,000 / 8 | 0.2549 ms | 0.2052 ms | 0.0167 ms | 0.0189 ms |
+| 100,000 / 1 | 11.6778 ms | 7.9951 ms | 0.5691 ms | 0.6341 ms |
+| 100,000 / 8 | 43.6879 ms | 39.0310 ms | 4.8644 ms | 5.2064 ms |
+| 100,000 / 16 | 73.2257 ms | 71.1489 ms | 8.3990 ms | 9.9467 ms |
+
+This changes allocation *and* queue cursor strategy together; it does
+not isolate the cost of either alone. Per-degree median improvements
+are approximately 19.5%, 31.5%, 10.7%, and 2.8%. Generic storage and
+runtime calls remain a candidate bottleneck; no dense i32 claim or
+memory comparison follows. Simple output arrays were released after
+validation; scratch allocation lifetime was not measured.
+
+[PR #14412](https://github.com/ormastes/simple/pull/14412) adds the separate opt-in
+`csr_bfs_capacity_1k` and
+`csr_bfs_capacity_100k` companion cases, which use the exact existing C/Rust/
+Go/JS/Python peer files and graph oracle, preserving the original
+Simple benchmark IDs and source. The exact new implementation,
+including its unchanged common graph generator, emitted the same
+object SHA-256 as the measured capacity ablation. Native real-runtime
+controls checked six custom vector/source cases, ten CLI exact-byte/
+status cases and full distance vectors in both Simple/C/Rust paths
+for seven graph shapes. The modern PERF-A11 SSpec is present; the
+historical producer lacks the `test` command, so SSpec execution and
+current release qualification remain open. Registry/oracle selftests
+passed with 52 opt-in IDs. No benchmark-specific compiler recognition.
+
+Raw evidence: `C:/dev/wt-perf/a11-latest-p1-20261205/` (including
+`capacity/` and `implementation/`, source/object hashes, independent
+oracles, raw observations and retained native controls).
+
+### 8.11 Recorded A07 matched byte-building task (2026-12-05)
+
+**Historical component diagnostic only.** The same retained Linux P1
+and genuine runtime composition as §8.8 compiled the exact A07 source
+from `266f622635653a174ad76b78bc5d0d48aa345119`, source SHA-256
+`413c124c197e4b4f02de5e54009407d36b492884128d3cf42e84b0e096ba9674`,
+native kernel object SHA-256
+`bd9ba2e486abf264d447eca48920cf76c1c58faa2f543583a22bf74a5f662967`.
+The corpus is the same valid UTF-8 fragment stream as A08, but A07
+consumes every byte using a byte checksum (not scalar decoding and
+not an idiomatic string-builder comparison).
+
+The task includes corpus creation/allocation, full byte checksum and
+result formatting; the independently measured constructor returns the
+corpus, with all bytes and length checked and release outside timing.
+C/Rust O3 dense-byte controls and Simple generic word-backed arrays
+use the same algorithm and exact returned text. CPU42 WSL affinity,
+three processes × nine samples per phase/language/size. All 588 calls,
+including 486 timed observations and 0–7 fragment controls, passed
+the independent oracle. No startup or stdout I/O is included.
+Median times:
+
+| Fragments | Simple constructor | C constructor | Rust constructor |
+|---:|---:|---:|---:|
+| 10,000 | 0.8803 ms | 0.0451 ms | 0.0620 ms |
+| 100,000 | 8.6371 ms | 0.4874 ms | 0.6920 ms |
+| 1,000,000 | 88.4832 ms | 4.8094 ms | 6.6447 ms |
+
+| Fragments | Simple task | C task | Rust task |
+|---:|---:|---:|---:|
+| 10,000 | 1.2261 ms | 0.1394 ms | 0.1532 ms |
+| 100,000 | 11.2528 ms | 1.3890 ms | 1.4667 ms |
+| 1,000,000 | 137.0143 ms | 16.7530 ms | 18.7230 ms |
+
+At the largest size the observed Simple/C ratios are 18.398 for
+constructor and 8.178 for complete task. This confirms that corpus
+construction is a distinct measured opportunity shared with A08,
+rather than attributing all time to formatting or UTF-8 traversal.
+Separate phases are not a causal subtraction. Emitted construction
+uses repeat, per-fragment offset array lengths/gets/unboxing and
+conditional bounds, then per-byte checked read and generic set.
+The checksum loop retains length and typed byte getter operations.
+No current source change is admitted: automatic packed storage and
+safe invariant lowering require the proof described in §8.8–8.9.
+A hosted typed-byte setter is not by itself a cross-runtime,
+semantics-preserving replacement for generic stores.
+Evidence: `C:/dev/wt-perf/a07-latest-p1-20261205/`
+(raw.tsv, summary.txt, checks.json, oracle.tsv, provenance.json,
+kernel.disasm.txt). Current release qualification remains open.
+
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property
