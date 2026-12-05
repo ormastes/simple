@@ -14,6 +14,7 @@
 #   mcp  : simple_mcp_server, simple_lsp_mcp_server, serial_mcp, t32_mcp, t32_lsp_mcp
 #   core : simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
 #          simple_build_runner, simple_interpreter
+#   caret: caret, cs
 #   all  : core + serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli
 set -eu
 
@@ -25,6 +26,7 @@ DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 ALL_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 MCP_TOOLS="simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
 CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter"
+CARET_TOOLS="caret,cs"
 ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli"
 
 usage() {
@@ -40,12 +42,13 @@ Options:
   --simple-rc-tag <tag>      Simple RC tag that supplied --compiler (recorded in receipt)
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
-  --tools <spec>             all (default) | core | mcp | comma-separated tool names
+  --tools <spec>             all (default) | core | mcp | caret | comma-separated tool names
   --variant <mode>           release (default) | debug
   --threads <N>              Build worker threads (default: 2)
   --file-workers <0|1>       Per-file workers: 0 (phased, default) | 1 (per-file)
   --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory (shared frontend/HIR)
+  --runtime-path <dir>       Prebuilt runtime library directory passed to native-build
   --llvm-bin <dir>           Directory containing clang, ld.lld (Linux host)
   --llvm-mingw <dir>         Root directory of llvm-mingw UCRT toolchain (Linux -> MinGW)
   --linux-sysroot <dir>      Optional Linux cross sysroot root
@@ -197,6 +200,7 @@ resolve_tools_csv() {
     all) echo "$ALL_TOOLS" ;;
     core) echo "$CORE_TOOLS" ;;
     mcp) echo "$MCP_TOOLS" ;;
+    caret) echo "$CARET_TOOLS" ;;
     *) echo "$1" ;;
   esac
 }
@@ -257,6 +261,16 @@ resolve_tool() {
       TOOL_ENTRY="examples/10_tooling/trace32_tools/t32_cli/main.spl"
       TOOL_KIND="cli"
       TOOL_EXTRA_SOURCES="examples/10_tooling/trace32_tools examples/10_tooling/trace32_tools/t32_cli"
+      ;;
+    caret)
+      TOOL_ENTRY="src/app/llm_caret/main.spl"
+      TOOL_KIND="cli"
+      TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os src/plugins src/package_ownership src/compositions"
+      ;;
+    cs)
+      TOOL_ENTRY="src/app/llm_caret/cs_main.spl"
+      TOOL_KIND="cli"
+      TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os src/plugins src/package_ownership src/compositions"
       ;;
     *)
       echo "cross-compile-platform-tools: unsupported tool '$TOOL_NAME'" >&2
@@ -473,7 +487,7 @@ run_selftest() {
   for _p in $ALL_PLATFORMS; do
     resolve_platform "$_p" || { echo "SELFTEST FAIL: rejected platform $_p" >&2; exit 1; }
   done
-  for _t in $(printf '%s' "$ALL_TOOLS" | tr ',' ' '); do
+  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t" || { echo "SELFTEST FAIL: rejected tool $_t" >&2; exit 1; }
   done
   if resolve_tool "nonexistent_tool_xyz" >/dev/null 2>&1; then
@@ -489,7 +503,11 @@ run_selftest() {
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'TOOL_ARTIFACT=t32_mcp' || { echo "SELFTEST FAIL: missing t32_mcp" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 11 tools + dry-run verified)"
+  _dry_caret=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/caret" --tools caret --dry-run)
+  printf '%s\n' "$_dry_caret" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple for caret" >&2; exit 1; }
+  printf '%s\n' "$_dry_caret" | grep -Fqx 'TOOL_ARTIFACT=caret' || { echo "SELFTEST FAIL: missing caret" >&2; exit 1; }
+  printf '%s\n' "$_dry_caret" | grep -Fqx 'TOOL_ARTIFACT=cs' || { echo "SELFTEST FAIL: missing cs" >&2; exit 1; }
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 13 tools + dry-run verified)"
   exit 0
 }
 
@@ -504,6 +522,7 @@ THREADS="2"
 FILE_WORKERS="${SIMPLE_FILE_WORKERS:-0}"
 STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
+RUNTIME_PATH=""
 LLVM_BIN=""
 LLVM_MINGW_DIR=""
 LINUX_SYSROOT=""
@@ -538,6 +557,8 @@ while [ "$#" -gt 0 ]; do
     --stream-log) STREAM_LOG=1; shift ;;
     --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
     --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
+    --runtime-path) RUNTIME_PATH=${2:?}; shift 2 ;;
+    --runtime-path=*) RUNTIME_PATH=${1#*=}; shift ;;
     --llvm-bin) LLVM_BIN=${2:?}; shift 2 ;;
     --llvm-bin=*) LLVM_BIN=${1#*=}; shift ;;
     --llvm-mingw) LLVM_MINGW_DIR=${2:?}; shift 2 ;;
@@ -566,7 +587,7 @@ if [ "$DO_LIST_PLATFORMS" -eq 1 ]; then
   exit 0
 fi
 if [ "$DO_LIST_TOOLS" -eq 1 ]; then
-  for _t in $(printf '%s' "$ALL_TOOLS" | tr ',' ' '); do
+  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t"
     printf '%s\t%s\t%s\n' "$TOOL_NAME" "$TOOL_KIND" "$TOOL_ENTRY"
   done
@@ -610,6 +631,13 @@ OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd -P)
 [ -n "$CACHE_DIR" ] || CACHE_DIR="$OUT_DIR/cache"
 mkdir -p "$OUT_DIR/bin" "$OUT_DIR/logs" "$OUT_DIR/tmp" "$OUT_DIR/toolchain" "$CACHE_DIR/frontend" "$CACHE_DIR/hir"
 CACHE_DIR=$(CDPATH= cd -- "$CACHE_DIR" && pwd -P)
+if [ -n "$RUNTIME_PATH" ]; then
+  [ -d "$RUNTIME_PATH" ] || {
+    echo "cross-compile-platform-tools: --runtime-path directory not found: $RUNTIME_PATH" >&2
+    exit 2
+  }
+  RUNTIME_PATH=$(CDPATH= cd -- "$RUNTIME_PATH" && pwd -P)
+fi
 
 CC_WRAPPER=""
 CC_PATH_PREFIX=""
@@ -640,7 +668,7 @@ run_tool_build() {
   shift 3
   mkdir -p "$_tcdir" "$OUT_DIR/tmp/$_tlabel"
   _single_low_mem=""
-  [ "$THREADS" -le 1 ] && _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
+  [ "$THREADS" -le 1 ] && [ "$FILE_WORKERS" -eq 1 ] && _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
   _win_env=""
   [ "$T_FAMILY" = "windows-mingw" ] && _win_env="SIMPLE_WINDOWS_ABI=gnu"
   _rc_file="$OUT_DIR/tmp/$_tlabel.rc"
@@ -680,7 +708,7 @@ run_tool_build() {
           SIMPLE_FRONTEND_CACHE_DIR="$_np_fe" \
           SIMPLE_HIR_CACHE="1" \
           SIMPLE_HIR_CACHE_DIR="$_np_hir" \
-          SIMPLE_HIR_SHARD_CLAIM_LIMIT="256" \
+          SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
           SIMPLE_NATIVE_ARENA_DECLS="1" \
           SIMPLE_NO_STUB_FALLBACK="1" \
           SIMPLE_NO_DEPRECATED_WARNINGS="1" \
@@ -710,6 +738,9 @@ run_tool_build() {
           LANG="en_US.UTF-8" \
           LC_ALL="en_US.UTF-8" \
           TMPDIR="$OUT_DIR/tmp/$_tlabel" \
+          CC="${CC:-}" \
+          SIMPLE_CC="${SIMPLE_CC:-}" \
+          SIMPLE_RUNTIME_PATH="${RUNTIME_PATH:-${SIMPLE_RUNTIME_PATH:-}}" \
           SDKROOT="${SDKROOT:-}" \
           MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-}" \
           LLVM_PREFIX="${LLVM_PREFIX:-}" \
@@ -720,7 +751,7 @@ run_tool_build() {
           SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
           SIMPLE_HIR_CACHE="1" \
           SIMPLE_HIR_CACHE_DIR="$CACHE_DIR/hir" \
-          SIMPLE_HIR_SHARD_CLAIM_LIMIT="256" \
+          SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
           SIMPLE_NATIVE_ARENA_DECLS="1" \
           SIMPLE_NO_STUB_FALLBACK="1" \
           SIMPLE_NO_DEPRECATED_WARNINGS="1" \
@@ -756,7 +787,7 @@ run_tool_build() {
           SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
           SIMPLE_HIR_CACHE="1" \
           SIMPLE_HIR_CACHE_DIR="$CACHE_DIR/hir" \
-          SIMPLE_HIR_SHARD_CLAIM_LIMIT="256" \
+          SIMPLE_HIR_SHARD_CLAIM_LIMIT="${SIMPLE_HIR_SHARD_CLAIM_LIMIT:-0}" \
           SIMPLE_NATIVE_ARENA_DECLS="1" \
           SIMPLE_NO_STUB_FALLBACK="1" \
           SIMPLE_NO_DEPRECATED_WARNINGS="1" \
@@ -824,6 +855,9 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   for _extra_src in $TOOL_EXTRA_SOURCES; do
     set -- "$@" --source "$_extra_src"
   done
+  if [ -n "$RUNTIME_PATH" ]; then
+    set -- "$@" --runtime-path "$(native_path "$RUNTIME_PATH")"
+  fi
   # shellcheck disable=SC2086
   set -- "$@" \
     --entry-closure \
@@ -841,6 +875,9 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   _tsha="none"
   if [ "$_trc" -eq 0 ] && [ -s "$_art_path" ]; then
     chmod +x "$_art_path" 2>/dev/null || true
+    if [ "$T_FAMILY" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+      codesign -s - --force "$_art_path"
+    fi
     if [ "$VERIFY" -eq 1 ] && ! verify_tool_artifact "$_art_path"; then
       _tstatus="failed_verify"
       rm -f "$_art_path"
