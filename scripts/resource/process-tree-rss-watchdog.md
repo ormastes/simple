@@ -120,11 +120,11 @@ below the cap). When it reaches an enforced cap, `charge_over_cap` confirms
 with a deduplicated charge and kills only if that is also at or over the cap,
 so a confirmation can veto a kill but never add one. Sources, first usable wins:
 
-1. `cgroup` — the watchdog's own cgroup v2 `memory.stat` `anon + shmem`, only
+1. `cgroup` — the watchdog's own cgroup v2 `memory.stat` `anon + shmem + file_dirty + file_writeback`, only
    when it is dedicated: every live member is charged there, and it holds
    nothing else but the watchdog, its ancestor chain (launcher shells, outer
    watchdogs — an overcount, never an undercount), zombies and children forked
-   by a member since the snapshot. File pages are excluded on measurement: they
+   by a member since the snapshot. Clean file pages are excluded on measurement: they
    are reclaimable and charged to whichever cgroup first read them (a scoped
    `bin/simple test` showed `file_mapped=0` with its binary text resident),
    while `anon` matched the tree (638,740 KiB anon vs 688,820 KiB summed RSS
@@ -136,9 +136,11 @@ so a confirmation can veto a kill but never add one. Sources, first usable wins:
 Measured per confirmation on a 4 GiB COW tree (8 GiB summed RSS): cgroup
 <= 3.2 ms, Pss <= 97.7 ms. A confirmation runs once per sample only while summed
 RSS is over the cap, outside the observation budget, so a sustained over-cap
-Pss phase stretches the sampling interval by that cost. Receipt fields:
+Pss phase stretches the sampling interval by that cost (unbounded: it scales
+with tree size, ~12 ms per GiB of mapped RSS). Receipt fields:
 `charge_source`, `charge_metric`, `charge_last_kib`, `peak_charge_kib`,
-`charge_confirmations`, `charge_vetoes`, `charge_confirm_max_ms`; `peak_rss_kib`
+`charge_confirmations`, `charge_vetoes`, `charge_confirm_max_ms`, `charge_error`
+(last source that died, if any); `peak_rss_kib`
 stays summed RSS. The kill verdict line appends
 `charge_source=<s> charge_kib=<n>` after `peak_kib=`. Linux only; other hosts
 always use `summed-rss`. Test: `test/01_unit/scripts/process_tree_rss_charge_source_test.shs`

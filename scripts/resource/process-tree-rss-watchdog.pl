@@ -314,6 +314,7 @@ $peak = $samples = $interrupted = 0;
 # smaps_rollup Pss, else summed RSS (fail closed).
 my ($charge_source, $charge_last, $peak_charge) = ('none', 0, 0);
 my ($charge_confirmations, $charge_vetoes, $charge_confirm_max_ms) = (0, 0, 0);
+my $charge_error = '';
 my %charge_source_allowed = (cgroup => 1, pss => 1);
 if (defined $ENV{SIMPLE_RSS_WATCHDOG_TEST_CHARGE_SOURCES}) {
     ($ENV{SIMPLE_RSS_WATCHDOG_TEST_MODE} // '') eq '1'
@@ -1596,6 +1597,16 @@ sub read_small_file {
 # reclaimable and charged to whichever cgroup first read them (a scoped
 # compiler measured file_mapped=0 with its binary text resident). undef =
 # not dedicated or unreadable.
+# A task gone from /proc or in state Z/X holds no memory. comm may contain
+# ") Z ", so anchor on the LAST ")" like parse_proc_stat_record.
+sub proc_task_exited {
+    my ($pid) = @_;
+    my $stat = read_small_file("/proc/$pid/stat");
+    return 1 unless defined $stat;
+    my ($state) = $stat =~ /\A\d+ \(.*\) (\S) /s;
+    return defined($state) && ($state eq 'Z' || $state eq 'X') ? 1 : 0;
+}
+
 sub cgroup_charge_kib {
     my ($all, @live) = @_;
     return undef unless $^O eq 'linux';
@@ -1608,8 +1619,7 @@ sub cgroup_charge_kib {
     for my $pid (@live) {
         next if $in{$pid};
         # Exited since the snapshot (gone, or a zombie already uncharged).
-        my $stat = read_small_file("/proc/$pid/stat");
-        next if !defined($stat) || $stat =~ /\) [ZX] /;
+        next if proc_task_exited($pid);
         return undef;  # alive and charged elsewhere: cgroup would undercount
     }
     my %member = map { $_ => 1 } @live;
@@ -1626,15 +1636,19 @@ sub cgroup_charge_kib {
         }
         my $stat = read_small_file("/proc/$pid/stat");
         next unless defined $stat;  # exited: holds no memory
-        my ($parent) = $stat =~ /\) \S (\d+) /;
+        my ($parent) = $stat =~ /\A\d+ \(.*\) \S (\d+) /s;
         return undef unless defined($parent) && $member{$parent};
     }
     my $memory = read_small_file("$dir/memory.stat");
     return undef unless defined $memory;
     my ($anon) = $memory =~ /^anon (\d+)$/m;
     my ($shmem) = $memory =~ /^shmem (\d+)$/m;
-    return undef unless defined($anon) && defined($shmem);
-    return int(($anon + $shmem) / 1024);
+    # Dirty/writeback file pages (e.g. a linker writing its output through
+    # mmap) are not quickly reclaimable, so they stay charged.
+    my ($dirty) = $memory =~ /^file_dirty (\d+)$/m;
+    my ($writeback) = $memory =~ /^file_writeback (\d+)$/m;
+    return undef unless defined($anon) && defined($shmem) && defined($dirty) && defined($writeback);
+    return int(($anon + $shmem + $dirty + $writeback) / 1024);
 }
 
 # Pss splits each shared page among its sharers. ~56 ms per 8 GiB process,
@@ -1646,7 +1660,7 @@ sub pss_charge_kib {
     for my $pid (@live) {
         my $rollup = read_small_file("/proc/$pid/smaps_rollup");
         if (!defined($rollup) || $rollup eq '') {
-            next unless -e "/proc/$pid";  # exited since the snapshot
+            next if proc_task_exited($pid);  # exited since the snapshot
             return undef;
         }
         my ($pss) = $rollup =~ /^Pss:\s+(\d+) kB$/m;
@@ -1663,10 +1677,14 @@ sub charge_over_cap {
     my ($all, $rss, @live) = @_;
     my $confirm_started = monotonic_time();
     my ($kib, $source);
-    $kib = eval { cgroup_charge_kib($all, @live) } if $charge_source_allowed{cgroup};
+    if ($charge_source_allowed{cgroup}) {
+        $kib = eval { cgroup_charge_kib($all, @live) };
+        charge_error('cgroup', $@) if $@;
+    }
     $source = 'cgroup' if defined $kib;
     if (!defined($kib) && $charge_source_allowed{pss}) {
         $kib = eval { pss_charge_kib(@live) };
+        charge_error('pss', $@) if $@;
         $source = 'pss' if defined $kib;
     }
     ($kib, $source) = ($rss, 'summed-rss') unless defined $kib;
@@ -1680,14 +1698,22 @@ sub charge_over_cap {
     return 0;
 }
 
+# A source that dies falls through like an unreadable one, but is recorded.
+sub charge_error {
+    my ($source, $error) = @_;
+    $error =~ s/\s+/ /g;
+    $charge_error = "$source: $error";
+}
+
 sub charge_receipt {
     return "charge_source=$charge_source\ncharge_metric=" .
-        ($charge_source eq 'cgroup' ? 'cgroup_memory_stat_anon_plus_shmem' :
+        ($charge_source eq 'cgroup' ? 'cgroup_memory_stat_anon_shmem_file_dirty_writeback' :
          $charge_source eq 'pss' ? 'smaps_rollup_pss_tree_sum' :
          $charge_source eq 'summed-rss' ? 'proc_rss_tree_sum' : 'unconfirmed') . "\n" .
         "charge_last_kib=$charge_last\npeak_charge_kib=$peak_charge\n" .
         "charge_confirmations=$charge_confirmations\ncharge_vetoes=$charge_vetoes\n" .
-        sprintf("charge_confirm_max_ms=%.1f\n", $charge_confirm_max_ms);
+        sprintf("charge_confirm_max_ms=%.1f\n", $charge_confirm_max_ms) .
+        "charge_error=$charge_error\n";
 }
 
 sub phys_footprint_receipt {
