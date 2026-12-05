@@ -15,7 +15,13 @@
 # an empty first-parent diff, and TIP rewound to OLD. Prints nothing for a
 # non-merge, and when the first parent already contains BASE. A parent whose
 # relation to BASE cannot be computed is printed (fail closed). Exit 2 when
-# BASE or C does not resolve.
+# BASE or C does not resolve. Exit 3 when a parent shows no common ancestor
+# with BASE in a SHALLOW clone: the cut may hide the ancestry, so "none" is
+# not evidence (measured: depth 42, base 60 commits past the merged parent,
+# and the swapped-parent rewind passed the scan). Known limit: a shallow clone
+# that shows SOME common ancestor but hides a nearer one is not detected here;
+# the required CI job fetches the full commit graph whenever its range count
+# disagrees with the pull request (pr-range-exact-fetch.shs).
 base_side_parents() (
     broot=$1
     bbase=$(git -C "$broot" rev-parse --verify --quiet "$2^{commit}") || exit 2
@@ -27,7 +33,10 @@ base_side_parents() (
     git -C "$broot" merge-base --is-ancestor "$bbase" "$bfirst" 2>/dev/null && exit 0
     for bp in "$@"; do
         bmb=$(git -C "$broot" merge-base --all "$bbase" "$bp" 2>/dev/null); brc=$?
-        [ "$brc" -ne 1 ] || continue
+        if [ "$brc" -eq 1 ]; then
+            [ "$(git -C "$broot" rev-parse --is-shallow-repository 2>/dev/null)" = false ] || exit 3
+            continue
+        fi
         if [ "$brc" -eq 0 ] && bextra=$(git -C "$broot" rev-list --max-count=1 $bmb --not "$bfirst" 2>/dev/null) \
            && [ -z "$bextra" ]; then
             continue

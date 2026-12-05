@@ -354,7 +354,12 @@ parent only (an empty diff). Both are fixed:
   judged against base-side parent <p>`). A stale topic that `-s ours`-merged
   the release tip is caught the same way. A real merge of the base into a
   topic is judged against the base-side parent too: it stays clean unless the
-  merge result drops lines that landed on the base.
+  merge result drops lines that landed on the base. For that judgement the
+  declared escapes (`This reverts commit`, `Rewind-Allowed:`) of every commit
+  the merge brings count, so a `git revert` topic that later merged its base
+  stays excused. In a shallow clone a parent with no visible common ancestor
+  with the base is an `ERROR` (the cut may hide the ancestry), never "no
+  base-side parent".
 
 ## Pre-push guards
 

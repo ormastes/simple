@@ -355,7 +355,11 @@ scan() {
     : > "$_work/extra"
     while IFS= read -r C; do
         [ -n "$C" ] || continue
-        if ! _bsp=$(base_side_parents "$_repo" "$_base" "$C"); then
+        _bsp=$(base_side_parents "$_repo" "$_base" "$C"); _bsp_rc=$?
+        if [ "$_bsp_rc" -eq 3 ]; then
+            echo "SHALLOWCUT" > "$TMPROOT/result"
+            return 0
+        elif [ "$_bsp_rc" -ne 0 ]; then
             echo "SCANERROR" > "$TMPROOT/result"
             return 0
         fi
@@ -470,7 +474,14 @@ scan_commit() {
     fi
 
     # --- declared-revert excuse -------------------------------------------
-    ( cd "$_repo" && git log -1 --format=%B "$C" 2>/dev/null ) > "$_c/msg" || true
+    # Against a base-side parent the diff is the merge result of every commit
+    # the merge brings that the parent lacks, so their declared escapes count
+    # too (a `git revert` topic that later merged its base stays excused).
+    if [ -n "${4:-}" ]; then
+        ( cd "$_repo" && git log --format=%B "$C" --not "$P" 2>/dev/null ) > "$_c/msg" || true
+    else
+        ( cd "$_repo" && git log -1 --format=%B "$C" 2>/dev/null ) > "$_c/msg" || true
+    fi
     : > "$_c/excused"
     # `This reverts commit <sha>` excuses EXACTLY the files that sha touched.
     sed -n 's/.*[Tt]his reverts commit \([0-9a-f]\{7,40\}\).*/\1/p' "$_c/msg" 2>/dev/null \
@@ -481,7 +492,11 @@ scan_commit() {
     done < "$_c/reverted_shas"
     sort -u "$_c/excused" -o "$_c/excused" 2>/dev/null || true
 
-    _allowed=$(sed -n 's/^[Rr]ewind-[Aa]llowed:[ ]*\([0-9][0-9]*\).*/\1/p' "$_c/msg" | head -1)
+    if [ -n "${4:-}" ]; then
+        _allowed=$(sed -n 's/^[Rr]ewind-[Aa]llowed:[ ]*\([0-9][0-9]*\).*/\1/p' "$_c/msg" | awk '{ s += $1 } END { print s + 0 }')
+    else
+        _allowed=$(sed -n 's/^[Rr]ewind-[Aa]llowed:[ ]*\([0-9][0-9]*\).*/\1/p' "$_c/msg" | head -1)
+    fi
     [ -n "$_allowed" ] || _allowed=0
 
     # --- the window of recent contributors --------------------------------
@@ -1042,6 +1057,51 @@ This reverts commit $_parent_sha."
         if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
             echo "  [selftest FAIL] a sync merge of main into the release line was flagged by the scan ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
         fi
+        # A `git revert` topic that later merged its base: the base-side
+        # judgement must honour the escapes of the commits the merge brings.
+        ( cd "$FB" && git checkout -q -b revtopic t1 && git revert --no-edit t1 && git merge -q --no-edit t2 ) >/dev/null 2>&1
+        if ! ( cd "$FB" && git rev-parse -q --verify 'revtopic^2' ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] revert-topic fixture was not built"; _fail=$((_fail + 1))
+        else
+            scan "$FB" "t2..revtopic"
+            if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] a declared revert was flagged after its topic merged the base ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+        fi
+        # Octopus: the base-side parent is the THIRD parent.
+        ( cd "$FB" && git branch octo "$(git commit-tree 'old^{tree}' -p old -p mainb -p t1 -m octopus)" ) >/dev/null 2>&1
+        if _fm_adm "$FB" "t1..octo" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] an octopus whose third parent is the rewound tip was admitted"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t1..octo"
+        if ! grep -q '^EV_REWINDS=6$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] an octopus rewind through its third parent was not flagged ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        # No base, or a base that does not resolve: refused.
+        if ( MUST_CHECK_PUSH_REMOTE=origin; identical_merge_admission "$FB" sync ) >/dev/null 2>&1 \
+           || ( MUST_CHECK_PUSH_REMOTE=origin; identical_merge_admission "$FB" sync no-such-rev ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] the admission passed without a resolvable range base"; _fail=$((_fail + 1))
+        fi
+        # SHALLOW clone whose cut hides that parent 2 is base history: the scan
+        # must report it (never "no base-side parent"), and the lagging
+        # admission must refuse.
+        FBS=$_st/base-anchor-shallow
+        ( cd "$FB" && git checkout -q rel && _e=0 \
+          && while [ "$_e" -lt 60 ]; do git commit -q --allow-empty -m "adv$_e" || exit 1; _e=$((_e + 1)); done \
+          && git push -q origin rel:refs/heads/release/9.9 swap:refs/heads/work/swap sync:refs/heads/work/sync \
+          && git clone -q --depth=42 --no-single-branch "file://$FBR" "$FBS" ) >/dev/null 2>&1
+        if [ "$(git -C "$FBS" rev-parse --is-shallow-repository 2>/dev/null)" != true ] \
+           || git -C "$FBS" merge-base origin/release/9.9 origin/work/swap >/dev/null 2>&1; then
+            echo "  [selftest FAIL] shallow base-anchor fixture was not built (the cut must hide the common ancestor)"; _fail=$((_fail + 1))
+        else
+            scan "$FBS" "origin/release/9.9..origin/work/swap"
+            if ! grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] a shallow cut was read as 'no base-side parent' ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+            if _fm_adm "$FBS" "origin/release/9.9..origin/work/sync" >/dev/null 2>&1; then
+                echo "  [selftest FAIL] a shallow clone admitted a sync merge whose first parent is behind the base"; _fail=$((_fail + 1))
+            fi
+        fi
         ( cd "$FB" && git remote set-url origin "$FB/.git/no-such-remote.git" ) >/dev/null 2>&1
         if _fm_adm "$FB" "t1..sync" >/dev/null 2>&1; then
             echo "  [selftest FAIL] a sync merge was admitted with the live remote unreachable"; _fail=$((_fail + 1))
@@ -1182,6 +1242,9 @@ if grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
     die_error "contributor cache I/O failed; the range scan is incomplete"
 fi
 
+if grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
+    die_error "this shallow clone cannot show whether a merge parent in '$RANGE' carries history of the range base; fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
+fi
 if grep -q '^NOTGIT$' "$TMPROOT/result" 2>/dev/null; then
     die_error "not a git repository"
 fi
@@ -1211,10 +1274,10 @@ fi
 # for an exhaustive clean one.
 VERDICT_NOTE=
 if [ -s "$TMPROOT/work/allowed" ]; then
-    VERDICT_NOTE=" (Rewind-Allowed accepted: $(tr '\t' '=' < "$TMPROOT/work/allowed" | tr '\n' ' ' | sed 's/ $//'))"
+    VERDICT_NOTE=" (Rewind-Allowed accepted: $(sort -u "$TMPROOT/work/allowed" | tr '\t' '=' | tr '\n' ' ' | sed 's/ $//'))"
 fi
 if [ -s "$TMPROOT/work/capped" ]; then
-    VERDICT_NOTE="$VERDICT_NOTE (early stop at $MAX_FLAGGED on $(nlines "$TMPROOT/work/capped") commit(s); counts are LOWER BOUNDS)"
+    VERDICT_NOTE="$VERDICT_NOTE (early stop at $MAX_FLAGGED on $(sort -u "$TMPROOT/work/capped" | wc -l | tr -d ' ') commit(s); counts are LOWER BOUNDS)"
 fi
 
 if [ "$NR" -gt 0 ]; then
