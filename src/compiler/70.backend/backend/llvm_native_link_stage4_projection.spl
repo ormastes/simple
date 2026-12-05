@@ -135,12 +135,22 @@ fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
     val nm = find_nm_portable()
     if nm == "":
         return Err("Stage4 final object symbol scan requires llvm-nm or nm")
-    var args: [text] = ["-g"]
-    for object in objects:
-        args = args.push(object)
-    val (nm_out, nm_err, nm_code) = process_run(nm, args)
-    if nm_code != 0:
-        return Err("Stage4 final object symbol scan failed: {nm_err}")
+    # process_run joins argv into one popen string; Linux caps one exec string at
+    # 128 KiB (MAX_ARG_STRLEN), which ~1000 object paths exceed. Scan in batches.
+    val batch_size = 256
+    var nm_out = ""
+    var start = 0
+    while start < objects.len():
+        var args: [text] = ["-g"]
+        var index = start
+        while index < objects.len() and index < start + batch_size:
+            args = args.push(objects[index])
+            index = index + 1
+        val (batch_out, nm_err, nm_code) = process_run(nm, args)
+        if nm_code != 0:
+            return Err("Stage4 final object symbol scan failed: {nm_err}")
+        nm_out = nm_out + batch_out + "\n"
+        start = index
     val requested = stage4_requested_from_nm_output(nm_out, (host_os() == "macos"))
     if requested.len() == 0:
         return Err("Stage4 final runtime symbol request closure is empty")
