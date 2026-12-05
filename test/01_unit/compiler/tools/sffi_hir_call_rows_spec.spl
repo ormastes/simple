@@ -62,9 +62,29 @@ describe "resolved HIR SFFI call rows":
         expect(rows[0].canonical).to_equal("device_poke")
         expect(rows[0].kind).to_equal("aliased")
         expect(rows[0].owner != "ffi_consumer").to_equal(true)
+        expect(rows[0].owner != "").to_equal(true)
 
     it "does not create a row for a safe wrapper around an extern":
         step("Given a provider wrapper hiding the extern")
         val rows = rows_for("extern fn device_poke(x: i64) -> i64\npub fn checked(x: i64) -> i64:\n    device_poke(x)\n",
             r"use ffi_provider.{checked}" + "\nfn f() -> i64:\n    checked(1)\n")
         expect(rows.len()).to_equal(0)
+
+    it "reports a direct call by its own spelling when the extern is also imported under an alias":
+        step("Given an extern imported both directly and under an alias")
+        val rows = rows_for("pub extern fn device_poke(x: i64)\n",
+            r"use ffi_provider.{device_poke}" + "\n" + r"use ffi_provider.{device_poke as poke}" + "\nfn f():\n    device_poke(1)\n")
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].displayed).to_equal("device_poke")
+        expect(rows[0].canonical).to_equal("device_poke")
+        expect(rows[0].kind).to_equal("foreign")
+
+    it "does not leak a sibling extern's alias onto a direct call":
+        step("Given one extern aliased and another imported directly")
+        val rows = rows_for("pub extern fn device_poke(x: i64)\npub extern fn device_peek(x: i64)\n",
+            r"use ffi_provider.{device_poke, device_peek as peek}" + "\nfn f():\n    device_poke(1)\n    peek(2)\n")
+        expect(rows.len()).to_equal(2)
+        expect(rows[0].displayed).to_equal("device_poke")
+        expect(rows[0].kind).to_equal("foreign")
+        expect(rows[1].displayed).to_equal("peek")
+        expect(rows[1].kind).to_equal("aliased")

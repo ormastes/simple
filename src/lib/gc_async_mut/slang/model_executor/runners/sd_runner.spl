@@ -15,7 +15,7 @@
 # uses stored deflate. Upgrade path: L2's packed zeroed-buffer constructor and
 # a compressing deflate encoder in common/image/png_encode.spl.
 
-use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64, sffi_call_i64_into_bytes}
 use std.common.string_core.{text_to_utf8_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.image.png_encode.{encode_argb_to_png_rgb}
@@ -27,10 +27,6 @@ use std.gc_async_mut.slang.entrypoints.openai.protocol.{ChatPart}
 
 @unsafe(reason: "passes a bounded caller-owned byte payload to the slang stable-diffusion shim", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
-
-@unsafe(reason: "hands the slang stable-diffusion shim a bounded caller-owned out buffer", capabilities: [ffi, raw_ptr])
-extern fn spl_wffi_call_i64_into_bytes(fptr: i64, prefix_args: [i64], out_bytes: &mut [u8],
-    offset: i64, capacity: i64, out_len: *mut i64, suffix_args: [i64]) -> i64
 
 val SD_MAX_EDGE: i64 = 768
 val SD_EDGE_MULTIPLE: i64 = 64
@@ -88,28 +84,19 @@ fn _preload_runtime_siblings(lib_path: text):
                 if h != 0:
                     SD_PRELOADS.push(h)
 
-fn _zero_bytes(n: i64) -> [u8]:
-    var out: [u8] = []
-    var i = 0
-    while i < n:
-        out.push(0)
-        i = i + 1
-    out
-
 # Text the shim reports through an `(h, buf, cap, out_len)` or `(buf, cap,
 # out_len)` entry: sized first with capacity 0, then read.
 fn _read_text(fptr: i64, prefix: [i64]) -> text:
-    var sizer: [u8] = [0]
-    var needed: i64 = 0
-    unsafe(capabilities: [ffi, raw_ptr]):
-        spl_wffi_call_i64_into_bytes(fptr, prefix, &mut sizer, 0, 0, &mut needed, [])
+    val probe = unsafe(capabilities: [ffi, raw_ptr]):
+        sffi_call_i64_into_bytes(fptr, prefix, 0)
+    val needed = probe.out_len
     if needed <= 0 or needed > 65536:
         return ""
-    var buf = _zero_bytes(needed)
-    var written: i64 = 0
-    unsafe(capabilities: [ffi, raw_ptr]):
-        spl_wffi_call_i64_into_bytes(fptr, prefix, &mut buf, 0, needed, &mut written, [])
-    match bytes_to_text_checked(buf):
+    val res = unsafe(capabilities: [ffi, raw_ptr]):
+        sffi_call_i64_into_bytes(fptr, prefix, needed)
+    if res.status < 0 or res.out_len != needed:
+        return ""
+    match bytes_to_text_checked(res.bytes):
         case Ok(t): t
         case Err(_): ""
 
@@ -253,13 +240,11 @@ fn _generate_one(prompt_bytes: [u8], w: i64, h: i64, steps: i64, seed: i64) -> R
     if got_w != w or got_h != h or chans != 3:
         return Err("generator returned a " + got_w.to_text() + "x" + got_h.to_text() + "x" + chans.to_text() + " image, expected " + w.to_text() + "x" + h.to_text() + "x3")
     val want = w * h * 3
-    var rgb = _zero_bytes(want)
-    var written: i64 = 0
-    val read_rc = unsafe(capabilities: [ffi, raw_ptr]):
-        spl_wffi_call_i64_into_bytes(SD_F_IMAGE_INTO, [SD_CTX], &mut rgb, 0, want, &mut written, [])
-    if read_rc != 0 or written != want:
-        return Err("could not read the generated image (rc " + read_rc.to_text() + ", " + written.to_text() + " of " + want.to_text() + " bytes)")
-    val png = encode_argb_to_png_rgb(_rgb_to_argb(rgb, w, h), w.to_i32(), h.to_i32())
+    val res = unsafe(capabilities: [ffi, raw_ptr]):
+        sffi_call_i64_into_bytes(SD_F_IMAGE_INTO, [SD_CTX], want)
+    if res.status != 0 or res.out_len != want or res.bytes.len() != want:
+        return Err("could not read the generated image (rc " + res.status.to_text() + ", " + res.out_len.to_text() + " of " + want.to_text() + " bytes)")
+    val png = encode_argb_to_png_rgb(_rgb_to_argb(res.bytes, w, h), w.to_i32(), h.to_i32())
     Ok(OutputPart(modality: Modality.Image, text: "", bytes: png, mime: "image/png"))
 
 # One PNG per requested image (params.n, 1..4), seed advancing by one per image.

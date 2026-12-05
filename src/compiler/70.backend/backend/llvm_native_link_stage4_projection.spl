@@ -28,7 +28,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # facade already used by the sibling llvm_backend_tools.spl for process_run);
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
 use compiler.backend.llvm_native_link_hosted_support.{cleanup_entry_object_v1}
-use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, process_run_bounded, dir_create_all, dir_exists, dir_remove_all}
 fn llvm_link_trace_enabled() -> bool:
     (env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1"
 
@@ -135,12 +135,23 @@ fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
     val nm = find_nm_portable()
     if nm == "":
         return Err("Stage4 final object symbol scan requires llvm-nm or nm")
-    var args: [text] = ["-g"]
-    for object in objects:
-        args = args.push(object)
-    val (nm_out, nm_err, nm_code) = process_run(nm, args)
-    if nm_code != 0:
-        return Err("Stage4 final object symbol scan failed: {nm_err}")
+    # process_run joins argv into one popen -c string, which Linux caps at 128 KiB
+    # (MAX_ARG_STRLEN); ~1000 object paths exceed it. Exec argv directly and
+    # batch so each nm output stays under the 64 MiB capture cap.
+    val batch_size = 256
+    var nm_out = ""
+    var start = 0
+    while start < objects.len():
+        var args: [text] = ["-g"]
+        var index = start
+        while index < objects.len() and index < start + batch_size:
+            args = args.push(objects[index])
+            index = index + 1
+        val (batch_out, nm_err, nm_code) = process_run_bounded(nm, args, 0, 67108864)
+        if nm_code != 0:
+            return Err("Stage4 final object symbol scan failed: {nm_err}")
+        nm_out = nm_out + batch_out + "\n"
+        start = index
     val requested = stage4_requested_from_nm_output(nm_out, (host_os() == "macos"))
     if requested.len() == 0:
         return Err("Stage4 final runtime symbol request closure is empty")
@@ -298,7 +309,7 @@ fn llvm_stage4_project_selected_archives(candidate_labels: [text], candidate_pat
             closure_args = closure_args.push("-Wl,-force_load," + path)
     closure_args = closure_args.push("-o")
     closure_args = closure_args.push(closure_object)
-    val (_, closure_err, closure_code) = process_run(hosted_cc, closure_args)
+    val (_, closure_err, closure_code) = process_run_bounded(hosted_cc, closure_args, 0, 67108864)
     if closure_code != 0:
         return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive closure link failed: " + closure_err.trim())
 

@@ -1,6 +1,6 @@
 # Native MIR loses Option refinement at a trait field assignment
 
-**Status: OPEN (2026-11-29) — workaround-level fix; static rejection of unguarded T?→T needs `.is_none()` narrowing in 35.semantics/narrowing.spl:126-146 + mandatory error class in hir_typecheck_consumer_v1.spl:33,135.** The native MIR lowering of `slot = opt` assignment STATEMENTS now unwraps fail-closed (`coerce_native_trait_assignment_statement`, see "Compiler fix" below); every other conversion site is unchanged. Engine2D keeps its explicit `active.unwrap()` (#12682) until a rebuilt compiler is deployed.
+**Status: VERIFICATION-PENDING (2026-12-05) — .is_none()/.is_some() narrowing added (narrowing.spl _analyze_option_probe_call) plus mandatory E-OPTION-UNGUARDED-ASSIGN (inference_control.spl check_unguarded_option_assign; hir_typecheck_consumer_v1.spl); verified via HmInferContext specs on seed interpreter, no current native binary; seed equivalent and var/field/call values are todo 907. Previous: OPEN (2026-11-29) — workaround-level fix; static rejection of unguarded T?→T needs `.is_none()` narrowing in 35.semantics/narrowing.spl:126-146 + mandatory error class in hir_typecheck_consumer_v1.spl:33,135.** The native MIR lowering of `slot = opt` assignment STATEMENTS now unwraps fail-closed (`coerce_native_trait_assignment_statement`, see "Compiler fix" below); every other conversion site is unchanged. Engine2D keeps its explicit `active.unwrap()` (#12682) until a rebuilt compiler is deployed.
 
 The Linux ARM64 self-hosted LLVM producer fails to lower a guarded Option local assigned to a non-optional trait field. A `val` and a `var` alias both reproduce the failure. Calling `is_none()` before returning reproduces the Engine2D case. Comparing the immutable local with `nil` also reproduces the failure and exercises a documented guard. [Flow-sensitive narrowing design](../../05_design/language/type_system/flow_sensitive_narrowing_design.md)
 
@@ -101,7 +101,7 @@ failed to compile, but only by accident, with the empty-owner message.
 Rejecting it statically belongs in the type checker's assignment check and is
 still open.
 
-TODO(option-narrow-static-reject): teach `.is_none()` / `== nil` early-return
+TODO(option-narrow-static-reject, partial 2026-12-05, see todo 907): teach `.is_none()` / `== nil` early-return
 narrowing in `src/compiler/35.semantics/narrowing.spl:126-146` and make the
 unguarded `T?` -> `T` assignment a mandatory error class in
 `hir_typecheck_consumer_v1.spl:33,135`; then drop the MIR unwrap and the

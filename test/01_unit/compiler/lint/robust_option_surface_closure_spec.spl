@@ -1,0 +1,43 @@
+# Purpose and audience: reproducing + prevention evidence for the cross-file export closure of the ROB-OPT lint.
+# @req REQ-SSPEC-COMPILER
+# bug: doc/08_tracking/bug/robust_option_public_surface_walker_missing_2026-11-12.md
+"""
+# `robust_option_surface` cross-file export closure
+
+A declaration with no `pub` is still public when a sibling `__init__.spl`
+re-exports it (`export use pkg.mod.{A}` / `.A` / `.*`).
+"""
+
+# @tag: unit, compiler, lint, robust
+
+use std.spec.*
+use compiler.tools.lint.rules.robust_option_surface_rule.{check_robust_option_surface_with_exports, ros_closure_names_in}
+
+fn codes(src: text, extra: [text]) -> [text]:
+    [f.code for f in check_robust_option_surface_with_exports(src, extra)]
+
+describe "robust_option_surface export closure":
+    it "parses brace, single-name and glob re-exports for the module only":
+        val init = "export use pkg.api.{a, b}\nexport use pkg.api.c\nexport use pkg.other.d\nexport use pkg.api.*\nuse pkg.api.e\n"
+        expect(ros_closure_names_in(init, "pkg", "api")).to_equal(["a", "b", "c", "*"])
+        expect(ros_closure_names_in(init, "pkg", "other")).to_equal(["d"])
+        expect(ros_closure_names_in(init, "pkg", "missing")).to_equal([])
+
+    it "ignores a same-named module re-exported from another package":
+        val init = "export use otherpkg.api.{{a}}\nexport use otherpkg.api.*\nexport use x.otherpkg.api.b\n"
+        expect(ros_closure_names_in(init, "pkg", "api")).to_equal([])
+        expect(ros_closure_names_in(init, "otherpkg", "api")).to_equal(["a", "*", "b"])
+
+    it "maps an aliased re-export back to the declared name":
+        expect(ros_closure_names_in("export use pkg.api.{{a as z}}\n", "pkg", "api")).to_equal(["a"])
+
+    it "flags a non-pub fn that a sibling init re-exports":
+        val src = "fn f(x: Option<A>):\n    pass\n"
+        expect(codes(src, [])).to_equal([])
+        expect(codes(src, ["f"])).to_equal(["ROB-OPT-001"])
+        expect(codes(src, ["other"])).to_equal([])
+
+    it "flags non-pub struct fields under a glob re-export":
+        val src = "struct S:\n    v: A?\n"
+        expect(codes(src, [])).to_equal([])
+        expect(codes(src, ["*"])).to_equal(["ROB-OPT-002"])

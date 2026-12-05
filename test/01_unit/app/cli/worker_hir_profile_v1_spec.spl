@@ -5,7 +5,8 @@ use app.cli.worker_hir_profile_v1.{worker_hir_argument_error_v1, worker_hir_stag
     worker_hir_phase4_host_environment_keys_v1, worker_hir_environment_value_error_v1,
     worker_hir_unsupported_environment_keys_v1,
     worker_hir_environment_key_admitted_v1, worker_hir_child_validate_v1,
-    worker_hir_pool_skip_without_closure_v1, worker_hir_environment_admit_v1, worker_hir_profile_admit_v1,
+    worker_hir_pool_skip_without_closure_v1, worker_hir_pool_skip_unpublished_positional_v1,
+    worker_hir_environment_admit_v1, worker_hir_profile_admit_v1,
     worker_hir_configuration_digest_v1}
 use app.cli.worker_hir_owner_v1.{worker_hir_cleanup_deadline_v1,
     worker_hir_remaining_budget_v1, worker_hir_environment_sort_v1}
@@ -151,6 +152,33 @@ describe "worker HIR profile admission":
         expect(worker_hir_pool_skip_without_closure_v1(["--entry-closure", "--entry", "src/main.spl"], "")).to_equal(false)
         expect(worker_hir_pool_skip_without_closure_v1(["src/main.spl", "--backend=llvm"], "")).to_equal(false)
         expect(worker_hir_pool_skip_without_closure_v1(["--entry", "src/main.spl", "--plugin", "x"], "")).to_equal(false)
+
+    it "skips the warm-up for a positional entry that requested no closure (todo 894)":
+        # The bootstrap Hello gate: positional entry, no --entry-closure, so the
+        # coordinator never publishes a request. Under SIMPLE_HIR_SHARDING=1 the
+        # pool was refused ("no closure request published") and the build died.
+        val hello = ["--target", "x86_64-unknown-linux-gnu", "--backend", "llvm",
+            "--runtime-bundle", "core-c-bootstrap", "--runtime-path", "rt",
+            "--mode", "one-binary", "--threads", "1", "--cache-dir", "c",
+            "test/04_smoke/bootstrap_hello_world.spl", "-o", "hello"]
+        expect(worker_hir_pool_skip_unpublished_positional_v1(hello, "")).to_equal(true)
+
+    it "keeps every real closure refusal fail-closed (todo 894)":
+        val hello = ["test/04_smoke/bootstrap_hello_world.spl", "-o", "hello"]
+        # A published request must still pass admission.
+        expect(worker_hir_pool_skip_unpublished_positional_v1(hello, "/c/request.sdn")).to_equal(false)
+        # --entry-closure was requested but nothing was published: a real refusal.
+        expect(worker_hir_pool_skip_unpublished_positional_v1(
+            ["--entry-closure", "test/04_smoke/bootstrap_hello_world.spl", "-o", "hello"], "")).to_equal(false)
+        expect(worker_hir_pool_skip_unpublished_positional_v1(
+            ["--entry-closure", "--entry", "src/main.spl"], "")).to_equal(false)
+        # --entry without a frozen closure is an argument refusal, pinned fail-closed above.
+        expect(worker_hir_pool_skip_unpublished_positional_v1(["--entry", "src/main.spl"], "")).to_equal(false)
+        # Any other argument refusal stays fatal.
+        expect(worker_hir_pool_skip_unpublished_positional_v1(
+            ["test/04_smoke/bootstrap_hello_world.spl", "--plugin", "x"], "")).to_equal(false)
+        expect(worker_hir_pool_skip_unpublished_positional_v1(
+            ["test/04_smoke/bootstrap_hello_world.spl", "--mode=jit"], "")).to_equal(false)
 
     it "rejects mixed MIR parse and file-unit routes":
         for mode in ["--mir-shard=0/1", "--parse-shard=0/1", "--file-worker-unit", "--mode=jit"]:

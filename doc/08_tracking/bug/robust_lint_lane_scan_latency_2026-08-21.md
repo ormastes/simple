@@ -73,3 +73,9 @@ give each fan-out child a contiguous chunk of files. Child-stats mode already
 runs a serial list and prints one aggregate line, but the timeout/no-result
 accounting near `src/app/io/cli_lint_commands.spl:621-650` counts one file per
 child and would need to change with it. Not attempted in this lane.
+
+---
+
+## VERIFICATION-PENDING (2026-12-05, rb-lintlat)
+
+Found cross-file state recomputed per file: `check_semantic_api_decls_for_package` re-parsed the directory's `__init__.spl` manifest for every linted file (text was memoized, the parse was not). Now `semantic_api_manifest_parse_cached` parses once per distinct manifest text (bounded 256). Specs: unit `semantic_api_manifest_parse_cache_spec`, integration `lint_dir_scan_manifest_reuse_spec`, acceptance `robust_lint_scan_latency_spec`. Not executed: no native binary on this host (deployed bin/simple.exe stale), so before/after time and RSS are NOT measured; dominance of this cost is unproven. Other candidate: fan-out spawns one child process per file (cli_lint_commands.spl ~636), paying startup each time. Remaining work tracked in todo 912.

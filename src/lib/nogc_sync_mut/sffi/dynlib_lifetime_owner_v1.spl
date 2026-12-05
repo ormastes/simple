@@ -20,6 +20,9 @@ struct _DynlibLifetimeEntryV1:
     handle: i64
     active_uses: i64
     retiring: bool
+    # Artifact digest of the signature-verified admission receipt this handle
+    # was opened for. Empty = not admission-bound (raw/unsafe loads).
+    admitted_digest: text
 
 struct _DynlibLifetimeStateV1:
     next_identity: u64
@@ -89,7 +92,7 @@ pub(package) fn dynlib_lifetime_register_v1(handle: i64) -> u64:
             identity + 1u64
         state.entries.push(_DynlibLifetimeEntryV1(
             identity: identity, handle: handle, active_uses: 0,
-            retiring: false))
+            retiring: false, admitted_digest: ""))
         state.result_identity = identity
     _dynlib_lifetime_state_v1 = state
     _dynlib_lifetime_gate_release_v1(_gate)
@@ -164,6 +167,43 @@ pub(package) fn dynlib_lifetime_live_v1(identity: u64) -> bool:
     val index = _dynlib_lifetime_index_v1(state, identity)
     if index >= 0 and not state.entries[index].retiring:
         state.result_accepted = true
+    _dynlib_lifetime_state_v1 = state
+    _dynlib_lifetime_gate_release_v1(_gate)
+    state.result_accepted
+
+# Binds a live, not-yet-bound handle to the artifact digest of the admission
+# receipt that authorised opening it. Binding is write-once: a second bind (any
+# digest), an empty digest, or a retiring/unknown identity is refused, so a
+# receipt can never be re-paired with a handle it did not admit.
+# @allow(primitive_api): package-private lifetime-owner ABI keyed by the existing u64 identity; digest is the receipt hex already validated by admission
+pub(package) fn dynlib_lifetime_bind_admission_v1(identity: u64, digest: text) -> bool:
+    if digest == "": return false
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
+    var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
+    state.result_accepted = false
+    val index = _dynlib_lifetime_index_v1(state, identity)
+    if index >= 0:
+        var entry = state.entries[index]
+        if not entry.retiring and entry.admitted_digest == "":
+            entry.admitted_digest = digest
+            state.entries[index] = entry
+            state.result_accepted = true
+    _dynlib_lifetime_state_v1 = state
+    _dynlib_lifetime_gate_release_v1(_gate)
+    state.result_accepted
+
+# True only when the live handle is bound to exactly `digest` at loader level.
+# @allow(primitive_api): package-private lifetime-owner ABI keyed by the existing u64 identity; digest is the receipt hex already validated by admission
+pub(package) fn dynlib_lifetime_admission_matches_v1(identity: u64, digest: text) -> bool:
+    if digest == "": return false
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
+    var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
+    state.result_accepted = false
+    val index = _dynlib_lifetime_index_v1(state, identity)
+    if index >= 0:
+        val entry = state.entries[index]
+        if not entry.retiring and entry.admitted_digest == digest:
+            state.result_accepted = true
     _dynlib_lifetime_state_v1 = state
     _dynlib_lifetime_gate_release_v1(_gate)
     state.result_accepted

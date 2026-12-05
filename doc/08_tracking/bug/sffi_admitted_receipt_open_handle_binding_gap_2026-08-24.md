@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** open  
+**Status:** VERIFICATION-PENDING (2026-12-05)  
 **Severity:** P0 for safe/critical dynamic-provider admission
 
 ## Evidence
@@ -138,3 +138,27 @@ seed, the spec does not even parse (`function arguments: expected Comma, found
 RawString`). That is a seed parser limit and is separate from this bug.
 Repro: on Linux, run `bin/simple test test/01_unit/lib/ffi/sffi_admission_spec.spl`
 with a self-hosted binary and expect all examples to pass.
+
+## Fix 2026-12-05 (lane sffi-receipt) — VERIFICATION-PENDING (2026-12-05)
+
+Closes the open TODO(owner) above at the loader level:
+
+- `dynlib_lifetime_owner_v1.spl`: each registry entry now carries
+  `admitted_digest`. `dynlib_lifetime_bind_admission_v1(identity, digest)` is
+  write-once (refuses empty digest, unknown/retiring identity, any rebind);
+  `dynlib_lifetime_admission_matches_v1` checks the live binding.
+- `dynamic.spl`: `_map_signature_verified_image_v1` binds the verified receipt
+  digest to the freshly opened handle's lifetime identity, retiring the handle
+  and returning E-SFFI-021 if binding fails.
+  `SignatureVerifiedExactArtifactDynLib.resolve_i64_checked` re-checks the
+  owner binding (and sealed digest == receipt digest) before any symbol
+  resolution, so cached slots are only published from a bound handle.
+- Rust seed: the seed has no separate admission/lifetime registry — it only
+  provides the memfd sealed-snapshot primitive (`wsffi_native.rs`) and
+  interprets this same `src/lib` source, so the fix applies to both lanes with
+  no seed code change.
+- Specs: `test/01_unit/lib/ffi/sffi_receipt_handle_binding_spec.spl`,
+  `test/02_integration/lib/sffi/sffi_receipt_handle_binding_integration_spec.spl`,
+  `test/03_system/acceptance/sffi_receipt_handle_binding_spec.spl`.
+- Still open: Linux sealed-provider end-to-end run (todo row
+  sffi_receipt_binding_linux_e2e).

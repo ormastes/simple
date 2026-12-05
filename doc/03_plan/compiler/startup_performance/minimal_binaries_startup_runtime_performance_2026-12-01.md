@@ -1260,6 +1260,28 @@ The emitted matrix code uses the actual packed FP64 constructors (rt_array_new_w
 The existing fresh local byte-array proof is read-only and narrowly runtime-admitted, not a proof for mutable FP64 arrays. The source audit also found no admitted validated FP64 basis-access ABI and no packed-FP64 pure-Simple runtime provider; the CLI dimension bound is not a kernel-level proof. For direct-access/vectorization of this blocked kernel, prove final runtime ABI and packed storage stability, three distinct nonescaping arrays with no reallocation after the borrow, correct pointer/index/size bounds and overflow, no aliasing or mutation from callbacks, and a bounded lifetime ending before result escape. Preserve each output cell's accumulation order; vectorize across independent columns only where the target ABI and numeric policy allow it. Require positive native full-cell/digest controls, negative alias/mutation/reallocation/zero-trip and overflow cases, and final provider proof. Do not broaden the byte proof or remove required checks on this evidence. A14 dimension512 and current release qualification remain open.
 
 Retained evidence: C:/dev/wt-perf/a14-latest-p1-20261205/{timing.c,timing-tmpfs.sh,tmpfs-evidence/provenance.txt,tmpfs-evidence/result.sdn,tmpfs-evidence/results.tsv,tmpfs-evidence/oracle.tsv,tmpfs-evidence/kernel.disasm,tmpfs-evidence/c.disasm,tmpfs-evidence/rust.disasm}. The current-source audit did not establish a safe existing mutable direct-access proof; no source optimization was accepted.
+### 8.19 Recorded A10 fixed-subset JSON parser/task diagnostic (2026-12-05)
+
+**Historical native diagnostic only.** Exact source from 1e87a80428bcfd58b283fcc7820335777eae52b3, kernel SHA-256 6dc12ba06bd76446e9e1bbd2450d0da47db4ec84aa491a00b252c91e47251ef5. Same retained Linux P1 LLVM producer 0420ce10 as §8.8 (compiler SHA-256 765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b), prod/standard emitted-object build exit 0, approximately 4.49 s internal session landmark. Aggregate object SHA-256 845273ce08159c4dd0281de89ffaef08d20f5dc966e6c4f3cfaa44e9f25dc8b8. Genuine three-unit hosted runtime composition from §8.8; C/Rust peers O3. The Simple CLI diagnostic links actual emitted application entry through a narrow C harness using the real runtime rt_set_args, not a current product executable.
+
+The matched grammar is deliberately a fixed ordered JSON record-array subset: id, name, val, ok in that order, bounded nonnegative i32 numeric values, restricted ASCII name repertoire, Boolean true/false, whitespace as specified. The benchmark is not a result for a general JSON parser or a different data format. All 54 exact CLI controls pass (18 inputs per language, five valid and thirteen invalid), including malformed syntax, noncanonical/overflow numbers, reordered fields, invalid names, wrong types and trailing input. For generated inputs the independent Python json.loads oracle verifies exact source bytes and the complete flattened row vector (length, numeric/Boolean values and every name byte), not just a checksum. Timed task rows check every reproduced byte/field and the final digest; the prepared parser excludes generation and digest. Release and verification are outside the timing interval.
+
+WSL CPU50; five rotated timed calls per language/boundary/size, one process per size/boundary (90 timed total, plus the warmup and small-input controls n0/n1). These medians are descriptive, not independent process-level tail qualification.
+
+| Records | Input B | Boundary | Simple p50 ms | C p50 ms | Rust p50 ms |
+|---|---:|---|---:|---:|---:|
+| 100 | 4,719 | Prepared parser | 0.3350 | 0.0171 | 0.0074 |
+| 100 | 4,719 | Complete generation/parse/digest | 0.7780 | 0.0425 | 0.0338 |
+| 10,000 | 511,681 | Prepared parser | 31.1060 | 1.7944 | 0.6695 |
+| 10,000 | 511,681 | Complete generation/parse/digest | 77.6377 | 4.0134 | 3.1556 |
+| 100,000 | 5,316,781 | Prepared parser | 345.5990 | 23.2569 | 15.9694 |
+| 100,000 | 5,316,781 | Complete generation/parse/digest | 869.1597 | 49.5633 | 42.3720 |
+
+Exact timed-size digests are 769627623, 74634022 and 698929900; the largest flattened output contains 1,388,891 i64 cells. Emitted parsing retains static literal dispatch sites, repeated text length/byte access, array length/get, numeric tuple allocation and boxed output growth. Generation adds number formatting, string concatenation and row copying. These are concrete source/disassembly observations, not measured CPU-cost fractions.
+
+A separate diagnostic linker wrapper around the actual rt_string_new_literal measured two 1,000-record parser calls: 17,501 calls each, including 5,500 length>1 calls; first observed 13 unique static pointer+length keys, warm observed zero new keys, and no handle changes in either. Full row/byte checks pass. The retained hosted runtime interns these literal handles: hot repeated lookup is not evidence that each call allocated. The current pure-core provider has different allocation behavior; do not generalize hosted interning to it or adopt unproven pointer identity/ownership assumptions. A safe optimization needs the existing ABI/binding and exact lifetime proof; no source change was justified here.
+
+Raw evidence: C:/dev/wt-perf/a10-latest-p1-20261205/{timing.c,timing-tmpfs.sh,literal-probe.c,literal-probe.sh,literal-probe.log,tmpfs-evidence/results.tsv,tmpfs-evidence/oracle.tsv,tmpfs-evidence/cli-controls.tsv,tmpfs-evidence/kernel.disasm,tmpfs-evidence/json.o,tmpfs-evidence/build-console.log,tmpfs-evidence/timing.log,tmpfs-evidence/status.txt}. Current admission and general JSON/library qualification remain separate.
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property
@@ -1301,6 +1323,18 @@ If reporting speedup, label it explicitly as `reference time / Simple time`. Nev
 
 Publish individual wins, ties, regressions and unavailable rows. A geometric mean can summarize a declared family of positive ratios, but it must not hide missing rows or combine binary bytes, memory bytes and milliseconds into a single opaque “overall” score. No claim of superiority on every CPU or workload follows from one aggregate.
 
+### 9.5 Recorded historical interpreter/JIT route refusal (2026-12-05)
+
+The actual retained published Windows RC71 Stage4 CLI (historical source 8d226d6a, SHA-256 3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f) executed the exact existing hot_call fixture from its pinned interp/JIT profiling harness, source SHA-256 ba925aa6470405e00cf882b428022a6d2ebe737e2b4cf9411a7ab817946a1014. The no-argv fixture uses 50,000 calls to the arithmetic step kernel with a changing runtime recurrence value; seed/count are fixture constants rather than externally supplied argv. This avoids rerunning the previously unsuccessful historical argv path. Separate fresh private projects, no seed/bootstrap delegation or stub fallback, explicit requested mode and execution-mode receipt enabled. The independent oracle is hot_jit=415519914 followed by LF.
+
+| Request | Actual emitted receipt | Exit | Process wall (one observation) | Exact stdout |
+|---|---|---:|---:|---|
+| Interpreter, --interpret --no-jit | requested=interpreter actual=interpreter fallback=false | 0 | 10.183 s | Fail: 3,961 B including diagnostic output |
+| JIT, --jit-threshold=10 | requested=jit actual=interpreter fallback=true | 0 | 10.115 s | Fail: 3,921 B including diagnostic output |
+
+Both include the expected checksum line, but neither stdout matches the exact LF or CRLF output contract. The historical no-delegate CLI source routes source files to interpret_file and reports the executed interpreter selection. The JIT request explicitly fell back; there is no proof of generated machine-code execution, compilation/promotion, code-cache use or warm steady work. These singleton wall observations are not a JIT speed result or a current interpreter/JIT comparison. Do not relabel or normalize them as a passed performance row. No seed substitution or repeated same-source test was attempted.
+
+Raw evidence: C:/dev/wt-perf/rc71-hot-call-jit-diagnostic-20261205/{results.json,hot_call.spl,control.py,interpreter/stdout.bin,interpreter/stderr.bin,jit/stdout.bin,jit/stderr.bin}. A source-matched admitted current runtime with actual native execution/tier and exact output receipts is still required.
 ## 10. Shared architecture and MDSOC ownership
 
 ### 10.1 Architecture
@@ -1940,6 +1974,13 @@ Go sample median; no same-run current Simple pair, universal speed
 claim or current compiler qualification is established.
 Evidence: `C:/dev/wt-perf/linux-go-isolated-1205/{run.log,run.py}`.
 
+### 19.6 Recorded isolated Linux provision/smoke outcome (2026-12-05)
+
+The legitimate reviewed A12/A14 evidence PR #14529 was held at exact head 153248a41c3a4011cf56e594e1d207b2e2f6ce43 for a separate isolated Linux path-and-process smoke dispatch (run 47514295986, job 145656267270). This source includes the #14502 fingerprint diagnostic fix. The authoritative run is completed/failure: toolchain installation/cache steps succeeded; Provision self-hosted bin/simple failed. Log evidence (UTC): fingerprint-start 11:59:51 and seed-inputs-hash-pre 11:59:58, tool authority resolution and Rust seed build proceeded, Stage2 admitted-parent bootstrap started 12:14:31, Stage2 build reached compiler sanity at 12:45:43 and struct receiver/runtime capability check at 12:49:06. Actual native-cache owner marker passed at 12:50:09. These are evidence of progress beyond the fingerprint failure, not final admission.
+
+The Stage2 compiler verification matrix began at 12:50:09 (strategy normal, profile slim, timeout 3600 s before worker-fit scaling, build threads2/test workers1) and failed at 15:24:29 with status1. The actual final verdict was ABORTED stage=stage2-compiler-tests exit=1 signal=none reason=stage2-compiler-tests. No named failing test row or explicit timeout was published; the wrapper printed only ephemeral summary/log/rejection paths. The GitHub run artifact count is zero, so no Stage2 identity or admitted Stage3/4 artifact can be recovered from this run. Do not infer the first failing test or manufacture a performance result from its source/compiler build landmarks. The separate smoke failure was not caused by the doc-only evidence change; its exact-head structural gates passed and PR #14529 merged at b004acf17a095b2140732a41733ee4af69e1097e. Current compiler tests and performance qualification remain open.
+
+Authoritative CI evidence: https://github.com/ormastes/simple/actions/runs/47514295986/job/145656267270 . Retained controller view and failed job log: C:/dev/wt-perf/rc71-hot-call-jit-diagnostic-20261205/{linux-smoke-run47514295986.json,linux-smoke-failed.log}. This is recorded failure evidence, not a passing smoke row. Capture the actual per-test diagnostic and artifact receipts on a materially changed qualifying run before deciding a fix; avoid another identical ladder or seed-only benchmark.
 ## 20. Packaging, documentation and traceability
 
 ### 20.1 Composition and release artifacts

@@ -1,0 +1,49 @@
+# Repro + prevention for sffi_admitted_receipt_open_handle_binding_gap_2026-08-24:
+# the lifetime owner (loader level) must bind an admitted receipt digest to the
+# exact open handle, write-once, and refuse any other pairing.
+# Uses a sentinel handle that is never retired, so spl_dlclose is never reached.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
+    dynlib_lifetime_register_v1, dynlib_lifetime_bind_admission_v1,
+    dynlib_lifetime_admission_matches_v1
+}
+
+val DIGEST_A = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val DIGEST_B = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+describe "SFFI receipt-to-handle binding in the lifetime owner":
+    it "an unbound handle matches no receipt digest":
+        val id = dynlib_lifetime_register_v1(7001)
+        expect(id > 0u64).to_equal(true)
+        expect(dynlib_lifetime_admission_matches_v1(id, DIGEST_A)).to_equal(false)
+
+    it "binds once and then matches only the bound digest":
+        val id = dynlib_lifetime_register_v1(7002)
+        expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_A)).to_equal(true)
+        expect(dynlib_lifetime_admission_matches_v1(id, DIGEST_A)).to_equal(true)
+        expect(dynlib_lifetime_admission_matches_v1(id, DIGEST_B)).to_equal(false)
+
+    it "refuses re-binding a handle to a different receipt":
+        val id = dynlib_lifetime_register_v1(7003)
+        expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_A)).to_equal(true)
+        expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_B)).to_equal(false)
+        expect(dynlib_lifetime_admission_matches_v1(id, DIGEST_B)).to_equal(false)
+
+    it "refuses re-binding even to the same digest":
+        val id = dynlib_lifetime_register_v1(7004)
+        expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_A)).to_equal(true)
+        expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_A)).to_equal(false)
+
+    it "refuses an empty digest for bind and match":
+        val id = dynlib_lifetime_register_v1(7005)
+        expect(dynlib_lifetime_bind_admission_v1(id, "")).to_equal(false)
+        expect(dynlib_lifetime_admission_matches_v1(id, "")).to_equal(false)
+
+    it "refuses binding an unknown identity":
+        expect(dynlib_lifetime_bind_admission_v1(18446744073709551000u64, DIGEST_A)).to_equal(false)
+
+    it "a receipt bound to one handle does not authorise a sibling handle":
+        val first = dynlib_lifetime_register_v1(7006)
+        val second = dynlib_lifetime_register_v1(7007)
+        expect(dynlib_lifetime_bind_admission_v1(first, DIGEST_A)).to_equal(true)
+        expect(dynlib_lifetime_admission_matches_v1(second, DIGEST_A)).to_equal(false)

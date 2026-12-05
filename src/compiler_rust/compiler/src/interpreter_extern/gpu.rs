@@ -160,6 +160,57 @@ mod device_mem_counter_tests {
     }
 
     #[test]
+    #[cfg(not(feature = "cuda"))]
+    fn host_mapped_and_attribute_externs_reject_bad_input() {
+        let i = Value::Int;
+        assert_eq!(rt_cuda_mem_host_alloc_fn(&[i(0), i(3)]).unwrap(), i(-1));
+        assert_eq!(rt_cuda_mem_host_alloc_fn(&[i(64), i(99)]).unwrap(), i(-1));
+        assert_eq!(rt_cuda_mem_host_free_fn(&[i(0)]).unwrap(), i(-1));
+        assert_eq!(rt_cuda_mem_host_get_device_pointer_fn(&[i(0), i(0)]).unwrap(), i(-1));
+        assert_eq!(rt_cuda_mem_host_get_device_pointer_fn(&[i(4096), i(1)]).unwrap(), i(-1));
+        assert_eq!(rt_cuda_device_get_attribute_fn(&[i(-1), i(17)]).unwrap(), i(-1));
+        assert_eq!(rt_cuda_device_get_attribute_fn(&[i(0), i(0)]).unwrap(), i(-1));
+    }
+
+    #[test]
+    #[cfg(not(feature = "cuda"))]
+    fn host_mapped_externs_never_fabricate_success_without_a_driver() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let i = Value::Int;
+        let _ = rt_cuda_init_fn(&[]);
+        if get_cuda_dl().is_some() && matches!(rt_cuda_available_fn(&[]), Ok(Value::Int(1))) {
+            let Value::Int(host_ptr) = rt_cuda_mem_host_alloc_fn(&[i(4096), i(3)]).unwrap() else {
+                panic!("expected Int from rt_cuda_mem_host_alloc_fn");
+            };
+            assert!(host_ptr > 0, "expected host_ptr > 0, got {host_ptr}");
+            let dptr = rt_cuda_mem_host_get_device_pointer_fn(&[i(host_ptr), i(0)]).unwrap();
+            let attr = rt_cuda_device_get_attribute_fn(&[i(0), i(17)]).unwrap();
+            let freed = rt_cuda_mem_host_free_fn(&[i(host_ptr)]).unwrap();
+            assert_eq!(freed, i(0), "expected free == 0, got {freed:?}");
+            match dptr {
+                Value::Int(n) => assert!(n > 0, "expected device pointer > 0, got {n}"),
+                other => panic!("unexpected {other:?}"),
+            }
+            match attr {
+                Value::Int(n) => assert!(n >= 0, "expected attribute >= 0, got {n}"),
+                other => panic!("unexpected {other:?}"),
+            }
+        } else {
+            for v in [
+                rt_cuda_mem_host_alloc_fn(&[i(4096), i(3)]).unwrap(),
+                rt_cuda_mem_host_free_fn(&[i(4096)]).unwrap(),
+                rt_cuda_mem_host_get_device_pointer_fn(&[i(4096), i(0)]).unwrap(),
+                rt_cuda_device_get_attribute_fn(&[i(0), i(17)]).unwrap(),
+            ] {
+                match v {
+                    Value::Int(n) => assert!(n < 0, "expected failure code, got {n}"),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn live_and_peak_externs_read_the_same_atomics() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         simple_runtime::value::heap::mem_attr_enable();
@@ -282,6 +333,9 @@ mod cuda_dlopen {
     type CuCtxDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
     type CuCtxSynchronize = unsafe extern "C" fn() -> i32;
     type CuEventCreate = unsafe extern "C" fn(*mut *mut c_void, u32) -> i32;
+    type CuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
+    type CuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> i32;
+    type CuMemHostGetDevicePointer = unsafe extern "C" fn(*mut u64, *mut c_void, u32) -> i32;
     type CuEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
     type CuEventSynchronize = unsafe extern "C" fn(*mut c_void) -> i32;
     type CuEventElapsedTime = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> i32;
@@ -336,6 +390,9 @@ mod cuda_dlopen {
         // Device-timing events. Optional: a driver that lacks them must not
         // invalidate the whole symbol table (callers surface -1 instead).
         pub event_create: Option<CuEventCreate>,
+        pub mem_host_alloc: Option<CuMemHostAlloc>,
+        pub mem_free_host: Option<CuMemFreeHost>,
+        pub mem_host_get_device_pointer: Option<CuMemHostGetDevicePointer>,
         pub event_record: Option<CuEventRecord>,
         pub event_synchronize: Option<CuEventSynchronize>,
         pub event_elapsed_time: Option<CuEventElapsedTime>,
@@ -477,6 +534,9 @@ mod cuda_dlopen {
         Some(CudaFns {
             init: sym!("cuInit"),
             event_create: sym_opt!("cuEventCreate"),
+            mem_host_alloc: sym_opt!("cuMemHostAlloc"),
+            mem_free_host: sym_opt!("cuMemFreeHost"),
+            mem_host_get_device_pointer: sym_opt!("cuMemHostGetDevicePointer_v2"),
             event_record: sym_opt!("cuEventRecord"),
             event_synchronize: sym_opt!("cuEventSynchronize"),
             event_elapsed_time: sym_opt!("cuEventElapsedTime"),
@@ -546,7 +606,8 @@ use simple_runtime::cuda_runtime::{
     rt_cuda_module_load_data, rt_cuda_module_load_data_bytes, rt_cuda_module_unload, rt_cuda_sync,
     rt_cuda_stream_create, rt_cuda_stream_destroy, rt_cuda_stream_synchronize, rt_cuda_event_create,
     rt_cuda_event_destroy, rt_cuda_event_record, rt_cuda_event_synchronize, rt_cuda_event_elapsed_ms,
-    rt_cuda_event_elapsed_ns, rt_cuda_memcpy_htod_async, rt_cuda_memcpy_dtoh_async, rt_cuda_launch_kernel_ex,
+    rt_cuda_event_elapsed_ns, rt_cuda_mem_host_alloc, rt_cuda_mem_host_free,
+    rt_cuda_mem_host_get_device_pointer, rt_cuda_device_get_attribute, rt_cuda_memcpy_htod_async, rt_cuda_memcpy_dtoh_async, rt_cuda_launch_kernel_ex,
 };
 
 use simple_runtime::metal_graphics_runtime::{
@@ -1774,6 +1835,146 @@ pub fn rt_cuda_event_synchronize_fn(args: &[Value]) -> Result<Value, CompileErro
             if let Some(f) = fns.event_synchronize {
                 let rc = unsafe { f(event as *mut std::ffi::c_void) };
                 return Ok(Value::Int(dl_status(rc)));
+            }
+            return Ok(Value::Int(-1));
+        }
+        Ok(Value::Int(-3))
+    }
+}
+
+/// `rt_cuda_mem_host_alloc(size, flags)`: pinned host allocation the device
+/// can address. Host pointer (> 0) on success; -1 bad input, -(CUresult), -3
+/// without a driver. Same contract as the seed runtime entry.
+pub fn rt_cuda_mem_host_alloc_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let size = arg_i64(args, 0, "rt_cuda_mem_host_alloc", 2)?;
+    let flags = arg_i64(args, 1, "rt_cuda_mem_host_alloc", 2)?;
+    #[cfg(feature = "cuda")]
+    {
+        return Ok(Value::Int(rt_cuda_mem_host_alloc(size, flags)));
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        if size <= 0 || !(0..=7).contains(&flags) {
+            return Ok(Value::Int(-1));
+        }
+        if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
+            if let Some(f) = fns.mem_host_alloc {
+                let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+                let rc = unsafe { f(&mut p as *mut _, size as usize, flags as u32) };
+                if rc != 0 {
+                    return Ok(Value::Int(dl_status(rc)));
+                }
+                if p.is_null() {
+                    return Ok(Value::Int(-1));
+                }
+                return Ok(Value::Int(p as i64));
+            }
+            return Ok(Value::Int(-1));
+        }
+        Ok(Value::Int(-3))
+    }
+}
+
+/// `rt_cuda_mem_host_free(host_ptr)`.
+pub fn rt_cuda_mem_host_free_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let host_ptr = arg_i64(args, 0, "rt_cuda_mem_host_free", 1)?;
+    #[cfg(feature = "cuda")]
+    {
+        return Ok(Value::Int(rt_cuda_mem_host_free(host_ptr)));
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        if host_ptr <= 0 {
+            return Ok(Value::Int(-1));
+        }
+        if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
+            if let Some(f) = fns.mem_free_host {
+                let rc = unsafe { f(host_ptr as *mut std::ffi::c_void) };
+                return Ok(Value::Int(dl_status(rc)));
+            }
+            return Ok(Value::Int(-1));
+        }
+        Ok(Value::Int(-3))
+    }
+}
+
+/// `rt_cuda_mem_host_get_device_pointer(host_ptr, flags)`; flags must be 0.
+pub fn rt_cuda_mem_host_get_device_pointer_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let host_ptr = arg_i64(args, 0, "rt_cuda_mem_host_get_device_pointer", 2)?;
+    let flags = arg_i64(args, 1, "rt_cuda_mem_host_get_device_pointer", 2)?;
+    #[cfg(feature = "cuda")]
+    {
+        return Ok(Value::Int(rt_cuda_mem_host_get_device_pointer(host_ptr, flags)));
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        if host_ptr <= 0 || flags != 0 {
+            return Ok(Value::Int(-1));
+        }
+        if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
+            if let Some(f) = fns.mem_host_get_device_pointer {
+                let mut dptr: u64 = 0;
+                let rc = unsafe { f(&mut dptr as *mut u64, host_ptr as *mut std::ffi::c_void, 0) };
+                if rc != 0 {
+                    return Ok(Value::Int(dl_status(rc)));
+                }
+                if dptr == 0 {
+                    return Ok(Value::Int(-1));
+                }
+                return Ok(Value::Int(dptr as i64));
+            }
+            return Ok(Value::Int(-1));
+        }
+        Ok(Value::Int(-3))
+    }
+}
+
+/// `rt_cuda_device_get_attribute(device, attribute)`: attribute value (>= 0)
+/// or negative failure (-1 bad input, -(CUresult), -3 without a driver).
+pub fn rt_cuda_device_get_attribute_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let device = arg_i64(args, 0, "rt_cuda_device_get_attribute", 2)?;
+    let attribute = arg_i64(args, 1, "rt_cuda_device_get_attribute", 2)?;
+    #[cfg(feature = "cuda")]
+    {
+        return Ok(Value::Int(rt_cuda_device_get_attribute(device, attribute)));
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        if device < 0 || attribute <= 0 || attribute > i32::MAX as i64 {
+            return Ok(Value::Int(-1));
+        }
+        if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
+            if let Some(get_attr) = fns.device_get_attribute {
+                let mut dev: i32 = 0;
+                let rc = unsafe { (fns.device_get)(&mut dev, device as i32) };
+                if rc != 0 {
+                    return Ok(Value::Int(dl_status(rc)));
+                }
+                let mut value: i32 = 0;
+                let rc = unsafe { get_attr(&mut value, attribute as i32, dev) };
+                if rc != 0 {
+                    return Ok(Value::Int(dl_status(rc)));
+                }
+                if value < 0 {
+                    return Ok(Value::Int(-1));
+                }
+                return Ok(Value::Int(value as i64));
             }
             return Ok(Value::Int(-1));
         }

@@ -1,0 +1,44 @@
+# @cover src/lib/gc_async_mut/gpu_lane/cuda_resident_session.spl 25%
+# @tag: integration, gpu, cuda, resident
+"""
+Integration: live watchdog provider -> rt_cuda_device_get_attribute extern ->
+refusal gate -> ResidentSession.start, with no CUDA device. The whole chain
+must refuse (never start) and the mapped-memory wrappers must report failure.
+Bug: doc/08_tracking/bug/cuda_resident_session_missing_mapped_memory_and_watchdog_sffi_2026-08-07.md
+"""
+
+use std.spec
+use std.sffi.io.{file_read_bytes}
+use std.gc_async_mut.gpu_lane.cuda_resident_session.{live_watchdog_attr, resident_refusal_gate, ResidentSession}
+use std.nogc_sync_mut.cuda.{cuda_available, cuda_mem_host_alloc_mapped, cuda_mem_host_device_pointer}
+
+val KERNEL = "src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx"
+
+describe "resident session wired to the live watchdog query":
+    it "refuses to start when the live attribute query cannot be answered":
+        step("Verify: live_watchdog_attr -> gate -> start() refuses without a device")
+        # @req: REQ-CUDA-HOSTMAP-010
+        if not cuda_available():
+            val bytes = file_read_bytes(KERNEL)
+            expect(bytes.len()).to_be_greater_than(0)
+            var session = ResidentSession.create(bytes)
+            val reason = session.start(bytes, live_watchdog_attr(0))
+            expect(reason).to_equal("refuse:cuda-resident-watchdog-attr-unavailable")
+            expect(resident_refusal_gate(live_watchdog_attr(0), "")).to_equal(reason)
+
+    it "cannot obtain a device pointer for a failed mapped allocation":
+        step("Verify: alloc failure code propagates; device-pointer lookup on it also fails")
+        # @req: REQ-CUDA-HOSTMAP-011
+        if not cuda_available():
+            val host = cuda_mem_host_alloc_mapped(4096)
+            expect(host).to_be_less_than(0)
+            expect(cuda_mem_host_device_pointer(host)).to_be_less_than(0)
+
+    it "on a real device start() never reports the attribute-unavailable refusal (todo 908)":
+        step("Verify: with a device, start() is '' or the watchdog-enabled refusal")
+        # @req: REQ-CUDA-HOSTMAP-015
+        if cuda_available():
+            val bytes = file_read_bytes(KERNEL)
+            var session = ResidentSession.create(bytes)
+            val reason = session.start(bytes, live_watchdog_attr(0))
+            expect(reason == "refuse:cuda-resident-watchdog-attr-unavailable").to_equal(false)

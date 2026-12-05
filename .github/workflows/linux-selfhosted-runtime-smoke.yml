@@ -11,6 +11,7 @@ on:
       - 'test/ci/normalize_path.spl'
       - 'test/ci/shell_exec.spl'
       - 'scripts/ci/provision-cache-writer-runtime.shs'
+      - 'scripts/ci/report-linux-smoke-stage2.py'
       - 'scripts/ci/install-selfhost-linux-llvm.shs'
       - '.github/workflows/linux-selfhosted-runtime-smoke.yml'
   pull_request:
@@ -24,11 +25,17 @@ on:
       - 'test/ci/normalize_path.spl'
       - 'test/ci/shell_exec.spl'
       - 'scripts/ci/provision-cache-writer-runtime.shs'
+      - 'scripts/ci/report-linux-smoke-stage2.py'
       - 'scripts/ci/install-selfhost-linux-llvm.shs'
       - '.github/workflows/linux-selfhosted-runtime-smoke.yml'
   schedule:
     - cron: '0 0 * * 0'
   workflow_dispatch:
+    inputs:
+      retain_rejected_stage2:
+        description: Retain the rejected Stage 2 compiler for diagnostic inspection on a CLI timeout
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,11 +75,38 @@ jobs:
           path-normalization-bootstrap-${{ runner.os }}-
 
     - name: Provision self-hosted bin/simple
+      id: provision
+      env:
+        SIMPLE_CI_TYPED_BOOTSTRAP_ERRORS: '1'
+        RETAIN_REJECTED_STAGE2: ${{ github.event_name == 'workflow_dispatch' && inputs.retain_rejected_stage2 && '1' || '0' }}
       run: |
         set -eu
-        sh scripts/ci/provision-cache-writer-runtime.shs
+        export SIMPLE_WORKTREE_STORAGE_ROOT="$PWD/.simple/storage"
+        matrix="$SIMPLE_WORKTREE_STORAGE_ROOT/build/bootstrap/stage2-compiler-tests/x86_64-unknown-linux-gnu"
+        fresh=0
+        if [ ! -e "$matrix" ] && [ ! -L "$matrix" ]; then fresh=1; fi
+        if sh scripts/ci/provision-cache-writer-runtime.shs; then
+          :
+        else
+          status=$?
+          if [ "$fresh" = 1 ] && [ "$status" = 1 ]; then
+            python3 scripts/ci/report-linux-smoke-stage2.py "$matrix" || :
+          fi
+          exit "$status"
+        fi
         test -x bin/simple
         bin/simple --version
+
+    - name: Retain rejected Stage 2 diagnostic
+      if: failure() && github.event_name == 'workflow_dispatch' && inputs.retain_rejected_stage2 && steps.provision.outputs.retained_stage2 == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: unadmitted-stage2-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/stage2-rejected-${{ github.run_id }}-${{ github.run_attempt }}/simple.rejected
+          ${{ runner.temp }}/stage2-rejected-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.sdn
+        if-no-files-found: error
+        retention-days: 7
 
     - name: Test path normalization
       run: |

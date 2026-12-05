@@ -11,7 +11,8 @@
 
 use compiler.semantics.narrowing.*
 use compiler.hir.hir.*
-use compiler.frontend.core.lexer.*
+use compiler.hir.hir_types.{MethodResolution}
+use compiler.common.diagnostics.span.{Span}
 
 # ============================================================================
 # HIR fixtures
@@ -19,7 +20,7 @@ use compiler.frontend.core.lexer.*
 
 fn sp() -> Span:
     """Zero span -- narrowing never inspects span contents, only propagates it."""
-    lex_span_empty()
+    Span.empty()
 
 fn ty_i64() -> HirType:
     HirType(kind: HirTypeKind.Int(bits: 64, signed: true), span: sp())
@@ -394,3 +395,53 @@ describe "Narrowing integration":
 
         expect(ctx.lookup(60) != nil).to_equal(true)
         expect(type_tag(ctx.lookup(60).unwrap())).to_equal("text")
+
+# ============================================================================
+# Option probe calls: x.is_none() / x.is_some()
+# Bug: doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md
+# ============================================================================
+
+fn probe_call(sym_id: i64, method: text) -> HirExpr:
+    expr_of(HirExprKind.MethodCall(receiver: var_expr(sym_id), method: method, args: [], resolution: MethodResolution.Unresolved))
+
+fn named_probe_call(sym_id: i64, name: text, method: text) -> HirExpr:
+    val recv = expr_of(HirExprKind.NamedVar(symbol: SymbolId.new(sym_id), name: name))
+    expr_of(HirExprKind.MethodCall(receiver: recv, method: method, args: [], resolution: MethodResolution.Unresolved))
+
+describe "Condition analysis - Option probe calls":
+    it "x.is_some() narrows Optional(i64) to i64 like x != nil":
+        step("Verify: x.is_some() narrows like x != nil")
+        val facts = analyze_condition(probe_call(10, "is_some"), env_lookup)
+        expect(facts.len()).to_equal(1)
+        expect(type_tag(facts[0].narrowed_type)).to_equal("i64")
+        expect(cond_tag(facts[0].condition)).to_equal("NilCheckPos")
+
+    it "x.is_none() yields the negated nil-check fact like x == nil":
+        step("Verify: x.is_none() mirrors x == nil")
+        val facts = analyze_condition(probe_call(12, "is_none"), env_lookup)
+        expect(facts.len()).to_equal(1)
+        expect(cond_tag(facts[0].condition)).to_equal("NilCheckNeg")
+
+    it "NamedVar x.is_none() and x.is_some() narrow lowered HIR identifiers":
+        step("Verify: NamedVar receiver triggers both is_some and is_none narrowing")
+        val some_facts = analyze_condition(named_probe_call(10, "x", "is_some"), env_lookup)
+        expect(some_facts.len()).to_equal(1)
+        expect(type_tag(some_facts[0].narrowed_type)).to_equal("i64")
+        expect(cond_tag(some_facts[0].condition)).to_equal("NilCheckPos")
+        val none_facts = analyze_condition(named_probe_call(12, "y", "is_none"), env_lookup)
+        expect(none_facts.len()).to_equal(1)
+        expect(cond_tag(none_facts[0].condition)).to_equal("NilCheckNeg")
+        val promoted = negate_facts(none_facts)
+        expect(promoted.len()).to_equal(1)
+        expect(type_tag(promoted[0].narrowed_type)).to_equal("i64")
+
+    it "early return on x.is_none() promotes x to the payload type afterwards":
+        step("Verify: negate_facts of is_none narrows to the payload")
+        val promoted = negate_facts(analyze_condition(probe_call(30, "is_none"), env_lookup))
+        expect(promoted.len()).to_equal(1)
+        expect(type_tag(promoted[0].narrowed_type)).to_equal("text")
+
+    it "other method names and non-optional receivers yield no facts":
+        step("Verify: prevention cases produce no facts")
+        expect(analyze_condition(probe_call(10, "len"), env_lookup).len()).to_equal(0)
+        expect(analyze_condition(probe_call(13, "is_none"), env_lookup).len()).to_equal(0)

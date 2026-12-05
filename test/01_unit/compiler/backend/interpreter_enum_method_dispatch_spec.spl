@@ -1,0 +1,75 @@
+# Several enums in one module defining the same method name (`rank`, as in
+# compiler/00.common/assurance/policy_schema.spl) leave `self.rank()` inside
+# their methods Unresolved in HIR. The pure-Simple HIR interpreter (the
+# self-hosted `test`/`run` engine) then dispatches by the receiver's enum type
+# plus the method name (`{type}::{method}` through the indexed method_by_key /
+# provider_method_by_key maps). caret_controller_cli_acceptance_spec reported
+# "unresolved method call: rank" at policy_schema.spl:72:18 on a self-hosted
+# binary; on this base the pure-Simple path already dispatches these shapes,
+# so this spec is regression coverage, green before and after.
+#
+# Runs the pure-Simple interpreter functions directly: the seed's own
+# interpreter masks the bug when it runs the real spec (all 6 examples BLOCKED).
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn em_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn em_result_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn em_run_importing(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val log = Logger(level: 0)
+    val dep_path = dep_name + ".spl"
+    val provider = em_lower(dep_src, dep_path, dep_name)
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    val module = parse_full_frontend(entry_src, "em_main.spl", "em_main", log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules["em_main"] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: "em_main.spl", content: entry_src, module_name: "em_main")]
+    var lowering = hirlowering_for_module("em_main.spl", module_surfaces_from_modules(modules, sources).unwrap())
+    val entry = lowering.lower_module(module)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    em_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+# Two enums, both with `rank` and `at_least`; `self.rank()` inside each
+# `at_least` is ambiguous by name alone.
+val EM_DEP = "pub enum Strictness:\n    Moderate\n    Strict\n    Critical\n\nimpl Strictness:\n    fn rank() -> i64:\n        match self:\n            Strictness.Moderate: 0\n            Strictness.Strict: 1\n            Strictness.Critical: 2\n\n    fn at_least(other: Strictness) -> bool:\n        self.rank() >= other.rank()\n\npub enum Grade:\n    Low\n    High\n\nimpl Grade:\n    fn rank() -> i64:\n        match self:\n            Grade.Low: 10\n            Grade.High: 20\n\n    fn at_least(other: Grade) -> bool:\n        self.rank() >= other.rank()\n\npub fn erased_strict() -> Strictness:\n    Strictness.Critical\n\npub fn erased_grade() -> Grade:\n    Grade.High\n"
+
+describe "HIR interpreter enum method dispatch by receiver type":
+    it "dispatches a same-named method of two imported enums by each value's enum type":
+        val got = em_run_importing("use em_rank.\{Strictness, Grade, erased_strict, erased_grade\}\n\nfn main() -> i64:\n    var r = 0\n    if erased_strict().at_least(Strictness.Strict): r = r + 1\n    if erased_grade().at_least(Grade.High): r = r + 100\n    if Grade.Low.at_least(Grade.High): r = r + 10000\n    r\n", EM_DEP, "em_rank")
+        expect(got).to_equal("int:101")
+
+    it "dispatches the same-named method inside the defining module":
+        val src = EM_DEP + "\nfn main() -> i64:\n    var r = 0\n    if erased_strict().at_least(Strictness.Moderate): r = r + 1\n    if Grade.Low.at_least(Grade.High): r = r + 100\n    r\n"
+        var backend = InterpreterBackendImpl.new()
+        expect(em_result_text(backend.interpret_hir_module(em_lower(src, "em_self.spl", "em_self")))).to_equal("int:1")
+
+    it "keeps a truly unresolved enum method an error":
+        val got = em_run_importing("use em_rank.\{Strictness, erased_strict\}\n\nfn main() -> i64:\n    erased_strict().no_such_method()\n", EM_DEP, "em_rank")
+        expect(got).to_contain("unresolved method call: no_such_method")

@@ -20,6 +20,7 @@
 # reviewed HAL/interpreter capabilities. `extern fn` is skipped. Warning
 # severity only; the level is `allow` by default and `warn` in the Robust and
 # Critical profiles (config_and_model.spl).
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
 use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintFinding, StaticLintLevel, StaticLintRule, lint_rule_provider_iface, static_lint_rule}
 use compiler.tools.lint.rules.nil_return_non_optional_rule.{nrl_blank_triple_spans, nrl_code_of, nrl_header_name, nrl_indent_of, nrl_is_extern_header, nrl_is_word_char, nrl_paren_balance, nrl_strip_modifiers, nrl_triple_quote_count}
 
@@ -146,12 +147,61 @@ fn ros_finding(code: text, line_num: i64, col: i64, what: text, name: text, ty: 
     StaticLintFinding(code, StaticLintLevel.Warn, StaticLintCategory.Safety,
         "public {what} `{name}` exposes raw optional `{ty}`{tail}", hint, line_num, col)
 
+fn ros_exported(exported: [text], name: text) -> bool:
+    exported.contains(name) or exported.contains("*")
+
+fn ros_same_module(head: text, pkg_name: text, module_name: text) -> bool:
+    # `head` must name THIS package's module: `mod`, `pkg.mod` or `....pkg.mod`.
+    # A bare `.mod` suffix match would flag a same-named module of another package.
+    if head == module_name: return true
+    if pkg_name == "": return false
+    val q = pkg_name + "." + module_name
+    head == q or head.ends_with("." + q)
+
+fn ros_export_name(n: text) -> text:
+    # `A as B` re-exports the declaration `A`.
+    val k = n.index_of(" as ", 0)
+    if k >= 0: return n.substring(0, k).trim()
+    n.trim()
+
+pub fn ros_closure_names(init_content: text, module_name: text) -> [text]:
+    ros_closure_names_in(init_content, "", module_name)
+
+pub fn ros_closure_names_in(init_content: text, pkg_name: text, module_name: text) -> [text]:
+    # Names a sibling `__init__.spl` (of package dir `pkg_name`) re-exports from
+    # module `module_name`: `export use pkg.mod.{A, B}` / `export use pkg.mod.A`
+    # -> names, `export use pkg.mod.*` -> ["*"]. One hop only: no file is read
+    # here, so the lookup cannot loop.
+    var out: [text] = []
+    for raw in init_content.split("\n"):
+        val line = raw.trim()
+        if not line.starts_with("export use "): continue
+        val path = line.substring(11, line.byte_len()).trim()
+        val brace = path.index_of(".{", 0)
+        if brace >= 0:
+            val head = path.substring(0, brace)
+            if ros_same_module(head, pkg_name, module_name):
+                val inner = path.substring(brace + 2, path.byte_len()).replace("}", "")
+                for n in inner.split(","):
+                    val nm = ros_export_name(n)
+                    if nm != "": out.push(nm)
+            continue
+        val dot = path.last_index_of(".")
+        if dot < 0: continue
+        val head = path.substring(0, dot)
+        if ros_same_module(head, pkg_name, module_name):
+            out.push(ros_export_name(path.substring(dot + 1, path.byte_len())))
+    out
+
 pub fn check_robust_option_surface(content: text) -> [StaticLintFinding]:
+    check_robust_option_surface_with_exports(content, [])
+
+pub fn check_robust_option_surface_with_exports(content: text, extra_exported: [text]) -> [StaticLintFinding]:
     # Pass 1: strip strings, comments and docstrings, keeping line numbers;
-    # collect in-file aliases and exported names.
+    # collect in-file aliases and exported names (plus the cross-file closure).
     var codes: [text] = []
     var aliases: Dict<text, text> = {}
-    var exported: [text] = []
+    var exported: [text] = extra_exported
     var pub_types: [text] = []
     var pub_aliases: [RosAlias] = []
     var in_doc = false
@@ -207,7 +257,7 @@ pub fn check_robust_option_surface(content: text) -> [StaticLintFinding]:
         val owner_name = ros_owner_name(s)
         if owner_name != "":
             # An `impl` block takes the visibility of the type it extends.
-            val visible = ros_is_pub(t) or exported.contains(owner_name) or (s.starts_with("impl ") and pub_types.contains(owner_name))
+            val visible = ros_is_pub(t) or ros_exported(exported, owner_name) or (s.starts_with("impl ") and pub_types.contains(owner_name))
             owners.push(RosOwner(indent, owner_pub and visible, s.starts_with("struct ") or s.starts_with("class ")))
             i = i + 1
             continue
@@ -218,7 +268,7 @@ pub fn check_robust_option_surface(content: text) -> [StaticLintFinding]:
             while nrl_paren_balance(header) > 0 and j + 1 < codes.len():
                 j = j + 1
                 header = header + " " + codes[j].trim()
-            if not nrl_is_extern_header(t) and owner_pub and (ros_is_pub(t) or exported.contains(fn_name)):
+            if not nrl_is_extern_header(t) and owner_pub and (ros_is_pub(t) or ros_exported(exported, fn_name)):
                 for p in ros_params(header):
                     val name = ros_name_of(p)
                     if name == "self" or name == "me" or name == "": continue
@@ -258,7 +308,16 @@ pub fn check_robust_option_surface(content: text) -> [StaticLintFinding]:
 fn robust_option_surface_check_rule(params: LintParamsV1, unit: LintUnit) -> [StaticLintFinding]:
     val _ = params
     if not unit.path.ends_with(".spl"): return []
-    check_robust_option_surface(unit.content)
+    val p = unit.path.replace("\\", "/")
+    val slash = p.rfind("/")
+    if slash < 0 or p.ends_with("/__init__.spl"): return check_robust_option_surface(unit.content)
+    val init = p.substring(0, slash) + "/__init__.spl"
+    if not file_exists(init): return check_robust_option_surface(unit.content)
+    val module_name = p.substring(slash + 1, p.byte_len() - 4)
+    val dir = p.substring(0, slash)
+    val pslash = dir.rfind("/")
+    val pkg_name = if pslash < 0: dir else: dir.substring(pslash + 1, dir.byte_len())
+    check_robust_option_surface_with_exports(unit.content, ros_closure_names_in(file_read(init), pkg_name, module_name))
 
 pub fn robust_option_surface_lint_rule() -> StaticLintRule:
     static_lint_rule("robust_option_surface", lint_rule_provider_iface("robust_option_surface"), robust_option_surface_check_rule)

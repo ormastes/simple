@@ -4,7 +4,9 @@
 # no new extern, no icacls.
 use std.nogc_sync_mut.sosix.windows.security_abi_v1.{sec_is_win64_v1, sec_alloc_v1, sec_free_v1, sec_local_free_v1, sec_read_ptr_v1, sec_u8_v1, sec_u16_v1, sec_close_handle_v1, sec_open_process_token_v1, sec_token_info_v1, sec_access_entry_v1, sec_set_entries_v1, sec_set_dacl_protected_v1, sec_get_dacl_v1, sec_sid_equal_v1}
 
-val OWNER_ONLY_GENERIC_ALL: i64 = 0x10000000
+pub val OWNER_ONLY_GENERIC_ALL: i64 = 0x10000000
+pub val OWNER_ONLY_READ_EXECUTE: i64 = 0xA0000000   # GENERIC_READ | GENERIC_EXECUTE
+pub val OWNER_ONLY_INHERIT_ALL: i64 = 3   # SUB_CONTAINERS_AND_OBJECTS_INHERIT (OI|CI)
 val OWNER_ONLY_TOKEN_USER: i64 = 1
 val OWNER_ONLY_NO_INHERITANCE: i64 = 0
 val OWNER_ONLY_INHERITED_ACE: i64 = 0x10
@@ -14,6 +16,14 @@ val OWNER_ONLY_SE_DACL_PROTECTED: i64 = 0x1000   # SECURITY_DESCRIPTOR.Control (
 # cannot be built, or the write is refused (the caller must then treat the file as unsafe).
 @allow(primitive_api)  # reason: Win64 ABI shim, raw pointer and handle slots have no domain type
 pub fn owner_only_acl_apply_v1(path: text) -> bool:
+    owner_only_acl_apply_mask_v1(path, OWNER_ONLY_GENERIC_ALL, OWNER_ONLY_NO_INHERITANCE)
+
+# Same protected single-ACE DACL with an explicit access mask and ACE inheritance, e.g.
+# (OWNER_ONLY_READ_EXECUTE, OWNER_ONLY_INHERIT_ALL) makes a directory read-only for its owner
+# while files already inside stay readable (the Windows twin of chmod 0500). Without
+# inheritance, protecting a directory strips the inherited ACEs of its existing children.
+@allow(primitive_api)  # reason: Win64 ABI shim, access mask is a raw ACCESS_MASK bit set
+pub fn owner_only_acl_apply_mask_v1(path: text, access_mask: i64, inheritance: i64) -> bool:
     if not sec_is_win64_v1(): return false
     val token = sec_open_process_token_v1()
     if token == 0: return false
@@ -24,7 +34,7 @@ pub fn owner_only_acl_apply_v1(path: text) -> bool:
     if entries == 0:
         sec_free_v1(user)
         return false
-    sec_access_entry_v1(entries, 0, OWNER_ONLY_GENERIC_ALL, OWNER_ONLY_NO_INHERITANCE, sec_read_ptr_v1(user))
+    sec_access_entry_v1(entries, 0, access_mask, inheritance, sec_read_ptr_v1(user))
     val acl = sec_set_entries_v1(1, entries, 0)
     var ok = false
     if acl != 0:

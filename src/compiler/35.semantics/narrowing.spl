@@ -132,6 +132,10 @@ pub fn analyze_condition(cond: HirExpr, type_lookup: fn(i64) -> HirType?) -> [Na
         case ExistsCheck(base):
             _analyze_exists_check(base, cond.span, type_lookup)
 
+        # x.is_none()  =>  same facts as x == nil;  x.is_some()  =>  same as x != nil
+        case MethodCall(receiver, method, args, _):
+            _analyze_option_probe_call(receiver, method, args.len(), cond.span, type_lookup)
+
         # not expr  =>  negate the inner facts
         case Unary(op, operand):
             match op:
@@ -195,6 +199,27 @@ fn _analyze_eq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -
         case (NilLit, Var(symbol)):
             _make_nil_check_fact(symbol.id, span, true, type_lookup)
         case _: []
+
+fn _analyze_option_probe_call(receiver: HirExpr, method: text, arg_count: i64, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
+    """Analyze `x.is_none()` / `x.is_some()` for narrowing (Option probes).
+
+    Mirrors `x == nil` and `x != nil`, so an early `if x.is_none(): return`
+    narrows `T?` to `T` for the rest of the block. Only a plain local receiver
+    with no arguments is analyzed.
+    """
+    if arg_count != 0:
+        return []
+    var sym_id = -1
+    match receiver.kind:
+        case Var(symbol): sym_id = symbol.id
+        case NamedVar(symbol, _): sym_id = symbol.id
+        case _: return []
+    if method == "is_none":
+        _make_nil_check_fact(sym_id, span, true, type_lookup)
+    elif method == "is_some":
+        _make_nil_check_fact(sym_id, span, false, type_lookup)
+    else:
+        []
 
 fn _analyze_is(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
     """Analyze x is Type for narrowing."""

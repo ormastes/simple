@@ -1,0 +1,84 @@
+# @req REQ-SSPEC-COMPILER
+# Hot-path host externs the self-hosted `test`/`run` interpreter had no arm for.
+# Each name below reached interpreter_run_abi_typed, got None, and the spec died
+# on its first example with "unbound extern function: <name>" (Phase 4 hand-linked
+# binary, 2026-12-06). The owners are the real declaring modules from the failures.
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn core_abi_error(result: Result<Value, BackendError>?) -> text:
+    match result:
+        case Some(Err(error)): error.message
+        case _: ""
+
+describe "Interpreter core host externs (spl_thread_current_id, rt_string_len, rt_stderr_*)":
+    it "binds spl_thread_current_id for every declaring module and returns a stable id":
+        val owners = ["lib.nogc_sync_mut.io.thread", "lib.nogc_sync_mut.mcdc.probe_registry",
+            "lib.nogc_sync_mut.platform.host_io", "lib.nogc_sync_mut.rt_hal.boundary"]
+        for owner in owners:
+            step("Query the native thread id through " + owner)
+            val first = match interpreter_run_abi("spl_thread_current_id", owner, true, [], []):
+                case Some(Ok(Value.Int(v))): v
+                case _:
+                    fail("spl_thread_current_id did not return an integer for " + owner)
+                    return
+            expect(first).to_be_greater_than(0)
+            expect(interpreter_run_abi("spl_thread_current_id", owner, true, [], [])).to_equal(Some(Ok(Value.Int(first))))
+
+    it "refuses spl_thread_current_id with arguments":
+        val r = interpreter_run_abi("spl_thread_current_id", "lib.nogc_sync_mut.io.thread", true, [Value.Int(1)], [])
+        expect(core_abi_error(r)).to_contain("no arguments")
+
+    it "binds rt_string_len as the byte length for string_core and logger declarers":
+        val owners = ["lib.common.string_core", "lib.nogc_sync_mut.sffi.codegen",
+            "lib.nogc_async_mut_noalloc.log.logger"]
+        for owner in owners:
+            step("Byte length of ASCII and multi-byte text through " + owner)
+            expect(interpreter_run_abi("rt_string_len", owner, true, [Value.String("hello")], [])).to_equal(Some(Ok(Value.Int(5))))
+            expect(interpreter_run_abi("rt_string_len", owner, true, [Value.String("")], [])).to_equal(Some(Ok(Value.Int(0))))
+            # U+00E9 is two UTF-8 bytes: rt_string_len is the BYTE primitive (runtime_native.c).
+            expect(interpreter_run_abi("rt_string_len", owner, true, [Value.String("caf\u{e9}")], [])).to_equal(Some(Ok(Value.Int(5))))
+
+    it "raises a type error for a non-text rt_string_len argument, never nil":
+        val r = interpreter_run_abi("rt_string_len", "lib.common.string_core", true, [Value.Int(7)], [])
+        expect(core_abi_error(r)).to_contain("must be text")
+
+    it "binds rt_stderr_write and rt_stderr_flush for the log and diag declarers":
+        val owners = ["lib.nogc_sync_mut.io.stderr_ops", "lib.nogc_sync_mut.log", "lib.nogc_sync_mut.diag"]
+        for owner in owners:
+            step("Write one line to stderr through " + owner)
+            expect(interpreter_run_abi("rt_stderr_write", owner, true, [Value.String("")], [])).to_equal(Some(Ok(Value.Nil)))
+            expect(interpreter_run_abi("rt_stderr_flush", owner, true, [], [])).to_equal(Some(Ok(Value.Nil)))
+
+    it "raises a type error for a non-text rt_stderr_write argument":
+        val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.log", true, [Value.Int(1)], [])
+        expect(core_abi_error(r)).to_contain("must be text")
+
+# pipe.spl declares `rt_stderr_write(data: [u8])` (Stderr.write / write_all);
+# stderr_ops declares it with text. Both shapes reach the same arm.
+fn core_abi_byte_values(bytes: [i64]) -> Value:
+    var out: [Value] = []
+    for b in bytes:
+        out.push(Value.Int(b))
+    Value.Array(out)
+
+describe "Interpreter rt_stderr_write with a [u8] argument (pipe.spl declarer)":
+    it "writes the bytes of a [u8] argument and returns nil":
+        # "ok\n" as bytes; an empty array writes nothing.
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([111, 107, 10])], [])).to_equal(Some(Ok(Value.Nil)))
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([])], [])).to_equal(Some(Ok(Value.Nil)))
+        # U+00E9 as its two UTF-8 bytes.
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([195, 169, 10])], [])).to_equal(Some(Ok(Value.Nil)))
+
+    it "raises a type error for an array element that is not a byte":
+        val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([65, 256])], [])
+        expect(core_abi_error(r)).to_contain("must be text or [u8]")
+        val r2 = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [Value.Array([Value.String("a")])], [])
+        expect(core_abi_error(r2)).to_contain("must be text or [u8]")
+
+    it "refuses non-UTF-8 bytes with a named error instead of writing altered bytes":
+        val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([255, 10])], [])
+        expect(core_abi_error(r)).to_contain("not valid UTF-8")

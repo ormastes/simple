@@ -12,6 +12,8 @@ pub class SignalConnection:
     """A single callback registered with a Signal."""
     id: i64
     callback: fn(text)
+    @allow(primitive_api)  # reason: matches existing Signal i64 connection-id and bool status API
+    once: bool
 
 pub class Signal:
     """Named event emitter. Connections receive a text payload on emit."""
@@ -21,15 +23,40 @@ pub class Signal:
     enabled: bool
 
 impl Signal:
+    static fn create(name: text) -> Signal:
+        Signal(name: name, connections: [], next_id: 0, enabled: true)
+
+    @allow(primitive_api)  # reason: matches existing Signal i64 connection-id and bool status API
+    fn connection_count() -> i64:
+        self.connections.len()
+
+    @allow(primitive_api)  # reason: matches existing Signal i64 connection-id and bool status API
+    fn is_connected(conn_id: i64) -> bool:
+        var i = 0
+        while i < self.connections.len():
+            if self.connections[i].id == conn_id:
+                return true
+            i = i + 1
+        false
+
     me connect(callback: fn(text)) -> i64:
         """Register a callback. Returns the connection id for later disconnect."""
         val conn_id = self.next_id
-        self.connections.push(SignalConnection(id: conn_id, callback: callback))
+        self.connections.push(SignalConnection(id: conn_id, callback: callback, once: false))
         self.next_id = self.next_id + 1
         conn_id
 
-    me disconnect(conn_id: i64):
-        """Remove the callback with the given id."""
+    @allow(primitive_api)  # reason: matches existing Signal i64 connection-id and bool status API
+    me connect_once(callback: fn(text)) -> i64:
+        """Register a callback that is removed after its first emit."""
+        val conn_id = self.next_id
+        self.connections.push(SignalConnection(id: conn_id, callback: callback, once: true))
+        self.next_id = self.next_id + 1
+        conn_id
+
+    @allow(primitive_api)  # reason: matches existing Signal i64 connection-id and bool status API
+    me disconnect(conn_id: i64) -> bool:
+        """Remove the callback with the given id. True when one was removed."""
         var i = 0
         var new_connections: [SignalConnection] = []
         while i < self.connections.len():
@@ -37,16 +64,29 @@ impl Signal:
             if conn.id != conn_id:
                 new_connections.push(conn)
             i = i + 1
+        val removed = new_connections.len() < self.connections.len()
         self.connections = new_connections
+        removed
 
     me emit(payload: text):
         """Broadcast payload to all registered callbacks (if enabled)."""
         if not self.enabled:
             return
+        # Iterate a snapshot; retire fired one-shots against the LIVE list afterwards so
+        # connect/disconnect done inside a callback is kept, and a once-callback that
+        # re-emits is retired before it can fire again.
+        val current = self.connections
         var i = 0
-        while i < self.connections.len():
-            self.connections[i].callback(payload)
+        while i < current.len():
+            val conn = current[i]
+            if conn.once:
+                self.disconnect(conn.id)
+            conn.callback(payload)
             i = i + 1
+
+    me disconnect_all():
+        """Remove every connection."""
+        self.connections = []
 
     me set_enabled(enabled: bool):
         self.enabled = enabled
