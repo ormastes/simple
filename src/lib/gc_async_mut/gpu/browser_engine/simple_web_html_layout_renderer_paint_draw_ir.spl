@@ -94,6 +94,7 @@ fn _style_props_cache_ensure():
         return
     val empty_st = renderer_default_style()
     var i: i32 = 0
+    # cpu-lane-loop-ok: one-time lazy init of fixed 128-slot style-props cache (_STYLE_PROPS_CACHE_SLOTS = 128)
     while i < _STYLE_PROPS_CACHE_SLOTS:
         _style_props_cache_set.push(false)
         _style_props_cache_hash.push(0)
@@ -830,6 +831,7 @@ fn _html_draw_ir_resolved_text_command(
     )
     if valid_adv:
         var adv_sum: i64 = 0
+        # cpu-lane-loop-ok: one validation pass over THIS text command's per-codepoint advances; bound is its codepoint count
         for av in cp_advances:
             if av < 0:
                 valid_adv = false
@@ -1057,6 +1059,7 @@ fn _html_draw_ir_gradient_layers_tiled(layers: [BackgroundGradientLayer], px: i3
     val y0 = (py as i64) * 1024
     val x1 = ((px + pw) as i64) * 1024
     val y1 = ((py + ph) as i64) * 1024
+    # cpu-lane-loop-ok: checks one box's own gradient layer list; bound is that layer count
     for layer in layers:
         val t = layer.tile
         if t.len() == 4 and (t[0] > x0 or t[1] > y0 or t[0] + t[2] < x1 or t[1] + t[3] < y1):
@@ -1213,6 +1216,7 @@ fn _html_draw_ir_command(
         val r = background_gradient_box_rects(st, x, y, w, h)
         if r.len() == 8:
             val layers = background_gradient_layers(st.bg_layers_raw, r[0], r[1], r[2], r[3], st.font_size)
+            # cpu-lane-loop-ok: appends the 2-4 gradient-layer metadata props of one box; bound is a small fixed prop count
             for prop in _html_draw_ir_gradient_layer_props(layers, x, y, r[4], r[5], r[6], r[7]):
                 computed_style.push(prop)
             # Rounded clip of the painting area (lengths, device-scaled).
@@ -1235,6 +1239,7 @@ fn _html_draw_ir_command(
             if shape.len() == 8:
                 val geom = linear_gradient_line_q10_at_angle(st.background_gradient_angle_deg, r[0], r[1], r[2], r[3])
                 val layer = BackgroundGradientLayer(radial: false, geom: geom, colors: st.background_gradient_stop_colors, positions: st.background_gradient_stop_positions, tile: [(r[0] as i64) * 1024, (r[1] as i64) * 1024, (r[2] as i64) * 1024, (r[3] as i64) * 1024], repeat_x: true, repeat_y: true)
+                # cpu-lane-loop-ok: appends the 4 gradient-layer metadata props of one box; bound is a small fixed prop count
                 for prop in _html_draw_ir_gradient_layer_props([layer], x, y, r[4], r[5], r[6], r[7]):
                     computed_style.push(prop)
                 val rtl = shape[4]
@@ -2018,9 +2023,9 @@ fn _html_draw_ir_styled_span_commands(
     if style_name == "dotted":
         val runs = border_dash_runs(if horizontal: w else: h, if horizontal: h else: w, true, layout_device_scale())
         var r = 0
-        # cpu-lane-loop-ok: emits one overlay rect per dash along one border edge; bound is the run count
         val t = if horizontal: h else: w
         val dot = border_dot_row_spans(t)
+        # cpu-lane-loop-ok: emits one overlay rect per dash along one border edge; bound is the run count
         while r + 1 < runs.len():
             val cx = if horizontal: x + runs[r] else: x
             val cy = if horizontal: y else: y + runs[r]
@@ -2150,18 +2155,22 @@ fn _html_draw_ir_styled_border_commands(
             return cmds
     if _html_draw_ir_side_is_custom_style(eff_t) and st.border_t > 0 and st.border_color_t != 0u32:
         val ct =_html_draw_ir_scale_color_opacity(st.border_color_t, st.opacity_pct)
+        # cpu-lane-loop-ok: appends top border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_t", x + tl, y, w - tl - tr, st.border_t, true, eff_t, ct, clip):
             cmds.push(cmd)
     if _html_draw_ir_side_is_custom_style(eff_b) and st.border_b > 0 and st.border_color_b != 0u32:
         val cb = _html_draw_ir_scale_color_opacity(st.border_color_b, st.opacity_pct)
+        # cpu-lane-loop-ok: appends bottom border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_b", x + bl_rad, y + h - st.border_b, w - bl_rad - br_rad, st.border_b, true, eff_b, cb, clip):
             cmds.push(cmd)
     if _html_draw_ir_side_is_custom_style(eff_l) and st.border_l > 0 and st.border_color_l != 0u32:
         val cl = _html_draw_ir_scale_color_opacity(st.border_color_l, st.opacity_pct)
+        # cpu-lane-loop-ok: appends left border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_l", x, y + tl, st.border_l, h - tl - bl_rad, false, eff_l, cl, clip):
             cmds.push(cmd)
     if _html_draw_ir_side_is_custom_style(eff_r) and st.border_r > 0 and st.border_color_r != 0u32:
         val cr = _html_draw_ir_scale_color_opacity(st.border_color_r, st.opacity_pct)
+        # cpu-lane-loop-ok: appends right border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_r", x + w - st.border_r, y + tr, st.border_r, h - tr - br_rad, false, eff_r, cr, clip):
             cmds.push(cmd)
     cmds
@@ -2622,6 +2631,7 @@ fn _html_draw_ir_svg_shape_commands(
                                 cov_l * cov_b / 1000, cov_r * cov_b / 1000
                             ]
                             var ei = 0
+                            # cpu-lane-loop-ok: emits at most 8 fixed AA edge/corner rects of one SVG rect; bound is literal constant 8
                             while ei < 8:
                                 val ecov = edge_cov[ei]
                                 val alpha = ((ecov * 255 + 500) / 1000) as i32

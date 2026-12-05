@@ -162,7 +162,7 @@ fn _glyph_inked_width_for_paint(cp: i64, scale: i32) -> i32:
     while ry < 7:  # cpu-lane-loop-ok: fixed 7-row bitmap probe for ONE codepoint's glyph; bound is the 5x7 cell
         val bits = glyph_row_bits(gi, ry)
         var rx = 4
-        while rx > max_rx:
+        while rx > max_rx:  # cpu-lane-loop-ok: scans the 5 columns of one 5x7 glyph row to find rightmost inked bit
             if (bits & (1 << (4 - rx))) != 0:
                 max_rx = rx
             rx = rx - 1
@@ -177,12 +177,13 @@ fn presentational_size_px(node: HNode, raw: text) -> text:
     if node.tag == "svg":
         var dots = 0
         var plain = true
+        val raw_bytes = raw.bytes()
         var i = 0
-        while i < raw.byte_len():  # cpu-lane-loop-ok: one pass over one attribute value
-            val ch = raw.substring(i, i + 1)
-            if ch == ".":
+        while i < raw_bytes.len():  # cpu-lane-loop-ok: one pass over one attribute value
+            val b = raw_bytes[i]
+            if b == 46:
                 dots = dots + 1
-            elif ch < "0" or ch > "9":
+            elif b < 48 or b > 57:
                 plain = false
             i = i + 1
         if plain and dots == 1 and not raw.starts_with(".") and not raw.ends_with("."):
@@ -227,7 +228,7 @@ fn dir_auto_decls(nodes: [HNode], i: i32) -> text:
             if dir_auto_skips_subtree(nodes[j]):
                 skip_root = j
         else:
-            for cp in text_codepoints(nodes[j].text_data):
+            for cp in text_codepoints(nodes[j].text_data):  # cpu-lane-loop-ok: scans codepoints of one #text node until the first strong bidi character
                 if bidi_cp_is_rtl(cp):
                     return "direction:rtl;"
                 val digit = cp >= 48 and cp <= 57
@@ -572,7 +573,7 @@ fn _display_or_inline_flex_in_decls(decls: text) -> text:
         return ""
     val tbl = decl_table_build(decls)
     var i = (tbl.len() as i32) - 2
-    while i >= 0:
+    while i >= 0:  # cpu-lane-loop-ok: scans one origin's declaration table backwards for the last display value
         if tbl[i] == "display":
             val value = tbl[i + 1].trim().lower()
             if value == "inline-flex":
@@ -588,7 +589,7 @@ fn _display_or_inline_flex_in_decls(decls: text) -> text:
 # True when the winning `display` declaration is `inline-flex`. The box is
 # still laid out with the display the cascade fell back to.
 fn _decls_style_control_box(decls: text) -> bool:
-    for part in decls.split(";"):
+    for part in decls.split(";"):  # cpu-lane-loop-ok: scans one control node's declaration list for box-styling properties
         val colon = part.index_of(":")
         if colon > 0:
             val name = part[0:colon].trim().lower()
@@ -1045,7 +1046,7 @@ fn _apply_cross_node_kerning(nodes: [HNode], child_index: HtmlChildIndex, mut st
         var prev = -1
         var c = child_index.first_child[p]
         if c >= 0 and child_index.next_sibling[c] >= 0:
-            while c >= 0:
+            while c >= 0:  # cpu-lane-loop-ok: walks direct child siblings of one parent for cross-node kerning
                 if styles[c].display != "none" and styles[c].display != "marker":
                     if prev >= 0:
                         val left = _xnode_edge_leaf(nodes, child_index, styles, prev, false)
@@ -1197,7 +1198,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
     val attr_bucket_count = rule_buckets.attr_keys.len()
     var attr_bucket_mask_union: u32 = 0u32
     var abi = 0
-    while abi < attr_bucket_count:
+    while abi < attr_bucket_count:  # cpu-lane-loop-ok: computes attribute bloom mask union over rule buckets once per style pass
         val ab_key = rule_buckets.attr_keys[abi]
         val ab_hot = hnode_hot_bit_for_name(ab_key)
         attr_bucket_mask_union = attr_bucket_mask_union | hnode_attr_bloom_bit(ab_key) | ab_hot
@@ -1214,21 +1215,21 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
     var group_anc_keys: [[[text]]] = [[]; rule_count]
     var group_anc_ready: [bool] = [false; rule_count]
     var pg_ri = 0
-    while pg_ri < rule_count:
+    while pg_ri < rule_count:  # cpu-lane-loop-ok: precomputes per-rule ancestor prefilter keys once per style pass
         val pg_groups = rule_buckets.parsed_groups[pg_ri]
         var pg_has_comb = false
         var pg_gi = 0
-        while pg_gi < pg_groups.len():
+        while pg_gi < pg_groups.len():  # cpu-lane-loop-ok: walks selector comma-groups of one rule once per style pass
             val pg_parts = pg_groups[pg_gi]
             val parts_len = pg_parts.len()
             if parts_len > 1:
                 rules_have_nonlocal_selectors = true
                 pg_has_comb = true
                 var right_idx = (parts_len as i32) - 1
-                while right_idx >= 0 and pg_parts[right_idx].kind != 0:
+                while right_idx >= 0 and pg_parts[right_idx].kind != 0:  # cpu-lane-loop-ok: finds rightmost selector part in one selector group
                     right_idx = right_idx - 1
                 var ap_i = 0
-                while ap_i < right_idx:
+                while ap_i < right_idx:  # cpu-lane-loop-ok: collects wanted ancestor tag/id/class keys from one selector group
                     val ap = pg_parts[ap_i]
                     if ap.kind == 0:
                         if ap.check_tag and not wanted_anc_tags.has(ap.want_tag):
@@ -1238,7 +1239,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                             wanted_anc_ids[ap.want_id] = true
                             wanted_anc_count = wanted_anc_count + 1
                         var aci = 0
-                        while aci < ap.want_classes.len():
+                        while aci < ap.want_classes.len():  # cpu-lane-loop-ok: registers wanted ancestor classes of one selector part
                             val acw = ap.want_classes[aci]
                             if acw != "" and not wanted_anc_classes.has(acw):
                                 wanted_anc_classes[acw] = true
@@ -1246,7 +1247,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                             aci = aci + 1
                     ap_i = ap_i + 1
             var pg_pi = 0
-            while pg_pi < parts_len:
+            while pg_pi < parts_len:  # cpu-lane-loop-ok: scans parts of one selector group for nonlocal features and IDs
                 val pg_part = pg_parts[pg_pi]
                 if pg_part.attr_tests.len() > 0 or pg_part.pseudo_codes.len() > 0 or pg_part.pseudo_root_attrs.len() > 0:
                     rules_have_nonlocal_selectors = true
@@ -1257,7 +1258,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
         if pg_has_comb:
             var rule_anc_keys: [[text]] = []
             var rgi = 0
-            while rgi < pg_groups.len():
+            while rgi < pg_groups.len():  # cpu-lane-loop-ok: builds ancestor key lists for one combinator rule's groups
                 rule_anc_keys.push(selector_group_ancestor_keys(pg_groups[rgi]))
                 rgi = rgi + 1
             group_anc_keys[pg_ri] = rule_anc_keys
@@ -2140,7 +2141,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         if has_spacing:
                             adjusted = spaced_advances_milli(adjusted, metric_cps, st.letter_spacing_milli, st.word_spacing_milli)
                             adjusted_width = 0
-                            for sa in adjusted:
+                            for sa in adjusted:  # cpu-lane-loop-ok: sums spaced per-codepoint advances for one text node
                                 adjusted_width = adjusted_width + sa
                         if has_spacing or clamped_any:
                             st.resolved_font_advances = adjusted
@@ -2344,12 +2345,13 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 var prev_block = false
                 var next_vis_after: i32 = -1
                 var next_vis_valid = false
-                while ws_c >= 0:
+                while ws_c >= 0:  # cpu-lane-loop-ok: walks direct child siblings of one parent for whitespace-only text pruning
                     if next_vis_valid and ws_c == next_vis_after:
                         next_vis_valid = false
                     if nodes[ws_c].tag == "#text" and nodes[ws_c].text_trimmed == "":
                         if not next_vis_valid:
                             var nxt = child_index.next_sibling[ws_c]
+                            # cpu-lane-loop-ok: advances past hidden/marker siblings to next visible sibling
                             while nxt >= 0 and (styles[nxt].display == "none" or styles[nxt].display == "marker"):
                                 nxt = child_index.next_sibling[nxt]
                             next_vis_after = nxt
@@ -2391,13 +2393,13 @@ class SparseStylePatchResult:
 fn rule_buckets_safe_for_sparse(rule_buckets: RuleBuckets) -> bool:
     var ri = 0
     val rn = rule_buckets.parsed_groups.len()
-    while ri < rn:
+    while ri < rn:  # cpu-lane-loop-ok: inspects rules once per sparse style pass for unsupported combinators/pseudos
         val groups = rule_buckets.parsed_groups[ri]
         var gi = 0
-        while gi < groups.len():
+        while gi < groups.len():  # cpu-lane-loop-ok: inspects selector groups of one rule for sparse style eligibility
             val parts = groups[gi]
             var pi = 0
-            while pi < parts.len():
+            while pi < parts.len():  # cpu-lane-loop-ok: inspects selector parts of one group for sparse style eligibility
                 val part = parts[pi]
                 if part.kind == 3 or part.kind == 4:
                     return false
@@ -2411,10 +2413,10 @@ fn rule_buckets_safe_for_sparse(rule_buckets: RuleBuckets) -> bool:
 fn _sparse_rules_have_descendant_combinator(rule_buckets: RuleBuckets) -> bool:
     var ri = 0
     val rn = rule_buckets.parsed_groups.len()
-    while ri < rn:
+    while ri < rn:  # cpu-lane-loop-ok: scans rules once per sparse style pass for multi-part combinators
         val groups = rule_buckets.parsed_groups[ri]
         var gi = 0
-        while gi < groups.len():
+        while gi < groups.len():  # cpu-lane-loop-ok: checks selector groups of one rule for combinators
             if groups[gi].len() > 1:
                 return true
             gi = gi + 1
@@ -2536,7 +2538,7 @@ fn _sparse_resolve_text_vector_metrics(nodes: [HNode], i: i32, base_st: Style, v
         if can_fast_advances:
             var fi = 0
             val adv_n = metrics.advances.len()
-            while fi < adv_n:
+            while fi < adv_n:  # cpu-lane-loop-ok: checks advances of one dirty text node for sub-1px clamping
                 if metrics.advances[fi] < 1:
                     can_fast_advances = false
                     break
@@ -2553,7 +2555,7 @@ fn _sparse_resolve_text_vector_metrics(nodes: [HNode], i: i32, base_st: Style, v
                 var adjusted_width = 0
                 var clamped_any = false
                 var ai = 0
-                while ai < metrics.advances.len():
+                while ai < metrics.advances.len():  # cpu-lane-loop-ok: clamps per-codepoint advances for one dirty text node
                     var a = metrics.advances[ai]
                     val cp = metric_cps[ai]
                     val is_mark = codepoint_is_cluster_extend(cp)
@@ -2570,7 +2572,7 @@ fn _sparse_resolve_text_vector_metrics(nodes: [HNode], i: i32, base_st: Style, v
                 if has_spacing:
                     adjusted = spaced_advances_milli(adjusted, metric_cps, st.letter_spacing_milli, st.word_spacing_milli)
                     adjusted_width = 0
-                    for sa in adjusted:
+                    for sa in adjusted:  # cpu-lane-loop-ok: sums spaced per-codepoint advances for one dirty text node
                         adjusted_width = adjusted_width + sa
                 if has_spacing or clamped_any:
                     st.resolved_font_advances = adjusted
@@ -2612,14 +2614,14 @@ fn _sparse_element_style_single(
     var matched_ids: [i32] = []
     var matched_specs: [i32] = []
     var ci = 0
-    while ci < candidates_raw.len():
+    while ci < candidates_raw.len():  # cpu-lane-loop-ok: scores bucketed candidate rules for one dirty element
         val r = candidates_raw[ci]
         if r < WEB_STYLE_RULE_QUOTA:
             val groups = rule_buckets.parsed_groups[r]
             val specs = rules.group_specificities[r]
             var best_spec = -1
             var gi = 0
-            while gi < groups.len():
+            while gi < groups.len():  # cpu-lane-loop-ok: matches selector groups of one candidate rule against one dirty element
                 if specs[gi] > best_spec and selector_group_matches_node_parsed(nodes, selector_ctx, i, groups[gi]):
                     best_spec = specs[gi]
                 gi = gi + 1
@@ -2629,10 +2631,11 @@ fn _sparse_element_style_single(
         ci = ci + 1
     # Insertion sort by (specificity, rule_id)
     var si = 1
-    while si < matched_ids.len():
+    while si < matched_ids.len():  # cpu-lane-loop-ok: sorts matched rules of one dirty element by specificity and rule order
         val rid = matched_ids[si]
         val sp = matched_specs[si]
         var sj = si - 1
+        # cpu-lane-loop-ok: shifts one element in matched-rule insertion sort
         while sj >= 0 and (matched_specs[sj] > sp or (matched_specs[sj] == sp and matched_ids[sj] > rid)):
             matched_ids[sj + 1] = matched_ids[sj]
             matched_specs[sj + 1] = matched_specs[sj]
@@ -2644,7 +2647,7 @@ fn _sparse_element_style_single(
     var imp_parts: [text] = []
     var norm_flags: i32 = 0
     var imp_flags: i32 = 0
-    for r in matched_ids:
+    for r in matched_ids:  # cpu-lane-loop-ok: collects normal and important declarations from matched rules of one element
         if rules.decls[r] != "":
             norm_flags = norm_flags | _decls_prop_flags(rules.decls[r])
             decl_parts.push(rules.decls[r])
@@ -2717,14 +2720,14 @@ fn _sparse_element_style_single(
 
 fn _sparse_inside_closed_details(nodes: [HNode], child_index: HtmlChildIndex, idx: i32) -> bool:
     var cur = idx
-    while cur >= 0 and cur < nodes.len():
+    while cur >= 0 and cur < nodes.len():  # cpu-lane-loop-ok: climbs ancestor chain of one dirty node for closed <details> check
         val p = nodes[cur].parent as i32
         if p < 0 or p >= nodes.len():
             return false
         if nodes[p].tag == "details" and not attr_present(nodes[p].attrs_raw, "open"):
             var first_sum = -1
             var fc = child_index.first_child[p]
-            while fc >= 0:
+            while fc >= 0:  # cpu-lane-loop-ok: finds first <summary> child of one closed <details> ancestor
                 if nodes[fc].tag == "summary":
                     first_sum = fc
                     break
@@ -2760,7 +2763,7 @@ fn recompute_sparse_node_styles(
     var processed: Dict<i32, bool> = {}
     var parent_digest_memo: Dict<i32, text> = {}
     var di = 0
-    while di < dirty_nodes.len():
+    while di < dirty_nodes.len():  # cpu-lane-loop-ok: partitions sparse dirty node IDs into element and text queues
         val u = dirty_nodes[di]
         val is_text_only = text_only_flags[di]
         if u < 0 or u >= nodes.len():
@@ -2778,11 +2781,11 @@ fn recompute_sparse_node_styles(
             queue_recheck_desc.push(has_descendant_rules)
         di = di + 1
     var si = 1
-    while si < queue_nodes.len():
+    while si < queue_nodes.len():  # cpu-lane-loop-ok: sorts sparse dirty queue in DOM preorder
         val key_n = queue_nodes[si]
         val key_r = queue_recheck_desc[si]
         var sj = si - 1
-        while sj >= 0 and queue_nodes[sj] > key_n:
+        while sj >= 0 and queue_nodes[sj] > key_n:  # cpu-lane-loop-ok: shifts one entry in sparse dirty queue insertion sort
             queue_nodes[sj + 1] = queue_nodes[sj]
             queue_recheck_desc[sj + 1] = queue_recheck_desc[sj]
             sj = sj - 1
@@ -2790,7 +2793,7 @@ fn recompute_sparse_node_styles(
         queue_recheck_desc[sj + 1] = key_r
         si = si + 1
     var qi = 0
-    while qi < queue_nodes.len():
+    while qi < queue_nodes.len():  # cpu-lane-loop-ok: recomputes styles for sparse dirty queue (capped at 512 nodes)
         if queue_nodes.len() > 512:
             css_cascade_viewport_set(-1, -1)
             css_cascade_root_font_set(16)
@@ -2872,14 +2875,14 @@ fn recompute_sparse_node_styles(
         val inherited_changed = old_st.inherited_digest() != new_st.inherited_digest()
         if recheck_desc or inherited_changed:
             var c = child_index.first_child[idx]
-            while c >= 0:
+            while c >= 0:  # cpu-lane-loop-ok: enqueues direct children of one dirty element on inherited/combinator change
                 if (inherited_changed and (not seen_queued.contains_key(c) or processed.contains_key(c))) or (nodes[c].tag != "#text" and not seen_queued.contains_key(c)):
                     seen_queued[c] = true
                     queue_nodes.push(c)
                     queue_recheck_desc.push(recheck_desc)
                 c = child_index.next_sibling[c]
     var ti = 0
-    while ti < text_only_queue.len():
+    while ti < text_only_queue.len():  # cpu-lane-loop-ok: updates font metrics for text-only sparse dirty nodes
         val u = text_only_queue[ti]
         ti = ti + 1
         val t_idx = if nodes[u].tag == "#text": u else: child_index.first_child[u]
@@ -3112,17 +3115,18 @@ fn _inline_style_closed(style: text) -> text:
     if not style.contains("("):
         return style
     var depth = 0
+    val style_bytes = style.bytes()
     var i = 0
-    val n = style.byte_len()
-    while i < n:
-        val ch = style.substring(i, i + 1)
-        if ch == "(":
+    val n = style_bytes.len()
+    while i < n:  # cpu-lane-loop-ok: one pass over inline style attribute bytes to balance unclosed parentheses
+        val b = style_bytes[i]
+        if b == 40:
             depth = depth + 1
-        elif ch == ")" and depth > 0:
+        elif b == 41 and depth > 0:
             depth = depth - 1
         i = i + 1
     var out = style
-    while depth > 0:
+    while depth > 0:  # cpu-lane-loop-ok: appends missing closing ')' up to unclosed paren depth
         out = out + ")"
         depth = depth - 1
     out
