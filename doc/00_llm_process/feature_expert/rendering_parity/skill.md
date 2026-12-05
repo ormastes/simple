@@ -285,6 +285,16 @@ separators or `..` and equal comparisons are rejected without publishing.
   An authored `13.333px` really is 39.999 in Chrome, though (303 px
   different from the UA label). So only an exact UA size can fix this, never
   a remainder snap (`ua_control_font_size_milli_3x_2026-12-05.md`).
+  Fixed 2026-12-05: the UA font carries `Style.font_size_thirds` = 40
+  (40/3 px) beside milli 13333. Text commands emit Draw IR
+  `font-size-thirds`, and `_dir_scale_style` sets device milli to
+  floor(40000k/3): 13333, 26666, 40000, 53333. So 1x, 2x and 4x are
+  byte-identical and only 3x moves. An authored `font-size` or a sized
+  `font` clears it (`_authored_font_size_thirds`), and a size that no
+  longer matches drops it (`font_size_thirds_of`). 3x on the page went
+  from 109 to 0 px (`ua_control_font_exact_third_dsf3_chrome159_spec`).
+  Still open: an authored `13.333333px` (Chrome 40.0, ours 39.999,
+  51 px) and the `em` children of a control.
   Trap: a 26.6 size key mismatch shows as ONE missing partial top row on
   some glyphs (`p` stem top), not as a shift.
   Not covered yet:

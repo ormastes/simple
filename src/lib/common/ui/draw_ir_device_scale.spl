@@ -192,24 +192,42 @@ fn _dir_scale_style_prop(prop: DrawIrStyleProp, k: i32) -> DrawIrStyleProp:
 # px, as the layout's device strut is: 14.4 px at k=4 is 58 (Chrome 57.6 px,
 # cap height 39 rows), not round(14.4) * 4 = 56. An exact .5 goes down as in
 # `font_milli_round_px`, which is the size layout assumes (`text_device_painter_dy`).
+# `font-size-thirds` (the UA control font, exactly 40/3 px) is the exact size
+# in 1/3 px that milli-px cannot hold: the device size is k x 40/3, floored
+# to milli (13333, 26666, 40000, 53333), as Chrome multiplies the float size
+# (3x is 40.0 px; k x 13333 milli was 39.999). Stripped after scaling. An
+# authored `13.333px` carries no thirds and stays 39.999 at 3x.
+# bug=ua_control_font_size_milli_3x_2026-12-05
 # `outline-offset-milli` (a fractional offset) replaces the scaled whole px:
 # Chrome 159 truncates k x the exact offset to whole device px (2.5px is 10
 # at k=4, 2 at k=1).
 fn _dir_scale_style(style: [DrawIrStyleProp], k: i32) -> [DrawIrStyleProp]:
     var device_milli: i64 = 0
+    var css_milli: i64 = 0
+    var thirds: i64 = 0
     var outline_offset_milli: i64 = 0
     var has_outline_offset_milli = false
     for prop in style:
         if prop.key == "font-size-milli" and _dir_is_int(prop.value):
-            device_milli = _dir_parse_int(prop.value) * (k as i64)
+            css_milli = _dir_parse_int(prop.value)
+            device_milli = css_milli * (k as i64)
+        elif prop.key == "font-size-thirds" and _dir_is_int(prop.value):
+            thirds = _dir_parse_int(prop.value)
         elif prop.key == "outline-offset-milli" and _dir_is_int(prop.value):
             outline_offset_milli = _dir_parse_int(prop.value)
             has_outline_offset_milli = true
+    val exact_thirds = thirds > 0 and css_milli == thirds * 1000 / 3
+    if exact_thirds:
+        device_milli = thirds * 1000 * (k as i64) / 3
     var out: [DrawIrStyleProp] = []
     for prop in style:
         if prop.key == "font-size" and device_milli > 0:
             val device_px: i64 = (device_milli + 499) / 1000
             out.push(DrawIrStyleProp(key: prop.key, value: "{device_px}"))
+        elif prop.key == "font-size-milli" and exact_thirds:
+            out.push(DrawIrStyleProp(key: prop.key, value: "{device_milli}"))
+        elif prop.key == "font-size-thirds":
+            continue
         elif prop.key == "outline-offset" and has_outline_offset_milli:
             out.push(DrawIrStyleProp(key: prop.key, value: "{outline_offset_milli * (k as i64) / 1000}"))
         else:

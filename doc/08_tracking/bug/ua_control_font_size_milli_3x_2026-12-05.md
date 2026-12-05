@@ -5,7 +5,10 @@
   is rasterised at 2559/64 px (39.984) where Chrome uses 2560/64 (40.0).
   This leaves about 100 px over tolerance 8 on the repro page below. The
   catalog gate runs 1x and 4x only, so nothing measures it.
-- **Status:** open. Text sizes are `font-size-milli` in
+- **Status:** fixed 2026-12-05 for the UA control font (see Fix below). An
+  authored `font-size:13.333333px` is still open: Chrome draws it at 40.0 px
+  at 3x, while Simple still uses 39.999 (51 px on its label). Text sizes are
+  `font-size-milli` in
   `simple_web_html_layout_renderer_paint_draw_ir.spl`. The device scaling is
   `_dir_scale_style_prop` in `src/lib/common/ui/draw_ir_device_scale.spl`,
   and the 26.6 key is `sfnt_font_cache_key_size_26_6`.
@@ -46,3 +49,36 @@ authored `font-size:13.333px` button 303 px differently from the UA one at
 The fix has to carry the exact UA size (40/3) to the device-scale step,
 for example a higher-precision size prop for the UA control font. It must
 not snap milli values.
+
+## Fix (2026-12-05)
+
+The UA size now travels as an exact rational. `Style.font_size_thirds` is
+40, meaning 40/3 px. It sits beside `font_size_milli` 13333 and is set by
+the input/select/textarea and button UA defaults. Inheritance carries it
+the same way it carries the milli value.
+
+Two things clear it:
+
+- An authored non-inherit `font-size`, or a `font` shorthand with a size
+  (`_authored_font_size_thirds`). `inherit` takes the parent's value.
+- A whole-px or milli size that no longer equals 40/3
+  (`font_size_thirds_of`).
+
+Label commands emit Draw IR `font-size-thirds` next to `font-size-milli`.
+`_dir_scale_style` then takes the device milli as floor(40000k/3), giving
+13333, 26666, 40000 and 53333. That is byte-identical to before at 1x, 2x
+and 4x; at 3x it is 40.0 px (26.6 size 2560), as in Chrome. The prop is
+stripped after scaling. An authored `13.333px` carries no thirds, so it
+stays 39.999 at 3x.
+
+Measured with seed `4782e31b6ea`, px over tolerance 8, against Chrome at 3x:
+
+| page / label | before | after |
+|--------------|--------|-------|
+| button_frame_dpr2_dpr3 (Alpha + B + Go) | 109 | 0 |
+| UA `Alpha` on the size page | 51 | 0 |
+| authored `13.333px` `Alpha` | 0 | 0 (51 with a milli snap) |
+| authored `13.333333px` `Alpha` (open) | 51 | 51 |
+
+Pinned by `test/01_unit/browser_engine/ua_control_font_exact_third_dsf3_chrome159_spec.spl`:
+before the fix 0 of 2 examples pass, after it 2 of 2.
