@@ -5,7 +5,8 @@
 
 `for ch in s:` / `for ch in s.chars():` splits the text into an array of fresh one-character
 strings and reads one per iteration; nothing freed them, so a loop over n characters kept n
-strings alive. `text_loop_char_release_v1` (end of function lowering) emits
+strings alive. `text_loop_char_release_v1` (end of function lowering, opt-in with
+`free_returned_structs` like the other twin releases) emits
 `rt_string_free(element)` at the top of the loop's increment block when the finished MIR proves
 the element is only read inside its own iteration:
 
@@ -24,8 +25,10 @@ characters array that has a name.
 A `defer` inside a loop body (the seed's remaining negative) is not representable here: the
 frontend replays a top-level `defer` as ordinary statements and rejects any other placement.
 
-These examples lower source with the pure-Simple MirLowering and inspect the MIR. They prove
-where the release is emitted; the native RSS effect needs a compiler rebuilt from this tree.
+These examples lower source with the pure-Simple MirLowering and inspect the MIR; the last group
+runs the pass on hand-edited MIR, for the rules source code cannot break (a read after the loop,
+before the element read or in the increment block, a counter that does not start at 0). They
+prove where the release is emitted; the native RSS effect needs a compiler rebuilt from this tree.
 """
 
 # @tag: unit, compiler, mir, memory
@@ -37,7 +40,10 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.array_move.text_accum_release_v1.{text_loop_char_release_v1}
 
+# `interpolate` is appended as an escaped ordinary string: its `{{..}}` must reach the compiler under
+# test as `{..}`, which a triple-quoted block would not guarantee.
 val TEXT_LOOP_SOURCE = """
 struct Holder:
     name: text
@@ -162,47 +168,123 @@ fn free_arg(inst: MirInst) -> i64:
             -1
         case _: -1
 
+fn text_loop_mir_with(enabled: bool) -> MirModule:
+    val module = parse_full_frontend(TEXT_LOOP_SOURCE, "text_loop_char_release.spl", "text_loop_char_release.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("text_loop_char_release.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.lower_module(hir)
+
 var _TEXT_LOOP_MIR: MirModule? = None
+var _TEXT_LOOP_OFF: MirModule? = None
 
 fn text_loop_mir() -> MirModule:
     if not _TEXT_LOOP_MIR.?:
-        val module = parse_full_frontend(TEXT_LOOP_SOURCE, "text_loop_char_release.spl", "text_loop_char_release.spl", Logger(level: 0))
-        var hir_lowering = HirLowering.with_filename("text_loop_char_release.spl")
-        val hir = hir_lowering.lower_module(module)
-        var mir_lowering = MirLowering.new(hir.symbols)
-        _TEXT_LOOP_MIR = Some(mir_lowering.lower_module(hir))
+        _TEXT_LOOP_MIR = Some(text_loop_mir_with(true))
     _TEXT_LOOP_MIR.unwrap()
 
-fn element_frees(name: text) -> [i64]:
-    """[frees of an `rt_array_get` result, those that are not the first instruction of a
-    `for_arr_inc` block, text loops (`rt_string_chars` calls)] of the named function;
-    [-1, -1, -1] when missing."""
-    for function in text_loop_mir().functions.values():
+fn text_loop_off() -> MirModule:
+    """Lowered without the opt-in: the functions the pass has not touched."""
+    if not _TEXT_LOOP_OFF.?:
+        _TEXT_LOOP_OFF = Some(text_loop_mir_with(false))
+    _TEXT_LOOP_OFF.unwrap()
+
+fn function_named(mir: MirModule, name: text) -> MirFunction?:
+    for function in mir.functions.values():
         val dot = function.name.rfind(".")
         val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
         if short == name:
-            var elements: Dict<i64, bool> = {}
-            var loops = 0
-            for block in function.blocks:
-                for inst in block.instructions:
-                    val got = call_dest_named(inst, "rt_array_get")
-                    if got >= 0:
-                        elements[got] = true
-                    if call_dest_named(inst, "rt_string_chars") >= 0:
-                        loops = loops + 1
-            var frees = 0
-            var misplaced = 0
-            for block in function.blocks:
-                var idx = 0
-                for inst in block.instructions:
-                    val freed = free_arg(inst)
-                    if freed >= 0 and elements.contains(freed):
-                        frees = frees + 1
-                        if idx != 0 or (block.label ?? "") != "for_arr_inc":
-                            misplaced = misplaced + 1
-                    idx = idx + 1
-            return [frees, misplaced, loops]
+            return Some(function)
+    None
+
+fn element_frees_of(function: MirFunction) -> [i64]:
+    """[frees of an `rt_array_get` result, those that are not the first instruction of a
+    `for_arr_inc` block, text loops (`rt_string_chars` calls)]."""
+    var elements: Dict<i64, bool> = {}
+    var loops = 0
+    for block in function.blocks:
+        for inst in block.instructions:
+            val got = call_dest_named(inst, "rt_array_get")
+            if got >= 0:
+                elements[got] = true
+            if call_dest_named(inst, "rt_string_chars") >= 0:
+                loops = loops + 1
+    var frees = 0
+    var misplaced = 0
+    for block in function.blocks:
+        var idx = 0
+        for inst in block.instructions:
+            val freed = free_arg(inst)
+            if freed >= 0 and elements.contains(freed):
+                frees = frees + 1
+                if idx != 0 or (block.label ?? "") != "for_arr_inc":
+                    misplaced = misplaced + 1
+            idx = idx + 1
+    [frees, misplaced, loops]
+
+fn element_frees(name: text) -> [i64]:
+    """`element_frees_of` the named function lowered with the opt-in; [-1, -1, -1] when missing."""
+    if val function = function_named(text_loop_mir(), name):
+        return element_frees_of(function)
     [-1, -1, -1]
+
+fn instruction_count(function: MirFunction) -> i64:
+    var total = 0
+    for block in function.blocks:
+        total = total + block.instructions.len()
+    total
+
+fn first_compare(function: MirFunction) -> MirInst?:
+    """The loop body's `rt_text_eq_any(ch, ..)`: a borrowing read of the loop variable."""
+    for block in function.blocks:
+        for inst in block.instructions:
+            if call_dest_named(inst, "rt_text_eq_any") >= 0:
+                return Some(inst)
+    None
+
+fn with_extra_read(function: MirFunction, label: text, at_start: bool) -> MirFunction:
+    """`function` with its loop-variable compare repeated in the block labelled `label`: as the first
+    instruction, or as the last."""
+    var blocks: [MirBlock] = []
+    if val extra = first_compare(function):
+        for block in function.blocks:
+            var insts: [MirInst] = []
+            val here = (block.label ?? "") == label
+            if here and at_start:
+                insts.push(extra)
+            for inst in block.instructions:
+                insts.push(inst)
+            if here and not at_start:
+                insts.push(extra)
+            blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+        return MirFunction(..function, blocks: blocks)
+    function
+
+fn with_start_minus_one(function: MirFunction) -> MirFunction:
+    """`function` with the constant 0 of the block that creates the characters array turned into -1:
+    the loop counter then starts on the last element (`rt_array_get` wraps a negative index)."""
+    var blocks: [MirBlock] = []
+    for block in function.blocks:
+        var makes_chars = false
+        for inst in block.instructions:
+            if call_dest_named(inst, "rt_string_chars") >= 0:
+                makes_chars = true
+        var insts: [MirInst] = []
+        for inst in block.instructions:
+            var replaced = inst
+            if makes_chars:
+                match inst.kind:
+                    case Const(dest, value, ty):
+                        match value:
+                            case Int(n):
+                                if n == 0:
+                                    replaced = MirInst(kind: MirInstKind.Const(dest, MirConstValue.Int(0 - 1), ty), span: inst.span)
+                            case _: ()
+                    case _: ()
+            insts.push(replaced)
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    MirFunction(..function, blocks: blocks)
 
 describe "text loop character release (#14468 twin)":
     it "frees the character of a loop that only compares it":
@@ -237,3 +319,29 @@ describe "text loop character that may still be held is kept":
 
     it "keeps the characters of an array that has a name":
         expect(element_frees("keep_named_chars")).to_equal([0, 0, 1])
+
+describe "text loop character release: the proof on hand-edited MIR":
+    it "is opt-in and re-derives the one release from the untouched function":
+        val plain = function_named(text_loop_off(), "count_spaces").unwrap()
+        expect(element_frees_of(plain)).to_equal([0, 0, 1])
+        expect(element_frees_of(text_loop_char_release_v1(plain))).to_equal([1, 0, 1])
+
+    it "keeps the character when it is read after the loop":
+        val plain = function_named(text_loop_off(), "count_spaces").unwrap()
+        expect(element_frees_of(text_loop_char_release_v1(with_extra_read(plain, "for_arr_exit", false)))).to_equal([0, 0, 1])
+
+    it "keeps the character when it is read before the iteration's element read":
+        val plain = function_named(text_loop_off(), "count_spaces").unwrap()
+        expect(element_frees_of(text_loop_char_release_v1(with_extra_read(plain, "for_arr_body", true)))).to_equal([0, 0, 1])
+
+    it "keeps the character when it is read in the increment block":
+        val plain = function_named(text_loop_off(), "count_spaces").unwrap()
+        expect(element_frees_of(text_loop_char_release_v1(with_extra_read(plain, "for_arr_inc", false)))).to_equal([0, 0, 1])
+
+    it "keeps the character when the counter does not start at 0":
+        val plain = function_named(text_loop_off(), "count_spaces").unwrap()
+        expect(element_frees_of(text_loop_char_release_v1(with_start_minus_one(plain)))).to_equal([0, 0, 1])
+
+    it "adds nothing to a function without a text loop":
+        val plain = function_named(text_loop_off(), "keep_text_array").unwrap()
+        expect(instruction_count(text_loop_char_release_v1(plain))).to_equal(instruction_count(plain))
