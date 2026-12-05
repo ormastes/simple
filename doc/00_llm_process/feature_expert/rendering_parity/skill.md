@@ -585,9 +585,9 @@ separators or `..` and equal comparisons are rejected without publishing.
   normal-flow `width:80px;margin-left:99.25px` button is 230 px off. A grid
   or flex item centred in an odd free space keeps whole px (Chrome puts a
   21 px button in a 50 px row at 14.5, painted from 15). A fixed `<button>`
-  placed by `right` alone keeps UNSET (snapping trimmed the edge `right`
-  pins: +46 px each); abs has the same defect on base, owned by the
-  right-anchored controls work. A right-FLOATED button is still 51 px, and
+  placed by `right` alone kept UNSET (snapping trimmed the edge `right`
+  pins: +46 px each), as abs did; closed by the `<button>` placed by
+  `right` alone entry below. A right-FLOATED button is still 51 px, and
   what follows a left float button starts from its 51 px edge. A grid sized
   by `min-height` or a percent height does not stretch its rows. Select,
   input and textarea ignore `justify-*`. The GPU layout lane does not admit
@@ -785,6 +785,19 @@ separators or `..` and equal comparisons are rejected without publishing.
   parent are 0 once #14302 records them in the main pass; a LEFT-anchored
   fractional input / submit there is still 252 / 365 px off (submit right
   edge 1 px short), unchanged by this fix.
+- `<button>` placed by `right` alone (2026-12-05, closes the fixed / abs
+  button residual above; right_anchor_mixed_controls AC-6/7): Chrome keeps
+  the edge `right` sets and starts the box at right minus its EXACT width
+  (`Alpha`, 1 px border: 48.094 px, 152..199 under `right:100px`). The
+  engine placed it the whole 49 px back and snapped the exact width from
+  the left, trimming the right edge (151..198). `abs_right_button_w_frac`
+  moves the left by -(exact - whole) in `absolute_box_snap` and in the
+  containing-block pass (`abs_right_button_x_snap`), and the button's own
+  layout keeps that device width (`abs_right_anchored_button`). At k > 1
+  the exact width is the DEVICE-shaped one (48.102): the 0.008 px moves
+  the label pen across a quarter-device-px glyph phase (Skia rounds the
+  pen to 1/4 device px; 635.625 sits on the boundary). Probe 1x 1603 -> 0,
+  4x 19102 -> 0; default-border twin 1683 -> 0, 20097 -> 1.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
