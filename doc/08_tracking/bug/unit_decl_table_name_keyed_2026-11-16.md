@@ -18,3 +18,7 @@ in B -> lowered as unit construction.
 Fix (lane rb5-unitsym): the HIR cast now lowers the target first and takes the unit path only when its RESOLVED symbol is a `SymbolKind.Struct` (what a unit lowers to) whose resolved name is a declared unit (`_Expressions/unit_cast_target.spl`, `cast_target_resolves_to_unit`). A same-named class/enum/alias/trait no longer matches. Residual: the table itself is still name-keyed, so a plain `struct Meters` in another module colliding with a unit name would still match. Evidence: `test/01_unit/compiler/20.hir/unit_cast_target_resolution_spec.spl` 4/4 on the deployed seed (helper level; full two-module lowering not run, pure-Simple compiler not runnable on the seed).
 
 Status: verification-pending
+
+Residual closed (lane rb-unitdecl, 2026-12-05): the table is already keyed by (declaring module, name) (see selfhosted_unit_decl_same_name_overwrites_2026-11-26.md). The cast decision now uses `unit_cast_symbol_is_unit_owned(kind, name, declaring_path)` with the resolved symbol's `declaration_source_path_v1`, so a plain `struct Meters` in module B no longer matches `unit Meters` of module A. Empty owner path falls back to the bare-name answer. The Rust seed has no unit declaration table (only tests reference units), so no seed change. Specs added (unit/integration/acceptance) NOT executed: no current native binary on this host.
+
+Status: VERIFICATION-PENDING (2026-12-05)
