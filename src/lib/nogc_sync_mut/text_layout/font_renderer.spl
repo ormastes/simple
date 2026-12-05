@@ -2458,20 +2458,26 @@ class FontRenderer:
                         gray_units.push(sum_units)
                         gray_upem = upem
                 k = k + 1
+        # Spacing before each glyph, milli-px: the exact pen is the unit pen
+        # plus this (Chrome adds the float spacing to each advance), so the
+        # exact grids below keep their quarter ties (13.333px Arial `Wi Alpha`
+        # at k = 4, any spacing: the `l` sat a quarter device px right, 78 px).
+        var extras: [i64] = []
         if letter_milli != 0 or word_milli != 0:
-            # Spaced pens are milli sums again: no exact grid.
-            steps_per_px = 0
-            gray_units = []
-            frac_units = []
+            extras = [0; n + 1]
             var extra: i64 = 0
             var placed: i64 = 0
             var k: i64 = 0
             while k <= n:
                 val next_pen = pens[k] + extra
                 pens[k] = next_pen
+                extras[k] = extra
                 whole[k] = placed
                 val gap = pens[k] - placed * 1000
-                if gap > 3000 or gap < -3000:
+                # The end pen moves no glyph: at k > 1 the last advance absorbs
+                # the device rounding of the whole run, so it never declines
+                # (`word-spacing:2.5px` at k = 4 lost every gray cell).
+                if k < n and (gap > 3000 or gap < -3000):
                     return
                 if k < n:
                     extra = extra + letter_milli
@@ -2526,7 +2532,16 @@ class FontRenderer:
             # A gray run's unit pen is exact in 1/(128 upem) px together with
             # the 1/128 px origin.
             val gray_den: i64 = gray_upem * 128
-            val q = if steps_per_px > 0 and steps_per_px <= 250:
+            val spaced = extras.len() == n + 1
+            val q = if spaced and steps_per_px > 0 and steps_per_px <= 250:
+                # milli spacing on the step grid: exact in 1/(1000 steps) px.
+                (8 * (1000 * (pen_steps[i] - px * steps_per_px + origin_steps) + extras[i] * steps_per_px) + 33000 * steps_per_px) / (2000 * steps_per_px) - 16
+            elif spaced and gray_upem > 0 and gray_units.len() == n + 1:
+                # 1/1000 px = (gray_den / 8) / (125 gray_den): exact.
+                (8 * (125 * (gray_units[i] * (font_size as i64) * 128 - px * gray_den + origin_128 * gray_upem) + extras[i] * gray_upem * 16) + 33 * 125 * gray_den) / (250 * gray_den) - 16
+            elif spaced and frac_upem > 0 and frac_units.len() == n + 1:
+                (8 * (125 * (2 * frac_units[i] * frac_s266 - px * frac_upem * 128 + origin_128 * frac_upem) + extras[i] * frac_upem * 16) + 33 * 125 * frac_upem * 128) / (250 * frac_upem * 128) - 16
+            elif steps_per_px > 0 and steps_per_px <= 250:
                 (8 * (pen_steps[i] - px * steps_per_px + origin_steps) + 33 * steps_per_px) / (2 * steps_per_px) - 16
             elif gray_upem > 0 and gray_units.len() == n + 1:
                 (8 * (gray_units[i] * (font_size as i64) * 128 - px * gray_den + origin_128 * gray_upem) + 33 * gray_den) / (2 * gray_den) - 16
