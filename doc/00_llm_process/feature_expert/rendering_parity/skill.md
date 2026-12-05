@@ -306,11 +306,36 @@ separators or `..` and equal comparisons are rejected without publishing.
   Not covered yet:
   - The gradient-text lane, which still takes the hinted outline at 48 px
     or less for every k (`paint_gradients_text.spl`, `sfnt_lcd_glyph_outline`).
-  - 11 px serif at 2x and 4x, still 388 and 932 px off. The best whole-px
-    shift is 0, and the error clusters on a few glyphs over full rows. That
-    looks like a per-glyph pen phase difference, not a raster one.
+  - 11 px serif at 2x and 4x (388 and 932 px): FIXED, see "LCD run last
+    advance" below.
   - android and iOS hosts, which get the tag too. They draw through GPU
     font kernels, where LCD (and so the hinting mode) is inactive.
+- LCD run last advance (2026-12-05): the anchor grew it, and the run lost
+  its phases. The 11 px serif residual was not a pen model error. Chrome's
+  glyph lefts at 2x (Range rects of single chars, device px) are exact
+  Liberation Serif unit sums with the `1 1` kern of -74 units, and Simple's
+  unit-grid pens agree. The run was DECLINED.
+  - At k > 1, `_dir_anchor_device_advances` makes the device advances sum to
+    k x the whole-CSS-px command width. When that is more than
+    round(k x exact width), the last advance grows. At 2x that means a CSS
+    width fraction in [0.5, 0.75).
+  - `_lcd_apply_pen_phases` checks each advance against its own whole pens.
+    It skipped the last one only for gray runs. An LCD run whose last
+    advance was grown returned early, and every glyph sat on a whole px
+    (phase 0).
+  - The tell: the failures follow the run width, not its glyphs. At 2x
+    `ri` (CSS 6.72), `serif` (19.55), `11` (10.60) and the full line (83.61)
+    fail. `se` (9.17), `rif` (10.38), `seri` (15.88) and `Bxg` (18.33)
+    are exact.
+  - Only B, s, r, f and the second `1` were off in `Alpha Bxg serif 11`.
+    Those are the glyphs whose quarter phase is not 0.
+  The fix skips the last advance for every run, since it moves no glyph.
+  The 11 px serif line went 2x 388 -> 0 and 4x 932 -> 0, and 1x stays 0
+  (lcd_run_last_advance_device_anchor_chrome159_spec, red 1/4 -> 4/4).
+  Probe trick: Chrome `--dump-dom` with a script that prints
+  `Range(i, i+1).getBoundingClientRect().left * devicePixelRatio` per char
+  gives the glyph lefts in device px on a 1/64 grid. That separates a pen
+  error from a raster one without a Skia build.
 - A `<select>` label is CLIPPED (2026-12-05), not an LCD raster bug. The
   last 1x catalog pixel (forms-media (111, 247), blue 0xe0 vs Chrome 0xef)
   was the `A` foot's LCD fringe one px left of the menulist inner content
@@ -425,7 +450,13 @@ separators or `..` and equal comparisons are rejected without publishing.
   - (f) A fixed select at `right:100.25px` is off by the whole box: 1917 px
     at 1x and 27119 at 4x, the same on base. That is the right-inset
     residual (c) above.
-  - (g) A plain 10px Arial `x` at 4x is 142 px off, unexplained.
+  - (g) A plain 10px Arial `x` at 4x was 142 px off: the hinted LCD glyph.
+    Fixed by the unhinted-above-DSF-1 change (#14362): 142 on its parent
+    554ddc875a7^1, 0 on the merge 554ddc875a7 itself and on b4d3901aed8
+    (x at top 380 and at 5,5). Same ink box both sides; the 142 cells spread
+    over all 20 columns and 20 rows of the glyph, a hinted-outline shape
+    difference, not a shift. The fracfg table predates it (base 641bce43537
+    lacks #14362).
   - (h) A FIXED `<button>` at 99.25 / 99.5 is still 46 px off at 1x, one right
     border column per button. The button lane fixed the abs button width
     (abs probe now 0), but the fixed path still paints one column wide.
