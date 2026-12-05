@@ -2781,7 +2781,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             }
         }
         let Some((kw, after_kw)) = next_word(rest) else {
-            if saw_export && rest.starts_with(['*', '{']) {
+            if saw_export && rest.trim_start().starts_with(['*', '{']) {
                 // `export * from m` / `export {A, B} from m`: an import edge.
                 in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
             } else {
