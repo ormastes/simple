@@ -420,18 +420,54 @@ separators or `..` and equal comparisons are rejected without publishing.
     fixed input, stay LCD. The rule is not derived. Simple draws LCD.
   - (b), (c), (d): FIXED, see "Fractional gap / padding / grid track / float
     width / 4x flex width" below.
-  - (e) A grid `<button>` ignores `justify-items:start` and does not stretch
-    to the row height. That is button sizing, the fenced button lane.
+  - (e) FIXED, see "Fixed / float / grid `<button>` placement" below.
   - (f) A fixed select at `right:100.25px` is off by the whole box: 1917 px
     at 1x and 27119 at 4x, the same on base. That is the right-inset
     residual (c) above.
   - (g) A plain 10px Arial `x` at 4x is 142 px off, unexplained.
-  - (h) A FIXED `<button>` at 99.25 / 99.5 is still 46 px off at 1x, one right
-    border column per button. The button lane fixed the abs button width
-    (abs probe now 0), but the fixed path still paints one column wide.
+  - (h) FIXED, see "Fixed / float / grid `<button>` placement" below.
 
   The ppm driver gray-label trap on controls-only pages is fixed (control-label
   pages now take the Draw IR lane, control_only_page_lcd_label spec).
+- Fixed / float / grid `<button>` placement (2026-12-05,
+  button_fixed_float_grid_placement_chrome159_spec, red 0/8 -> 8/8). Two
+  root causes, neither about fractional position (whole-px lefts were off
+  too):
+  - An auto-width button is LAID OUT 51 px for Chrome's 50.09375 (the label
+    correction ceils the label); only the abs and in-flow paths snapped the
+    painted right edge back. `absolute_width_frac_milli` returned UNSET for
+    every `position:fixed` box (which also left a fixed shrink-to-fit div one
+    device column short at 4x), and a left FLOAT button never ran
+    `inline_control_k1_snap_px`. Both now do.
+  - The grid engine never read `justify-items` / `justify-self` (they were
+    metadata-only), and auto rows never grew to a definite grid height
+    (CSS Grid 12.8, stretch auto tracks). New `Style.justify_items` /
+    `justify_self` (also the second value of `place-items` / `place-self`;
+    in `copy_from`); `grid_item_justify` maps them to left / center / right /
+    stretch; a non-stretch auto-width item is fit-content, placed from the
+    exact area edges and snapped. A grid `<button>` records 0 device extra
+    width for itself during layout, so the fit delta is re-recorded after
+    each of its layouts. `grid_item_is_replaced` counts `<button>` (it means
+    "atomic inline") and so blocked button stretch in grid; the grid stretch
+    and justify tests now admit it.
+
+  Probes (seed 4782e31b6ea, base b4d3901aed8 -> fix), px at 1x / 4x:
+
+  | probe | base | fix |
+  |---|---|---|
+  | fixed controls (place/fx) | 1291 / 0 | 1199 / 0 (rest = gap (a), gray text) |
+  | grid tracks (fracfg/gr) | 11037 / 175123 | 0 / 0 |
+  | float width (fracfg/ft) | 92 / 0 | 0 / 0 |
+  | fixed buttons at 99..100.5 (btnplace/bf) | 230 / 0 | 0 / 0 |
+  | grid buttons, start + stretch (btnplace/bg) | 21806 / 342961 | 27 / 588 |
+  | float buttons (btnplace/bt) | 184 / 0 | 0 / 0 |
+
+  Residuals, not fixed: the bg rest is the LABEL of an 80 px (sized or
+  stretched) button. At 4x every sized button label is 294 px off, normal
+  flow included (base too); at 1x after a 99.25 track it is 27 px, where a
+  normal-flow `width:80px;margin-left:99.25px` button is 230 px off. A grid
+  or flex item centred in an odd free space keeps whole px (Chrome puts a
+  21 px button in a 50 px row at 14.5, painted from 15).
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
