@@ -550,12 +550,50 @@ separators or `..` and equal comparisons are rejected without publishing.
 
   142 at 4x is the probes' 10px Arial `x` marker (residual (g) above).
   Catalog 1x + 4x stays 0 px on all 8 pages (pixel_diff --pair).
-  Residuals, not fixed: an inline `<input>` after `padding-left:99.5px` at
-  1x keeps its box at 99 (Chrome 100; its value pens right): inline atomic
-  boxes do not snap from a fractional line start at k = 1. A fractional
-  track mixed with `fr` AND `auto` (`99.25px 1fr auto`) and grid
-  `column-gap` fractions keep whole px; row gaps and `padding-right` stay
-  whole px.
+  The residuals this left (input after padding-left at 1x, `fr`+`auto`
+  mixed with a fractional track, grid `column-gap`, row gaps,
+  `padding-right`) are fixed by the next entry.
+- Fractional padding-top/bottom/right, row-gap, grid column-gap, inline
+  input at 1x (2026-12-05, fractional_padding_rowgap_colgap_chrome159_spec,
+  red 0/9 -> 9/9). Same LayoutUnit rule, vertical axis included:
+  - padding: `Style.pad_t_milli/pad_r_milli/pad_b_milli`
+    (`_resolve_authored_padding_side_milli`, all shorthand/logical forms).
+    Block flow starts `cy_frac` from `pad_t_milli` (via
+    `cursor_advance_px/frac` on the origin fraction) and ends with
+    `pad_b_milli`; content-box explicit height adds both. The margin-collapse
+    predicates must test the milli fields too, or a 0.5px padding-top lets a
+    child margin collapse through. Flex rows: `item_top_milli += pad_t_milli`
+    and subtract it from `item_outer_milli` (else 2 device rows double
+    count at 4x); `pad_l + pad_r` milli feed `margin_err_total`.
+  - row-gap: `Style.row_gap_milli` (`row-gap`, and two-value `gap` via
+    `_decl_gap_pair_exact_milli` - previously unparsed, so whole px). Flex
+    column, flex-wrap lines and grid rows carry a milli cursor, set
+    `g_origin_frac_milli` + `box_device_top_record` before each child, and
+    return `end_frac_milli`.
+  - grid columns: `column_gap_milli` and `pad_l+pad_r` milli reduce the fr
+    space in `_lay_grid_track_layout_inner` / the explicit-auto fr branch;
+    the last `auto` track gives the fraction back.
+  - inline input/select/textarea at k = 1: shift by
+    `inline_pen_err_carry_px(run_pen_origin)` (99.5 -> 100).
+
+  Probes (fracrest), base b374ee3bd03 -> fix, px at 1x / 4x:
+
+  | probe | base | fix |
+  |---|---|---|
+  | stacked padding-top/bottom (pt) | 12100 / 167200 | 0 / 0 |
+  | padding page (pu) | 5240 / 56480 | 0 / 0 |
+  | row-gap (rg) | 2700 / 33600 | 100 / 1200 |
+  | row-gap page (rh) | 3340 / 43272 | 0 / 1600 |
+  | column-gap + fr/auto (cg) | 200 / 3280 | 0 / 0 |
+  | padding-right (pr) | 100 / 2000 | 0 / 240 |
+  | input after padding-left (in) | 204 / 0 | 40 / 0 |
+  | #14370 padding-left (pd) | 82 / 142 | 0 / 142 |
+
+  Residuals: a `flex:1` column with a fractional row-gap (whole-px flex
+  targets do not give the gap back, so the gap fraction is skipped when
+  `col_targets` is set); `row-reverse` + `padding-right`; `align-content:
+  stretch` rows of a fixed-height grid; a generic inline-block after a
+  fractional line start at 1x (only form controls snap).
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
