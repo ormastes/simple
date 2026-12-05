@@ -1,6 +1,6 @@
 # Seed JIT: an annotated scalar-array `Let` is never released (2026-12-05)
 
-- **Status:** open. Recorded, not fixed.
+- **Status:** partly fixed (annotated `Let`, `s.chars()` loop, method lend). Push and reassigned-`var` shapes still open; see the status update below.
 - **Found:** 2026-12-05, attributing the IDE frame loop's per-frame retention
   (lane `gui-frame-mem`, PRs #14340 and #14347).
 - **Lane:** Rust seed JIT (`bin/simple run` / `@jit_spec_entry`), seed sha256
@@ -67,3 +67,37 @@ per frame; software 64.4 KB array capacity and ~1,130 raw blocks per frame
 (`draw_rounded_rect` alone: 116 raw blocks / 4.6 KB per call;
 alpha `draw_rect_filled`: 40 raw blocks / 1.6 KB per call). RSS over 300
 frames stays flat within noise on both lanes; the counters grow.
+
+## Status update (2026-12-05, lane arr-leak-878)
+
+Re-measured on a seed built from the release tip (`5a1ceca76cb`, features `''`,
+sha256 `08d3d3a2946bf0ac`). All three shapes still leaked there. Each was fixed
+in its own PR:
+
+| shape | before | after | PR |
+|---|---|---|---|
+| `val a: [i64] = [i, i]` | 32 B | 0 | #14373 (+ pins #14384) |
+| `val a: [i64] = []` | 128 B | 0 | #14373 |
+| `val a: [u32] = [0u32; 46]` | 368 B | 0 | #14373 |
+| `for ch in s.chars()` (10 chars) | 80 B | 0 | #14387 (+ #14394) |
+| `val memo = self.f; self.m(memo, ..)` (46 x u32) | 368 B | 0 | #14400 |
+
+Cause of the annotated-`Let` leak, confirmed: `TypeRegistry::register` does not
+intern, so each `[T]` annotation gets its own `TypeId`. The literal also carries
+`size: Some(n)`. As a result `value.ty == slot_ty` never held for an annotated
+slot. S1 now compares the scalar element type instead.
+
+Still open (todo 878 stays open for these):
+
+- `var a = [x]; a.push(y)`: 32 B per call, annotated or not. Mutating methods
+  are outside the S1 allowlist.
+- A reassigned `var span: [u32] = []`: 128 B. This is the shape in
+  `sw_fill_rect_rows`; its `empty_u32` goes to an unsummarized free function and
+  `work_buf` is stored into a field. These account for the IDE primitive rows
+  `draw_rect_filled` (624 B = 128 + 128 + 368) and `draw_image_blend_8x8`
+  (128 B), which are unchanged by these fixes.
+- `for ch in s.chars()`: the character strings themselves are not freed. With a
+  72-character path that is 26 B of live bytes per call (634 B before).
+- The pure-Simple MIR has no S1 block-end array release yet
+  (`src/compiler/50.mir/array_move/mir_array_move.spl` header TODO), so none of
+  these fixes has a twin.
