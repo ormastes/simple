@@ -124,3 +124,40 @@ describe "relative imports preserve the physical tier sibling":
         # Absolute imports retain their independent root-owner meaning.
         expect(lowering.resolve_module_key_relative("compiler.loader.object_mapper",
             "compiler.loader.generation_sweeper")).to_equal("compiler.loader.object_mapper")
+
+    it "binds a wildcard import from a collapsed importer to the inner twin's same-named type":
+        step("Both jit_instantiator twins define JitInstantiator with different field types")
+        # P4rel lane 2026-12-05: native P3b MIR lowered loader/module_loader.spl
+        # with JitInstantiator.exec_mapper typed as the tier-root twin's
+        # JitExecMapper ("unresolved method call: retain_owner").
+        val log = Logger(level: 0)
+        val paths = ["src/compiler/99.loader/jit_instantiator.spl",
+            "src/compiler/99.loader/loader/jit_instantiator.spl",
+            "src/compiler/99.loader/loader/module_loader.spl"]
+        val importer_source = "use .jit_instantiator.*\n" +
+            "fn chosen(value: JitInstantiator) -> i64:\n    value.exec_mapper.owners\n"
+        val texts = [
+            "pub class JitExecMapper:\n    records: i64\npub class JitInstantiator:\n    exec_mapper: JitExecMapper\n",
+            "pub class SharedExecMapper:\n    owners: i64\npub class JitInstantiator:\n    exec_mapper: SharedExecMapper\n",
+            importer_source]
+        var builder = ModuleSurfaceBuilder.new()
+        var index = 0
+        while index < paths.len():
+            val name = module_logical_name_from_path(paths[index])
+            val parsed = parse_full_frontend(texts[index], paths[index], name, log)
+            expect(builder.add_parsed(parsed,
+                SourceFile(path: paths[index], content: texts[index], module_name: name), index).is_ok()).to_equal(true)
+            index = index + 1
+        val registry = builder.finish().unwrap()
+        expect(registry.index_by_name.has("compiler.loader.module_loader")).to_equal(true)
+        val importer = registry.surfaces[registry.index_by_name["compiler.loader.module_loader"]]
+        expect(importer.import_target_names[0]).to_equal("compiler.loader.loader.jit_instantiator")
+        var lowering = hirlowering_for_module("compiler.loader.module_loader", registry)
+        val module = parse_full_frontend(importer_source, paths[2], "compiler.loader.module_loader", log)
+        val hir = lowering.lower_module(module)
+        expect(lowering.errors.len()).to_equal(0)
+        val symbol_id = lowering.symbols.lookup_or_invalid("JitInstantiator")
+        expect(symbol_id.is_valid()).to_equal(true)
+        expect(lowering.symbols.symbols[symbol_id.id].defining_module.unwrap()).to_equal(
+            "compiler.loader.loader.jit_instantiator")
+        expect(lowering.symbols.lookup_or_invalid("JitExecMapper").is_valid()).to_equal(false)
