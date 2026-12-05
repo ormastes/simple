@@ -1,28 +1,88 @@
 #!/bin/sh
-# Sourced library. Defines identical_merge_admission only; sourcing runs
-# nothing, installs no trap in the caller, and never exits the caller (the
-# function body is a subshell). Used by the range gates that would otherwise
-# refuse or mis-scan a tree-identical sync merge (main -> release/<x.y> before a
-# promotion): check-private-import-baseline.shs (0-file range) and
-# check-no-stale-snapshot-rewind.shs (main's interior commits via parent 2).
+# Sourced library. Defines identical_merge_admission and base_side_parents
+# only; sourcing runs nothing, installs no trap in the caller, and never exits
+# the caller (each function body is a subshell). Used by the range gates that
+# would otherwise refuse or mis-scan a tree-identical sync merge (main ->
+# release/<x.y> before a promotion): check-private-import-baseline.shs (0-file
+# range) and check-no-stale-snapshot-rewind.shs (main's interior commits via
+# parent 2).
 #
-# identical_merge_admission ROOT NEW: admitted ONLY when NEW is a merge commit
-# whose tree is byte-identical to its FIRST parent, and EVERY parent is
+# base_side_parents ROOT BASE C: for a merge commit C, prints every NON-first
+# parent that carries history of BASE which C's first parent lacks. Such a
+# parent is the line the range lands on: C's diff against its first parent
+# says nothing about what C does to that line. `commit-tree OLD^{tree} -p OLD
+# -p TIP` (a stale checkout that merged the tip with `-s ours`) is the shape:
+# an empty first-parent diff, and TIP rewound to OLD. Prints nothing for a
+# non-merge, and when the first parent already contains BASE. A parent whose
+# relation to BASE cannot be computed is printed (fail closed). Exit 2 when
+# BASE or C does not resolve. Exit 3 when a parent shows no common ancestor
+# with BASE in a SHALLOW clone: the cut may hide the ancestry, so "none" is
+# not evidence (measured: depth 42, base 60 commits past the merged parent,
+# and the swapped-parent rewind passed the scan). Known limit: a shallow clone
+# that shows SOME common ancestor but hides a nearer one is not detected here;
+# the required CI job fetches the full commit graph whenever its range count
+# disagrees with the pull request (pr-range-exact-fetch.shs).
+base_side_parents() (
+    broot=$1
+    bbase=$(git -C "$broot" rev-parse --verify --quiet "$2^{commit}") || exit 2
+    bpar=$(git -C "$broot" rev-list --parents -n 1 "$3^{commit}" 2>/dev/null) || exit 2
+    set -- $bpar; shift
+    [ $# -ge 2 ] || exit 0
+    bfirst=$1; shift
+    GIT_NO_LAZY_FETCH=1; export GIT_NO_LAZY_FETCH
+    git -C "$broot" merge-base --is-ancestor "$bbase" "$bfirst" 2>/dev/null && exit 0
+    for bp in "$@"; do
+        bmb=$(git -C "$broot" merge-base --all "$bbase" "$bp" 2>/dev/null); brc=$?
+        if [ "$brc" -eq 1 ]; then
+            [ "$(git -C "$broot" rev-parse --is-shallow-repository 2>/dev/null)" = false ] || exit 3
+            continue
+        fi
+        if [ "$brc" -eq 0 ] && bextra=$(git -C "$broot" rev-list --max-count=1 $bmb --not "$bfirst" 2>/dev/null) \
+           && [ -z "$bextra" ]; then
+            continue
+        fi
+        echo "$bp"
+    done
+    exit 0
+)
+
+# identical_merge_admission ROOT NEW BASE: admitted ONLY when NEW is a merge
+# commit whose tree is byte-identical to its FIRST parent, that first parent is
+# anchored on BASE (the commit the range replaces), and EVERY parent is
 # published on the LIVE remote (git ls-remote, never a local tracking ref) as,
 # or as an ancestor of, `main` or a versioned `release/<x.y>`. Such a push
 # (e.g. syncing main into a release line whose content already carries main)
 # adds no content to the line it lands on. First parent only: a merge whose
 # tree equals parent 2 (e.g. `commit-tree main^{tree} -p rel -p main`) drops
 # everything only parent 1 carried -- a stale-snapshot rewind -- and is refused.
+# Anchored: the first parent IS BASE; or (the line advanced after the merge was
+# cut) the first parent is an older commit of BASE's history, the repository is
+# not shallow, and no other parent carries BASE history the first parent lacks
+# (base_side_parents prints nothing). Without the anchor the same words admit
+# `commit-tree OLD^{tree} -p OLD -p TIP`, which rewinds the line from TIP to
+# OLD behind an identical tree and all-published parents. A first parent that
+# is AHEAD of BASE is refused too: the commits between them (published on
+# another line) do change the line the range lands on, so the scan must see
+# them. No BASE: refused.
 # Prints the admitting condition and returns 0; returns non-zero, printing
 # nothing, for every other case, so the caller keeps its fail-closed verdict.
 # Remote: MUST_CHECK_PUSH_REMOTE (set by the push dispatcher), else origin.
 identical_merge_admission() (
     iroot=$1; inew=$2; iremote=${MUST_CHECK_PUSH_REMOTE:-origin}
+    [ -n "${3:-}" ] || exit 1
+    ibase=$(git -C "$iroot" rev-parse --verify --quiet "$3^{commit}") || exit 1
     ntree=$(git -C "$iroot" rev-parse --verify --quiet "$inew^{tree}") || exit 1
     iparents=$(git -C "$iroot" rev-list --parents -n 1 "$inew^{commit}" 2>/dev/null) || exit 1
     set -- $iparents; shift
     [ $# -ge 2 ] || exit 1
+    # The tree must equal parent 1, and parent 1 must be anchored on BASE.
+    [ "$(git -C "$iroot" rev-parse --verify --quiet "$1^{tree}")" = "$ntree" ] || exit 1
+    if [ "$1" != "$ibase" ]; then
+        [ "$(git -C "$iroot" rev-parse --is-shallow-repository 2>/dev/null)" = false ] || exit 1
+        GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$ibase" 2>/dev/null || exit 1
+        ibside=$(base_side_parents "$iroot" "$ibase" "$inew") || exit 1
+        [ -z "$ibside" ] || exit 1
+    fi
     irefs=$(mktemp) || exit 1
     trap 'rm -f "$irefs" "$irefs.tried"' EXIT
     trap 'rm -f "$irefs" "$irefs.tried"; exit 1' INT TERM HUP
@@ -63,14 +123,12 @@ identical_merge_admission() (
         done < "$irefs"
         return 1
     }
-    # The tree must equal parent 1; EVERY parent must be published: an
-    # unpublished extra parent would smuggle unreviewed history in behind the
-    # identical tree.
-    [ "$(git -C "$iroot" rev-parse --verify --quiet "$1^{tree}")" = "$ntree" ] || exit 1
+    # EVERY parent must be published: an unpublished extra parent would
+    # smuggle unreviewed history in behind the identical tree.
     ifirst=$1; iref=
     for ip in "$@"; do
         ipub=$(published "$ip") || exit 1
         [ "$ip" != "$ifirst" ] || [ -n "$iref" ] || iref=$ipub
     done
-    echo "tree-identical merge: $inew tree == first parent $ifirst, published on $iremote $iref; all $# parents published (live ls-remote)"
+    echo "tree-identical merge: $inew tree == first parent $ifirst (anchored on range base $ibase), published on $iremote $iref; all $# parents published (live ls-remote)"
 )
