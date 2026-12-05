@@ -776,14 +776,15 @@ separators or `..` and equal comparisons are rejected without publishing.
   box paints from right minus its ROUNDED device width, so the label sits
   (device_w - exact)/k off the box column
   (`_html_draw_ir_right_anchored_label_pen_milli`; `right:40px` `Go`:
-  0.31 device px). Probe `rt2`: 29839 -> 0 px at 4x, 2603 -> 630 at 1x.
+  0.31 device px). Probe `rt2` on f0c5de073d0 (with #14302): 29863 -> 0 px
+  at 4x, 2607 -> 102 at 1x (the 102 is the `Go` label, as on base).
   Left at 1x (any placement, so not right-anchoring): value / label glyph
   phase depends on the text -- `Delta` input 187 px in flow, left- and
   right-anchored alike, `Beta` 0; the same `Go` submit 102 px in one page
-  and 158 in another. At 4x a fractional abs control in a positioned parent
-  still needs its text pen recorded in the main pass (PR #14302 states this
-  scope; a stand-in `abs_control_pen_origin_record` at the block site took
-  the right-anchored input / textarea rows to 0).
+  and 158 in another. At 4x the right-anchored text pens in a positioned
+  parent are 0 once #14302 records them in the main pass; a LEFT-anchored
+  fractional input / submit there is still 252 / 365 px off (submit right
+  edge 1 px short), unchanged by this fix.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
