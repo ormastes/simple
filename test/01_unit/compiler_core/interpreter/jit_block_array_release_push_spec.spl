@@ -1,0 +1,176 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S1)
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878)
+#
+# `a.push(v)` as a statement grows a scalar-array local's own buffer in place,
+# so a local whose other mentions are allowed is still released at the block
+# end. Before todo 878 any push kept the local, leaking 32 B (`var a = [x]`)
+# or 128 B (`var a: [i64] = []`) per call.
+#
+# Positive examples: 1,000 calls leave at most 2 live arrays and perform at
+# least 1,000 frees. Negative examples: the pushed-to array is aliased,
+# stored, returned or used as the push expression's value, so 1,000 calls
+# still hold at least 1,000 arrays and every holder reads its own values.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+extern fn rt_heap_free_count() -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+var g_slot: [i64] = [0]
+
+fn live_arrays() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_push_one(x: i64) -> i64:
+    var a = [x]
+    a.push(x + 1)
+    a[0] + a[1] + a.len()
+
+fn p_push_annot_empty(x: i64) -> i64:
+    var a: [i64] = []
+    a.push(x)
+    a.push(x * 2)
+    a[1]
+
+fn p_push_u32_loop(n: i64) -> i64:
+    var a: [u32] = []
+    var i = 0
+    while i < n:
+        a.push(i as u32)
+        i = i + 1
+    a.len() + (a[n - 1] as i64)
+
+fn p_push_in_branch(x: i64) -> i64:
+    var a = [x]
+    if x > 500:
+        a.push(1)
+    a.len()
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_push_then_store(x: i64) -> i64:
+    var a = [x]
+    a.push(7)
+    g_slot = a
+    a.len()
+
+fn n_push_returned(x: i64) -> [i64]:
+    var a = [x]
+    a.push(x + 1)
+    a
+
+fn n_push_value_used(x: i64) -> i64:
+    var a = [x]
+    val b = a.push(3)
+    b[1] + b.len()
+
+fn n_push_then_alias(x: i64, out: [[i64]]) -> [[i64]]:
+    var a = [x]
+    a.push(1)
+    var rows = out
+    rows.push(a)
+    rows
+
+describe "seed JIT releases a scalar-array local grown by statement push":
+    it "var a = [x]; a.push(y)":
+        step("Verify: 1,000 calls leave the live-array count flat")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_push_one(i)
+            i = i + 1
+        expect(acc).to_equal(1002000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "var a: [i64] = []; two pushes":
+        step("Verify: the grown buffer is released")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_push_annot_empty(i)
+            i = i + 1
+        expect(acc).to_equal(999000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "u32 pushes in a loop that grow the buffer past its first capacity":
+        step("Verify: the reallocated buffer is the one released")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 200:
+            acc = acc + p_push_u32_loop(40)
+            i = i + 1
+        expect(acc).to_equal(15800)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 200).to_equal(true)
+
+    it "push in a branch of an if statement":
+        step("Verify: released on both paths")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_push_in_branch(i)
+            i = i + 1
+        expect(acc).to_equal(1499)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
+    it "negative: stored into a global after the push":
+        step("Verify: the global holds the pushed array")
+        var i = 0
+        while i < 1000:
+            n_push_then_store(i)
+            i = i + 1
+        expect(g_slot[0]).to_equal(999)
+        expect(g_slot[1]).to_equal(7)
+        expect(g_slot.len()).to_equal(2)
+
+    it "negative: returned after the push":
+        step("Verify: every returned array keeps its values")
+        val before = live_arrays()
+        var rows: [[i64]] = []
+        var i = 0
+        while i < 1000:
+            rows.push(n_push_returned(i))
+            i = i + 1
+        expect(rows[0][1]).to_equal(1)
+        expect(rows[999][0]).to_equal(999)
+        expect(rows[999][1]).to_equal(1000)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "negative: the push expression's value is used":
+        step("Verify: the value alias reads the pushed element")
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + n_push_value_used(i)
+            i = i + 1
+        expect(acc).to_equal(5000)
+
+    it "negative: pushed into another array after the push":
+        step("Verify: the outer array keeps each inner array")
+        var rows: [[i64]] = []
+        var i = 0
+        while i < 100:
+            rows = n_push_then_alias(i, rows)
+            i = i + 1
+        expect(rows.len()).to_equal(100)
+        expect(rows[42][0]).to_equal(42)
+        expect(rows[42][1]).to_equal(1)

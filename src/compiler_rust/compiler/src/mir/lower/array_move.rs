@@ -2326,9 +2326,70 @@ impl ReleaseScan<'_, '_> {
             && self.scalar_array_elem(value.ty) == Some(elem)
     }
 
+    /// Todo 878: `x.push(v)` as a statement on a scalar-array local at its
+    /// declared type, with a scalar `v`. The push grows the local's own
+    /// buffer in place (or stores the relocated header back into the slot),
+    /// so the slot still holds the only handle. The expression's value is
+    /// the array itself, so a push whose value is used -- any expression
+    /// position, or the last statement of a list outside a loop body (a
+    /// block or function value) -- stays a keeping mention.
+    fn statement_push(&mut self, stmt: &HirStmt) -> bool {
+        let HirStmt::Expr(e) = stmt else {
+            return false;
+        };
+        let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        else {
+            return false;
+        };
+        let HirExprKind::Local(idx) = &receiver.kind else {
+            return false;
+        };
+        let admitted = self.object_mode()
+            && method == "push"
+            && args.len() == 1
+            && is_release_scalar(args[0].ty)
+            && self.typed_as_local(receiver, *idx)
+            && self.scalar_array_elem(self.a.local_ty(*idx)).is_some();
+        if admitted {
+            self.expr(&args[0]);
+        }
+        admitted
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
-        for stmt in stmts {
-            self.stmt(stmt);
+        self.stmt_list(stmts, true);
+    }
+
+    /// `tail_value`: the list's last statement may be the value of the
+    /// enclosing block, branch or function (false for a loop body, or a
+    /// branch of an `if` that is itself not in value position).
+    fn stmt_list(&mut self, stmts: &[HirStmt], tail_value: bool) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            let value_pos = tail_value && i + 1 == stmts.len();
+            if value_pos {
+                self.stmt(stmt);
+                continue;
+            }
+            if self.statement_push(stmt) {
+                continue;
+            }
+            match stmt {
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.expr(condition);
+                    self.stmt_list(then_block, false);
+                    if let Some(else_block) = else_block {
+                        self.stmt_list(else_block, false);
+                    }
+                }
+                _ => self.stmt(stmt),
+            }
         }
     }
 
@@ -2481,9 +2542,10 @@ impl ReleaseScan<'_, '_> {
             } => {
                 self.poison_clauses(invariants);
                 self.expr(condition);
-                self.stmts(body);
+                self.stmt_list(body, false);
             }
-            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => self.stmts(body),
+            HirStmt::Loop { body, .. } => self.stmt_list(body, false),
+            HirStmt::Defer { body } => self.stmts(body),
             HirStmt::For {
                 pattern_local,
                 iterable,
@@ -2496,7 +2558,7 @@ impl ReleaseScan<'_, '_> {
                     self.bad.insert(*idx);
                 }
                 self.expr(iterable);
-                self.stmts(body);
+                self.stmt_list(body, false);
             }
             _ => {
                 for e in stmt_direct_exprs(stmt) {
