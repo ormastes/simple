@@ -2364,6 +2364,33 @@ mod aes_bridge_contract_tests {
             rt_ssh_aes256_gcm_decrypt_packet_v2(&[empty.clone(), empty.clone(), Value::Int(0), empty]).unwrap();
         assert_eq!(expect_byte_array("ssh v2 result", &result).unwrap(), [0x00]);
     }
+
+    #[test]
+    fn ssh_gcm_v2_distinguishes_auth_failure_malformed_input_and_success() {
+        let key = vec![7u8; 32];
+        let iv = vec![9u8; 12];
+        let body = [1u8, 0x11, 0x22, 0x33, 0x00];
+        let aad = (body.len() as u32).to_be_bytes();
+        let mut packet = aad.to_vec();
+        packet.extend_from_slice(&super::aes256_gcm_encrypt_bytes(&key, &iv, &body, &aad).expect("gcm"));
+        let call = |k: &[u8], v: &[u8], p: &[u8]| {
+            let out = rt_ssh_aes256_gcm_decrypt_packet_v2(&[
+                Value::byte_array(k.to_vec()),
+                Value::byte_array(v.to_vec()),
+                Value::Int(0),
+                Value::byte_array(p.to_vec()),
+            ])
+            .unwrap();
+            expect_byte_array("ssh v2 result", &out).unwrap()
+        };
+        assert_eq!(call(&key, &iv, &packet), [0x11, 0x22, 0x33, 0x02]);
+        let mut tampered = packet.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(call(&key, &iv, &tampered), [0x01]);
+        assert_eq!(call(&key[..16], &iv, &packet), [0x00]);
+        assert_eq!(call(&key, &iv, &packet[..3]), [0x00]);
+    }
 }
 
 // --- CPU identity / CPUID -------------------------------------------------

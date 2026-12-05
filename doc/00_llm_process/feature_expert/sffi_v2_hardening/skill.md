@@ -38,3 +38,6 @@ positive controls and require cross-lane category parity.
 - Merged (94261e5): #10345 bool/enum checked facades + clang C ABI fixture
   (`test/01_unit/compiler/sffi_gen/sffi_cabi_fixture_spec.spl`,
   `test/fixtures/sffi_cabi/cabi_fixture.c`).
+
+## 2026-12-05 sffi-crypto
+SSH GCM native v1 decrypt exports removed; only tagged v2 remains. Checked verify family (RSA/PSS/ECDSA/Ed25519) lifts to Result. See todo 905.
