@@ -16,7 +16,7 @@ strip of `@representation_boundary` decorator lines — the release/1.0.0
 source/binary inconsistency; no source was changed.) Status: **STALE /
 CLOSED**.
 
-**Status:** Open
+**Status:** VERIFICATION-PENDING (2026-12-05) — fixed in source, native spec run pending
 **Category:** GENUINE-BUG (backend arity-validation bug, precisely root-caused)
 **Discovered:** 2026-07-20 (whole-suite triage campaign, shard meas_01u_03)
 
@@ -106,3 +106,15 @@ campaign's src/** edit restriction — filed here instead.
 
 - `test/01_unit/compiler/codegen/subgroup_intrinsics_contract_spec.spl` (1 of 24 examples: "emits vote.sync.ballot.b32 for gpu_warp_ballot")
 
+
+## 2026-12-05 re-check (lane Optional Backend Hardening)
+
+The suggested fix is already in `src/compiler/70.backend/backend/cuda_backend.spl`
+on release/1.0.0 (`e92010afebf`): `validate_intrinsic` (around line 1709) now
+puts `"gpu_warp_ballot"` in the 1-argument arm (0-arg for `gpu_lane_id`,
+`gpu_warp_id`, `gpu_warp_size`), with a comment that arity must match what
+`emit_intrinsic` reads; it is no longer in the `required_args = 2` arm.
+The covering example `emits vote.sync.ballot.b32 for gpu_warp_ballot` in
+`test/01_unit/compiler/codegen/subgroup_intrinsics_contract_spec.spl` is
+unchanged. Status is verification-pending, NOT fixed: no native run of that spec
+was made in this lane.

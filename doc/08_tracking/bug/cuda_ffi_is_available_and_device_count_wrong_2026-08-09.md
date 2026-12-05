@@ -1,6 +1,6 @@
 # `CudaFfi.is_available()` false and `device_count()` 0 on a host with two working GPUs
 
-Status: OPEN (P2)
+Status: VERIFICATION-PENDING (2026-12-05) — defects 1 and 2 fixed in source; regression spec landed; live-GPU verification pending
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 **Filed:** 2026-08-09 (stream F4)
@@ -230,3 +230,21 @@ blocked repo-wide by the pinned seed rejecting `@representation_boundary`
 fix and is interpreter-behavior-dependent; it was not re-verified here.
 Status stays OPEN per the 2026-09-13 hardware-gating triage.
 
+
+## 2026-12-05 re-check (lane Optional Backend Hardening)
+
+Premise re-checked against `src/lib/nogc_sync_mut/gpu/engine2d/ffi_cuda.spl` on
+release/1.0.0 (`e92010afebf`):
+
+- Defect 1 FIXED in source: Dynamic `is_available()` now calls
+  `call1("cuInit", 0)` and additionally requires `rt_cuda_device_count() > 0`.
+- Defect 2 FIXED in source: Dynamic `device_count()` routes to the marshalling
+  static extern `rt_cuda_device_count()`.
+- Regression spec exists: `test/01_unit/lib/gpu/engine2d/ffi_cuda_out_param_marshalling_spec.spl`
+  (dynamic/static agreement, no availability with zero devices). The stale
+  "NOT asserted" header in `ffi_cuda_spec.spl` was corrected in the same change.
+- Defect 3 (Static `synchronize()` with a missing extern) is unchanged and is
+  not claimed fixed here.
+
+Status moved to verification-pending, NOT fixed: nothing was run on a CUDA host
+in this lane (Windows host, no GPU). Only a native run on a GPU host moves it on.
