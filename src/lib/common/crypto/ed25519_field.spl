@@ -1,5 +1,6 @@
 # Ed25519 finite-field arithmetic and curve constants.
 # Canonical common-layer owner shared by the Ed25519 point/API facade.
+use std.common.crypto.constant_time.{black_box}
 
 # ============================================================================
 # 10-limb smalllimb field arithmetic (interpreter-safe u64 carries)
@@ -618,3 +619,81 @@ export fe_reduce, fe_from_bytes, fe_to_bytes, fe_neg, fe_is_negative
 export fe_pow2252m3, _fe_sqrt_m1, _ed25519_d, _ed25519_2d
 export _x25519_fe_add, _x25519_fe_add_raw, _x25519_fe_sub
 export _x25519_fe_sub_raw, _x25519_fe_neg, _x25519_fe_mul, _x25519_fe_sq
+export fe_inv, fe_pow, fe_eq, fe_is_zero, fe_cond_select, fe_cond_swap
+
+# ============================================================================
+# Trait-aligned alias, generic exponentiation, constant-time predicates/selects
+# (ported from the removed std.common.math.field.fe25519)
+# ============================================================================
+
+fn fe_inv(a: Fe25519) -> Fe25519:
+    """Modular inverse a^(p-2). See `fe_invert` for the addition-chain body."""
+    fe_invert(a)
+
+fn fe_pow(a: Fe25519, e: [u8]) -> Fe25519:
+    """a^e mod p, exponent as little-endian bytes (square-and-multiply-always)."""
+    var result = fe_one()
+    var i: u64 = e.len()
+    while i > 0:
+        i = i - 1
+        var bit_idx: u64 = 8
+        while bit_idx > 0:
+            bit_idx = bit_idx - 1
+            result = fe_sq(result)
+            val bit: u64 = (e[i].to_u64() >> bit_idx) & 1
+            val maybe = fe_mul(result, a)
+            result = fe_cond_select(result, maybe, bit)
+    result
+
+fn fe_eq(a: Fe25519, b: Fe25519) -> bool:
+    """Constant-time equality over canonical 32-byte encodings."""
+    val ba = fe_to_bytes(a)
+    val bb = fe_to_bytes(b)
+    var acc: i64 = 0
+    var i: u64 = 0
+    while i < 32:
+        acc = acc | (ba[i].to_i64() ^ bb[i].to_i64())
+        i = i + 1
+    black_box(acc) == 0
+
+fn fe_is_zero(a: Fe25519) -> bool:
+    """Constant-time zero test over the canonical 32-byte encoding."""
+    val ba = fe_to_bytes(a)
+    var acc: i64 = 0
+    var i: u64 = 0
+    while i < 32:
+        acc = acc | ba[i].to_i64()
+        i = i + 1
+    black_box(acc) == 0
+
+fn fe_cond_select(a: Fe25519, b: Fe25519, take_b: u64) -> Fe25519:
+    """Return b if take_b is 1, a if 0. Constant-time mask form."""
+    val raw_mask: u64 = 0 - take_b
+    val mask: u64 = black_box(raw_mask.to_i64()).to_u64()
+    Fe25519(
+        l0: a.l0 ^ (mask & (a.l0 ^ b.l0)),
+        l1: a.l1 ^ (mask & (a.l1 ^ b.l1)),
+        l2: a.l2 ^ (mask & (a.l2 ^ b.l2)),
+        l3: a.l3 ^ (mask & (a.l3 ^ b.l3)),
+        l4: a.l4 ^ (mask & (a.l4 ^ b.l4))
+    )
+
+fn fe_cond_swap(a: Fe25519, b: Fe25519, swap: u64) -> (Fe25519, Fe25519):
+    """Return (b, a) if swap is 1, (a, b) if 0. Constant-time mask form."""
+    val raw_mask: u64 = 0 - swap
+    val mask: u64 = black_box(raw_mask.to_i64()).to_u64()
+    val new_a = Fe25519(
+        l0: a.l0 ^ (mask & (a.l0 ^ b.l0)),
+        l1: a.l1 ^ (mask & (a.l1 ^ b.l1)),
+        l2: a.l2 ^ (mask & (a.l2 ^ b.l2)),
+        l3: a.l3 ^ (mask & (a.l3 ^ b.l3)),
+        l4: a.l4 ^ (mask & (a.l4 ^ b.l4))
+    )
+    val new_b = Fe25519(
+        l0: b.l0 ^ (mask & (a.l0 ^ b.l0)),
+        l1: b.l1 ^ (mask & (a.l1 ^ b.l1)),
+        l2: b.l2 ^ (mask & (a.l2 ^ b.l2)),
+        l3: b.l3 ^ (mask & (a.l3 ^ b.l3)),
+        l4: b.l4 ^ (mask & (a.l4 ^ b.l4))
+    )
+    (new_a, new_b)
