@@ -913,6 +913,7 @@ fn _html_draw_ir_resolved_text_command(
     # difference so the glyphs land on that baseline: 16px Liberation Sans over
     # Noto Sans Arabic is 14 - 22 = -8 px; at k=4 the device part is 58 - 88.
     var css_dy: i32 = 0
+    var used_face_dy = false
     if shaped_run and metrics.used_face_units.len() == 4:
         val primary_face_units = if _draw_ir_face_units_memo.has(fkey):
             _draw_ir_face_units_memo[fkey]
@@ -924,6 +925,7 @@ fn _html_draw_ir_resolved_text_command(
             val css_primary = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, size_milli)
             val css_used = sfnt_line_metric_units_ascent_descent_px(metrics.used_face_units, st.font_size.to_i64())
             if css_primary.len() == 2 and css_used.len() == 2:
+                used_face_dy = true
                 css_dy = css_primary[0] - (css_used[0] as i32)
                 if device_k > 1:
                     val device_px = font_milli_round_px(size_milli * device_k)
@@ -933,6 +935,21 @@ fn _html_draw_ir_resolved_text_command(
                         val extra = dev_primary[0] - (dev_used[0] as i32) - device_k * css_dy
                         if extra != 0:
                             tail_props.push(draw_ir_style_prop("device-y-offset", extra.to_text()))
+    # k == 1, a fractional size: the stager hangs the run from the face
+    # ascent rounded at the WHOLE px size the command carries (14.666666 px
+    # paints at 15: 13.58 -> 14), while layout put the command top one ascent
+    # at the float size above the baseline (13.28 -> 13). Chrome's ink is on
+    # the layout baseline, so the command moves by the difference: -1 at
+    # 14.666666 px, +1 at 16.5 px (14.94 -> 15 against 16 px: 14.48 -> 14).
+    # k > 1 carries the same term in `text_device_painter_dy`. A whole px
+    # size is 0 by construction. A shaped run of another face already took
+    # its own ascent at the whole px size above.
+    # bug=authored_font_size_sub_milli_3x_2026-12-05
+    if device_k == 1 and not used_face_dy and size_milli % 1000 != 0:
+        val float_face = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, size_milli)
+        val whole_face = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, st.font_size * 1000)
+        if float_face.len() == 2 and whole_face.len() == 2:
+            css_dy = float_face[0] - whole_face[0]
     if can_memo and _resolved_text_memo_valid.len() < 2048:
         _resolved_text_memo_idx[rkey] = _resolved_text_memo_valid.len() as i32
         _resolved_text_memo_valid.push(true)

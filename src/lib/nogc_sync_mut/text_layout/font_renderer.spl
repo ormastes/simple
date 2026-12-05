@@ -2354,6 +2354,16 @@ class FontRenderer:
         # (gray_glyph_unit_pen_tie_k4_chrome159_spec).
         var gray_units: [i64] = []
         var gray_upem: i64 = 0
+        # A fractional run's pens as whole font units ([] when a step is not
+        # a whole unit count) and the 26.6 size they scale by: the exact pen
+        # is units x s266 / (64 x upem) px. Its milli pens round to the
+        # nearest 1/1000 px, which put `a` of "Alpha" at 10.666667px, k=4
+        # (4099 units x 2730/64 px = 85.37498, 1/65536 px UNDER the quarter
+        # tie) onto the tie and up a phase
+        # (fractional_font_baseline_and_pen_tie_chrome159_spec).
+        var frac_units: [i64] = []
+        var frac_upem: i64 = 0
+        var frac_s266: i64 = 0
         if frac:
             var ref: i64 = ((size_milli + 500) / 1000) * 8
             if ref > 512:
@@ -2370,6 +2380,29 @@ class FontRenderer:
             val end_px = _milli_px_to_px_i64(pens[n])
             if n > 0 and end_px >= whole[n - 1] and end_px - whole[n] <= 1 and whole[n] - end_px <= 1:
                 whole[n] = end_px
+            val ref_upem = _fr_units_per_em(run_identity, self.selected_outline.bytes)
+            if ref_upem > 0:
+                # Each reference step (advance + kern at `ref` px, off by at
+                # most 1 milli) as font units; a step of another face keeps
+                # the milli pens.
+                val ref_den: i64 = ref * 1000
+                var unit_pens: [i64] = [0; n + 1]
+                var on_units = true
+                var unit_sum: i64 = 0
+                k = 1
+                while on_units and k <= n:
+                    val step = ref_pens[k] - ref_pens[k - 1]
+                    val step_units = _fr_scale_round(step, ref_upem, ref_den)
+                    val off = step - _fr_scale_round(step_units, ref_den, ref_upem)
+                    if off > 1 or off < -1:
+                        on_units = false
+                    unit_sum = unit_sum + step_units
+                    unit_pens[k] = unit_sum
+                    k = k + 1
+                if on_units:
+                    frac_units = unit_pens
+                    frac_upem = ref_upem
+                    frac_s266 = s266
         else:
             pens = self._text_pen_milli(cps, font_size, run_identity)
             # An integer-size pen is a whole number of font units
@@ -2429,6 +2462,7 @@ class FontRenderer:
             # Spaced pens are milli sums again: no exact grid.
             steps_per_px = 0
             gray_units = []
+            frac_units = []
             var extra: i64 = 0
             var placed: i64 = 0
             var k: i64 = 0
@@ -2496,6 +2530,10 @@ class FontRenderer:
                 (8 * (pen_steps[i] - px * steps_per_px + origin_steps) + 33 * steps_per_px) / (2 * steps_per_px) - 16
             elif gray_upem > 0 and gray_units.len() == n + 1:
                 (8 * (gray_units[i] * (font_size as i64) * 128 - px * gray_den + origin_128 * gray_upem) + 33 * gray_den) / (2 * gray_den) - 16
+            elif frac_upem > 0 and frac_units.len() == n + 1:
+                # Exact in 1/(128 upem) px: units x s266 / (64 upem) px plus
+                # the 1/128 px origin.
+                (8 * (2 * frac_units[i] * frac_s266 - px * frac_upem * 128 + origin_128 * frac_upem) + 33 * frac_upem * 128) / (2 * frac_upem * 128) - 16
             else:
                 (delta16 + 2000 + 64000) / 4000 - 16
             val whole = (q + 16) / 4 - 4

@@ -1,0 +1,112 @@
+"""
+## Purpose and audience
+Purpose: Pin two fractional font-size residuals against Chrome 159.
+
+1. At device scale 1 a run whose font size is not a whole px was painted
+one row off the line's baseline. Layout takes the line's ascent from the
+face at the float size (14.666666 px Liberation Sans: 13.28 -> 13), while
+the painter hangs the glyphs from the ascent at the whole px size the
+text command carries (15 px: 13.58 -> 14). Chrome puts the ink on the
+layout baseline: its red baseline marker and its glyph rows agree at
+every size. So 14.666666 px ink was one row LOW and 16.5 px ink one row
+HIGH (16.5: 14.94 -> 15; whole size 16: 14.48 -> 14). k > 1 already
+carried the difference (`text_device_painter_dy`); k = 1 had no term.
+This is any fractional size at 1x, not only a `110%` child.
+
+2. At device scale 4 the last `a` of "Alpha" at `10.666667px` took the
+quarter phase next to Chrome's. The device size is 2730/64 px, so the
+pen of `a` is 4099 units x 2730 / (64 x 2048) = 85.37498 px: 1/65536 px
+UNDER the quarter tie 85.375. The fractional branch of
+`_lcd_apply_pen_phases` kept pens in milli-px, which rounds that pen onto
+the tie, and a tie rounds up. Chrome keeps phase 1 and takes phase 2 once
+the run starts 1/64 device px further right (AC-3 pins that row, so
+"round every tie down" fails).
+Audience: `_html_draw_ir_resolved_text_command` (the 1x text command
+top) and `FontRenderer._lcd_apply_pen_phases` (fractional
+run pens as whole font units).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=1|4`, 2026-12-05).
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-FRACTIONAL-FONT-BASELINE-PEN-001 — a fractional font size paints on the layout baseline at 1x and keeps its exact pen for the quarter phase.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+# 1x: 14.666666px (ink was one row low), 16.5px (one row high), 15px control.
+val BASE_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:10px;top:10px;font:14.666666px Arial\">Alpha Bxg</div><div class=\"a\" style=\"left:10px;top:40px;font:16.5px Arial\">Alpha Bxg</div><div class=\"a\" style=\"left:10px;top:70px;font:15px Arial\">Alpha Bxg</div></body></html>"
+
+# 4x: "Alpha" at 10.666667px from device x 40 and from 40 + 1/64.
+val TIE_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><div class=\"a\" style=\"left:10px;top:10px;font:10.666667px Arial\">Alpha</div><div class=\"a\" style=\"left:10.00390625px;top:40px;font:10.666667px Arial\">Alpha</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "(x,y)=(r,g,b)" per cell: Chrome's value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], w: i32, pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val got = _rgb(px[pts[i][1] * w + pts[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({pts[i][0]},{pts[i][1]})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+# 14.666666px: top of `l` (row 12 ink, row 11 clear), foot of `p` (25 / 26).
+val LOW_PTS: [[i32]] = [[21, 11], [21, 12], [24, 25], [24, 26]]
+val LOW_RGB: [[i32]] = [[255, 255, 255], [31, 23, 71], [79, 23, 31], [255, 255, 255]]
+# 16.5px: top of `l` (row 43 ink, row 42 clear), foot of `p` (57 / 58).
+val HIGH_PTS: [[i32]] = [[22, 42], [22, 43], [26, 57], [26, 58]]
+val HIGH_RGB: [[i32]] = [[255, 255, 255], [103, 39, 7], [47, 15, 23], [255, 255, 255]]
+# 15px control: top of `l` (73 / 72), foot of `p` (86 / 87).
+val WHOLE_PTS: [[i32]] = [[21, 72], [21, 73], [24, 86], [24, 87]]
+val WHOLE_RGB: [[i32]] = [[255, 255, 255], [79, 31, 23], [151, 63, 23], [255, 255, 255]]
+
+# 4x, the last `a`: from x 40 it is on quarter phase 1, from 40 + 1/64 on
+# phase 2 (the same cells one row block lower).
+val TIE_PTS: [[i32]] = [[129, 58], [144, 57], [142, 56]]
+val TIE_RGB: [[i32]] = [[79, 23, 0], [167, 223, 247], [7, 55, 111]]
+val PAST_PTS: [[i32]] = [[129, 178], [144, 177], [142, 176]]
+val PAST_RGB: [[i32]] = [[143, 63, 15], [111, 183, 231], [0, 23, 63]]
+
+describe "A fractional font size paints on the layout baseline and its exact pen (Chrome 159)":
+    it "AC-1: 1x ink sits on the layout baseline when the float ascent rounds apart from the whole-px one":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(BASE_PAGE, 150, 100, 1, "cpu_simd")
+        expect(px.len()).to_equal((150 * 100) as i64)
+        expect(_cells(px, 150, LOW_PTS, LOW_RGB)).to_equal(_want(LOW_PTS, LOW_RGB))
+        expect(_cells(px, 150, HIGH_PTS, HIGH_RGB)).to_equal(_want(HIGH_PTS, HIGH_RGB))
+
+    it "AC-2: 1x a whole px size keeps its rows":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(BASE_PAGE, 150, 100, 1, "cpu_simd")
+        expect(_cells(px, 150, WHOLE_PTS, WHOLE_RGB)).to_equal(_want(WHOLE_PTS, WHOLE_RGB))
+
+    it "AC-3: 4x a pen 1/65536 px under a quarter tie keeps the lower phase, and the upper one 1/64 px later":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(TIE_PAGE, 100, 70, 4, "cpu_simd")
+        expect(px.len()).to_equal((100 * 4 * 70 * 4) as i64)
+        expect(_cells(px, 400, TIE_PTS, TIE_RGB)).to_equal(_want(TIE_PTS, TIE_RGB))
+        expect(_cells(px, 400, PAST_PTS, PAST_RGB)).to_equal(_want(PAST_PTS, PAST_RGB))

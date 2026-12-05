@@ -971,3 +971,17 @@ to a bitmap font) and assert a real threshold.
   `engine2d_rrect_fill_aaa_corner_cells` are bit-exact against it; the last
   4x disc pixels (overview 4, html 2, css-layout 6, css-paint 7) went to 0.
   Detail: web_render_css_parity skill.md, 2026-12-04 AAA walk section.
+- Fractional font size residuals (2026-12-05): neither was the computed
+  size. (1) At 1x the stager hangs glyphs from the face ascent at the
+  WHOLE px size of the command, layout from the float size; where the two
+  round apart (14.666666 px: 13 against 14; 16.5 px: 15 against 14) the
+  ink was one row off. `_html_draw_ir_resolved_text_command` carries the
+  difference at k = 1, as `text_device_painter_dy` does at k > 1. Measure
+  it with a 1 px inline-block on the baseline: if the marker row matches
+  Chrome and the ink does not, it is the painter, not layout. (2) A
+  fractional run's pens must stay exact (font units x 26.6 size), not
+  milli: 4099 units at 2730/64 px is 85.37498 px, 1/65536 px under a
+  quarter tie, and milli rounding put it on the tie and up a phase. To
+  place a Chrome pen against a tie, move the run by 1/64 device px
+  (`left` in 1/256 CSS px at 4x) and watch which row flips.
+  Detail: `doc/08_tracking/bug/authored_font_size_sub_milli_3x_2026-12-05.md`.
