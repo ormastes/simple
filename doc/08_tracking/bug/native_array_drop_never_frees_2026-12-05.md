@@ -399,18 +399,71 @@ non-tail `if` push): `s=5000449999` on interpreter, before and final; 12 -> 11 l
 Still open: a void function whose last statement pushes into its local keeps the array (MIR (0,0) on the
 final seed although the value is dead) -- a leak, not a use-after-free; not investigated.
 
-Still open (known leak, review of #14496): a dead push whose list value is ended only by a tail
-`if`/`else` or tail `match` whose arms all yield values, or a chained push statement, keeps the array.
-Pinned at MIR (0,0) in `known_leak_dead_push_before_tail_if_match_or_chain_is_kept` (base freed them):
-`lk_tail_if` (`r.push(make(n)); val k = r.len(); if n > 0: k else: 0`, base (1,1)), `lk_loop_tail_if`
-(pushes in a `for`, then a tail `if`/`else`, base (1,1)), `lk_tail_match` (tail `match`, base (1,0)),
-`rv_chain` (`r.push(n).push(n + 1)` as a statement, base (1,0); the inner push is a receiver, not a
-statement). Measured natively (300,000 calls, n=8): `lk_loop_tail_if` shape maxrss 201,944 KB vs
-1,096 KB for the same body ending in a plain `k` -- about 0.67 KB leaked per call; output correct.
-Suggested fix: let a later `HirStmt::If` with an else (and the `match` form) end the value in
-`collect_discarded_calls` when every arm list ends in an `Expr`/`Return` that cannot lower to `None`
-(lowering restores the saved value when both arms leave `None`, `lowering_stmt.rs`), and accept a
-discarded chain whose innermost receiver is the local.
+Fixed (2026-12-05, `work/seed-deadpush-leak-20261205`; known leak from the review of #14496): a dead
+push whose list value was ended only by a tail `if`/`else` or tail `match`, or a chained push
+statement, kept the array (0.67 KB per call). `collect_discarded_calls` now also counts a later `if`
+WITH an `else` as ending the value (`if_ends_value`) when every arm's LAST statement is a `return`, a
+nested `if` that ends the value, or an expression that is not a `Call`, `MethodCall` or
+`BuiltinCall` (the diverging match-exhausted `rt_panic` excepted). Calls and method calls are refused because a discarded fresh call and a dead-append `push`/`append`
+lower to no value, and when both arms leave no value lowering restores the value before the `if`
+(`lowering_stmt.rs`, `If` arm). A one-armed `if`, an arm ending in a `Let`/loop, or any arm that may
+lower to none keeps the push value alive. A statement `match` lowers to an `if`/`else` chain (wildcard
+body = final `else`; a non-exhaustive chain ends in the diverging `rt_panic` expression), so it is
+covered by the same rule. `push_receivers` accepts a discarded chain `l.push(a).push(b)` whose
+innermost receiver is `l` (every pushed argument checked for ownership and for not mentioning `l`).
+The rule is shared by every `collect_discarded_calls` user (fresh struct/array/wrapped/object calls,
+closure snapshots), which only gains discards that the same lowering fact proves dead.
+
+MIR (`(rt_array_free, element loops)`), pins in `dead_push_before_tail_if_match_or_chain_is_freed`:
+`lk_tail_if`/`lk_loop_tail_if` (0,0) -> (1,1), `lk_tail_match`/`rv_chain`/`lk_nested_tail_if`
+(0,0) -> (1,0), `lk_tail_if_return` (0,0) -> (2,2) (freed before the `return` and at the fall-through
+end). Kept at (0,0), `push_value_surviving_a_tail_if_or_chain_keeps_the_array`: `ng_one_armed`,
+`ng_arm_let`, `ng_arm_dead_push`, `ng_arm_fresh_call`, `ng_arm_returns_r`, `ng_match_arm_push`,
+`ng_nested_one_armed`, `ng_chain_returned`, `ng_chain_tail`, `ng_arm_dead_append`. Other consumers,
+`discarded_call_before_tail_if_follows_the_same_rule` (`(array_free, loops, rt_free)`):
+`dc_struct_tail_if` (`make(n); val k = 1; if n > 0: k else: 0`) (0,0,0) -> (0,0,1), `dc_array_tail_if`
+(`lit2(n)` instead) (0,0,0) -> (1,1,1); one-armed variants `ng_dc_struct_one_armed` /
+`ng_dc_array_one_armed` stay (0,0,0); `bl_if_return` (`r.push(..); if c: return r else: r`) is still
+not a fresh callee, so `drop_bl_if_return` frees nothing (0,0,0) before and after.
+
+Native probe (`SIMPLE_NATIVE_BUILD_RUST=1 native-build`, `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`, 200
+calls with allocation churn for the freed shapes, 200-iteration churn before reading the returned
+array for the kept ones; seeds `50707ffd186081a7` before, `9a513849ec41538b` after; rc 0 and no
+malloc abort in every run; before and after outputs identical):
+
+| shape | interpreter | native (before = after) |
+|---|---|---|
+| tail `if` | `171` | `171` |
+| loop + tail `if` | `113` | `113` |
+| tail `match` | `765` | `765` |
+| chain `r.push(n).push(n + 1)` then `r.len() + r[1]` | index error (copy semantics, below) | `1194` (hand: `1194`) |
+| tail `if` with `return` arm | `765` | `765` |
+| nested tail `if` | `454` | `454` |
+| one-armed `if`, push value returned | rejected (nil return) | `1:40` |
+| arm ending in `val` | rejected (nil return) | `1:41` |
+| arms push into another local | `1:1` | `1:1` |
+| arms are fresh calls | `2:0` | `2:0` |
+| arm `return r` | `1:46` | `1:46` |
+| `match` arms `r.push(..)` | `2:47` | `2:47` |
+| nested one-armed `if` | rejected (nil return) | `1:48` |
+| `return r.push(..).push(..)` | `2:49` | `2:49` |
+| tail `r.push(..).push(..)` | `2:50` | `2:50` |
+| discarded `make(n)` then tail `if` | `171` | `171` |
+| discarded `lit2(n)` then tail `if` | `171` | `171` |
+| caller of `bl_if_return` | `794` | `794` |
+| `make(n + 50)` then one-armed `if` | rejected (nil return) | `50` |
+| `lit2(n + 51)` then one-armed `if` | rejected (nil return) | `2:51` |
+| push, arms `d.push(..)`, trailing `val` | rejected (missing return) | `1:1` (returns `d`) |
+
+maxrss, 300,000 calls with n=8 (Fable's `lk_loop_tail_if` probe): before 202,292 / 201,848 KB, after
+1,096 / 1,092 KB, the same as the body ending in a plain `k` (1,088-1,304 KB); wall 0.50-0.57 s ->
+0.21 s (final seed: 1,296 KB, 0.20 s).
+
+Still open: an arm whose tail is a call or method call (`if c: r.len() else: 0`, `if c: g(k) else: 0`)
+still keeps the array -- refused because such an expression statement may lower to no value. No probe
+yet reaches the "both arms leave none, restore the saved value" path natively: the dead-append arms
+in `ng_arm_dead_push` / `ng_arm_dead_append` return `d` (the arm value is read, so `d` is not a
+dead-append local); the refusal is kept on the lowering code alone.
 
 Separate divergence, not fixed here: three probes (capturing lambda, `r.push(a).push(b)` chain,
 `self.items.push`) show the JIT/native push value aliasing `r` while the interpreter copies it

@@ -333,22 +333,41 @@ fn push_receivers(
         else {
             return;
         };
-        if method != "push"
-            || !discarded.contains(&(e as *const HirExpr))
-            || args.len() != 1
-            || !matches!(receiver.kind, HirExprKind::Local(i) if i == l)
-            || super::array_move::expr_mentions_local(&args[0], l)
+        if method != "push" || !discarded.contains(&(e as *const HirExpr)) || args.len() != 1 {
+            return;
+        }
+        // A discarded chain `l.push(a).push(b)`: each inner push evaluates to
+        // `l` and is consumed as the next receiver, so only the innermost
+        // receiver mentions `l`.
+        let mut pushed = vec![&args[0]];
+        let mut recv: &HirExpr = receiver;
+        while let HirExprKind::MethodCall {
+            receiver: inner,
+            method: m,
+            args: a,
+            ..
+        } = &recv.kind
+        {
+            if m != "push" || a.len() != 1 {
+                return;
+            }
+            pushed.push(&a[0]);
+            recv = inner;
+        }
+        if !matches!(recv.kind, HirExprKind::Local(i) if i == l)
+            || pushed.iter().any(|a| super::array_move::expr_mentions_local(a, l))
         {
             return;
         }
-        receivers.insert(&**receiver as *const HirExpr);
-        let a = &args[0];
-        owned &= a.ty == elem_ty
-            && match &a.kind {
-                HirExprKind::StructInit { ty, .. } => *ty == elem_ty,
-                HirExprKind::Call { .. } => fresh_call_name(a, fresh_structs).is_some(),
-                _ => false,
-            };
+        receivers.insert(recv as *const HirExpr);
+        for a in pushed {
+            owned &= a.ty == elem_ty
+                && match &a.kind {
+                    HirExprKind::StructInit { ty, .. } => *ty == elem_ty,
+                    HirExprKind::Call { .. } => fresh_call_name(a, fresh_structs).is_some(),
+                    _ => false,
+                };
+        }
     });
     (receivers, owned)
 }
@@ -1262,7 +1281,8 @@ pub(super) fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
 /// never read (`value_dead_after`: the enclosing chain reaches such an
 /// overwrite, or a void function's end). The seed accepts
 /// `fn f() -> Memo: make(5); x = 3` and returns `make(5)`, so a trailing
-/// non-`Expr` statement does not end the value.
+/// non-`Expr` statement does not end the value. A later `if` with an `else`
+/// ends it too when every arm does ([`if_ends_value`]).
 pub(super) fn collect_discarded_calls(
     stmts: &[HirStmt],
     value_dead_after: bool,
@@ -1273,7 +1293,7 @@ pub(super) fn collect_discarded_calls(
         let dead_after = value_dead_after
             || stmts[i + 1..]
                 .iter()
-                .any(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
+                .any(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)) || if_ends_value(s));
         if let HirStmt::Expr(e) = stmt {
             if dead_after && fresh(e) {
                 out.insert(stmt as *const HirStmt as usize);
@@ -1309,6 +1329,45 @@ pub(super) fn collect_discarded_calls(
                 }
             });
         }
+    }
+}
+
+/// An `if` statement (a statement `match` lowers to an `if`/`else` chain) that
+/// overwrites the list value on every path: it has an `else`, and every arm
+/// ends the value ([`arm_ends_value`]). Each arm starts from the value before
+/// the `if`, an arm that leaves it untouched hands it to the merge, and when
+/// BOTH arms leave no value lowering restores it (`lowering_stmt.rs`, `If`
+/// arm), so any arm that may pass it on or lower to no value keeps it alive.
+fn if_ends_value(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::If {
+            then_block,
+            else_block: Some(else_block),
+            ..
+        } => arm_ends_value(then_block) && arm_ends_value(else_block),
+        _ => false,
+    }
+}
+
+/// The arm's last statement leaves the function (`return`), is an expression
+/// that always lowers to a value, or is a nested `if` that ends the value. An
+/// expression statement lowers to NO value when it is a dead-append
+/// `push`/`append` or a discarded call (fresh struct/array/wrapped/object or a
+/// closure snapshot, all direct `Call`s); those are refused outright, and so is
+/// every builtin call (the BDD example markers re-scope lowering) except the
+/// diverging "no arm matched" panic that ends a non-exhaustive `match`.
+fn arm_ends_value(arm: &[HirStmt]) -> bool {
+    match arm.last() {
+        Some(HirStmt::Return(_)) => true,
+        Some(HirStmt::Expr(e)) => {
+            e.is_match_exhausted_panic()
+                || !matches!(
+                    &e.kind,
+                    HirExprKind::Call { .. } | HirExprKind::MethodCall { .. } | HirExprKind::BuiltinCall { .. }
+                )
+        }
+        Some(s @ HirStmt::If { .. }) => if_ends_value(s),
+        _ => false,
     }
 }
 

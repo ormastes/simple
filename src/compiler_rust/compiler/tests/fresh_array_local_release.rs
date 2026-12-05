@@ -910,8 +910,9 @@ fn pv_pp_if_mid(n: i64) -> i64:
         r.push(n)
     r.len()
 
-# KNOWN LEAK: the push value is dead, but the only thing ending the list value is a
-# tail `if`/`else`, a tail `match`, or the push is the receiver of a chained push.
+# Formerly a known leak: the push value is dead and the only thing ending the list
+# value is a tail `if`/`else`, a tail `match`, or the push is the receiver of a
+# chained push statement.
 
 fn lk_tail_if(n: i64) -> i64:
     var r: [Memo] = []
@@ -946,6 +947,146 @@ fn rv_chain(n: i64) -> i64:
     var r: [i64] = []
     r.push(n).push(n + 1)
     r.len()
+
+fn lk_tail_if_return(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    val k = r.len()
+    if n > 0:
+        return k
+    else:
+        0
+
+fn lk_nested_tail_if(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    val k = r.len()
+    if n > 0:
+        if n > 5:
+            k
+        else:
+            1
+    else:
+        0
+
+# A tail `if`/`match` that does NOT end the push value: an arm passes it on or
+# can leave no value (lowering then restores the push value), or an arm hands
+# the array out itself.
+
+fn ng_one_armed(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    if n > 0:
+        [n]
+
+fn ng_arm_let(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    if n > 0:
+        [n]
+    else:
+        val z = 2
+
+fn ng_arm_dead_push(n: i64) -> [i64]:
+    var r: [i64] = []
+    var d: [i64] = []
+    r.push(n)
+    if n > 0:
+        d.push(1)
+    else:
+        d.push(2)
+
+fn ng_arm_dead_append(n: i64) -> [i64]:
+    var r: [i64] = []
+    var d: [i64] = []
+    r.push(n)
+    if n > 0:
+        d.push(1)
+    else:
+        d.push(2)
+    val z = 1
+
+fn ng_arm_fresh_call(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(make(n))
+    if n > 0:
+        pairc(make(n))
+    else:
+        lit2(n)
+
+fn ng_arm_returns_r(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    if n > 0:
+        return r
+    else:
+        [0]
+
+fn ng_match_arm_push(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    match n:
+        case 0:
+            r.push(0)
+        case _:
+            r.push(1)
+
+fn ng_nested_one_armed(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    if n > 0:
+        if n > 5:
+            [n]
+    else:
+        [0]
+
+fn ng_chain_returned(n: i64) -> [i64]:
+    var r: [i64] = []
+    return r.push(n).push(n + 1)
+
+fn ng_chain_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n).push(n + 1)
+
+# Other `collect_discarded_calls` users: a discarded fresh call ended by a tail `if`.
+
+fn dc_struct_tail_if(n: i64) -> i64:
+    make(n)
+    val k = 1
+    if n > 0:
+        k
+    else:
+        0
+
+fn dc_array_tail_if(n: i64) -> i64:
+    lit2(n)
+    val k = 1
+    if n > 0:
+        k
+    else:
+        0
+
+fn ng_dc_struct_one_armed(n: i64) -> Memo:
+    make(n)
+    if n > 0:
+        make(1)
+
+fn ng_dc_array_one_armed(n: i64) -> [Memo]:
+    lit2(n)
+    if n > 0:
+        lit2(1)
+
+fn bl_if_return(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(make(n))
+    if n > 2:
+        return r
+    else:
+        r
+
+fn drop_bl_if_return(n: i64) -> i64:
+    val a = bl_if_return(n)
+    a.len()
 "#;
 
 fn counts_in(func_name: &str) -> (usize, usize) {
@@ -1332,13 +1473,59 @@ fn push_ending_a_loop_body_or_non_tail_branch_is_still_freed() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// KNOWN LEAK, pinned at the current (0,0) so it stays visible: a dead push
-/// followed by a tail `if`/`else`, a tail `match`, or a chained push
-/// (`r.push(a).push(b)` as a statement) keeps the array although nothing reads
-/// the push value (base freed these: lk_tail_if/lk_loop_tail_if (1,1),
-/// lk_tail_match/rv_chain (1,0)). When fixed, move them to the freed pins.
+/// A dead push followed by a tail `if`/`else` (or `match`) whose every arm ends
+/// in a value expression or `return`, or a chained push statement
+/// (`r.push(a).push(b)`), is discarded: the array is freed (formerly a leak
+/// pinned at (0,0), review of #14496).
 #[test]
-fn known_leak_dead_push_before_tail_if_match_or_chain_is_kept() {
-    let bad = mismatches(&["lk_tail_if", "lk_loop_tail_if", "lk_tail_match", "rv_chain"], (0, 0));
-    assert!(bad.is_empty(), "known-leak pin changed (update the test and the bug doc): {bad:?}");
+fn dead_push_before_tail_if_match_or_chain_is_freed() {
+    let bad = mismatches(&["lk_tail_if", "lk_loop_tail_if"], (1, 1));
+    assert!(bad.is_empty(), "{bad:?}");
+    // Freed before the `return` and at the fall-through end.
+    let bad = mismatches(&["lk_tail_if_return"], (2, 2));
+    assert!(bad.is_empty(), "{bad:?}");
+    let bad = mismatches(&["lk_tail_match", "rv_chain", "lk_nested_tail_if"], (1, 0));
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The push value survives a tail `if` when an arm passes it on (one-armed `if`,
+/// an arm ending in a `Let`, a nested one-armed `if`), when an arm is a call or
+/// method call (it may lower to no value: a dead-append push or a discarded
+/// fresh call, and when both arms leave none lowering restores the saved value,
+/// `ng_arm_dead_append`; `ng_arm_dead_push` returns `d` instead), or when an
+/// arm returns or pushes into `r` itself; a chained push whose value is returned
+/// or is the tail value escapes too.
+#[test]
+fn push_value_surviving_a_tail_if_or_chain_keeps_the_array() {
+    let bad = mismatches(
+        &[
+            "ng_one_armed",
+            "ng_arm_let",
+            "ng_arm_dead_push",
+            "ng_arm_dead_append",
+            "ng_arm_fresh_call",
+            "ng_arm_returns_r",
+            "ng_match_arm_push",
+            "ng_nested_one_armed",
+            "ng_chain_returned",
+            "ng_chain_tail",
+        ],
+        (0, 0),
+    );
+    assert!(bad.is_empty(), "released although the push value may escape: {bad:?}");
+}
+
+/// The same tail-`if` rule serves every `collect_discarded_calls` user: a
+/// discarded fresh-struct / fresh-array call before a tail `if`/`else` is
+/// freed (`rt_free` of the struct; buffer, element loop and element `rt_free`
+/// of the array), and kept when a one-armed `if` passes its value on.
+/// `bl_if_return` (`if c: return r else: r` after a push) is still not a fresh
+/// callee, so its caller frees nothing.
+#[test]
+fn discarded_call_before_tail_if_follows_the_same_rule() {
+    assert_eq!(counts3_in("dc_struct_tail_if"), (0, 0, 1));
+    assert_eq!(counts3_in("dc_array_tail_if"), (1, 1, 1));
+    for n in ["ng_dc_struct_one_armed", "ng_dc_array_one_armed", "bl_if_return", "drop_bl_if_return"] {
+        assert_eq!(counts3_in(n), (0, 0, 0), "{n}");
+    }
 }
