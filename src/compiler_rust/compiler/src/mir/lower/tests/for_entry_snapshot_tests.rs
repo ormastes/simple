@@ -308,3 +308,56 @@ fn nested_text_loops_release_both_arrays_on_return() {
     let cont = "fn f(s: text) -> i64:\n    var n = 0\n    for ch in s.chars():\n        if ch == \"x\":\n            continue\n        n = n + 1\n    n\n";
     assert_eq!(jit_copy_free(cont), (0, 1));
 }
+
+/// `Drop { ty: STRING }` count in `fn f`.
+fn string_drops(mir: &MirModule) -> usize {
+    let f = mir.functions.iter().find(|f| f.name == "f").expect("function f not found");
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == crate::hir::TypeId::STRING))
+        .count()
+}
+
+/// Todo 878: a text-loop variable that is only read frees the iteration's
+/// character string at the end of each iteration (one drop in the latch).
+#[test]
+fn text_loop_frees_a_read_only_character_string() {
+    for body in [
+        "        n = n + ch.len()\n",
+        "        if ch == \"/\":\n            n = n + 1\n",
+        "        t = t + ch\n        n = n + t.len()\n",
+        "        if ch.byte_at(0) > 64:\n            continue\n        n = n + 1\n",
+        "        print \"{ch}!\"\n",
+    ] {
+        let src = |it: &str| format!("fn f(s: text, ts: [text]) -> i64:\n    var n = 0\n    var t = \"\"\n    for ch in {it}:\n{body}    n\n");
+        // Against the same body over a `[text]` parameter (never freed).
+        let jit = |it: &str| string_drops(&lower(&src(it), true));
+        assert_eq!(jit("s.chars()"), jit("ts") + 1, "{body}");
+        assert_eq!(jit("s"), jit("ts") + 1, "{body}");
+        // AOT lowering never frees.
+        assert_eq!(string_drops(&lower(&src("s.chars()"), false)), string_drops(&lower(&src("ts"), false)), "{body}");
+    }
+}
+
+/// Negatives: a loop variable that is bound, stored, pushed, returned,
+/// captured or interpolated keeps its string.
+#[test]
+fn text_loop_keeps_an_escaping_character_string() {
+    for body in [
+        "        val c = ch\n        n = n + c.len()\n",
+        "        out.push(ch)\n",
+        "        last = ch\n",
+        "        if ch == \"z\":\n            return ch\n",
+        "        defer:\n            print ch\n        n = n + 1\n",
+        "        val c = \"{ch}\"\n        n = n + c.len()\n",
+        "        val g = \\k: k + ch.len()\n        n = n + g(1)\n",
+    ] {
+        let src = |it: &str| {
+            format!("fn f(s: text, ts: [text]) -> text:\n    var n = 0\n    var out: [text] = []\n    var last = \"\"\n    for ch in {it}:\n{body}    last\n")
+        };
+        let jit = |it: &str| string_drops(&lower(&src(it), true));
+        assert_eq!(jit("s.chars()"), jit("ts"), "{body}");
+        assert_eq!(jit("s"), jit("ts"), "{body}");
+    }
+}
