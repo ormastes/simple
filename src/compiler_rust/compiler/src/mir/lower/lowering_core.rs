@@ -3322,6 +3322,7 @@ impl<'a> MirLowerer<'a> {
                 &|ty| this.release_array_elem(ty),
                 &fresh_structs,
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
+                !this.array_push_returns_header,
             );
             let fresh_wrapped_arrays = super::returned_struct_free::compute_fresh_wrapped_array_returns(
                 &hir.functions,
@@ -3718,6 +3719,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
+                !self.array_push_returns_header,
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();

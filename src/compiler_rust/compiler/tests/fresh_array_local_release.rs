@@ -1529,3 +1529,35 @@ fn discarded_call_before_tail_if_follows_the_same_rule() {
         assert_eq!(counts3_in(n), (0, 0, 0), "{n}");
     }
 }
+
+/// `rt_array_free` calls in `func_name`, lowered with the given push-return ABI
+/// the way native-build lowers (`lower_to_mir_with_global_trait_impls`).
+fn array_frees_with_push_abi(func_name: &str, array_push_returns_header: bool) -> usize {
+    let hir = parse_and_lower(SOURCE);
+    let mir = simple_compiler::mir::lower_to_mir_with_global_trait_impls(
+        &hir,
+        &std::collections::HashMap::new(),
+        array_push_returns_header,
+    )
+    .expect("MIR lowering failed");
+    mir.functions
+        .iter()
+        .filter(|f| f.name == func_name)
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_array_free"))
+        .count()
+}
+
+/// Under the FAM push ABI (`array_push_returns_header`, baremetal aarch64 / arm /
+/// x86-32) only the inner push of `r.push(a).push(b)` is stored back into `r`
+/// (`store_array_push_receiver_back` does not walk a chain), so `r` may name the
+/// header the outer push's realloc freed: the chain stays escaping and `r` is
+/// kept there (review of #14525). The hosted ABI still frees it; a single
+/// discarded push is freed on both.
+#[test]
+fn push_chain_is_kept_under_fam_push_abi() {
+    assert_eq!(array_frees_with_push_abi("rv_chain", false), 1, "hosted ABI frees the chain");
+    assert_eq!(array_frees_with_push_abi("rv_chain", true), 0, "FAM ABI must keep the chain");
+    assert_eq!(array_frees_with_push_abi("lk_tail_match", true), 1, "FAM ABI frees a single push");
+}
