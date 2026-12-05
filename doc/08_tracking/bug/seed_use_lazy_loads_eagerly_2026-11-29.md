@@ -397,7 +397,39 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   first-time path probes needed to resolve the tree's distinct imports
   (~14 us each), which the eager load pays too; repeated probes were already
   free (`fs_probe` caches every path). So the unused probe stays ~+0.15-0.25
-  s CPU above #13923, and only a cross-run summary removes it: todo 878.
+  s CPU above #13923, and only a cross-run summary removes it: todo 896.
+
+  **Scan mode switch (2026-12-05, beta seed
+  `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe`, rev
+  `1c9d9d54f8e`).** `SIMPLE_LAZY_SCAN` is read once per process:
+  - `full` (the default) reads struct and class field defaults. A field
+    default that runs code makes `T(...)` of that type count as code, so the
+    module loads as an eager `use` would.
+  - `fast` skips field defaults. It drops that one guarantee: a module whose
+    only load-time effect is such a default stays deferred, and the default
+    never runs. Everything else is the same scan.
+  - Any other value prints a warning and means `full`.
+
+  The scan now also follows an open `(`, `[` or `{` across lines, whatever
+  the column, so a column-0 continuation of a global or of a field default is
+  checked as part of the value. A class-level `static val` is not evaluated at
+  load on the JIT (measured), so it is not an effect.
+
+  Unused probe, 3 interleaved rounds on a loaded host (CPU, peak memory):
+
+  | seed | CPU | peak memory | scan total |
+  |---|---|---|---|
+  | #13923 | 47-156 ms | 14.7-21.2 MB | no scan |
+  | beta, `fast` | 203-281 ms | 22.3-25.8 MB | 253-2290 ms |
+  | beta, `full` | 172-250 ms | 22.4-25.4 MB | 227-327 ms |
+
+  Every beta run: `complete=true`, `(use lazy deferred)`. `fast` and `full`
+  cost the same: the field-default pass is not where the time goes. The scan
+  still resolves 419 imports (799 stdlib-root misses, 10096 first-time path
+  probes); a group or glob import is now memoised on its path alone (stdlib
+  root calls 1524 -> 1066), and the scan no longer keeps the text of files it
+  only read. #13923 did no tree scan at all, so neither mode reaches its
+  figures; a cross-run scan cache (todo 896) is what would.
 
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
   target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
