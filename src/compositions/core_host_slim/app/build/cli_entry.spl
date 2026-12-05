@@ -1,0 +1,57 @@
+# Slim-core overlay for app.build.cli_entry (Wave 4).
+#
+# Keeps optional build-system planner / clean / resource-metrics dependencies out
+# of core-host-slim CLI binaries while preserving help, lint, fmt, check,
+# subcommand forwarding, and ordinary `simple build` -> `native-build`.
+use app.io.cli_compile.{cli_native_build}
+use app.cli.optional_tool_dispatch_v1.{optional_tool_dispatch_v1}
+use app.cli.check.{run_check}
+use app.io.file_ops.{file_exists}
+
+fn _slim_build_named_target(args: [text]) -> text:
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        var v = ""
+        if a == "--target" and i + 1 < args.len():
+            v = args[i + 1]
+        elif a.starts_with("--target="):
+            v = a.substring(9)
+        if v.len() > 0 and v.split("-").len() < 3:
+            return v
+        i = i + 1
+    ""
+
+fn _slim_build_explain_requested(args: [text]) -> bool:
+    if args.len() > 0 and args[0] == "explain":
+        return true
+    for a in args:
+        if a == "--explain":
+            return true
+    false
+
+# reason: preserves app.build.cli_entry.handle_build -> i64 process exit contract
+@allow(primitive_api)
+pub fn handle_build(args: [text]) -> i64:
+    val subcmd = if args.len() > 0: args[0] else: ""
+    if subcmd == "" or subcmd == "help" or subcmd == "--help" or subcmd == "-h":
+        print("Simple Build System (slim core)")
+        print("USAGE: simple build <check|lint|fmt|--target <t>|...> (run native-build directly for full AOT control)")
+        return 0
+    if subcmd == "lint":
+        return optional_tool_dispatch_v1("lint", args.slice(1, args.len()))
+    if subcmd == "fmt":
+        return optional_tool_dispatch_v1("fmt", args.slice(1, args.len()))
+    if subcmd == "check":
+        return run_check(args.slice(1, args.len()))
+    if subcmd == "bootstrap" or subcmd == "doctor" or subcmd == "units" or subcmd == "sources" or subcmd == "submodule-verify" or subcmd == "simpleos":
+        return optional_tool_dispatch_v1("build", args)
+    val tname = _slim_build_named_target(args)
+    if tname.len() > 0 or _slim_build_explain_requested(args) or not file_exists("src/app/cli/native_build_main.spl"):
+        return optional_tool_dispatch_v1("build", args)
+    var native_args: [text] = ["native-build"]
+    for a in args:
+        native_args.push(a)
+    cli_native_build(native_args)
+
+export handle_build

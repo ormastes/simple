@@ -16,8 +16,9 @@
 | PR #14452 (2026-12-05) | 1,656 | ~1,752 | 1,625 | Eliminated `app.io.mod` hub (-18/-19) + wired `core-host-slim` & `--closure-budget` into RC scripts |
 | PR #14458 / Wave 2 (2026-12-05) | 1,608 | ~1,708 | 1,528 | Eliminated `std.nogc_sync_mut.io` (-23 real), `spec/engine_probe` (-12), `std.platform` barrel (-8), and last `os.kernel.errno` edge in `dynlib.spl` (`os/kernel/*` = 0 on host) |
 | **Wave 3 (2026-12-05)** | **1,578** | **~1,678** | **1,504** | Eliminated `crypto_sffi` (-6), `database/atomic` (-6), `sosix/host_facade` (-6), `50.mir/__init__` barrel (-6), and `60.mir_opt -> 95.interp/tiered_jit` cycle (-6 net) |
-| **Remaining gap to R1 (≤1,200)** | **-378** | **-478** | **-304** | Structural compiler + cache + stdlib cuts below |
-| **Remaining gap to R2 (≤1,000)** | **-578** | **-678** | **-504** | Full structural target |
+| **Wave 4 (2026-12-05)** | **1,443** (nested walk from **1,508**) | **1,460 ceiling** | **1,475** (**1,490 ceiling**) | Added `core_host_slim` overlays for `99.loader/runtime` (`smf-run`, -33), `sprof_collection_profile` (-14), `startup_aspect_packs` (-14 net incl. `aspect_pack` + `compress/*` + `ed25519`), and `app/build/cli_entry` (-4); tightened `slim_core_closure_ratchet_spec.spl` |
+| **Remaining gap to R1 (≤1,200)** | **-243** | **-260** | **-275** | WP-5 cache/TLDR/AOP tiering + WP-1/WP-3/WP-6 structural compiler cuts |
+| **Remaining gap to R2 (≤1,000)** | **-443** | **-460** | **-475** | Full structural target |
 
 ## 2. Why Remaining Cuts Require Structural Compiler/Cache Refactoring
 
