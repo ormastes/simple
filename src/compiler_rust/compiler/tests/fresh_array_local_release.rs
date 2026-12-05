@@ -8,8 +8,9 @@
 //! (`returned_struct_free::compute_fresh_array_returns`).
 //!
 //! Owned element = a struct literal of the element type, a fresh-struct call,
-//! or a value struct read from a named place (the literal snapshots those,
-//! `lower_array_expr`; #14249). An array of classes frees its buffer only.
+//! or a value struct place the SAME literal repeats (`[x, x]`: the literal
+//! snapshots those, `lower_array_expr`; #14249). A place mentioned once is stored
+//! as-is and is NOT owned. An array of classes frees its buffer only.
 //!
 //! Negatives: the local returned, stored (field / global / collection),
 //! captured, indexed to a bare element, or used by any other method keeps the
@@ -355,6 +356,29 @@ fn inner_place_element(o: Outer) -> i64:
     val r = [o, o]
     r[0].inner.v
 
+fn single_field_place(o: Outer) -> i64:
+    val r = [o.inner]
+    r.len()
+
+fn dup_field_place(o: Outer) -> i64:
+    val r = [o.inner, o.inner]
+    r.len()
+
+fn single_local_place(m: Memo) -> i64:
+    val r = [m]
+    r.len()
+
+fn mixed_place_and_literal(m: Memo) -> i64:
+    val r = [m, Memo(length: 1)]
+    r.len()
+
+fn one_field_callee(o: Outer) -> [Inner]:
+    [o.inner]
+
+fn drop_one_field_callee(o: Outer) -> i64:
+    val r = one_field_callee(o)
+    r.len()
+
 fn keep_inner_read_out(n: i64) -> i64:
     val r = [Outer(length: n, inner: Inner(v: 1))]
     val q = r[0].inner
@@ -420,7 +444,7 @@ fn fresh_array_is_freed_on_every_exit_and_each_iteration() {
 #[test]
 fn fresh_array_literal_local_is_freed_with_owned_elements() {
     assert_eq!(counts_in("lit_struct_local"), (1, 1));
-    // place elements are snapshotted by the literal, so they are owned
+    // repeated place elements are snapshotted by the literal, so they are owned
     assert_eq!(counts_in("lit_place_local"), (1, 1));
 }
 
@@ -521,6 +545,27 @@ fn inner_blocks_stay_when_ownership_is_not_proven() {
     // one element's inner is a parameter, a place element is a snapshot: outer only
     assert_eq!(counts3_in("inner_one_element_lacks_it"), (1, 1, 1));
     assert_eq!(counts3_in("inner_place_element"), (1, 1, 1));
+}
+
+/// A place mentioned ONCE is stored as-is (it aliases the original), so the array
+/// does not own it: a release frees the buffer only, never the element.
+/// Bug: doc/08_tracking/bug/stage2_segv_array_literal_snapshot_transient_promote_2026-12-05.md
+#[test]
+fn single_mention_place_element_is_never_freed_by_the_array() {
+    for name in ["single_field_place", "single_local_place", "mixed_place_and_literal"] {
+        // buffer freed, no per-element release loop (the only element free);
+        // `rt_free` here is the by-value parameter's entry copy, not an element
+        let (array_free, loops, _) = counts3_in(name);
+        assert_eq!((array_free, loops), (1, 0), "{name}");
+    }
+    // a callee returning `[o.inner]` is not a fresh array: nothing to free
+    assert_eq!(counts_in("drop_one_field_callee"), (0, 0));
+}
+
+/// A place the literal REPEATS is a real duplicate: snapshotted, so owned.
+#[test]
+fn repeated_field_place_element_is_snapshotted_and_owned() {
+    assert_eq!(counts_in("dup_field_place"), (1, 1));
 }
 
 #[test]

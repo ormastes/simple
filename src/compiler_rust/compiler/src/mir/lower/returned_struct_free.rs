@@ -134,17 +134,45 @@ pub(crate) struct StructReturnReleases {
 /// struct (copied on a place read, so the literal's elements are private).
 pub(crate) type ArrayElemInfo<'a> = &'a dyn Fn(TypeId) -> Option<(TypeId, bool)>;
 
-/// The element of the array literal `e` (a non-empty `[a, b, ..]` of exactly
+/// A place expression (`x`, `g`, `a.f.g`, `a[i]` with pure index parts) whose
+/// evaluation has no side effects, so two structurally equal mentions read the
+/// same storage.
+fn pure_place(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Local(_) | HirExprKind::Global(_) => true,
+        HirExprKind::FieldAccess { receiver, .. } => pure_place(receiver),
+        HirExprKind::Index { receiver, index } => {
+            pure_place(receiver) && (pure_place(index) || matches!(index.kind, HirExprKind::Integer(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Element `i` of an array literal is a place that another element of the same
+/// literal repeats (`[x, x]`, `[s.f, s.f]`): a REAL duplicate, which
+/// `lower_array_expr` snapshots so the array holds two blocks. A place that is
+/// mentioned once is stored as-is (it aliases the original, the self-hosted
+/// compiler's `[self.builder]` transient-root idiom) and is NOT owned by the
+/// array: a release frees the buffer only.
+pub(super) fn array_literal_dup_place(elems: &[HirExpr], i: usize) -> bool {
+    let el = &elems[i];
+    pure_place(el) && elems.iter().enumerate().any(|(j, o)| j != i && o == el)
+}
+
+/// The element `i` of the array literal `elems` (a non-empty `[a, b, ..]` of exactly
 /// the struct element type) is a block the array alone holds. A struct
-/// literal and a fresh-struct call create one; a value struct read from a
-/// named place is snapshotted by `lower_array_expr`.
-fn array_element_owned(el: &HirExpr, elem_ty: TypeId, fresh_structs: &HashMap<String, TypeId>) -> bool {
+/// literal and a fresh-struct call create one; a value struct place is
+/// snapshotted by `lower_array_expr` only when the literal repeats it.
+fn array_element_owned(elems: &[HirExpr], i: usize, elem_ty: TypeId, fresh_structs: &HashMap<String, TypeId>) -> bool {
+    let el = &elems[i];
     if el.ty != elem_ty {
         return false;
     }
     match &el.kind {
         HirExprKind::StructInit { ty, .. } => *ty == elem_ty,
-        HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => true,
+        HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => {
+            array_literal_dup_place(elems, i)
+        }
         HirExprKind::Call { .. } => fresh_call_name(el, fresh_structs).is_some(),
         _ => false,
     }
@@ -184,7 +212,7 @@ pub(crate) fn compute_fresh_array_returns(
                 HirExprKind::Array(elems) => {
                     !elems.is_empty()
                         && array_elem(leaf.ty).map(|(e, _)| e) == Some(elem_ty)
-                        && elems.iter().all(|el| array_element_owned(el, elem_ty, fresh_structs))
+                        && (0..elems.len()).all(|i| array_element_owned(elems, i, elem_ty, fresh_structs))
                 }
                 _ => false,
             });
@@ -1063,7 +1091,7 @@ pub(crate) fn compute_struct_return_releases(
                             Some(true)
                         }
                         (HirExprKind::Array(elems), Some((le, value))) if !elems.is_empty() && array_elem(v.ty).map(|x| x.0) == Some(le) => {
-                            Some(value && elems.iter().all(|el| array_element_owned(el, le, fresh)))
+                            Some(value && (0..elems.len()).all(|i| array_element_owned(elems, i, le, fresh)))
                         }
                         _ => None,
                     };

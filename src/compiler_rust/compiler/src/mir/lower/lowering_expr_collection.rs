@@ -442,7 +442,7 @@ impl<'a> MirLowerer<'a> {
         }
 
         let mut elem_regs = Vec::new();
-        for elem in elements {
+        for (elem_index, elem) in elements.iter().enumerate() {
             let reg = self.lower_expr(elem)?;
             // Box native-typed elements so they become RuntimeValues for the array
             let needs_int_boxing = matches!(
@@ -495,18 +495,15 @@ impl<'a> MirLowerer<'a> {
                 };
                 elem_regs.push(boxed);
             } else {
-                // A value struct read from a NAMED PLACE is snapshotted, as the
-                // interpreter does: `[x, x]` must hold two blocks, not one
-                // pointer twice. Fresh values (calls, literals) are not places
-                // and nothing else reaches them. Class/scalar/text decline in
-                // `copy_if_value_type`.
-                let is_place = matches!(
-                    elem.kind,
-                    HirExprKind::Local(_)
-                        | HirExprKind::Global(_)
-                        | HirExprKind::FieldAccess { .. }
-                        | HirExprKind::Index { .. }
-                );
+                // A value struct place that the SAME literal repeats (`[x, x]`,
+                // `[s.f, s.f]`) is snapshotted, as the interpreter does: two
+                // elements must be two blocks, not one pointer twice. A place
+                // mentioned once is stored as-is and aliases the original, which
+                // the self-hosted compiler's `promote_and_release_transient_owner_roots([self.builder])`
+                // relies on; the fresh-array release treats it as NOT owned
+                // (`array_literal_dup_place`). Fresh values are not places.
+                // Class/scalar/text decline in `copy_if_value_type`.
+                let is_place = super::returned_struct_free::array_literal_dup_place(elements, elem_index);
                 let moved = self.array_param_moves.contains(&(elem as *const HirExpr));
                 let reg = if is_place && !moved { self.copy_if_value_type(reg, elem.ty)? } else { reg };
                 // Strings, objects, etc. are already RuntimeValues

@@ -410,12 +410,10 @@ fn escaping_results_not_freed() {
     // `h.m = r` replaces its inner, `struct_literal_local_release.rs`), never
     // the call result stored into it.
     assert_eq!(frees_in("result_in_field"), 1, "result_in_field must not free the call result");
-    // `[r]` snapshots the place `r` (`lower_array_expr`), so `xs` holds a private
-    // copy; its death frees that copy in the element loop (one `rt_free`) and the
-    // buffer. `r` itself is read by that copy and stays unfreed: with the copy's
-    // free counted, any free of `r` would make this 2.
-    // `fresh_array_local_release.rs`.
-    assert_eq!(frees_in("result_in_array"), 1, "result_in_array frees only the array's own element copy");
+    // `[r]` mentions the place `r` once, so `xs` aliases it (no snapshot; the
+    // element is NOT owned by the array): the array frees its buffer only and
+    // `r` stays unfreed, so no `rt_free` at all. `fresh_array_local_release.rs`.
+    assert_eq!(frees_in("result_in_array"), 0, "result_in_array frees neither the aliased element nor the call result");
 }
 
 #[test]

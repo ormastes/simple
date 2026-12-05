@@ -263,3 +263,22 @@ decision of 2026-11-29; fixed, see
 Copying every generic-typed parameter unconditionally would reintroduce the
 per-call allocation that the leak record removed. The copy belongs to the
 instantiation where `T` is known to be a value struct.
+
+## Regression note (2026-12-05): array-literal snapshot narrowed
+
+#14249 snapshotted EVERY value-struct place element (Local, Global,
+FieldAccess, Index) of an array literal. That broke Stage 2: the self-hosted
+compiler's ~290 `promote_and_release_transient_owner_roots([self.builder])`
+sites rely on the one-element literal aliasing the real struct block. Record:
+`stage2_segv_array_literal_snapshot_transient_promote_2026-12-05.md`.
+
+New rule (owner direction: share where safe, copy only real duplicates): a
+place element is snapshotted only when a structurally equal place appears in
+ANOTHER element of the same literal (`[x, x]`, `[s.f, s.f]`;
+`returned_struct_free::array_literal_dup_place`, pure places only). A
+single-mention place is stored as-is and aliases the original. The last-use
+param move (`array_literal_param_moves`) is unchanged. `pair<T>` (`[x, x]`)
+still copies plus moves. Ownership follows the same predicate:
+`array_element_owned` treats an un-snapshotted place as NOT owned, so a fresh
+array release frees the buffer only, never that element. Known divergence: the
+interpreter still snapshots a single-mention place.
