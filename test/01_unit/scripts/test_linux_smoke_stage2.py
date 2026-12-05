@@ -1,5 +1,6 @@
 """Exercise the Linux workflow step and its real provisioner with a failing bootstrap."""
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -133,6 +134,136 @@ terminal_failures=3
                                 env=dict(self.env, FIXTURE_EXIT="73"))
         self.assertEqual(result.returncode, 73)
         self.assertEqual(result.stderr, "bounded bootstrap diagnostic\nraw-private-value\n")
+
+    def make_cli_log(self):
+        log = self.fixture / "verification/logs/compiler_cli_build.log"
+        log.parent.mkdir()
+        summary = self.summary.read_text().replace("/raw-private-value", str(self.matrix / "verification/logs" / log.name))
+        self.summary.write_text("compiler_cli_entry=src/app/cli/_CliMain/main_and_help.spl\n" + summary)
+        return log
+
+    def test_cli_progress_uses_only_last_complete_known_record(self):
+        log = self.make_cli_log()
+        build = "[build] phase=hir state=running unit_kind=modules done=3 total=17 remaining=14 succeeded=3 cached=0 failed=0 task_done=2 task_total=6 elapsed_ms=10 dt_ms=1 current=/raw-private-value"
+        log.write_text("x" * (4 * 1024 * 1024) + "\n" + build + "\n" + build.replace("phase=hir", "phase=raw-private-value") + "\n")
+        self.assertIn("stage2-cli-progress entry=full phase=hir done=3 total=17 cached=0 failed=0\n", self.step())
+        shutil.rmtree(self.matrix)
+        log.write_text(build + "\n[mir] 8/10 rss_mib=8 elapsed_s=12 module=/raw-private-value\n" + build)
+        self.assertIn("stage2-cli-progress entry=full phase=mir done=8 total=10\n", self.step())
+        shutil.rmtree(self.matrix)
+        outside = self.root / "outside"
+        log.rename(outside)
+        log.symlink_to(outside)
+        self.assertIn("stage2-cli-progress entry=full phase=unobserved\n", self.step())
+
+    def make_bound_candidate(self):
+        # Exercise the real capsule publisher and resolver against a small source tree.
+        for path in ("src/compiler", "src/app", "src/lib", "src/os", "src/runtime", "src/package_ownership",
+                     "src/plugins", "src/compositions", "examples/10_tooling",
+                     "test/03_system/app/bootstrap_builder/feature", "test/fixtures/bootstrap_builder"):
+            (self.root / path).mkdir(parents=True)
+        for name in ("scripts/bootstrap/phase2-runtime-binding.shs", "scripts/bootstrap/phase2-runtime-capsule.shs",
+                     "scripts/check/check-stage2-publication-commit.shs", "scripts/check/lib/bootstrap-stage3-provenance.shs"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / name, self.root / name)
+        shutil.copytree(REPO / "scripts/check/lib/bootstrap-stage3", self.root / "scripts/check/lib/bootstrap-stage3")
+        (self.root / "scripts/bootstrap/stage2-build-input-app-dirs.txt").write_text("cli\n")
+        (self.root / "src/compiler/example.spl").write_text("fn main():\n    0\n")
+        self.git("add", "--", "src", "scripts/bootstrap", "scripts/check/lib")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "fixture sources")
+        self.env["GITHUB_SHA"] = self.git("rev-parse", "HEAD")
+        base = self.matrix.parents[1]
+        prov = base / "stage3" / self.matrix.name
+        candidate = prov / "stage2-admitted/simple"
+        runtime = prov / "stage2-runtime-authority"
+        candidate.parent.mkdir(parents=True)
+        (runtime / "deps").mkdir(parents=True)
+        shutil.copy("/bin/true", candidate)
+        shutil.copy("/bin/false", runtime / "simple")
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        seed_sha, sha = digest(runtime / "simple"), digest(candidate)
+        (runtime / "libsimple_native_all.a").write_bytes(b"native")
+        hosted = runtime / "deps/libspl_hosted_runtime-fixture.rlib"
+        hosted.write_bytes(b"hosted")
+        (runtime / "hosted-runtime.env").write_text(
+            f"schema=simple-bootstrap-hosted-runtime-authority-v1\nstatus=frozen\nrelative_path=deps/{hosted.name}\nsha256={digest(hosted)}\n")
+        (runtime / "simple.inputs.sha256").write_text("schema=simple-bootstrap-seed-artifact-stamp-v2\n"
+            f"inputs_fingerprint=fixture\nseed_sha256={seed_sha}\nnative_all_sha256={digest(runtime / 'libsimple_native_all.a')}\n"
+            "backfill_status=absent\nbackfill_sha256=absent\n")
+        source_snapshot, runtime_snapshot = prov / "source-inputs-before.txt", prov / "runtime-admitted.txt"
+        subprocess.run(["sh", "-ec", '. scripts/check/lib/bootstrap-stage3/authority.shs; '
+            '. scripts/check/lib/bootstrap-stage3/command-snapshot.shs; bootstrap_stage3_source_snapshot "$1" "$PWD"; '
+            'bootstrap_stage3_directory_snapshot "$2" "$3"', "sh", source_snapshot, runtime_snapshot, runtime],
+            cwd=self.root, env=self.env, check=True)
+        sanity = prov / "sanity.env"
+        sanity.write_text("schema=simple-bootstrap-sanity-evidence-v1\n")
+        admission = candidate.parent / "admission.env"
+        admission.write_text(f"""schema=simple-bootstrap-stage2-admission-v2
+status=admitted
+candidate_path={candidate}
+candidate_sha256={sha}
+runtime_authority_path={runtime}
+runtime_snapshot_path={runtime_snapshot}
+runtime_snapshot_sha256={digest(runtime_snapshot)}
+source_snapshot_sha256={digest(source_snapshot)}
+hosted_runtime_sha256={digest(hosted)}
+sanity_evidence_path={sanity}
+sanity_evidence_sha256={digest(sanity)}
+""")
+        subprocess.run(["sh", "scripts/bootstrap/phase2-runtime-binding.shs", "publish", candidate,
+                        runtime, base / "phase2-runtime-capsules"], cwd=self.root, env=self.env,
+                       check=True, stdout=subprocess.DEVNULL)
+        parent = base / "stage2" / self.matrix.name / "stage2-provenance.receipt"
+        parent.parent.mkdir(parents=True)
+        parent.write_text("schema=simple-bootstrap-stage2-parent-provenance-v1\nauthority=explicit-full-bootstrap-stage2-trust-root\n"
+            f"candidate_sha256={sha}\nadmission_receipt_sha256={digest(admission)}\nsource_snapshot_sha256={digest(source_snapshot)}\n")
+        self.summary.write_text(self.summary.read_text().replace("a" * 64, sha))
+        self.rejection.write_text(self.rejection.read_text().replace("a" * 64, sha) + f"candidate={candidate}\n")
+        return candidate, runtime / "simple"
+
+    def test_retention_requires_manual_opt_in_and_real_frozen_lineage(self):
+        self.make_cli_log().write_text("[codegen] 1/2 rss_mib=2 elapsed_s=1 module=private\n")
+        candidate, seed = self.make_bound_candidate()
+        output = self.root / "github-output"
+        output.touch()
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        env = dict(RETAIN_REJECTED_STAGE2="1", GITHUB_EVENT_NAME="push", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output))
+        self.step(**env)
+        self.assertEqual(list(temp.iterdir()), [])
+        shutil.rmtree(self.matrix)
+        env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.step(**dict(env, RETAIN_REJECTED_STAGE2="0"))
+        self.assertEqual(list(temp.iterdir()), [])
+        shutil.rmtree(self.matrix)
+        self.step(**env)
+        package = temp / "stage2-rejected-123-2"
+        self.assertEqual({p.name for p in package.iterdir()}, {"simple.rejected", "diagnostic.sdn"})
+        retained = package / "simple.rejected"
+        self.assertEqual(retained.read_bytes(), candidate.read_bytes())
+        self.assertFalse(retained.stat().st_mode & 0o111)
+        receipt = (package / "diagnostic.sdn").read_text()
+        self.assertIn('status: "REJECTED"\ndiagnostic_only: true\n', receipt)
+        self.assertIn(hashlib.sha256(seed.read_bytes()).hexdigest(), receipt)
+        self.assertIn(hashlib.sha256(candidate.read_bytes()).hexdigest(), receipt)
+        self.assertIn(self.env["GITHUB_SHA"], receipt)
+        self.assertNotIn(str(self.root), receipt)
+        self.assertEqual(output.read_text(), "retained_stage2=true\n")
+        shutil.rmtree(self.matrix)
+        shutil.rmtree(package)
+        output.write_text("")
+        source = self.root / "src/compiler/example.spl"
+        original = source.read_bytes()
+        source.write_bytes(original + b"# modified\n")
+        self.assertIn("stage2-candidate retention=unavailable", self.step(**env))
+        self.assertEqual(list(temp.iterdir()), [])
+        source.write_bytes(original)
+        shutil.rmtree(self.matrix)
+        seed.write_bytes(b"replacement")
+        self.assertIn("stage2-candidate retention=unavailable", self.step(**env))
+        self.assertEqual(list(temp.iterdir()), [])
+        self.assertEqual(output.read_text(), "")
 
 
 if __name__ == "__main__":
