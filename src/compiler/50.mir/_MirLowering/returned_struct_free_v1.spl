@@ -109,6 +109,40 @@ fn rsf_field_chain_root_v1(expr: HirExpr) -> i64:
         case _:
             -1
 
+fn rsf_place_key_v1(expr: HirExpr) -> text:
+    """Structural key of a pure place (`x`, `a.f.g`, `a[i]` with a pure/literal index), or "" when `expr`
+    is not one. Two places with the same key read the same storage."""
+    match expr.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            "v{symbol.id}"
+        case HirExprKind.Field(base, field, _):
+            val inner = rsf_place_key_v1(base)
+            if inner == "": "" else: "{inner}.{field}"
+        case HirExprKind.Index(base, index):
+            val inner = rsf_place_key_v1(base)
+            var idx = rsf_place_key_v1(index)
+            if idx == "":
+                match index.kind:
+                    case HirExprKind.IntLit(value, _): idx = "#{value}"
+                    case _: ()
+            if inner == "" or idx == "": "" else: "{inner}[{idx}]"
+        case _:
+            ""
+
+fn rsf_array_literal_dup_place_v1(elements: [HirExpr], index: i64) -> bool:
+    """Element `index` is a pure place that ANOTHER element of the same literal repeats (`[x, x]`,
+    `[s.f, s.f]`): a real duplicate that must be snapshotted. A place mentioned once aliases the original
+    and is not owned by the array (seed `array_literal_dup_place`)."""
+    val key = rsf_place_key_v1(elements[index])
+    if key == "":
+        return false
+    var j = 0
+    while j < elements.len():
+        if j != index and rsf_place_key_v1(elements[j]) == key:
+            return true
+        j = j + 1
+    false
+
 fn rsf_bare_symbol_v1(expr: HirExpr) -> i64:
     """Symbol id when `expr` is a bare local name, else -1."""
     match expr.kind:
@@ -2239,17 +2273,18 @@ impl MirLowering:
                 ""
             case _: ""
 
-    fn rsf_array_elem_owned_in_def_v1(fn_def: HirFunction, el: HirExpr, layout: text) -> bool:
+    fn rsf_array_elem_owned_in_def_v1(fn_def: HirFunction, el: HirExpr, layout: text, is_dup: bool) -> bool:
         """The element of a returned array literal is a block the array alone holds: a struct literal of the
-        element type, a fresh-struct call, or a by-value parameter that keeps its entry copy (the literal
-        snapshots every mention but the last and moves the entry copy for the last)."""
+        element type, a fresh-struct call, or a by-value parameter that keeps its entry copy AND is repeated
+        in the literal (`is_dup`: the literal snapshots every mention but the last and moves the entry copy
+        for the last). A single-mention parameter aliases the original and is not owned."""
         if self.rsf_fresh_ctor_layout_key_v1(el) == layout:
             return true
         val link = self.rsf_expr_call_link_static_v1(el, false)
         if link != "" and (self.fresh_struct_returns.get(link) ?? "") == layout:
             return true
         val psid = rsf_bare_symbol_v1(el)
-        if psid >= 0:
+        if psid >= 0 and is_dup:
             var pi = 0
             while pi < fn_def.params.len():
                 if fn_def.params[pi].symbol.id == psid:
@@ -2269,9 +2304,11 @@ impl MirLowering:
                 case HirExprKind.ArrayLit(elems, _):
                     if elems.len() == 0:
                         return false
-                    for el in elems:
-                        if not self.rsf_array_elem_owned_in_def_v1(fn_def, el, layout):
+                    var eli = 0
+                    while eli < elems.len():
+                        if not self.rsf_array_elem_owned_in_def_v1(fn_def, elems[eli], layout, self.array_literal_elem_is_dup_v1(elems, eli)):
                             return false
+                        eli = eli + 1
                 case _:
                     return false
         true
@@ -2619,15 +2656,23 @@ impl MirLowering:
             j = j + 1
         true
 
-    me copy_array_literal_place_element_v1(elem: HirExpr, local: LocalId, moves_entry: bool) -> LocalId:
-        """A value struct read from a named PLACE (local, global, field, index) stored in an array literal
-        is snapshotted, as the interpreter does: `[x, x]` holds two blocks, not one pointer twice (seed
-        `lower_array_expr` + `copy_if_value_type`, #14249). Fresh values (calls, literals) are not places and
+    fn array_literal_elem_is_dup_v1(elements: [HirExpr], index: i64) -> bool:
+        """`index` is a pure place another element of the same literal repeats (see `rsf_array_literal_dup_place_v1`)."""
+        rsf_array_literal_dup_place_v1(elements, index)
+
+    me copy_array_literal_place_element_v1(elem: HirExpr, local: LocalId, moves_entry: bool, is_dup: bool) -> LocalId:
+        """A value struct place (local, global, field, index) that the SAME array literal repeats is
+        snapshotted, as the interpreter does: `[x, x]` holds two blocks, not one pointer twice (seed
+        `lower_array_expr` + `copy_if_value_type`, #14249). A place mentioned ONCE (`is_dup` false) is stored
+        as-is and aliases the original (the self-hosted `promote_and_release_transient_owner_roots([self.builder])`
+        idiom); the array does not own it. Fresh values (calls, literals) are not places and
         nothing else reaches them; classes, scalars and text decline in `maybe_copy_struct_value`. The last
         bare mention of a parameter in `array_literal_move_syms` (`moves_entry`) keeps its entry copy instead."""
         match elem.kind:
             case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
                 if moves_entry:
+                    return local
+                if not is_dup:
                     return local
                 var struct_name = self.struct_value_syms.get(local.id) ?? ""
                 if struct_name == "" and elem.has_type_:

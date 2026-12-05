@@ -13,7 +13,7 @@ blocks). An array of classes, or a literal with an element whose snapshot is not
 frees the buffer only.
 
 Owned element = a struct literal of the element type, a fresh-struct call, a value struct
-snapshotted from a named place, or a parameter's moved entry copy (see
+snapshotted from a named place, (a place the SAME literal repeats; a single-mention place aliases and is NOT owned), or a parameter's moved entry copy (see
 `array_literal_place_copy_spec`). Negatives: returned, stored (field / global / collection),
 captured, indexed to a bare element, aliased, reassigned or used by any other method keeps the
 array; a callee that builds its result by `push` or returns a field/global is not fresh.
@@ -47,6 +47,9 @@ struct Memo:
 
 class Node:
     v: i64
+
+struct Wrap:
+    m: Memo
 
 struct Holder:
     items: [Memo]
@@ -131,6 +134,48 @@ fn lit_place_local(m: Memo) -> i64:
 
 fn class_lit() -> i64:
     val r = [Node(v: 1), Node(v: 2)]
+    r.len()
+
+fn one_mut(mut x: Memo) -> [Memo]:
+    [x]
+
+fn one_wrap(x: Memo) -> [Memo]:
+    [x]
+
+fn one_local(n: i64) -> [Memo]:
+    val a = Memo(length: n)
+    [a]
+
+fn one_read(x: Memo) -> [Memo]:
+    val n = x.length
+    [x, Memo(length: n)]
+
+fn drop_one_mut(m: Memo) -> i64:
+    val r = one_mut(m)
+    r.len()
+
+fn drop_one_wrap(m: Memo) -> i64:
+    val r = one_wrap(m)
+    r.len()
+
+fn drop_one_local(n: i64) -> i64:
+    val r = one_local(n)
+    r.len()
+
+fn drop_one_read(m: Memo) -> i64:
+    val r = one_read(m)
+    r.len()
+
+fn lit_single_place(m: Memo) -> i64:
+    val r = [m]
+    r.len()
+
+fn lit_single_field(w: Wrap) -> i64:
+    val r = [w.m]
+    r.len()
+
+fn lit_dup_field(w: Wrap) -> i64:
+    val r = [w.m, w.m]
     r.len()
 
 fn lit_index_place(xs: [Memo]) -> i64:
@@ -280,6 +325,17 @@ describe "fresh array of structs is released when it dies (#14275 twin)":
         # an index place is not snapshotted by the twin (decoded element is `i64`-typed): the two elements
         # may be one block, so the elements are never freed (buffer only, no element loop)
         expect(array_release_pair("lit_index_place")).to_equal([1, 0])
+
+    it "never frees an element the array does not own (single-mention place aliases the original)":
+        # `[m]` / `[w.m]` store the place as is: buffer only, no element loop. A repeated place is snapshotted.
+        expect(array_release_pair("lit_single_place")).to_equal([1, 0])
+        expect(array_release_pair("lit_single_field")).to_equal([1, 0])
+        expect(array_release_pair("lit_dup_field")).to_equal([1, 1])
+
+    it "does not treat a callee's single-mention place as a fresh array of owned elements":
+        # the callee stores `x` / `a` as is (it aliases the original), so its result is kept: no free at all
+        for name in ["drop_one_mut", "drop_one_wrap", "drop_one_local", "drop_one_read"]:
+            expect(array_release_pair(name)).to_equal([0, 0])
 
     it "emits one guarded element free per release loop":
         expect(release_counts(array_release_mir(), "drop_len")[2]).to_equal(1)
