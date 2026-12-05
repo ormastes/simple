@@ -449,6 +449,9 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Results of `closure_result_calls` whose argument snapshot was made:
+    /// the register IS that private copy, owned by the caller.
+    pub(super) closure_owned_results: HashMap<VReg, TypeId>,
     /// Reference to trait infos for vtable slot resolution (static polymorphism)
     pub(super) trait_infos: Option<&'a std::collections::HashMap<String, crate::hir::HirTraitInfo>>,
     /// Project-wide trait implementations for cross-module vtable dispatch.
@@ -648,6 +651,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -742,6 +746,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -1658,10 +1663,20 @@ impl<'a> MirLowerer<'a> {
         if copies.is_empty() {
             return Ok(());
         }
+        // A lambda / generator / future / actor body is lowered inline and
+        // outlined into its own function later: its `Return`s are not exits
+        // of this frame, and the copy registers are not live there.
         let returning: Vec<BlockId> = self.with_func(|func, _| {
+            let outlined: HashSet<BlockId> = func
+                .blocks
+                .iter()
+                .flat_map(|b| b.instructions.iter())
+                .filter_map(|i| crate::codegen::shared::get_body_kind(i).map(|k| k.0))
+                .flat_map(|bb| crate::mir::state_machine_utils::reachable_from(func, bb))
+                .collect();
             func.blocks
                 .iter()
-                .filter(|b| matches!(b.terminator, Terminator::Return(_)))
+                .filter(|b| matches!(b.terminator, Terminator::Return(_)) && !outlined.contains(&b.id))
                 .map(|b| b.id)
                 .collect()
         })?;
@@ -3633,6 +3648,7 @@ impl<'a> MirLowerer<'a> {
                 self.block_array_release.then_some(&self.borrow_summary),
             );
         self.struct_release_ready.clear();
+        self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(
                 func,
@@ -3744,7 +3760,12 @@ impl<'a> MirLowerer<'a> {
                     if !self.struct_releases {
                         continue;
                     }
-                    let Some(plan) = super::returned_struct_free::param_copy_exit_plan(func, i, &self.entry_copy_params)
+                    let Some(plan) = super::returned_struct_free::param_copy_exit_plan(
+                        func,
+                        i,
+                        &self.entry_copy_params,
+                        &self.struct_return_releases.closure_arg_exempt,
+                    )
                     else {
                         continue;
                     };

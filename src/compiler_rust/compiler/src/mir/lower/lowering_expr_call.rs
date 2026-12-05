@@ -1450,11 +1450,23 @@ impl<'a> MirLowerer<'a> {
                 .get(&(callee as *const HirExpr as usize))
                 .cloned()
             {
-                for (i, copy, ty) in snapshots {
-                    if positions.contains(&i) {
-                        let inner = self.entry_copy_deep_value_fields(ty);
-                        self.emit_guarded_struct_free_with_inner(copy, ty, &inner)?;
+                for (i, copy, ty) in &snapshots {
+                    if positions.contains(i) {
+                        let inner = self.entry_copy_deep_value_fields(*ty);
+                        self.emit_guarded_struct_free_with_inner(*copy, *ty, &inner)?;
                     }
+                }
+            }
+            // `\x: x` returns the snapshot itself: the caller owns the result
+            // only when that position really was copied here.
+            if let Some(k) = self
+                .struct_return_releases
+                .closure_result_calls
+                .get(&(callee as *const HirExpr as usize))
+                .copied()
+            {
+                if let Some((_, _, ty)) = snapshots.iter().find(|(i, ..)| *i == k) {
+                    self.closure_owned_results.insert(dest, *ty);
                 }
             }
             Ok(dest)

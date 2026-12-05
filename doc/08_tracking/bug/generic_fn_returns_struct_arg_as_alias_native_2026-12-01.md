@@ -257,6 +257,25 @@ decision of 2026-11-29; fixed, see
      control. Tests: `compiler/tests/closure_call_copy_free.rs` (MIR free counts,
      positives and six negatives) and `jit_error_paths_parity.rs`
      `closure_snapshot_free_keeps_value_semantics`.
+     **Widened (2026-12-05, `work/seed-closure-leak2-20261205`):** (c) is dropped:
+     a parameter read only through scalar chains cannot be held by any result,
+     so a non-scalar result frees the snapshot too. `val f = \x: x` hands the
+     snapshot to the result (`closure_result_calls`): a `val c = f(b)` that never
+     escapes and is read only through scalars, or a discarded call, frees it
+     (deep inner included) through the bind-copy release, confirmed in lowering
+     only when the snapshot was really made (`closure_owned_results`, the slot
+     may be `ANY`, so the snapshot's type is recorded). The argument of such a
+     call no longer escapes (`closure_arg_exempt`), so a struct literal / fresh
+     local or a by-value parameter's entry copy passed to it is released too.
+     Fixed with it: `emit_param_copy_frees` patched EVERY `Return` block,
+     including lambda / generator / future / actor bodies lowered inline and
+     outlined later, so the outlined body freed through the parent's registers
+     (seen as `rejected invalid array handle` from `rt_array_get`); those blocks
+     are now skipped. x100k (`live.so`, `native-build`, `MALLOC_CHECK_=3
+     MALLOC_PERTURB_=165`, 0 bad frees, values correct): local `\x: x` 300,133 ->
+     100,133; param `\x: x` 300,141 -> 100,141; mixed probe 1,100,141 -> 500,141.
+     Still open: the closure object of `val f = \..` (1 block per creation, never
+     freed), and the struct a closure builds and returns (`\x: Memo(..)`).
   3. **`any` param** (`fn set_len(x: any)`) in SAFE code: a call that passes a
      value struct to an `any`-declared slot is a compile error
      `E-ANY-VALUE-STRUCT` (HIR `lower_call`, next to the None-to-non-optional
