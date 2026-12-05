@@ -820,7 +820,10 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
     /// as a lend to the statically bound `T.m` (`array_move::BorrowSummary`
     /// `method_params`). The call must have lowered to exactly that
     /// `MethodCallStatic`; anything else (trait or dict dispatch, a builtin)
-    /// is a hard error, because the release is already planned.
+    /// is a hard error, because the release is already planned. The one
+    /// builtin admitted is the source of an array receiver's `write_span`
+    /// (`ReleaseScan::span_source_lend`): the call must be the unbound
+    /// `Array.write_span` that codegen maps to `rt_array_write_span`.
     pub(super) fn check_array_method_lend(
         &self,
         method: &str,
@@ -829,7 +832,14 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         nargs: usize,
         lent: &[(usize, TypeId)],
     ) -> super::lowering_core::MirLowerResult<()> {
-        let ok = plain.is_some_and(|(name, reg)| {
+        let span_source = method == "write_span"
+            && nargs == 5
+            && self.borrow_summary.span_source_lend()
+            && lent.iter().all(|(pos, _)| *pos == 1)
+            && plain.is_some_and(|(name, reg)| {
+                *reg == result && name == "Array.write_span" && !self.function_param_types.contains_key(name)
+            });
+        let ok = span_source || plain.is_some_and(|(name, reg)| {
             *reg == result
                 && lent
                     .iter()
