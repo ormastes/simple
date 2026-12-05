@@ -944,3 +944,16 @@ Rounded rects, filled circles and triangles already had one kernel each.
 - Known divergences that are not this lane: r = 0 (software draws nothing,
   emu stamps the centre) and a translucent outline (508 px at r = 90) differ
   from software on base too.
+
+`engine2d_cuda_vulkan_jit` was re-baselined on 2026-12-05 from 456 to 1158
+permille (todo 800, owner decision). The rect batching above does not reach
+it: `CudaVulkanBackend` sends unmasked shapes to CUDA kernels and only
+images to Vulkan. Its frame costs 0.40-0.56 ms whether it draws nothing or
+the full scene. Most of that is the single CUDA->Vulkan hand-off
+(semaphore, waiting submit, fence, CUDA sync), about 150 us over the
+vulkan lane's clear, plus a 135-203 us device readback. Before calling a
+hybrid lane fixed overhead, time clear-only against the full scene on one
+retained engine. Count hand-offs with the cumulative
+`cuda_vulkan_frame_handoffs()` delta: `cuda_vulkan_last_frame_handoffs()`
+only moves on `present()`. Derivation: the row comment in
+`test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
