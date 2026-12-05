@@ -314,3 +314,73 @@ checkpoint. Partial progress and cancellation are not successor compiler admissi
 TODO725, 727, 732, 736, 738 and 762 retain existing open statuses. The current self-hosted
 compiler, fresh 500ms compile target, independent M00–M30 output/closure/startup/memory,
 matched algorithm suite and JIT/interpreter acceptance remain unqualified.
+
+
+## A16 native worker return-ABI correctness gate — 2026-12-05
+
+This is a concrete **historical native failure**, not a current compiler execution result and
+not a benchmark ranking. The existing TODO795 owns A16 matched worker correctness, while
+TODO729 owns the full scheduled algorithm matrix after correctness. Do not create a separate
+duplicate task for the same acceptance. The related historical worker argument-kind and
+f64 reducer issues are not evidence of this return-value contract being fixed.
+
+Historical producer: Linux P1 from CI run [47112955590](https://github.com/ormastes/simple/actions/runs/47112955590),
+SHA-256 `765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`.
+Fixture, pool and library source inventory archived from `9770568f` in
+`C:/dev/wt-perf/linux-a16-worker-p1/source.tar`; genuine normal native-build runtime source
+`0420ce10`. Exact ELF SHA-256
+`fc131abb0a565b9a87c34fed8bc30d6b9b3a596b452479cca3135c465b1fd086`.
+Native executable output and independent oracle retained under that root.
+
+| Input count | Worker count | Expected checksum | Observed checksum | Correctness |
+|---:|---:|---:|---:|---|
+| 17 | 1 | 550226 | 550226 | exact |
+| 17 | 2 | 550226 | 305877 | **wrong despite exit 0** |
+| 17 | 4 | 550226 | 550226 | exact |
+| 2 | 2 | 72961 | 19922 | **wrong** |
+| 15 | 2 | 470597 | 276116 | **wrong** |
+| 32 | 2 | 1011980 | 551989 | **wrong** |
+
+`check.log` contains the actual 17-element results (exit 0, empty stderr, exact stdout);
+`fingerprint.log` contains the additional two-worker input counts and partial sums. The
+17-element result is exactly `270970 + (279256 >> 3) = 305877`, not a scheduling overhead
+measurement. The same shift pattern accounts for the three additional wrong cases. The
+historical disassembly witness `unbox-sites.txt` identifies the
+`spl_pool_boxed0_task_dispatch` call to `rt_value_unbox_int`: the raw numeric callback result
+collides with the tagged representation and is interpreted by the boxed adapter as a shifted
+integer. Other counts and 1/4 workers happened to match; they cannot establish general
+correctness. List the failing contexts and refuse matched timing until current correctness.
+
+Current source inspected at release `9896ef13a238ce131d1e94444a5b43e1a5069dca`:
+`src/runtime/runtime_pool.c` boxed0 dispatch (84–100), captured/legacy raw records (835ff),
+state record (880ff) and scalar state submission (1016ff);
+`src/runtime/runtime_thread.c` boxed-zero twin around 880;
+`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`
+`lower_lambda_value_for_type` around 10182 and Any/runtime_any boundary boxing around 10660.
+Inspection establishes contract boundaries, not current emitted code. The explicit Any wrapper
+experiment changing the shared extern to `fn()->any` failed compilation:
+`multicore_green.spl:152:40`, dynamic callback lambda body has no admitted scalar effect adapter
+(see `a16-any.log`). No executable or workaround resulted. Current producer unavailable.
+
+Production requirement: distinguish raw native integer return from RuntimeValue return using
+producer-proven, versioned ABI metadata, not low-bit value heuristics or assumed numeric ranges.
+Maintain legacy direct/boxed contracts; the existing aligned raw zero-argument record supplies
+itself as environment and owns no registered closure, while registered captures use a boxed
+entry and original pin. The argument-bearing submission replaces the argumentless record rather
+than supplying an entry/environment pair. The scalar state callback has its own one-argument
+ABI and raw/boxed split; do not substitute it for a capture-owning zero-argument contract.
+The original pin protects the registered closure, not all captured heap objects, so capture
+lifetime across asynchronous submission and worker retirement remains a separate unresolved
+requirement. Design evidence: `return-abi-design.md` in the retained diagnostic root. The
+proposed design is not a landed implementation; no current return behavior or lifetime guarantee
+is claimed.
+
+Acceptance before performance: a current admitted source-matched compiler emits native worker
+callbacks and both runtime twins correctly distinguish the raw/boxed ABI. Test exact independent
+A16 oracle with 1/2/4 real workers and all failing counts above, signed/zero/low-bit-tag-collision
+values, typed and boxed closure returns, direct legacy paths, captures surviving submission through
+run/unrun/failure/retirement cleanup, and no dangling or double-retained capture ownership.
+Require actual worker participation, exact stdout/exit and no fallback substitution. Verify
+negative and positive controls in the modern SSpec path, retain artifact and receipt identities,
+then measure matched throughput, memory and scaling. TODO795 remains open; current producer,
+integrated SSpec and matched A16 speed are still unqualified.
