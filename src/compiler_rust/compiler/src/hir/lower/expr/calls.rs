@@ -701,6 +701,39 @@ impl Lowerer {
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }
+            // Safe code never hands a value struct to a parameter declared
+            // `any`: the erased slot has no static type to copy by, so the
+            // JIT/native callee would alias the caller's block while the
+            // interpreter copies (inside `unsafe` the aliasing stays, by
+            // contract). Value-struct snapshots are made where the type is
+            // statically known; `any` is the one place it never is.
+            if ctx.unsafe_depth == 0 {
+                if let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &func_hir.kind) {
+                    if let Some(names) = self.fn_param_type_names.get(symbol) {
+                        for (i, arg) in args_hir.iter().enumerate() {
+                            if names.get(i).and_then(|n| n.as_deref()) != Some("any") {
+                                continue;
+                            }
+                            let Some(HirType::Struct { name: struct_name, .. }) = self.module.types.get(arg.ty) else {
+                                continue;
+                            };
+                            if self.module.type_is_value_kind(struct_name) != Some(true) {
+                                continue;
+                            }
+                            let message = format!(
+                                "call to `{name}` passes a value struct (`{struct_name}`) to argument {} declared `any`; \
+                                 an `any` slot cannot copy it, so the callee would alias the caller's value. Declare the parameter \
+                                 as `{struct_name}` or a generic `T`, or call from `unsafe` (`any` is allowed only inside `unsafe`)",
+                                i + 1
+                            );
+                            match any_value_struct_policy() {
+                                AnyValueStructPolicy::Error => return Err(LowerError::Unsupported(format!("E-ANY-VALUE-STRUCT: {message}"))),
+                                AnyValueStructPolicy::Warn => eprintln!("warning[E-ANY-VALUE-STRUCT]: {message}"),
+                            }
+                        }
+                    }
+                }
+            }
             // A callee declared after the caller: its array parameter types
             // are not in the name row above, so check the recorded elements.
             if !matches!(self.module.types.get(func_hir.ty), Some(HirType::Function { .. })) {
@@ -2081,5 +2114,21 @@ mod some_record_payload_tests {
             && diagnostic.contains("struct 'ANY'")
             && diagnostic.contains("field 'reducer'"),
             "expected the actual ambiguous dynamic-field diagnostic, got {diagnostic}");
+    }
+}
+
+/// What a safe-code call that hands a value struct to an `any` parameter
+/// does (`E-ANY-VALUE-STRUCT`). `SIMPLE_ANY_VALUE_STRUCT=warn` downgrades the
+/// error to a warning on stderr, to find the sites a codebase still has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnyValueStructPolicy {
+    Error,
+    Warn,
+}
+
+fn any_value_struct_policy() -> AnyValueStructPolicy {
+    match std::env::var("SIMPLE_ANY_VALUE_STRUCT").as_deref() {
+        Ok("warn") => AnyValueStructPolicy::Warn,
+        _ => AnyValueStructPolicy::Error,
     }
 }

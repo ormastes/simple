@@ -1402,6 +1402,20 @@ impl<'a> MirLowerer<'a> {
             if !signature_declared && return_type == TypeId::ANY && Self::is_raw_scalar_type(expr_ty) {
                 return_type = expr_ty;
             }
+            // The callee is unknown here, so it cannot copy for itself: a value
+            // struct handed to an erased (`any` / unannotated) slot is
+            // snapshotted by the caller, as the interpreter does at bind. The
+            // copy is owned by nobody afterwards (+1 block per call).
+            // Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+            for (i, arg) in args.iter().enumerate() {
+                if signature_declared && param_types.get(i).is_some_and(|t| *t != TypeId::ANY) {
+                    continue;
+                }
+                if let Some(reg) = arg_regs.get(i).copied() {
+                    let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
+                    arg_regs[i] = self.copy_if_value_type(reg, arg_ty)?;
+                }
+            }
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
             self.coerce_args_for_param_slots(&param_types, args, &mut arg_regs, true)?;
 
