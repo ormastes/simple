@@ -491,6 +491,15 @@ pub(crate) const BLOCK_ENUMS: &str = "\u{1}block_enums";
 /// ([`block_enum_frame`]); see [`block_enum_static`].
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
     let Some(first) = e.methods.iter().find(|m| is_enum_static(m)) else {
+        // An enum without statics still hides an outer one of its name, so
+        // `Enum.m()` here never reaches the outer enum's statics.
+        if block_enum_visible(env, &e.name) {
+            if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
+                let mut table = (**table).clone();
+                table.shift_remove(&e.name);
+                env.insert_str(BLOCK_ENUMS, Value::Dict(Arc::new(table)));
+            }
+        }
         return;
     };
     // The block's pre-scan already bound this declaration: the statement
@@ -4721,8 +4730,14 @@ mod block_enum_static_cost_tests {
     use super::*;
 
     fn enum_with_statics(count: usize) -> simple_parser::ast::EnumDef {
+        enum_with_statics_at(count, 0)
+    }
+
+    /// `enum_with_statics`, declared after `blank_lines` empty lines: a
+    /// different declaration of the same enum.
+    fn enum_with_statics_at(count: usize, blank_lines: usize) -> simple_parser::ast::EnumDef {
         let statics: String = (0..count).map(|i| format!("    static fn s{i}() -> i64:\n        {i}\n")).collect();
-        let source = format!("enum Opt:\n    A\n    B\n{statics}");
+        let source = format!("{}enum Opt:\n    A\n    B\n{statics}", "\n".repeat(blank_lines));
         let module = simple_parser::Parser::new(&source).parse().expect("parse");
         module
             .items
@@ -4810,15 +4825,20 @@ mod block_enum_static_cost_tests {
         assert!(Arc::ptr_eq(&first, second), "the table was rebuilt");
     }
 
-    /// A declaring function that recurses re-runs its enum declaration in
-    /// every activation; each frame still holds one entry for the enum.
+    /// Mutually recursing functions that each declare `Opt` rebind it in
+    /// every activation, rebuilding the table each time; each frame still
+    /// holds one entry for the enum.
     #[test]
     fn recursing_declaration_does_not_grow_the_table() {
-        let e = enum_with_statics(4);
+        let decls = [enum_with_statics(4), enum_with_statics_at(4, 1)];
         let mut frame = Env::new();
-        for _ in 0..100 {
+        for i in 0..100 {
+            let before = frame.get(BLOCK_ENUMS).cloned();
             let mut child = Env::clone(&frame);
-            bind_block_enum_statics(&e, &mut child);
+            bind_block_enum_statics(&decls[i % 2], &mut child);
+            if let (Some(Value::Dict(old)), Some(Value::Dict(new))) = (before.as_ref(), child.get(BLOCK_ENUMS)) {
+                assert!(!Arc::ptr_eq(old, new), "activation {i} did not rebuild the table");
+            }
             frame = child;
         }
         let Some(Value::Dict(table)) = frame.get(BLOCK_ENUMS) else {

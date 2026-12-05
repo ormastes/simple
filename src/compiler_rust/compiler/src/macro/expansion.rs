@@ -390,7 +390,7 @@ fn publish_emitted_enum_statics(nodes: &[simple_parser::ast::Node], functions: &
     for node in nodes {
         if let simple_parser::ast::Node::Enum(e) = node {
             for method in &e.methods {
-                if method.is_static || !method.params.iter().any(|p| p.name == "self") {
+                if crate::interpreter::is_enum_static(method) {
                     functions.insert(format!("{}__{}", e.name, method.name), Arc::new(method.clone()));
                 }
             }

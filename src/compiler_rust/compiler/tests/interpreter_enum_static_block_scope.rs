@@ -695,3 +695,106 @@ main = captured
     );
     assert_eq!(eval(&source), 11);
 }
+
+#[test]
+fn match_arm_enum_does_not_replace_the_enclosing_same_named_enum() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    val x = match 1:
+        case 1:
+            enum Opt:
+                Yes
+                No
+                static fn make() -> i64:
+                    2
+            Opt.make()
+        case _:
+            0
+    x * 10 + Opt.make()
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 21);
+}
+
+#[test]
+fn match_arm_enum_ends_with_the_arm() {
+    let source = format!(
+        "{MODULE_OPT}
+fn local() -> i64:
+    enum Loc:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    val x = match 1:
+        case 1:
+            enum Opt:
+                Yes
+                No
+                static fn make() -> i64:
+                    2
+            Opt.make()
+        case _:
+            0
+    Loc.make() * 1000 + x * 100 + Opt.make()
+
+fn main() -> i64:
+    local()
+"
+    );
+    assert_eq!(eval(&source), 1210);
+}
+
+#[test]
+fn inner_enum_without_statics_hides_the_outer_statics() {
+    clear_module_cache();
+    clear_interpreter_state();
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    var r = 0
+    if true:
+        enum Opt:
+            Yes
+            No
+        r = Opt.make()
+    r
+
+fn main() -> i64:
+    local()
+";
+    let module = Parser::new(source).parse().expect("parse");
+    assert!(
+        evaluate_module(&module.items).is_err(),
+        "inner Opt.make() ran the outer static"
+    );
+}
+
+#[test]
+fn outer_enum_statics_come_back_after_an_inner_enum_without_statics() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    if true:
+        enum Opt:
+            Yes
+            No
+    Opt.make()
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 1);
+}

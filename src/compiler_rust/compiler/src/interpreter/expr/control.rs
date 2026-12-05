@@ -351,6 +351,11 @@ pub(super) fn eval_control_expr(
                     // arm body. Clear them after insertion so dirty-only
                     // write-back cannot overwrite a same-named outer value.
                     arm_env.clear_dirty();
+                    // The arm body is a block: its declarations (a block
+                    // `enum` included) end with the arm, as in the statement
+                    // form, instead of reaching `env` through the write-back.
+                    let arm_shadows =
+                        crate::interpreter::capture_node_scope_shadows(&arm.body.statements, &mut arm_env);
                     let mut result = Value::Nil;
                     let stmt_count = arm.body.statements.len();
                     for (idx, stmt) in arm.body.statements.iter().enumerate() {
@@ -446,6 +451,7 @@ pub(super) fn eval_control_expr(
                             Control::Next => {}
                         }
                     }
+                    crate::interpreter::restore_block_scope_shadows(arm_shadows, &mut arm_env);
                     // Write back only what the arm actually wrote.
                     crate::interpreter::block_exec::copy_back_block_writes(&arm_env, env);
                     // Carry container mutations made through this arm's
