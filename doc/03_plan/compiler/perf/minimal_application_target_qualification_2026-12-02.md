@@ -70,3 +70,18 @@ Each timing measures one direct process launch through exit with captured stdout
 | M30 | Rust | 338,728 | 242,739 | 21,908 | 2,632 | 218 | 1.621 | 1.986 |
 
 All C executables list libc.so.6 in DT_NEEDED. The Rust controls also list libgcc_s.so.1 and ld-linux-x86-64.so.2. Simple M00 lists libc.so.6 and ld-linux-x86-64.so.2, with libm.so.6 added for M10–M30. The .bss column measures zero-initialized virtual section size. Lifecycle peak RSS and current-release qualification remain open. The WSL process timings do not measure compile latency.
+
+## Retained Windows diagnostics, 2026-12-05
+
+The published Windows x86-64 MSVC RC71 P4 compiler (SHA-256 3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f) independently built M00 through native-build with the LLVM backend, core-c-bootstrap runtime bundle and ordinary hosted entry. A private copy of the A01 runtime cache contained 45 verified content-addressed objects. The build log recorded 45 direct-header cache hits. The resulting AMD64 PE (SHA-256 0292f3ade80b9483180522499e83cb7ca1fdffbe1acb5a6303267e21e2689854) exited 0 with empty stdout and stderr.
+
+| Windows M00 artifact | File bytes | Median launch ms | p95 ms |
+|---|---:|---:|---:|
+| Simple RC71 | 488,960 | 45.400 | 2,618.885 |
+| C | 10,752 | 39.291 | 1,287.162 |
+| Rust | 122,880 | 46.566 | 1,327.255 |
+| Go | 1,227,264 | 47.947 | 1,445.714 |
+
+The direct subprocess controller measured launch through exit with captured output, two warmups and 20 observations per artifact, rotating the language order. Comparator SHA-256 values matched their prior Windows correctness receipts. The long tails prevent a reliable language ranking. The table gives file sizes as built. The RC71 hosted Windows composition and each comparator's original toolchain settings differ from the Linux artifacts and their stripping settings. The Windows measurement applied no additional stripping. The Simple PE imported KERNEL32.dll, WS2_32.dll, MSWSOCK.dll, VCRUNTIME140.dll, and UCRT API sets for stdio, environment, string, runtime, heap, math and locale.
+
+RC71 also attempted M10. It exited with Windows access violation 0xC0000005 during frontend work, with host_path.spl the last file logged. The retained RC75 MSVC compiler (SHA-256 7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a) attempted M10, M20 and M30 independently with a private runtime cache containing 53 verified objects. All three MIR workers reported 0xC0000005 before claiming any module; the compiler refused the unbounded unsharded fallback. None produced a PE. The Hello, argument and greeting cases therefore remain open on Windows, as does qualification with a current Windows producer.
