@@ -14,15 +14,32 @@
 use std.io_runtime.{file_write}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{getpid}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.platform.{temp_dir}
 
 use app.io.mod.{process_run}
 use std.notebook.types.{LaneStatus, CellResult, SessionOpts, cell_result_ok, cell_result_error}
 use std.notebook.executor.{NotebookExecutor, NotebookExecutorFactory}
 
+fn _local_exec_temp_dir() -> text:
+    val dir = temp_dir().replace("\\", "/")
+    if dir == "":
+        return "."
+    if dir.ends_with("/"):
+        return dir.slice(0, dir.len() - 1)
+    dir
+
 fn local_exec_find_simple_runtime() -> text:
-    """Mirrors the pre-K2 main.spl find_simple_runtime() search order verbatim."""
+    """Resolve the Simple runtime binary: SIMPLE_BINARY override first, then repo defaults."""
+    val env_bin = env_get("SIMPLE_BINARY")
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    if file_exists("bin/simple.exe"):
+        return "bin/simple.exe"
     if file_exists("bin/simple"):
         return "bin/simple"
+    if file_exists("bin/release/x86_64-pc-windows-msvc/simple.exe"):
+        return "bin/release/x86_64-pc-windows-msvc/simple.exe"
     if file_exists("bin/release/aarch64-apple-darwin-macho/simple"):
         return "bin/release/aarch64-apple-darwin-macho/simple"
     if file_exists("bin/release/macos-arm64/simple"):
@@ -58,7 +75,8 @@ impl NotebookExecutor for LocalExec:
 
     me start(opts: SessionOpts):
         val pid = getpid()
-        self.temp_path = "/tmp/simple_jupyter_{pid}.spl"
+        val tmp = _local_exec_temp_dir()
+        self.temp_path = "{tmp}/simple_jupyter_{pid}.spl"
 
     me execute_cell(code: text, cell_id: text) -> CellResult:
         # Save previous state for rollback on error (pre-K2 behavior verbatim).
@@ -72,9 +90,9 @@ impl NotebookExecutor for LocalExec:
             self.code_all = self.code_prev
             return cell_result_error("Simple runtime not found", 0)
 
-        # Use bash to redirect stdin from /dev/null — prevents subprocess
-        # from inheriting the kernel's stdin (which has JSON-lines data).
-        val (out, err, exit_code) = process_run("bash", ["-c", runtime + " run " + self.temp_path + " </dev/null 2>&1"])
+        # Invoke runtime directly; rt_process_run already nulls stdin and
+        # captures stdout/stderr independently without needing a POSIX bash wrapper.
+        val (out, err, exit_code) = process_run(runtime, ["run", self.temp_path])
 
         if exit_code != 0:
             # Rollback failed cell.

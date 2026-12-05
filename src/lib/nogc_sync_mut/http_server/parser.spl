@@ -144,6 +144,26 @@ fn request_body_decode(bytes: [u8], content_type: text, lossy_text: bool) -> Res
             else:
                 Err("400 Failed to read request body")
 
+# Drains any already-queued/oversized bytes on `stream` with a short read
+# timeout before returning a 431/408 error so closing the socket afterwards
+# sends a clean FIN rather than a TCP RST while unread request bytes sit in
+# the kernel receive buffer (which on Windows causes client `read_text()` to
+# fail with connection reset / status -1 before reading the 431 response).
+val OVERSIZED_DRAIN_CAP: i64 = 262144
+
+fn _drain_oversized_input(stream: TcpStream):
+    val _t = stream.set_read_timeout(Some(10))
+    var drained: i64 = 0
+    while drained < OVERSIZED_DRAIN_CAP:
+        match stream.read(SCALAR_READ_CHUNK):
+            Err(_):
+                break
+            Ok(chunk):
+                if chunk.len() == 0:
+                    break
+                drained = drained + chunk.len()
+    val _r = stream.set_read_timeout(nil)
+
 # =============================================================================
 # Public API
 # =============================================================================
@@ -165,12 +185,14 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     val first = _scalar_read_line(stream, ahead, (max_request_line as i64) + 2)
     ahead = first.ahead
     if first.status == SCALAR_LINE_TOO_LONG:
+        _drain_oversized_input(stream)
         return Err("431 Request line too long: {first.error} bytes")
     if first.status != SCALAR_LINE_OK:
         return Err("Failed to read request line: {first.error}")
     val request_line = first.line
     # A newline-less line here means EOF mid-line (see RUNTIME_READ_LINE_CAP).
     if line_truncated_by_runtime(request_line):
+        _drain_oversized_input(stream)
         return Err("431 Request line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
     if not request_line.ends_with("\n"):
         return Err("400 Incomplete request line")
@@ -181,6 +203,7 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     # Count the request-line payload exactly. Trimming first would let
     # leading/trailing whitespace evade the configured byte bound.
     if line.len() > max_request_line:
+        _drain_oversized_input(stream)
         return Err("431 Request line too long: {line.len()} bytes")
 
     val parsed = parse_request_line(line)
@@ -208,10 +231,12 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     loop:
         read_iters = read_iters + 1
         if read_iters > max_read_iters:
+            _drain_oversized_input(stream)
             return Err("408 Request header read iteration limit exceeded")
         val next = _scalar_read_line(stream, ahead, (max_header_line as i64) + 2)
         ahead = next.ahead
         if next.status == SCALAR_LINE_TOO_LONG:
+            _drain_oversized_input(stream)
             return Err("431 Header line too long: {next.error} bytes")
         if next.status != SCALAR_LINE_OK:
             # EOF before the empty header terminator is incomplete
@@ -220,11 +245,13 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
         val header_line = next.line
         # A newline-less line here means EOF mid-line (see RUNTIME_READ_LINE_CAP).
         if line_truncated_by_runtime(header_line):
+            _drain_oversized_input(stream)
             return Err("431 Header line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
         if not header_line.ends_with("\n"):
             return Err("400 Incomplete request headers")
         val header_payload = request_line_without_terminator(header_line)
         if header_payload.len() > max_header_line:
+            _drain_oversized_input(stream)
             return Err("431 Header line too long: {header_payload.len()} bytes")
         if header_payload == "":
             break
@@ -236,6 +263,7 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
         # AC-1 / finding 2: header count limit
         header_count = header_count + 1
         if header_count > max_header_count:
+            _drain_oversized_input(stream)
             return Err("431 Too many headers: {header_count}")
         val colon = hl.index_of(":")
         if colon <= 0:

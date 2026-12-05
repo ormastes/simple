@@ -242,7 +242,7 @@ impl HostedShell:
         """Create a host-parity shell seeded from host cwd and environment."""
         var shell = HostedShell.new()
         shell.hosted = true
-        shell.cwd = shell_host_cwd()
+        shell.cwd = _host_normalize_slashes(shell_host_cwd())
         val host_env = shell_host_env()
         if host_env.len() > 0:
             shell.env = host_env
@@ -755,11 +755,12 @@ impl HostedShell:
             self._write_inline(out)
         if err != "":
             self._write_inline(err)
-        if (code == 127 or code < 0) and out == "" and err == "":
-            self._write_error("shs: command not found: {command}")
+        if (code == 127 or code < 0) and out == "" and (err == "" or err.starts_with("command not found:")):
+            if err == "":
+                self._write_error("shs: command not found: {command}")
             self.last_exit_code = 127
-            return
-        self.last_exit_code = code as i32
+        else:
+            self.last_exit_code = code as i32
 
     fn _is_builtin(command: text) -> bool:
         match command:
@@ -1609,7 +1610,9 @@ impl HostedShell:
             self._write_error("which: missing command name")
             self.last_exit_code = 1
             return
-        val path_env = self._get_env("PATH")
+        var path_env = self._get_env("PATH")
+        if path_env == "":
+            path_env = self._get_env("Path")
         val sep = if path_env.contains(";"): ";" else: ":"
         self.last_exit_code = 0
         for cmd in args:
@@ -1637,6 +1640,22 @@ impl HostedShell:
                             if host_fs_exists(exe_cand) and not host_fs_is_dir(exe_cand):
                                 found_path = exe_cand
                                 break
+                if found_path == "" and sep == ";" and (cmd == "sh" or cmd == "bash"):
+                    val win_shell_candidates = [
+                        "C:/Program Files/Git/usr/bin/{cmd}.exe",
+                        "C:/Program Files/Git/bin/{cmd}.exe",
+                        "C:/Program Files (x86)/Git/usr/bin/{cmd}.exe",
+                        "C:/Program Files (x86)/Git/bin/{cmd}.exe",
+                        "C:/dev/tool/Git/usr/bin/{cmd}.exe",
+                        "C:/dev/tool/Git/bin/{cmd}.exe",
+                        "C:/dev/tool/msys2/usr/bin/{cmd}.exe",
+                        "C:/msys64/usr/bin/{cmd}.exe",
+                        "C:/cygwin64/bin/{cmd}.exe"
+                    ]
+                    for wcand in win_shell_candidates:
+                        if host_fs_exists(wcand) and not host_fs_is_dir(wcand):
+                            found_path = wcand
+                            break
                 if found_path != "":
                     self._write_line(found_path)
                 else:

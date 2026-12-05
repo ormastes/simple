@@ -7,7 +7,7 @@ exercises the object model in memory — the same calls a user macro makes.
 
 use std.spec
 use std.process.{run}
-use std.io_runtime.{read_file}
+use std.io_runtime.{read_file, env_get, mkdir_p, file_delete}
 use std.common.spec.evidence.untyped_capture.{UntypedCapture, untyped_capture_to_canonical}
 use std.common.spec.evidence.model.{EvidenceStatus, oracle_spec, check_exact}
 use std.common.spec.evidence.evidence_comparator.{compare_evidence}
@@ -20,6 +20,22 @@ use app.office.sheets.cond_format.{CondRule}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _office_api_scratch_dir() -> text:
+    val t = env_get("TEMP")
+    val base = if t != "": t else: "/tmp"
+    val dir = "{base}/simple_office_spec"
+    mkdir_p(dir)
+    dir
+
+fn _office_api_zip_print(path: text, entry: text) -> text:
+    val print_result = run("unzip", ["-p", path, entry])
+    if print_result.exit_code != -1:
+        expect(print_result.exit_code).to_equal(0)
+        return print_result.stdout
+    val py = run("python", ["-c", "import zipfile,sys; sys.stdout.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]).decode('utf-8'))", path, entry])
+    expect(py.exit_code).to_equal(0)
+    py.stdout
 
 describe "macro API: Writer documents":
     """Macros build documents block by block and serialize to markdown."""
@@ -186,12 +202,12 @@ describe "macro API: cell formats and styled exports":
         sh = macro_set_cell(sh, "A2", "12.5")
         var fmts = empty_sheet_formats()
         fmts = macro_set_format(fmts, "A2", "0.00", true, "", "")
-        val out_path = "{TMP_ROOT}/claude-1000/-home-ormastes-dev-pub-simple/de80534b-2c68-466d-a211-9ec2529fed18/scratchpad/office_api_macro.xlsx"
+        val out_path = "{_office_api_scratch_dir()}/office_api_macro.xlsx"
         val wrote = macro_save_xlsx_formatted(sh, fmts, out_path)
         assert_true(wrote)
-        val print_result = run("unzip", ["-p", out_path, "xl/styles.xml"])
-        expect(print_result.exit_code).to_equal(0)
-        expect(print_result.stdout).to_contain("formatCode=\"0.00\"")
+        val styles_xml = _office_api_zip_print(out_path, "xl/styles.xml")
+        file_delete(out_path)
+        expect(styles_xml).to_contain("formatCode=\"0.00\"")
 
     it "macro_save_fods_formatted writes a fods with an automatic-styles block":
         var sh = macro_new_sheet("m")
@@ -199,10 +215,11 @@ describe "macro API: cell formats and styled exports":
         sh = macro_set_cell(sh, "A2", "12.5")
         var fmts = empty_sheet_formats()
         fmts = macro_set_format(fmts, "A2", "0.00", true, "#ffe4b5", "")
-        val out_path = "{TMP_ROOT}/claude-1000/-home-ormastes-dev-pub-simple/de80534b-2c68-466d-a211-9ec2529fed18/scratchpad/office_api_macro.fods"
+        val out_path = "{_office_api_scratch_dir()}/office_api_macro.fods"
         val wrote = macro_save_fods_formatted(sh, fmts, out_path)
         assert_true(wrote)
         val xml = read_file(out_path)
+        file_delete(out_path)
         expect(xml.len()).to_be_greater_than(0)
         expect(xml).to_contain("<office:automatic-styles>")
         expect(xml).to_contain("fo:font-weight=\"bold\"")

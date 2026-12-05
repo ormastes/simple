@@ -128,6 +128,33 @@ fn parse_board(path: text) -> Result<BoardConfig, ParseError>:
         case Ok(sdn):
             parse_board_sdn(sdn)
 
+fn _sdn_str_or_int(v: SdnValue) -> text?:
+    if val Some(s) = v.as_str():
+        return Some(s)
+    if val Some(n) = v.as_i64():
+        return Some("{n}")
+    None
+
+fn _dict_get(d: Dict<text, SdnValue>, key: text) -> SdnValue?:
+    if d.contains_key(key):
+        return Some(d[key])
+    None
+
+fn _dict_str(d: Dict<text, SdnValue>, key: text) -> text?:
+    if d.contains_key(key):
+        return d[key].as_str()
+    None
+
+fn _dict_bool(d: Dict<text, SdnValue>, key: text) -> bool?:
+    if d.contains_key(key):
+        return d[key].as_bool()
+    None
+
+fn _dict_i64(d: Dict<text, SdnValue>, key: text) -> i64?:
+    if d.contains_key(key):
+        return d[key].as_i64()
+    None
+
 # Parse board config from SDN value
 fn parse_board_sdn(sdn: SdnValue) -> Result<BoardConfig, ParseError>:
     val dict_opt = sdn.as_dict()
@@ -136,30 +163,34 @@ fn parse_board_sdn(sdn: SdnValue) -> Result<BoardConfig, ParseError>:
         case None: return Err(ParseError.ParseFailed("Expected dict at root"))
 
     # Parse board section
-    val board_opt = dict["board"]?.as_dict()
+    val board_opt = match _dict_get(dict, "board"):
+        case Some(v): v.as_dict()
+        case None: None
     val board_dict = match board_opt:
         case Some(d): d
         case None: return Err(ParseError.MissingField("board"))
 
-    val name_opt = board_dict["name"]?.as_text()
+    val name_opt = _dict_str(board_dict, "name")
     val name = match name_opt:
         case Some(value): value
         case None: return Err(ParseError.MissingField("board.name"))
 
-    val arch_opt = board_dict["arch"]?.as_text()
+    val arch_opt = _dict_str(board_dict, "arch")
     val arch = match arch_opt:
         case Some(value): value
         case None: return Err(ParseError.MissingField("board.arch"))
 
-    val target_opt = board_dict["target"]?.as_text()
+    val target_opt = _dict_str(board_dict, "target")
     val target = match target_opt:
         case Some(value): value
         case None: return Err(ParseError.MissingField("board.target"))
 
-    val description = board_dict["description"]?.as_text() ?? ""
+    val description = _dict_str(board_dict, "description") ?? ""
 
     # Parse memory regions
-    val memory_dict_opt = dict["memory"]?.as_dict()
+    val memory_dict_opt = match _dict_get(dict, "memory"):
+        case Some(v): v.as_dict()
+        case None: None
     val memory_dict = match memory_dict_opt:
         case Some(d): d
         case None: return Err(ParseError.MissingField("memory"))
@@ -171,7 +202,9 @@ fn parse_board_sdn(sdn: SdnValue) -> Result<BoardConfig, ParseError>:
             case Err(e): return Err(e)
 
     # Parse sections
-    val sections_dict_opt = dict["sections"]?.as_dict()
+    val sections_dict_opt = match _dict_get(dict, "sections"):
+        case Some(v): v.as_dict()
+        case None: None
     val sections_dict = match sections_dict_opt:
         case Some(d): d
         case None: return Err(ParseError.MissingField("sections"))
@@ -183,11 +216,11 @@ fn parse_board_sdn(sdn: SdnValue) -> Result<BoardConfig, ParseError>:
             case Err(e): return Err(e)
 
     # Parse entry point
-    val entry = dict["entry"]?.as_text() ?? "_start"
+    val entry = _dict_str(dict, "entry") ?? "_start"
 
     # Parse QEMU config (optional)
     var qemu: QemuConfig? = None
-    match dict["qemu"]?:
+    match _dict_get(dict, "qemu"):
         case Some(qemu_value):
             val qemu_result = parse_qemu_config(qemu_value)
             match qemu_result:
@@ -198,7 +231,7 @@ fn parse_board_sdn(sdn: SdnValue) -> Result<BoardConfig, ParseError>:
 
     # Parse multiboot config (optional)
     var multiboot: MultibootConfig? = None
-    match dict["multiboot"]?:
+    match _dict_get(dict, "multiboot"):
         case Some(multiboot_value):
             val multiboot_result = parse_multiboot_config(multiboot_value)
             match multiboot_result:
@@ -226,20 +259,24 @@ fn parse_memory_region(name: text, value: SdnValue) -> Result<MemoryRegion, Pars
         case Some(d): d
         case None: return Err(ParseError.InvalidValue("memory.{name}", "expected dict"))
 
-    val origin_str = dict["origin"]?.as_text() ?? "0"
+    val origin_str = match _dict_get(dict, "origin"):
+        case Some(v): _sdn_str_or_int(v) ?? "0"
+        case None: "0"
     val origin_opt = parse_address(origin_str)
     val origin = match origin_opt:
         case Some(value): value
         case None: return Err(ParseError.InvalidValue("memory.{name}.origin", "invalid address"))
 
-    val length_str = dict["length"]?.as_text() ?? "0"
+    val length_str = match _dict_get(dict, "length"):
+        case Some(v): _sdn_str_or_int(v) ?? "0"
+        case None: "0"
     val length_opt = parse_size(length_str)
     val length = match length_opt:
         case Some(value): value
         case None: return Err(ParseError.InvalidValue("memory.{name}.length", "invalid size"))
 
-    val perms_str = dict["permissions"]?.as_text() ?? "rwx"
-    val description = dict["description"]?.as_text() ?? ""
+    val perms_str = _dict_str(dict, "permissions") ?? "rwx"
+    val description = _dict_str(dict, "description") ?? ""
 
     var permissions: [Permission] = []
     if perms_str.contains("r"):
@@ -264,35 +301,38 @@ fn parse_section(name: text, value: SdnValue) -> Result<Section, ParseError>:
         case Some(d): d
         case None: return Err(ParseError.InvalidValue("sections.{name}", "expected dict"))
 
-    val memory_opt = dict["memory"]?.as_text()
+    val memory_opt = _dict_str(dict, "memory")
     val memory = match memory_opt:
         case Some(value): value
         case None: return Err(ParseError.MissingField("sections.{name}.memory"))
 
-    val address = match dict["address"]?:
+    val address = match _dict_get(dict, "address"):
         case Some(address_value):
-            val addr_str = address_value.as_text() ?? "0"
+            val addr_str = _sdn_str_or_int(address_value) ?? "0"
             Some(parse_address(addr_str) ?? 0)
         case None:
             nil
-    val align = parse_size(dict["align"]?.as_text() ?? "1") ?? 1
-    val section_type = dict["type"]?.as_text() ?? "progbits"
-    val size = match dict["size"]?:
+    val align_str = match _dict_get(dict, "align"):
+        case Some(v): _sdn_str_or_int(v) ?? "1"
+        case None: "1"
+    val align = parse_size(align_str) ?? 1
+    val section_type = _dict_str(dict, "type") ?? "progbits"
+    val size = match _dict_get(dict, "size"):
         case Some(size_value):
-            val size_str = size_value.as_text() ?? "0"
+            val size_str = _sdn_str_or_int(size_value) ?? "0"
             Some(parse_size(size_str) ?? 0)
         case None:
             nil
-    val keep = dict["keep"]?.as_bool() ?? false
+    val keep = _dict_bool(dict, "keep") ?? false
 
     # Parse input patterns
     var input: [text] = []
-    match dict["input"]?:
+    match _dict_get(dict, "input"):
         case Some(input_value):
             match input_value:
                 case SdnValue.Array(items):
                     for item in items:
-                        input.push(item.as_text() ?? "")
+                        input.push(item.as_str() ?? "")
                 case SdnValue.String(s):
                     input.push(s)
                 case _:
@@ -318,24 +358,30 @@ fn parse_qemu_config(value: SdnValue) -> Result<QemuConfig, ParseError>:
         case Some(d): d
         case None: return Err(ParseError.InvalidValue("qemu", "expected dict"))
 
-    val machine = dict["machine"]?.as_text() ?? "pc"
-    val cpu = dict["cpu"]?.as_text() ?? "qemu32"
-    val memory = dict["memory"]?.as_text() ?? "32M"
-    val serial = dict["serial"]?.as_text() ?? "stdio"
+    val machine = _dict_str(dict, "machine") ?? "pc"
+    val cpu = _dict_str(dict, "cpu") ?? "qemu32"
+    val memory = _dict_str(dict, "memory") ?? "32M"
+    val serial = _dict_str(dict, "serial") ?? "stdio"
 
     # Parse isa-debug-exit
     var isa_enabled = false
     var isa_iobase: i64 = 0xF4
     var isa_iosize: i64 = 0x04
 
-    match dict["isa_debug_exit"]?:
+    match _dict_get(dict, "isa_debug_exit"):
         case Some(isa_debug_exit_value):
             val isa_dict_opt = isa_debug_exit_value.as_dict()
             match isa_dict_opt:
                 case Some(isa_dict):
-                    isa_enabled = isa_dict["enabled"]?.as_bool() ?? false
-                    isa_iobase = parse_address(isa_dict["iobase"]?.as_text() ?? "0xF4") ?? 0xF4
-                    isa_iosize = parse_address(isa_dict["iosize"]?.as_text() ?? "0x04") ?? 0x04
+                    isa_enabled = _dict_bool(isa_dict, "enabled") ?? false
+                    val iobase_str = match _dict_get(isa_dict, "iobase"):
+                        case Some(v): _sdn_str_or_int(v) ?? "0xF4"
+                        case None: "0xF4"
+                    val iosize_str = match _dict_get(isa_dict, "iosize"):
+                        case Some(v): _sdn_str_or_int(v) ?? "0x04"
+                        case None: "0x04"
+                    isa_iobase = parse_address(iobase_str) ?? 0xF4
+                    isa_iosize = parse_address(iosize_str) ?? 0x04
                 case None:
                     pass
         case None:
@@ -358,9 +404,12 @@ fn parse_multiboot_config(value: SdnValue) -> Result<MultibootConfig, ParseError
         case Some(d): d
         case None: return Err(ParseError.InvalidValue("multiboot", "expected dict"))
 
-    val version = dict["version"]?.as_int() ?? 1
-    val flags = parse_address(dict["flags"]?.as_text() ?? "0") ?? 0
-    val checksum_offset = dict["checksum_offset"]?.as_int() ?? 8
+    val version = _dict_i64(dict, "version") ?? 1
+    val flags_str = match _dict_get(dict, "flags"):
+        case Some(v): _sdn_str_or_int(v) ?? "0"
+        case None: "0"
+    val flags = parse_address(flags_str) ?? 0
+    val checksum_offset = _dict_i64(dict, "checksum_offset") ?? 8
 
     Ok(MultibootConfig(
         version: version,
