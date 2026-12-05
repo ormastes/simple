@@ -20,7 +20,7 @@ use common.ui.web_render_api.{WebRenderRequest, web_render_pixel_artifact, web_r
 use app.ui.render.html_widgets.{render_html_tree}
 use app.ui.web.html.{generate_css, wm_root_data_attrs}
 use app.ui.browser.event_bridge.{translate_key_event, translate_mouse_event, hit_test}
-use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_html_request_to_pixel_artifact_with_backend, web_render_resolved_engine2d_backend_name}
+use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_artifact_with_draw_ir_dispatch_evidence, web_render_html_request_to_pixel_artifact_with_backend, web_render_resolved_engine2d_backend_name}
 use std.gc_async_mut.gpu.browser_engine.web_render_backend.{web_render_backend, web_render_backend_names}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{extract_css_vw, compute_styles, web_html_layout_tree, zero_i32_list, neg_one_i32_list, empty_i32_lists, filter_rules_for_dom, simple_web_last_layout_hit_snapshot}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{parse_html, build_child_index}
@@ -659,7 +659,10 @@ class BrowserBackend:
             val layout = browser_dom_compute_layout(dom, self.width, self.height)
             self.layout_cache = collect_layout_entries(layout, [])
         self.layout_cache_theme_identity = theme_identity
-        self.last_render_draw_ir_dispatch_us = 0
+        val dispatch_start_us = browser_backend_time_us()
+        val draw_ir_composition = self.widget_draw_ir_composition(state)
+        artifact = web_render_artifact_with_draw_ir_dispatch_evidence(artifact, draw_ir_composition, self.gpu_backend_name)
+        self.last_render_draw_ir_dispatch_us = browser_backend_time_us() - dispatch_start_us
         val framebuffer_start_us = browser_backend_time_us()
         self.framebuffer = framebuffer_from_argb_pixels(self.width, self.height, artifact.pixels)
         self.last_render_theme_identity = theme_identity
@@ -698,6 +701,12 @@ class BrowserBackend:
             # once the runtime Draw IR dispatch receipt confirms an actual
             # submission on this frame, not from lane classification alone.
             self.last_input_event_host_gpu_forwarded = artifact.queue_dispatch_status == "dispatched"
+            if artifact.queue_dispatch_status == "dispatched" and artifact.readback_status == "readback":
+                self.last_input_event_host_gpu_backward_completed = true
+            val fwd_text = if self.last_input_event_host_gpu_forwarded: "true" else: "false"
+            val bwd_text = if self.last_input_event_host_gpu_backward_completed: "true" else: "false"
+            if not self.last_input_event_host_gpu_summary.contains(";forwarded="):
+                self.last_input_event_host_gpu_summary = self.last_input_event_host_gpu_summary + ";forwarded=" + fwd_text + ";backward_completed=" + bwd_text
             self.last_artifact_event_correlation_id = self.last_input_event_correlation_id
             self.last_artifact_event_correlation_queue_packet = artifact.queue_packet_id
             self.last_artifact_event_correlation_readback_source = artifact.gpu_readback_source

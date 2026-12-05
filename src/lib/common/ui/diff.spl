@@ -131,3 +131,66 @@ fn diff_props_with(old_node: WidgetNode, new_node: WidgetNode, store: WidgetStor
     for key in old_node.prop_keys_from(store):
         if not new_node.has_prop_in(store, key):
             patches.push(UIPatch.new_prop(PatchKind.RemoveProp, old_node.id, key, ""))
+
+# =========================================================================
+# Dual-Store Diff (isolated old/new snapshots sharing widget IDs)
+# =========================================================================
+
+fn diff_trees_stores(old_tree: WidgetNode, old_store: WidgetStore, new_tree: WidgetNode, new_store: WidgetStore) -> [UIPatch]:
+    """Compute patches between two trees backed by separate WidgetStore snapshots."""
+    var patches: [UIPatch] = []
+    diff_node_stores(old_tree, old_store, new_tree, new_store, patches)
+    return patches
+
+fn diff_node_stores(old_node: WidgetNode, old_store: WidgetStore, new_node: WidgetNode, new_store: WidgetStore, patches: [UIPatch]):
+    """Recursively diff two nodes across separate stores."""
+    if old_node.id != new_node.id:
+        patches.push(UIPatch(kind: PatchKind.ReplaceNode, target_id: new_node.id, parent_id: old_node.id, prop_key: "", prop_value: "", node: new_node))
+        return
+    if old_node.kind_name_from(old_store) != new_node.kind_name_from(new_store):
+        patches.push(UIPatch(kind: PatchKind.ReplaceNode, target_id: new_node.id, parent_id: old_node.id, prop_key: "", prop_value: "", node: new_node))
+        return
+    if old_node.layout_name_from(old_store) != new_node.layout_name_from(new_store):
+        patches.push(UIPatch.new_simple(PatchKind.UpdateLayout, new_node.id))
+    if old_node.is_visible_from(old_store) != new_node.is_visible_from(new_store):
+        patches.push(UIPatch.new_simple(PatchKind.UpdateVisibility, new_node.id))
+    diff_props_stores(old_node, old_store, new_node, new_store, patches)
+    diff_children_stores(old_node.children_from(old_store), old_store, new_node.children_from(new_store), new_store, old_node.id, patches)
+
+fn diff_props_stores(old_node: WidgetNode, old_store: WidgetStore, new_node: WidgetNode, new_store: WidgetStore, patches: [UIPatch]):
+    """Diff props between two nodes in separate stores."""
+    for key in new_node.prop_keys_from(new_store):
+        val new_val = new_node.get_prop_from(new_store, key)
+        if old_node.has_prop_in(old_store, key):
+            val old_val = old_node.get_prop_from(old_store, key)
+            if old_val != new_val:
+                patches.push(UIPatch.new_prop(PatchKind.UpdateProp, old_node.id, key, new_val))
+        else:
+            patches.push(UIPatch.new_prop(PatchKind.UpdateProp, old_node.id, key, new_val))
+    for key in old_node.prop_keys_from(old_store):
+        if not new_node.has_prop_in(new_store, key):
+            patches.push(UIPatch.new_prop(PatchKind.RemoveProp, old_node.id, key, ""))
+
+fn diff_children_stores(old_children: [WidgetNode], old_store: WidgetStore, new_children: [WidgetNode], new_store: WidgetStore, parent_id: text, patches: [UIPatch]):
+    """Diff child lists across separate stores."""
+    val old_len = old_children.len()
+    val new_len = new_children.len()
+    val min_len = if old_len < new_len: old_len else: new_len
+    var idx = 0
+    while idx < min_len:
+        val old_child = old_children[idx]
+        val new_child = new_children[idx]
+        if old_child.id == new_child.id:
+            diff_node_stores(old_child, old_store, new_child, new_store, patches)
+        else:
+            patches.push(UIPatch(kind: PatchKind.ReplaceNode, target_id: new_child.id, parent_id: parent_id, prop_key: "", prop_value: "", node: new_child))
+        idx = idx + 1
+    while idx < new_len:
+        patches.push(UIPatch(kind: PatchKind.InsertChild, target_id: new_children[idx].id, parent_id: parent_id, prop_key: "", prop_value: "", node: new_children[idx]))
+        idx = idx + 1
+    idx = min_len
+    while idx < old_len:
+        patches.push(UIPatch.new_simple(PatchKind.RemoveChild, old_children[idx].id))
+        idx = idx + 1
+
+export diff_trees, diff_trees_with, diff_trees_stores

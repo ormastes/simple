@@ -110,12 +110,16 @@ impl UiAccessStore:
             "enabled INTEGER NOT NULL," +
             "selected INTEGER NOT NULL," +
             "text_value TEXT NOT NULL," +
+            "props_text TEXT NOT NULL DEFAULT ''," +
             "child_ids_text TEXT NOT NULL," +
             "action_names_text TEXT NOT NULL)"
         )?
         match self.db.exec_sql("ALTER TABLE ui_access_nodes ADD COLUMN props_text TEXT NOT NULL DEFAULT ''"):
             Ok(_): pass_dn
-            Err(_): pass_dn
+            Err(_):
+                match self.db.exec_sql("ALTER TABLE ui_access_nodes ADD COLUMN props_text TEXT"):
+                    Ok(_): pass_dn
+                    Err(_): pass_dn
         self.db.exec_sql("CREATE INDEX IF NOT EXISTS idx_ui_access_events_surface_seq ON ui_access_events(surface_id, sequence)")?
         self.db.exec_sql("CREATE INDEX IF NOT EXISTS idx_ui_access_nodes_surface_kind ON ui_access_nodes(surface_id, kind)")?
         self.db.exec_sql("CREATE INDEX IF NOT EXISTS idx_ui_access_nodes_text ON ui_access_nodes(text_value)")?
@@ -133,7 +137,11 @@ impl UiAccessStore:
         ]
         self.db.exec(sql, params)?
         val inserted_id = self.db.last_insert_rowid()
-        self.db.exec("DELETE FROM ui_access_events WHERE id NOT IN (SELECT id FROM ui_access_events ORDER BY sequence DESC, id DESC LIMIT 64)", [])?
+        val recent_rows = self.db.query("SELECT sequence FROM ui_access_events ORDER BY sequence DESC LIMIT 65", [])?
+        if recent_rows.len() > 64:
+            val cutoff_seq = _row_get_int(recent_rows[63], "sequence")
+            if cutoff_seq != nil:
+                self.db.exec("DELETE FROM ui_access_events WHERE sequence < {cutoff_seq!}", [])?
         Ok(inserted_id)
 
     me persist_snapshot(snapshot: UiAccessSnapshot) -> Result<(), DbError>:
@@ -156,26 +164,22 @@ impl UiAccessStore:
         Ok(())
 
     fn query_events(from_sequence: i64, limit: i64) -> Result<[UiAccessEvent], DbError>:
-        val sql = "SELECT sequence, surface_id, widget_id, canonical_id, event_kind, payload FROM ui_access_events WHERE sequence > ? ORDER BY sequence ASC LIMIT ?"
-        val params: [DbValue] = [
-            DbValue.Integer(value: from_sequence),
-            DbValue.Integer(value: limit)
-        ]
-        val rows = self.db.query(sql, params)?
+        val safe_limit = if limit <= 0: 0 else: limit
+        val sql = "SELECT sequence, surface_id, widget_id, canonical_id, event_kind, payload FROM ui_access_events WHERE sequence > {from_sequence} ORDER BY sequence ASC LIMIT {safe_limit}"
+        val rows = self.db.query(sql, [])?
         var events: [UiAccessEvent] = []
         for row in rows:
             events = events.push(_decode_event_row(row)?)
         return Ok(events)
 
     fn list_events(surface_id: text, limit: i64) -> Result<[UiAccessEvent], DbError>:
+        val safe_limit = if limit <= 0: 0 else: limit
         var sql = "SELECT sequence, surface_id, widget_id, canonical_id, event_kind, payload FROM ui_access_events"
-        var params: [DbValue] = []
         if surface_id != "":
-            sql = "{sql} WHERE surface_id = ?"
-            params = [DbValue.Text(value: surface_id)]
-        sql = "{sql} ORDER BY sequence DESC, id DESC LIMIT ?"
-        params = params.push(DbValue.Integer(value: limit))
-        val rows = self.db.query(sql, params)?
+            val quoted_surface = _sql_quote(surface_id)
+            sql = "{sql} WHERE surface_id = {quoted_surface}"
+        sql = "{sql} ORDER BY sequence DESC, id DESC LIMIT {safe_limit}"
+        val rows = self.db.query(sql, [])?
         var events: [UiAccessEvent] = []
         for row in rows:
             events = events.push(_decode_event_row(row)?)
@@ -192,24 +196,23 @@ impl UiAccessStore:
         Ok(surfaces)
 
     fn query_nodes(surface_id: text, kind: text, text_query: text, limit: i64) -> Result<[UiAccessNode], DbError>:
+        val safe_limit = if limit <= 0: 0 else: limit
         val props_expr = self._node_props_select_expr()?
-        var sql = "SELECT canonical_id, surface_id, widget_id, kind, visible, focused, enabled, selected, text_value, {props_expr}, child_ids_text, action_names_text FROM ui_access_nodes WHERE 1 = 1"
-        var params: [DbValue] = []
+        var sql = "SELECT canonical_id, surface_id, widget_id, kind, visible, focused, enabled, selected, text_value, {props_expr}, child_ids_text, action_names_text FROM ui_access_nodes"
+        var clauses: [text] = []
         if surface_id != "":
-            sql = "{sql} AND surface_id = ?"
-            params = params.push(DbValue.Text(value: surface_id))
+            val quoted_surface = _sql_quote(surface_id)
+            clauses = clauses.push("surface_id = {quoted_surface}")
         if kind != "":
-            sql = "{sql} AND kind = ?"
-            params = params.push(DbValue.Text(value: kind))
+            val quoted_kind = _sql_quote(kind)
+            clauses = clauses.push("kind = {quoted_kind}")
         if text_query != "":
-            sql = "{sql} AND (text_value LIKE ? OR widget_id LIKE ? OR canonical_id LIKE ?)"
-            val pattern = "%{text_query}%"
-            params = params.push(DbValue.Text(value: pattern))
-            params = params.push(DbValue.Text(value: pattern))
-            params = params.push(DbValue.Text(value: pattern))
-        sql = "{sql} ORDER BY surface_id, canonical_id LIMIT ?"
-        params = params.push(DbValue.Integer(value: limit))
-        val rows = self.db.query(sql, params)?
+            val quoted_pattern = _sql_quote("%{text_query.lower()}%")
+            clauses = clauses.push("(LOWER(text_value) LIKE {quoted_pattern} OR LOWER(widget_id) LIKE {quoted_pattern} OR LOWER(canonical_id) LIKE {quoted_pattern})")
+        if clauses.len() > 0:
+            sql = "{sql} WHERE " + clauses.join(" AND ")
+        sql = "{sql} ORDER BY surface_id, canonical_id LIMIT {safe_limit}"
+        val rows = self.db.query(sql, [])?
         var nodes: [UiAccessNode] = []
         for row in rows:
             nodes = nodes.push(_decode_node_row(row)?)
@@ -217,6 +220,8 @@ impl UiAccessStore:
 
     fn _node_props_select_expr() -> Result<text, DbError>:
         val rows = self.db.query("PRAGMA table_info(ui_access_nodes)", [])?
+        if rows.len() == 0:
+            return Ok("props_text")
         for row in rows:
             if row.get_text("name") == "props_text":
                 return Ok("props_text")
@@ -266,8 +271,21 @@ impl UiAccessStore:
 
 # Row getters return Option values. After the missing-column guard, unwrap
 # explicitly: native AOT loses text when an Option is passed to a text field.
+fn _sql_quote(value: text) -> text:
+    val escaped = value.replace("'", "''")
+    "'{escaped}'"
+
+fn _row_get_int(row: DbRow, column: text) -> i64?:
+    val as_int = row.get_int(column)
+    if as_int != nil:
+        return as_int
+    val as_text = row.get_text(column)
+    if as_text != nil:
+        return as_text!.to_int()
+    nil
+
 fn _decode_event_row(row: DbRow) -> Result<UiAccessEvent, DbError>:
-    val sequence = row.get_int("sequence")
+    val sequence = _row_get_int(row, "sequence")
     val surface_id = row.get_text("surface_id")
     val widget_id = row.get_text("widget_id")
     val canonical_id = row.get_text("canonical_id")
@@ -287,7 +305,7 @@ fn _decode_event_row(row: DbRow) -> Result<UiAccessEvent, DbError>:
 fn _decode_surface_row(row: DbRow) -> Result<UiAccessSurface, DbError>:
     val surface_id = row.get_text("surface_id")
     val title = row.get_text("title")
-    val active = row.get_int("active")
+    val active = _row_get_int(row, "active")
     val window_id = row.get_text("window_id")
     val app_id = row.get_text("app_id")
     val root_canonical_id = row.get_text("root_canonical_id")
@@ -307,16 +325,17 @@ fn _decode_node_row(row: DbRow) -> Result<UiAccessNode, DbError>:
     val surface_id = row.get_text("surface_id")
     val widget_id = row.get_text("widget_id")
     val kind = row.get_text("kind")
-    val visible = row.get_int("visible")
-    val focused = row.get_int("focused")
-    val enabled = row.get_int("enabled")
-    val selected = row.get_int("selected")
+    val visible = _row_get_int(row, "visible")
+    val focused = _row_get_int(row, "focused")
+    val enabled = _row_get_int(row, "enabled")
+    val selected = _row_get_int(row, "selected")
     val text_value = row.get_text("text_value")
     val props_text = row.get_text("props_text")
     val child_ids_text = row.get_text("child_ids_text")
     val action_names_text = row.get_text("action_names_text")
-    if canonical_id == nil or surface_id == nil or widget_id == nil or kind == nil or visible == nil or focused == nil or enabled == nil or selected == nil or text_value == nil or props_text == nil or child_ids_text == nil or action_names_text == nil:
+    if canonical_id == nil or surface_id == nil or widget_id == nil or kind == nil or visible == nil or focused == nil or enabled == nil or selected == nil or text_value == nil or child_ids_text == nil or action_names_text == nil:
         return Err(DbError.TypeMismatch(column: "ui_access_nodes", expected: "complete node row", actual: "missing column"))
+    val props_str = props_text ?? ""
     Ok(UiAccessNode(
         canonical_id: canonical_id!,
         surface_id: surface_id!,
@@ -327,7 +346,7 @@ fn _decode_node_row(row: DbRow) -> Result<UiAccessNode, DbError>:
         enabled: enabled! != 0,
         selected: selected! != 0,
         text_value: text_value!,
-        props: _split_props(props_text!),
+        props: _split_props(props_str),
         child_ids: _split_pipe(child_ids_text!),
         action_names: _split_pipe(action_names_text!)
     ))
