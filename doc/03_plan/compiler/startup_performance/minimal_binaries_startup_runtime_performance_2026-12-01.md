@@ -576,6 +576,88 @@ The adjacent provenance, source, build/continuation and optimizer-result
 receipts, exact object digests, benchmark controllers and disassembly
 preserve the reproduction path. None of these rows is a newly admitted
 current release benchmark.
+### 8.8 Recorded A02/A04 native kernel diagnostics (2026-12-05)
+
+These are **historical diagnostic controls, not release qualification**. Both
+use the retained Linux x86-64 pure-Simple P1 LLVM producer (source
+`0420ce10`, SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`)
+with `--profile=prod --opt-level=standard --emit-object`. The emitted
+objects were linked with the actual three runtime translation units
+(`runtime_native.c`, `runtime_legacy_core.c`, `runtime_core_intrinsics.c`)
+from the producer lineage, runtime archive SHA-256
+`05761d00b4b8c9ba0d0d4c6865d73c5eb21baafb20aee9b0206dd9b885a010e2`.
+C and Rust controls use O3, runtime C O2. Neither input preparation nor
+post-kernel correctness checks are timed.
+
+**A02 matched reduction/filter/count:** source `d9c2d48b`, seed
+123456789, 567 checked calls (three processes × 21 interleaved trials
+per language per size), pinned guest CPU 40. Median kernel times:
+
+| Elements | Simple | C | Rust |
+|---:|---:|---:|---:|
+| 4,096 | 0.0480 ms | 0.0028 ms | 0.0024 ms |
+| 65,536 | 1.0443 ms | 0.0392 ms | 0.0392 ms |
+| 2,097,152 | 27.4967 ms | 1.5371 ms | 1.4609 ms |
+
+Simple uses word-backed runtime arrays and allocates a return tuple; C and
+Rust use dense u32 arrays and stack results. Object SHA-256
+`9cd262caba11e28b7ce337bff39d0368335d6a47d63910225f2c6157ae8778b3`.
+The largest case is 17.9× C. Disassembly retains two array-length calls in
+the loop, a conditional bounds-check slow call, and the typed u32 getter.
+Hoisting requires proven receiver stability, alias/effect and nontrapping
+conditions plus dominance; the existing collection pass does not grant it
+for arbitrary caller-owned arrays. Do not blanket-disable bounds checks.
+An optional optimized lane would need a pre-MIR sealed runtime-artifact/ABI
+proof, a closed link-input plan, and final defining-symbol identity validation.
+A warm link-input hash alone is not that proof; do not publish on mismatch
+or eagerly compile the C runtime merely to enable optimization.
+
+**A04 matched iterative heapsort:** source
+`79055e64f4465cddca3f3e779c7e213e1db116b6`, exact kernel SHA-256
+`6de443c434343a2f78f85803a898b828bebc59ffb56878dd110bc8fb98cab2a6`,
+object SHA-256
+`fc2fd48564dbd6b3d6045a592d72c3a5f0d7167202dbe9fc18d748c5840b5e4e`.
+Copy and heapsort (including output allocation) are timed. One whole-process
+shape run contains one warmup and nine rotated samples per language.
+All 135 measurements passed exact element-by-element independent qsort
+validation; the original input remained unchanged. Median times:
+
+| Input | Simple | C | Rust |
+|---|---:|---:|---:|
+| 1,000 random | 0.594 ms | 0.069 ms | 0.065 ms |
+| 100,000 random | 98.466 ms | 11.608 ms | 11.275 ms |
+| 100,000 sorted | 98.042 ms | 6.298 ms | 6.308 ms |
+| 100,000 reversed | 75.094 ms | 5.386 ms | 5.377 ms |
+| 100,000 duplicates | 90.150 ms | 7.186 ms | 7.165 ms |
+
+This A04 WSL run was not affinity-isolated, so contention may affect
+timings. No bounded lifetime memory metric was collected, and Simple result
+arrays remain allocated until the short diagnostic process exits. A04
+compares tagged-word storage to dense i32. The emitted generic
+`rt_array_get/set/len/push` and explicit bounds checks are candidates,
+not independently measured causal costs.
+
+**Representation and type-proof gap.** In
+`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`, the typed runtime
+getter selection covers U8/U32/U64/F64, but not I32. The u32 typed word
+helpers normalize tagged words and packed 64-bit elements rather than
+providing dense four-byte storage. Hosted C has `rt_typed_words_i64_at`
+with signed unboxing, but the pure-Simple runtime lacks the matching
+surface, and packed layouts have distinct semantics. The public
+`perf_sugar.alloc_i32` helper delegates to an interpreter-only allocation
+extern, not an admitted native dense i32 buffer. Existing FixedArray wraps
+a generic array. Do not switch signed comparisons to u32, introduce a
+C-only ABI, or identify an unsigned fixture as equivalent. A dense signed
+storage lane requires an actual representation contract, checked reads
+and writes, signed-extrema/negative-index/alias controls, and target
+runtime parity. Preserve the generic lane.
+
+Raw local diagnostic evidence and scripts (not installed release artifacts):
+`C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202/linux-p1-array-a02-control/`
+and `C:/dev/wt-perf/a04-latest-p1-20261205/`. Full target qualification,
+allocation attribution, and clean release rerun remain pending.
+
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property
