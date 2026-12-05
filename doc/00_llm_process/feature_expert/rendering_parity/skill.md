@@ -585,9 +585,9 @@ separators or `..` and equal comparisons are rejected without publishing.
   normal-flow `width:80px;margin-left:99.25px` button is 230 px off. A grid
   or flex item centred in an odd free space keeps whole px (Chrome puts a
   21 px button in a 50 px row at 14.5, painted from 15). A fixed `<button>`
-  placed by `right` alone keeps UNSET (snapping trimmed the edge `right`
-  pins: +46 px each); abs has the same defect on base, owned by the
-  right-anchored controls work. A right-FLOATED button is still 51 px, and
+  placed by `right` alone kept UNSET (snapping trimmed the edge `right`
+  pins: +46 px each), as abs did; closed by the `<button>` placed by
+  `right` alone entry below. A right-FLOATED button is still 51 px, and
   what follows a left float button starts from its 51 px edge. A grid sized
   by `min-height` or a percent height does not stretch its rows. Select,
   input and textarea ignore `justify-*`. The GPU layout lane does not admit
@@ -758,6 +758,46 @@ separators or `..` and equal comparisons are rejected without publishing.
   `type=submit` label sits in the right column but 37 px of glyph phase
   differ; the mixed probe (input / textarea / submit) is still ~29900 px
   off at 4x and 2603 at 1x (same at 1x on base), undiagnosed.
+- Right-anchored control in a positioned PARENT, flex parent or the
+  viewport (fixed) (2026-12-05, closes the mixed-probe residual above;
+  right_anchor_mixed_controls_chrome159_spec, red 0/5 -> 5/5): when the
+  parent is the containing block the main pass places the box from
+  `absolute_outer_width`, whose shrink-to-fit arm measured the control's TEXT
+  max-content (an input's is 0, a select's its label), not its intrinsic
+  width, so the box sat that difference right of Chrome (input 177 px,
+  textarea 135, select 21 at 1x). An auto-width input / textarea now uses
+  `text_control_auto_outer_w`, a select widest option + arrow + frame (a
+  control's min = max content). The containing-block pass skips such a box
+  (and only restores a viewport-fixed one), so the four main-pass sites
+  (block, flex, two wrap paths) call `abs_parent_cb_right_anchor_device_dx`
+  after the control's layout. The "select in a relative div already
+  matched" note above was wrong (21 px off). Submit label at k > 1: Chrome
+  pens it from the EXACT left (right edge minus k x (label + frame)); the
+  box paints from right minus its ROUNDED device width, so the label sits
+  (device_w - exact)/k off the box column
+  (`_html_draw_ir_right_anchored_label_pen_milli`; `right:40px` `Go`:
+  0.31 device px). Probe `rt2` on f0c5de073d0 (with #14302): 29863 -> 0 px
+  at 4x, 2607 -> 102 at 1x (the 102 is the `Go` label, as on base).
+  Left at 1x (any placement, so not right-anchoring): value / label glyph
+  phase depends on the text -- `Delta` input 187 px in flow, left- and
+  right-anchored alike, `Beta` 0; the same `Go` submit 102 px in one page
+  and 158 in another. At 4x the right-anchored text pens in a positioned
+  parent are 0 once #14302 records them in the main pass; a LEFT-anchored
+  fractional input / submit there is still 252 / 365 px off (submit right
+  edge 1 px short), unchanged by this fix.
+- `<button>` placed by `right` alone (2026-12-05, closes the fixed / abs
+  button residual above; right_anchor_mixed_controls AC-6/7): Chrome keeps
+  the edge `right` sets and starts the box at right minus its EXACT width
+  (`Alpha`, 1 px border: 48.094 px, 152..199 under `right:100px`). The
+  engine placed it the whole 49 px back and snapped the exact width from
+  the left, trimming the right edge (151..198). `abs_right_button_w_frac`
+  moves the left by -(exact - whole) in `absolute_box_snap` and in the
+  containing-block pass (`abs_right_button_x_snap`), and the button's own
+  layout keeps that device width (`abs_right_anchored_button`). At k > 1
+  the exact width is the DEVICE-shaped one (48.102): the 0.008 px moves
+  the label pen across a quarter-device-px glyph phase (Skia rounds the
+  pen to 1/4 device px; 635.625 sits on the boundary). Probe 1x 1603 -> 0,
+  4x 19102 -> 0; default-border twin 1683 -> 0, 20097 -> 1.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
