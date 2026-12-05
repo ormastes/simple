@@ -1631,6 +1631,10 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
     payload with `rt_raw_i64_to_string` in the `interp_opt_some` arm;
   - decoded text word: the same branch;
   - boxed text handle: `rt_unwrap_or_self` + `rt_opt_value_to_string`.
+- Owner decision (2026-12-05): a `d.get(k)` presence word (int or decoded
+  text) renders BARE, as the payload or `nil` (`render_option_by_presence`
+  `bare`). The pure-Simple interpreter cannot tell a `d.get` result from
+  `Some(..)` and keeps the Option form.
 - Trap: a scalar Option handle stores its payload RAW. Never send an
   unwrapped int payload to `rt_opt_value_to_string`: a present 3 is the nil
   word and would print `Option::None`.

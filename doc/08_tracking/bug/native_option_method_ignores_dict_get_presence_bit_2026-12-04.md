@@ -206,3 +206,34 @@ already-correct text binder), 16/16 with this fix. Two older specs assumed the o
 `numeric_interpolation_abi_spec.spl` fails 3/6 on base and with this change
 alike. Evidence is MIR-shape checks on the seed (diagnostic). Nothing
 executes natively.
+
+## Follow-up (2026-12-05): owner decision, `d.get(k)` renders bare
+
+Owner decision on PR #14444: in string interpolation, a `d.get(k)` result
+prints its bare value. `"x={d.get(k)}"` prints `x=3`, or `x=nil` when the key
+is missing. This matches the seed and
+`jit_parity/primitive_method_parity_spec.spl:87`. Every other Optional keeps
+`Option::Some(v)` / `Option::None`.
+
+- Native: `render_option_by_presence` gains a `bare` mode for every
+  presence word, meaning an int `d.get` word or a decoded text `d.get` word,
+  whether held in a `val`, a `var` or written inline.
+  - When the key is present it prints the payload alone. The payload is still
+    copied into a fresh string, so freeing the result never frees the stored
+    dict value.
+  - When the key is absent it prints `nil`.
+  - Typed `i64?` / `text?` handles keep the Option form.
+- An inline `.ok` / `.err` also carries a presence bit, so it renders bare
+  too. The owner decision does not cover that case. Confirm it if it matters.
+- Pure-Simple interpreter: it cannot match. Its `Dict.get` returns the same
+  `Value.Option` as `Some(..)`, so `value_to_string` cannot tell a `d.get`
+  result apart once the value is bound. It keeps the Option form, and its
+  `d.get` interpolation therefore differs from the native lane and the seed.
+  Matching would require `Dict.get` in the interpreter to return the flat
+  value, which changes every `d.get` consumer there.
+
+Spec: `optional_interpolation_render_spec.spl` has 17 cases, including a new
+inline `d.get(k)` case. On the previous head 13/17 pass: the four `d.get` bare
+cases fail. With this change 17/17 pass. `if_val_payload_interp_type_spec`
+is 4/4 and `string_temp_drop_spec` is 12/12. These are seed MIR-shape checks
+and are diagnostic only.

@@ -4122,8 +4122,10 @@ impl MirLowering:
         2026-11-06) and of the interpreters. None for any other operand, so
         non-Optional interpolation keeps its lowering.
 
-        - an INT payload (a `d.get(k)` presence word, a `var` holding one, an
-          `i64?` handle): presence comes from the bit or rt_is_none and the
+        - a `d.get(k)` presence word (int or decoded text, a `var` holding one)
+          renders BARE: the payload, or `nil` when absent (owner decision
+          2026-12-05, matching the seed and primitive_method_parity_spec);
+        - an INT payload (a presence word, an `i64?` handle): presence comes from the bit or rt_is_none and the
           payload is rendered as an integer. A scalar handle stores its
           payload RAW (a present 3 is the word 3), so rt_opt_value_to_string
           on the unwrapped word would print a present 3 as `Option::None`;
@@ -4156,7 +4158,7 @@ impl MirLowering:
                     val nil_word = b_cmp.emit_const_int(3)
                     present = b_cmp.emit_binop(MirBinOp.Ne, mir_operand_copy(local), mir_operand_copy(nil_word), MirType.bool())
                     self.builder = b_cmp
-                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0)))
+                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, true)))
             if self.presence_word_bit(local.id) >= 0:
                 return None
             return Some(self.render_boxed_option_text(local))
@@ -4168,7 +4170,8 @@ impl MirLowering:
         val present = b_not.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
         self.builder = b_not
         val payload = self.option_scalar_payload_of(local)
-        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind)))
+        val bare = self.presence_scalar_word_bit(local) >= 0
+        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare)))
 
     me render_boxed_option_text(local: LocalId) -> MirOperand:
         """rt_opt_value_to_string over the unwrapped payload of a boxed
@@ -4192,10 +4195,14 @@ impl MirLowering:
             return mir_operand_copy(text_local)
         mir_operand_copy(local)
 
-    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64) -> LocalId:
+    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool) -> LocalId:
         """Fresh tagged `Option::Some(<payload>)` when `present`, else
         `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
-        signed integer, 2 = an unsigned integer (rendered in the Some arm)."""
+        signed integer, 2 = an unsigned integer (rendered in the Some arm).
+        `bare` (a `d.get(k)` word, owner decision 2026-12-05): the payload
+        alone when present, `nil` when absent. The payload is still copied
+        into a fresh string, so freeing the result never frees the stored
+        dict value."""
         var b = self.builder
         val some_block = b.new_block(Some("interp_opt_some"))
         val none_block = b.new_block(Some("interp_opt_none"))
@@ -4220,22 +4227,24 @@ impl MirLowering:
                 self.fresh_text_temps[num_local.id] = true
                 payload_text = mir_operand_copy(num_local)
                 payload_text_id = num_local.id
-        val open = self.emit_interpolation_segment("Option::Some(")
+        val open = self.emit_interpolation_segment(if bare: "" else: "Option::Some(")
         val with_payload = self.emit_interpolation_concat(open, payload_text)
         self.emit_text_temp_free(open.id)
         if payload_text_id >= 0:
             self.emit_text_temp_free(payload_text_id)
-        val close = self.emit_interpolation_segment(")")
-        val wrapped = self.emit_interpolation_concat(with_payload, mir_operand_copy(close))
-        self.emit_text_temp_free(with_payload.id)
-        self.emit_text_temp_free(close.id)
+        var wrapped = with_payload
+        if not bare:
+            val close = self.emit_interpolation_segment(")")
+            wrapped = self.emit_interpolation_concat(with_payload, mir_operand_copy(close))
+            self.emit_text_temp_free(with_payload.id)
+            self.emit_text_temp_free(close.id)
         self.fresh_text_temps[wrapped.id] = false
         var b_some = self.builder
         b_some.emit_copy(result, wrapped)
         b_some.terminate_goto(merge_block)
         b_some.switch_to_block(none_block)
         self.builder = b_some
-        val none_text = self.emit_interpolation_segment("Option::None")
+        val none_text = self.emit_interpolation_segment(if bare: "nil" else: "Option::None")
         self.fresh_text_temps[none_text.id] = false
         var b_none = self.builder
         b_none.emit_copy(result, none_text)

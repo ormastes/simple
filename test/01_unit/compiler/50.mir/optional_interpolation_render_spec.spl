@@ -20,6 +20,11 @@ and renders the payload as an integer: a scalar handle stores its payload
 RAW, so the present word 3 must never be classified as nil. A boxed text
 handle goes through rt_opt_value_to_string. Other payload types (bool, float,
 structs) keep their old lowering and are recorded as open in the bug doc.
+A `d.get(k)` word (a `val` or `var` holding one, or inline) renders BARE:
+the payload, or `nil` when absent (owner decision 2026-12-05, matching the
+seed and jit_parity/primitive_method_parity_spec.spl:87). The pure-Simple
+interpreter cannot tell a `d.get` result from `Some(..)` (both are
+`Value.Option`), so it keeps the Option form there.
 A payload-typed `if val` binder, `x ?? 0` and non-Optional operands keep
 their previous lowering exactly.
 
@@ -42,6 +47,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl}
 struct InterpShape:
     callees: [text]
     labels: [text]
+    strings: [text]
     errors: i64
 
 fn shape_of(src: text) -> InterpShape:
@@ -53,6 +59,7 @@ fn shape_of(src: text) -> InterpShape:
     val mir = lowering.lower_module(hir)
     var callees: [text] = []
     var labels: [text] = []
+    var strings: [text] = []
     for function in mir.functions.values():
         if not (function.name == "f" or function.name.ends_with(".f")):
             continue
@@ -66,8 +73,10 @@ fn shape_of(src: text) -> InterpShape:
                             case MirOperandKind.Const(MirConstValue.Str(name), _):
                                 callees = callees.push(name)
                             case _: pass
+                    case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                        strings = strings.push(lit)
                     case _: pass
-    InterpShape(callees: callees, labels: labels, errors: lowering.errors.len())
+    InterpShape(callees: callees, labels: labels, strings: strings, errors: lowering.errors.len())
 
 fn count_of(lst: [text], item: text) -> i64:
     var n = 0
@@ -82,10 +91,11 @@ val MK = "fn mk(b: bool) -> i64?:\n    if b:\n        return Some(4)\n    None\n
 
 fn renders_int_option(src: text, by_bit: bool) -> bool:
     """Branch on presence, render the payload as an integer in the Some arm.
-    A presence word reads its bit (no runtime classifier); a handle asks
-    rt_is_none and unwraps. Never the raw-word or tuple render alone, and
-    never rt_opt_value_to_string (the handle payload is RAW: a present 3
-    would print `Option::None`)."""
+    A presence word (`d.get(k)`) reads its bit and renders BARE: the number,
+    or `nil` (owner decision 2026-12-05). A handle asks rt_is_none, unwraps,
+    and renders `Option::Some(..)` / `Option::None`. Never the raw-word or
+    tuple render alone, and never rt_opt_value_to_string (the handle payload
+    is RAW: a present 3 would print `Option::None`)."""
     val s = shape_of(src)
     if s.errors != 0:
         return false
@@ -96,8 +106,15 @@ fn renders_int_option(src: text, by_bit: bool) -> bool:
     if count_of(s.callees, "rt_opt_value_to_string") != 0:
         return false
     if by_bit:
-        return count_of(s.callees, "rt_is_none") == 0 and count_of(s.callees, "rt_unwrap_or_self") == 0
-    count_of(s.callees, "rt_is_none") == 1 and count_of(s.callees, "rt_unwrap_or_self") == 1
+        return count_of(s.callees, "rt_is_none") == 0 and count_of(s.callees, "rt_unwrap_or_self") == 0 and renders_bare(s)
+    count_of(s.callees, "rt_is_none") == 1 and count_of(s.callees, "rt_unwrap_or_self") == 1 and renders_option_form(s)
+
+fn renders_bare(s: InterpShape) -> bool:
+    """`d.get(k)`: the payload alone, `nil` when absent; no Option wrapper."""
+    count_of(s.strings, "nil") == 1 and count_of(s.strings, "Option::Some(") == 0 and count_of(s.strings, "Option::None") == 0
+
+fn renders_option_form(s: InterpShape) -> bool:
+    count_of(s.strings, "Option::Some(") == 1 and count_of(s.strings, "Option::None") == 1 and count_of(s.strings, "nil") == 0
 
 fn renders_boxed_text_option(src: text) -> bool:
     val s = shape_of(src)
@@ -105,14 +122,17 @@ fn renders_boxed_text_option(src: text) -> bool:
 
 fn renders_text_by_presence(src: text) -> bool:
     val s = shape_of(src)
-    s.errors == 0 and count_of(s.labels, "interp_opt_some") == 1 and count_of(s.labels, "interp_opt_none") == 1 and count_of(s.callees, "rt_unwrap_or_self") == 0 and count_of(s.callees, "rt_raw_i64_to_string") == 0
+    s.errors == 0 and count_of(s.labels, "interp_opt_some") == 1 and count_of(s.labels, "interp_opt_none") == 1 and count_of(s.callees, "rt_unwrap_or_self") == 0 and count_of(s.callees, "rt_raw_i64_to_string") == 0 and renders_bare(s)
 
 describe "native interpolation of an Optional":
-    it "renders a val d.get(k) int word through its presence bit":
+    it "renders a val d.get(k) int word bare: the number, or nil":
         expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit}}\"\n", true)).to_equal(true)
 
-    it "renders a var d.get(k) int word through its presence bit":
+    it "renders a var d.get(k) int word bare: the number, or nil":
         expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    var hit = tags.get(a)\n    \"x={{hit}}\"\n", true)).to_equal(true)
+
+    it "renders an inline d.get(k) bare":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    \"x={{tags.get(a)}}\"\n", true)).to_equal(true)
 
     it "renders an i64? parameter as an Option, not a tuple":
         expect(renders_int_option("fn f(p: i64?) -> text:\n    \"x={{p}}\"\n", false)).to_equal(true)
@@ -126,7 +146,7 @@ describe "native interpolation of an Optional":
     it "renders a boxed text? as an Option":
         expect(renders_boxed_text_option("fn f(a: text) -> text:\n    val s: text? = Some(a)\n    \"x={{s}}\"\n")).to_equal(true)
 
-    it "renders a decoded text d.get(k) by presence":
+    it "renders a decoded text d.get(k) bare: the text, or nil":
         expect(renders_text_by_presence("fn f(a: text) -> text:\n" + NAMES + "    val s = names.get(a)\n    \"x={{s}}\"\n")).to_equal(true)
 
 describe "non-Optional interpolation keeps its lowering":
