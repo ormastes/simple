@@ -1061,6 +1061,64 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
         widest = widest + form_control_button_label_correction_px(nodes, styles, child_index, i)
     widest + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
 
+# Walk of `inline_line_exact_milli` over the children of `i`. State and result
+# are [sum, pending edge space, pieces] in milli-px; [-1, 0, 0] = not one
+# line of exactly measured inline text.
+fn _inline_line_exact_walk(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, state: [i64]) -> [i64]:
+    var sum = state[0]
+    var pending = state[1]
+    var pieces = state[2]
+    var c = child_index.first_child[i]
+    while c >= 0:  # cpu-lane-loop-ok: one pass over one inline box's children while sizing a shrink-to-fit box, not on any paint path
+        val cst = styles[c]
+        if nodes[c].tag == "#text":
+            if cst.white_space_pre or html_kept_newlines(nodes[c], cst.white_space_newline) > 0:
+                return [-1, 0, 0]
+            if nodes[c].text_trimmed.len() == 0:
+                if nodes[c].text_data.byte_len() > 0 and pieces > 0 and pending == 0:
+                    if cst.resolved_space_milli <= 0:
+                        return [-1, 0, 0]
+                    pending = cst.resolved_space_milli
+            else:
+                if cst.resolved_font_width_milli < 0 or cst.resolved_space_milli <= 0 or cst.word_spacing_px != 0:
+                    return [-1, 0, 0]
+                if pieces > 0 and pending == 0 and text_starts_with_collapsible_space(nodes[c].text_data):
+                    pending = if cst.resolved_lead_space_milli > 0: cst.resolved_lead_space_milli else: cst.resolved_space_milli
+                sum = sum + pending + cst.resolved_font_width_milli
+                pieces = pieces + 1
+                pending = 0
+                if text_ends_with_collapsible_space(nodes[c].text_data):
+                    pending = if cst.resolved_trail_space_milli > 0: cst.resolved_trail_space_milli else: cst.resolved_space_milli
+        elif cst.display == "none":
+            pass
+        elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]) and nodes[c].tag != "br" and not cst.position_absolute and not cst.position_fixed and cst.float_mode == 0 and cst.pad_l == 0 and cst.pad_r == 0 and cst.border_l == 0 and cst.border_r == 0 and cst.margin_l == 0 and cst.margin_r == 0:
+            val sub = _inline_line_exact_walk(nodes, styles, child_index, c, [sum, pending, pieces])
+            if sub[0] < 0:
+                return sub
+            sum = sub[0]
+            pending = sub[1]
+            pieces = sub[2]
+        else:
+            return [-1, 0, 0]
+        c = child_index.next_sibling[c]
+    [sum, pending, pieces]
+
+# Exact max-content width (milli-px) of box `i` whose content is ONE line of
+# text runs and plain inline elements around them (`Under gypsy
+# <span>strike</span>`), else -1. Each run is its exact advance and each
+# collapsed space between two runs the advance the pen gives it (kerned with
+# its run), as the inline loop places them. Summing the runs' whole-px
+# roundings and a flat half-cell space instead left a shrink-to-fit box 2 px
+# narrower than its own line at 15px Arial (122 for Chrome 159's 124.21875),
+# so the last run wrapped.
+# reason: a node index into the layout tables and a milli-px width
+# @allow(primitive_api)
+pub fn inline_line_exact_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i64:
+    val walked = _inline_line_exact_walk(nodes, styles, child_index, i, [0, 0, 0])
+    if walked[0] < 0 or walked[2] == 0:
+        return -1
+    walked[0]
+
 # Min-content width of one text run: its longest unbreakable word. Character
 # counting rather than `text_cell_width` is deliberate and approximate — a word
 # is measured in glyph cells, which is the same unit the max-content walk uses
