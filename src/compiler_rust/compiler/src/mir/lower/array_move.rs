@@ -563,6 +563,13 @@ pub(crate) struct BorrowSummary {
     /// as an array of the scalar type `elem` and only borrows it. Keyed by
     /// element because each `[T]` annotation registers its own `TypeId`.
     params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Todo 878: the same verdict for statically bound `T.m` methods
+    /// (`self` at 0), keyed like `object_borrow::receiver_method_key`. Kept
+    /// apart from `params` so `contains` (direct calls) is unchanged. Only a
+    /// caller's own local is lent here, and lowering confirms that call
+    /// (`MirLowerer::check_array_method_lend`); a summarized body never
+    /// passes a borrowed parameter on to a method.
+    method_params: HashMap<String, Vec<Option<TypeId>>>,
     /// S3: free functions whose every result is a FRESH array of the scalar
     /// element type recorded here -- a literal or repeat, a local holding one
     /// that no other name can reach, or the result of another such function.
@@ -664,9 +671,10 @@ impl BorrowSummary {
         self.obj_params.get(name).map(Vec::as_slice)
     }
 
-    fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
+    pub(crate) fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
         self.params
             .get(name)
+            .or_else(|| self.method_params.get(name))
             .is_some_and(|params| params.len() == nargs && params.get(pos) == Some(&Some(elem)))
     }
 }
@@ -734,9 +742,37 @@ pub(crate) fn compute_borrow_summary(
     }
     // (function, parameter) -> the calls it passes that parameter on to.
     let mut deps: HashMap<(&str, usize), Vec<(String, usize, usize)>> = HashMap::new();
+    let tails = super::object_borrow::QualifiedTails::new(functions);
     for name in order {
         let defs = &by_name[name];
-        if !borrow_summary_name_ok(name) || excluded(name) {
+        // Todo 878: a `T.m` method qualifies under the same gates as the
+        // object summary (`object_borrow::compute_object_borrows`): `self`
+        // first, of exactly the owner type, under the key a caller computes,
+        // bound statically, and no other definition codegen could pick.
+        let is_method = match name.split_once('.') {
+            None => false,
+            Some((owner, method)) => {
+                let first = defs[0];
+                let self_ok = !owner.is_empty()
+                    && !owner.contains(['.', ':', '$'])
+                    && !method.contains(['.', ':', '$'])
+                    && first.params.first().is_some_and(|p| {
+                        p.name == "self"
+                            && super::object_borrow::object_type_name(registry, p.ty) == Some(owner)
+                            && super::object_borrow::receiver_method_key(registry, p.ty, method).as_deref() == Some(name)
+                    })
+                    && method_static(owner, method, first.params.len() - 1)
+                    && !tails.conflicts(name)
+                    && defs
+                        .iter()
+                        .all(|def| !super::returned_struct_free::has_transient_scope_control(&def.body));
+                if !self_ok {
+                    continue;
+                }
+                true
+            }
+        };
+        if (!is_method && !borrow_summary_name_ok(name)) || excluded(name) {
             continue;
         }
         let mut params: Vec<Option<TypeId>> = defs[0].params.iter().map(|p| scalar_array(p.ty)).collect();
@@ -794,7 +830,11 @@ pub(crate) fn compute_borrow_summary(
             }
         }
         if params.iter().any(Option::is_some) {
-            summary.params.insert(name.to_string(), params);
+            if is_method {
+                summary.method_params.insert(name.to_string(), params);
+            } else {
+                summary.params.insert(name.to_string(), params);
+            }
         }
     }
     // Greatest fixpoint: drop a parameter passed on to a parameter that is not
@@ -803,7 +843,11 @@ pub(crate) fn compute_borrow_summary(
     loop {
         let mut dropped: Vec<(&str, usize)> = Vec::new();
         for ((name, idx), calls) in &deps {
-            let Some(Some(elem)) = summary.params.get(*name).and_then(|p| p.get(*idx)).copied() else {
+            let Some(Some(elem)) = summary
+                .params
+                .get(*name)
+                .or_else(|| summary.method_params.get(*name))
+                .and_then(|p| p.get(*idx)).copied() else {
                 continue;
             };
             if calls
@@ -819,10 +863,13 @@ pub(crate) fn compute_borrow_summary(
         for (name, idx) in dropped {
             if let Some(params) = summary.params.get_mut(name) {
                 params[idx] = None;
+            } else if let Some(params) = summary.method_params.get_mut(name) {
+                params[idx] = None;
             }
         }
     }
     summary.params.retain(|_, params| params.iter().any(Option::is_some));
+    summary.method_params.retain(|_, params| params.iter().any(Option::is_some));
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
     // A class handle: one `rt_alloc` block stored by reference, never a
@@ -2202,6 +2249,32 @@ impl ReleaseScan<'_, '_> {
                 .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, pos + 1, nargs + 1, ty)))
     }
 
+    /// Todo 878: a scalar-array local of its declared type as argument `pos`
+    /// of `recv.m(..)` whose statically bound `T.m` only borrows that
+    /// parameter (`BorrowSummary::method_params`, `self` at 0). A caller's
+    /// own lend only: while summarizing a body (`deps`) a parameter passed on
+    /// to a method stays a keeping use. Lowering confirms the call
+    /// (`MirLowerer::check_array_method_lend`).
+    fn borrowed_method_array_arg(
+        &self,
+        receiver: &HirExpr,
+        method: &str,
+        pos: usize,
+        nargs: usize,
+        arg: &HirExpr,
+        idx: usize,
+    ) -> bool {
+        let ty = self.a.local_ty(idx);
+        if self.deps.is_some() || self.is_object_local(idx) || arg.ty != ty {
+            return false;
+        }
+        let Some(elem) = self.scalar_array_elem(ty) else {
+            return false;
+        };
+        super::object_borrow::receiver_method_key(self.a.registry, receiver.ty, method)
+            .is_some_and(|key| self.a.borrow.is_some_and(|b| b.param_borrows(&key, pos + 1, nargs + 1, elem)))
+    }
+
     /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or
     /// class. Lowering stores a private `rt_array_copy` there (and refuses to
     /// lower the store any other way for a released local), so the field is
@@ -2467,7 +2540,9 @@ impl ReleaseScan<'_, '_> {
                 }
                 for (pos, arg) in args.iter().enumerate() {
                     if let HirExprKind::Local(idx) = &arg.kind {
-                        if self.lent_method_arg(receiver, method, pos, args.len(), arg, *idx) {
+                        if self.lent_method_arg(receiver, method, pos, args.len(), arg, *idx)
+                            || self.borrowed_method_array_arg(receiver, method, pos, args.len(), arg, *idx)
+                        {
                             continue;
                         }
                     }

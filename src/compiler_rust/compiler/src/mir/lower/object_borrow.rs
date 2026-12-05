@@ -267,13 +267,13 @@ fn collect_lends_expr(
 /// Names codegen may bind a call of `name` to instead of `name` itself: a
 /// module-qualified spelling (`mod__name`) or a further-qualified method
 /// (`mod.T.m`). `name` is summarized only when no other function has one.
-struct QualifiedTails {
+pub(super) struct QualifiedTails {
     mangled: HashSet<String>,
     dotted: HashSet<String>,
 }
 
 impl QualifiedTails {
-    fn new(functions: &[HirFunction]) -> Self {
+    pub(super) fn new(functions: &[HirFunction]) -> Self {
         let mut mangled = HashSet::new();
         let mut dotted = HashSet::new();
         for func in functions {
@@ -288,7 +288,7 @@ impl QualifiedTails {
         QualifiedTails { mangled, dotted }
     }
 
-    fn conflicts(&self, name: &str) -> bool {
+    pub(super) fn conflicts(&self, name: &str) -> bool {
         self.mangled.contains(&name.replace('.', "_dot_")) || (name.contains('.') && self.dotted.contains(name))
     }
 }
@@ -804,6 +804,49 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
     /// body the summary analysed. `lent` lists (position, type) of the lent
     /// locals; `plain` is the recorded (target, result) of the call that was
     /// expected to carry them.
+    /// Todo 878: the element type of a scalar-array local the block-end
+    /// release proof admitted (`block_release_locals`).
+    pub(super) fn released_array_local_elem(&self, e: &HirExpr) -> Option<TypeId> {
+        let HirExprKind::Local(idx) = e.kind else {
+            return None;
+        };
+        if !self.block_array_release || !self.array_move_sites.block_release_locals.contains(&idx) {
+            return None;
+        }
+        self.type_registry?.get_array_element(e.ty)
+    }
+
+    /// Todo 878: a released array local passed to `recv.m(..)` was admitted
+    /// as a lend to the statically bound `T.m` (`array_move::BorrowSummary`
+    /// `method_params`). The call must have lowered to exactly that
+    /// `MethodCallStatic`; anything else (trait or dict dispatch, a builtin)
+    /// is a hard error, because the release is already planned.
+    pub(super) fn check_array_method_lend(
+        &self,
+        method: &str,
+        plain: Option<&(String, crate::mir::VReg)>,
+        result: crate::mir::VReg,
+        nargs: usize,
+        lent: &[(usize, TypeId)],
+    ) -> super::lowering_core::MirLowerResult<()> {
+        let ok = plain.is_some_and(|(name, reg)| {
+            *reg == result
+                && lent
+                    .iter()
+                    .all(|(pos, elem)| self.borrow_summary.param_borrows(name, *pos, nargs, *elem))
+        });
+        if ok {
+            Ok(())
+        } else {
+            Err(super::lowering_core::MirLowerError::Unsupported(format!(
+                "internal: method call `.{method}` in `{}` lends an array local that the release proof (todo 878) \
+                 assumed borrowed, but it did not lower to a summarized body (lowered as {:?})",
+                self.try_contract_ctx().map(|c| c.func_name.as_str()).unwrap_or("?"),
+                plain.map(|(name, _)| name.as_str())
+            )))
+        }
+    }
+
     pub(super) fn check_object_lend(
         &self,
         what: &str,
