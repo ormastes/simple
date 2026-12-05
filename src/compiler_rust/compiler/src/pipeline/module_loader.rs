@@ -1661,7 +1661,7 @@ fn file_might_define_requested_symbol(path: &Path, requested_names: &[String]) -
         return true;
     }
 
-    let Ok(source) = fs::read_to_string(path) else {
+    let Ok(source) = peek_module_source_text(path) else {
         return false;
     };
 
@@ -2565,11 +2565,13 @@ struct ScannedFile {
 /// `full` false (`SIMPLE_LAZY_SCAN=fast`) field defaults are not read: a type
 /// whose default runs code still counts as a plain record.
 fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
-    let raw = read_module_source_text_cached(path).ok()?;
-    let source = if raw.contains("@when") {
-        crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?
+    let raw = peek_module_source_text(path).ok()?;
+    let stripped;
+    let source: &str = if raw.contains("@when") {
+        stripped = crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?;
+        &stripped
     } else {
-        raw
+        &raw
     };
     // Globals of this module whose initializer is a literal: naming one keeps
     // an initializer literal.
@@ -2615,6 +2617,9 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
     };
     let mut in_use = false;
     let mut in_global_init = false;
+    // Open `(` / `[` / `{` nesting after the previous line: while it is above
+    // 0 a line continues the item before it, whatever its column.
+    let mut depth = 0i32;
     let mut in_docstring = false;
     // The first line that forced `eager` (1-based), for the trace.
     let mut eager_line = None;
@@ -2633,27 +2638,29 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
         if trimmed.is_empty() {
             continue;
         }
+        let continuing = depth > 0;
+        depth = (depth + bracket_delta(trimmed)).max(0);
         if in_use {
             in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
             continue;
         }
-        if raw_line.starts_with([' ', '\t']) || trimmed.starts_with([')', ']', '}']) {
+        if continuing || raw_line.starts_with([' ', '\t']) || trimmed.starts_with([')', ']', '}']) {
             // A body or continuation line; under a global initializer it is
             // part of the value; in a `trait` / `impl` block, a member line
             // declares a method (anything else in an impl: load eagerly).
-            if let Some(type_name) = type_body.as_ref().filter(|_| raw_line.starts_with([' ', '\t'])) {
+            if let Some(type_name) = type_body.as_ref().filter(|_| continuing || raw_line.starts_with([' ', '\t'])) {
                 let indent = raw_line.len() - raw_line.trim_start().len();
                 // A field default is evaluated when the type is constructed:
                 // one that is not a literal makes `T(...)` run code.
                 let mut default = None;
-                if indent == *member_indent.get_or_insert(indent) {
+                if !continuing && indent == *member_indent.get_or_insert(indent) {
                     field_default_open = false;
                     let mut member = trimmed;
                     let mut method = false;
                     while let Some((word, after)) = next_word(member) {
                         match word {
                             "pub" | "priv" | "internal" | "static" | "async" | "unsafe" | "mut" | "val" | "var"
-                            | "let" | "const" => member = after,
+                            | "const" => member = after,
                             "fn" | "me" => {
                                 method = true;
                                 member = after;
@@ -2691,7 +2698,7 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
             }
             if let Some(current) = block.as_mut().filter(|_| raw_line.starts_with([' ', '\t'])) {
                 let indent = raw_line.len() - raw_line.trim_start().len();
-                if indent == *member_indent.get_or_insert(indent) && !trimmed.starts_with('"') {
+                if !continuing && indent == *member_indent.get_or_insert(indent) && !trimmed.starts_with('"') {
                     let mut rest = trimmed;
                     while let Some((word, after)) = next_word(rest) {
                         match word {
@@ -2862,6 +2869,8 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
             _ => eager = true,
         }
     }
+    // A bracket still open at the end: the text was not read as written.
+    eager |= depth > 0;
     if eager && eager_line.is_none() {
         eager_line = Some(last_line);
     }
@@ -2913,12 +2922,13 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
         .filter(|scanned| scanned.target.is_none())
         .filter_map(|scanned| Some((scanned.trait_name.as_deref()?, scanned)))
         .collect();
+    let declared: HashSet<&str> = names.iter().map(String::as_str).collect();
     let mut method_names = Vec::new();
     for scanned in &blocks {
-        let Some(target) = scanned.target.as_ref().filter(|target| !names.contains(target)) else {
+        let Some(target) = scanned.target.as_ref().filter(|target| !declared.contains(target.as_str())) else {
             continue;
         };
-        let own_trait = scanned.trait_name.as_ref().map(|name| names.contains(name));
+        let own_trait = scanned.trait_name.as_ref().map(|name| declared.contains(name.as_str()));
         let trait_block = scanned.trait_name.as_deref().and_then(|name| declared_traits.get(name));
         let methods: Vec<&String> =
             scanned.methods.iter().chain(trait_block.into_iter().flat_map(|declared| &declared.methods)).collect();
@@ -3012,15 +3022,26 @@ fn lazy_use_target_files(use_stmt: &UseStmt, dir: &Path) -> Option<Vec<PathBuf>>
     Some(files)
 }
 
-/// Net `(`/`[`/`{` nesting a line opens.
+/// Net `(`/`[`/`{` nesting a line opens, outside `"..."` / `'...'` quotes.
 fn bracket_delta(line: &str) -> i32 {
-    line.chars()
-        .map(|c| match c {
-            '(' | '[' | '{' => 1,
-            ')' | ']' | '}' => -1,
-            _ => 0,
-        })
-        .sum()
+    let mut quote = None;
+    let mut escaped = false;
+    let mut delta = 0;
+    for c in line.chars() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => delta += 1,
+                ')' | ']' | '}' => delta -= 1,
+                _ => {}
+            },
+        }
+    }
+    delta
 }
 
 /// `load_module_with_imports` for the interpreter lane: a `use lazy` import is
@@ -4114,15 +4135,31 @@ fn read_module_source_text_cached(path: &Path) -> Result<String, CompileError> {
     if let Some(hit) = MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow().get(path).cloned()) {
         return Ok(hit.to_string());
     }
+    let source = read_module_source_text_uncached(path)?;
+    let cached: Rc<str> = Rc::from(source.as_str());
+    MODULE_SOURCE_TEXT_CACHE.with(|c| {
+        c.borrow_mut().insert(path.to_path_buf(), cached);
+    });
+    Ok(source)
+}
+
+/// The cached text of `path`, or a fresh read that is not cached: for readers
+/// (the lazy-tree scan, symbol sniffing) whose files may never be loaded, so
+/// that they do not pin text for the rest of the process.
+fn peek_module_source_text(path: &Path) -> Result<Rc<str>, CompileError> {
+    match MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow().get(path).cloned()) {
+        Some(hit) => Ok(hit),
+        None => read_module_source_text_uncached(path).map(Rc::from),
+    }
+}
+
+/// `path`'s text, CRLF-normalized.
+fn read_module_source_text_uncached(path: &Path) -> Result<String, CompileError> {
     let mut source = fs::read_to_string(path).map_err(|e| CompileError::Io(format!("Cannot read {:?}: {e}", path)))?;
     // Normalize CRLF → LF so indentation-sensitive parsing works on all platforms
     if source.contains('\r') {
         source = source.replace('\r', "");
     }
-    let cached: Rc<str> = Rc::from(source.as_str());
-    MODULE_SOURCE_TEXT_CACHE.with(|c| {
-        c.borrow_mut().insert(path.to_path_buf(), cached);
-    });
     Ok(source)
 }
 
@@ -4551,7 +4588,13 @@ fn resolve_use_to_path_and_kind(use_stmt: &UseStmt, base: &Path) -> Option<(Path
     if deprecated_ffi {
         return resolve_use_to_path_and_kind_uncached(use_stmt, base);
     }
-    let key: ResolveUseKey = (base.to_path_buf(), segments.clone(), format!("{:?}", use_stmt.target));
+    // Only a `Single` / `Aliased` target's name enters the resolution; a
+    // group's names, a glob and an alias do not.
+    let target = match &use_stmt.target {
+        ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } => name.clone(),
+        ImportTarget::Group(_) | ImportTarget::Glob => String::new(),
+    };
+    let key: ResolveUseKey = (base.to_path_buf(), segments.clone(), target);
     if let Some(hit) = RESOLVE_USE_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
         return hit;
     }
@@ -5006,6 +5049,15 @@ mod tests {
                 "val A = -1\nexport B = \"s\\\"q\"\npub val C = [1.5, (2, 'x'), {\"k\": None}]\nconst D: i64 = 0x1F\nE = A\nvar F = [\n    true,\n    nil,\n]\n",
                 vec!["A", "B", "C", "D", "E", "F"],
             ),
+            ("multi-line use then a declaration", "use a.{\n    a_fn,\n}\nfn f() -> i64:\n    1\n", vec!["f"]),
+            ("column-0 literal continuation","G = [\n1,\n]\nfn f() -> i64:\n    1\n", vec!["G", "f"]),
+            ("bracket inside quotes", "val A = \"(\"\nval B = ')'\nfn f() -> i64:\n    1\n", vec!["A", "B", "f"]),
+            // Measured: the JIT does not evaluate a class-level static at load.
+            (
+                "static member with a calling default",
+                "fn side() -> i64:\n    1\nclass C:\n    x: i64\n    static val X = side()\n",
+                vec!["side", "C"],
+            ),
             ("effect decorator and plain attribute", "@unsafe\n@inline\nfn f() -> i64:\n    1\n", vec!["f"]),
             ("decorated class", "@my_hook\nclass K:\n    x: i64\n", vec!["K"]),
             (
@@ -5044,6 +5096,10 @@ mod tests {
             ("constructor on a continuation line", "struct H:\n    x: i64 = side()\nG = [1,\n    H()]\n"),
             ("constructor of a class with a calling field default", "class A:\n    x: i64 = side()\nG = [A()]\n"),
             ("field default continuing onto a calling line", "struct H:\n    x: [i64] = [\n        side(),\n    ]\nG = H()\n"),
+            ("calling global continued at column 0", "fn side() -> i64:\n    1\nG = [\nside(),\n]\n"),
+            ("calling field default continued at member indent", "struct H:\n    x: [i64] = [\n    side(),\n    ]\nG = H()\n"),
+            ("calling field default continued at column 0", "struct H:\n    x: [i64] = [\nside(),\n]\nG = H()\n"),
+            ("bracket still open at the end", "G = [\n1,\n"),
             (
                 "field default constructing a hooked type",
                 "struct A:\n    x: i64 = side()\nstruct H:\n    a: A = A()\nG = H()\n",
