@@ -1205,3 +1205,48 @@ fn value_struct_to_any_param_is_rejected_in_safe_code_only() {
     assert_eq!(jit.code, Some(0), "unsafe keeps the old aliasing: {}", jit.stderr);
     assert_eq!(jit.stdout, "a=5\n");
 }
+
+/// A closure that only reads scalars from its parameter lets the call-site
+/// snapshot be freed after the call; every closure that returns, stores,
+/// captures or passes the parameter (or is itself reassigned or passed) keeps
+/// the snapshot, and the caller's value is never aliased either way.
+/// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+#[test]
+fn closure_snapshot_free_keeps_value_semantics() {
+    let prelude = "struct Memo:\n    length: i64\n\nvar STASH: [Memo] = []\n\nfn take(f) -> i64:\n    0\n\n";
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "closure_free_pos.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x.length\n    var acc = 0\n    var i = 0\n    while i < 5:\n        acc = acc + f(b)\n        i = i + 1\n    b.length = 4\n    print \"acc={acc} b={b.length} f={f(b)}\"\n",
+            "acc=15 b=4 f=4\n",
+        ),
+        (
+            "closure_free_returns.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x\n    var c = f(b)\n    c.length = 9\n    print \"c={c.length} b={b.length}\"\n",
+            "c=9 b=3\n",
+        ),
+        (
+            "closure_free_stores.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: STASH.push(x)\n    f(b)\n    b.length = 8\n    print \"s={STASH[0].length} b={b.length}\"\n",
+            "s=3 b=8\n",
+        ),
+        (
+            "closure_free_captured.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: (\\: x.length)()\n    b.length = 6\n    print \"r={f(b)}\"\n",
+            "r=6\n",
+        ),
+        (
+            "closure_free_reassigned.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    var f = \\x: x.length\n    f = \\y: y.length + 1\n    print \"r={f(b)} b={b.length}\"\n",
+            "r=4 b=3\n",
+        ),
+        (
+            "closure_free_passed.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x.length\n    val g = f\n    print \"r={f(b)} g={g(b)} b={b.length}\"\n",
+            "r=3 g=3 b=3\n",
+        ),
+    ];
+    for (name, main, expected) in cases {
+        assert_success_parity(name, &format!("{prelude}{main}"), expected);
+    }
+}

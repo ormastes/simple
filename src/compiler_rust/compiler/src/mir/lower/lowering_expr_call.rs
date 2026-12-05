@@ -1405,21 +1405,29 @@ impl<'a> MirLowerer<'a> {
             // The callee is unknown here, so it cannot copy for itself: a value
             // struct handed to an erased (`any` / unannotated) slot is
             // snapshotted by the caller, as the interpreter does at bind. The
-            // copy is owned by nobody afterwards (+1 block per call).
+            // copy is owned by nobody afterwards (+1 block per call) unless the
+            // closure provably only reads scalars from it (freed below).
             // Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+            // A snapshot that provably dies with the call is freed below
+            // (`StructReturnReleases::closure_snapshot_frees`).
+            let mut snapshots: Vec<(usize, VReg, TypeId)> = Vec::new();
             for (i, arg) in args.iter().enumerate() {
                 if signature_declared && param_types.get(i).is_some_and(|t| *t != TypeId::ANY) {
                     continue;
                 }
                 if let Some(reg) = arg_regs.get(i).copied() {
                     let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
-                    arg_regs[i] = self.copy_if_value_type(reg, arg_ty)?;
+                    let copy = self.copy_if_value_type(reg, arg_ty)?;
+                    if copy != reg {
+                        snapshots.push((i, copy, arg_ty));
+                    }
+                    arg_regs[i] = copy;
                 }
             }
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
             self.coerce_args_for_param_slots(&param_types, args, &mut arg_regs, true)?;
 
-            self.with_func(|func, current_block| {
+            let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::IndirectCall {
@@ -1432,7 +1440,24 @@ impl<'a> MirLowerer<'a> {
                     signature_declared,
                 });
                 dest
-            })
+            })?;
+            // The snapshot of a closure that only reads scalars from its
+            // parameter has no holder once the call returned
+            // (`returned_struct_free::plan_closure_snapshot_frees`).
+            if let Some(positions) = self
+                .struct_return_releases
+                .closure_snapshot_frees
+                .get(&(callee as *const HirExpr as usize))
+                .cloned()
+            {
+                for (i, copy, ty) in snapshots {
+                    if positions.contains(&i) {
+                        let inner = self.entry_copy_deep_value_fields(ty);
+                        self.emit_guarded_struct_free_with_inner(copy, ty, &inner)?;
+                    }
+                }
+            }
+            Ok(dest)
         }
     }
 }
