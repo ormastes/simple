@@ -992,9 +992,29 @@ separators or `..` and equal comparisons are rejected without publishing.
     10.5 px item makes a 10.5 px line, the next line starts there, an
     auto-height container ends on it). The GPU adapter also fences
     `align-self: center | flex-end | end`.
-    Still open: a non-flexing column item with both `flex-basis` and
-    `height` uses its height (Chrome: the flex-basis; whole px too, base
-    behaviour); a `flex:1` item whose exact share is under 1 px is 1 px.
+    (The two cases left open here are taken up in round 3 below.)
+  - Round 3 (gridres/fy, 8050 / 131000 -> 0 / 0, ACs 19-20): a column
+    item that is not flexed is its definite `flex-basis` high, not its
+    `height` (`flex:0 0 20px;height:30px` is 20 px; this was wrong for
+    whole px too). When the base fractions push the bases past the main
+    size the growers SHRINK by flex-shrink x base (two
+    `height:10.75px;flex-grow:1` in 21 px are 10.5 each) instead of
+    clamping the share to 0 and still adding the fractions. The k = 1
+    target fixup needs a definite `height`; an item that could not take
+    its exact target carries its own half px. A percent height of an
+    ABSOLUTE box is exact (`absolute_child_style`: 50% / 25% of 61 px are
+    30.5 / 15.25). The GPU adapter's `align-self` fence is limited to flex
+    items.
+    Measured, NOT fixed (gridres/fz): a `flex:1` item whose content is
+    taller than its share keeps its content height but the siblings do not
+    give the space back (auto minimum, Flexbox 9.7 freeze loop;
+    `col_flex_shrink_floor_h` knows no min-content for element children):
+    0 / 4800. A `flex:1` item with an exact share under 1 px is 1 px
+    (`style_with_height(.., 0)` means auto): 200 / 1600; Chrome paints it
+    1 px at 1x too, from the rounded top. `align-content: stretch` with an
+    AUTO-height item taller than its estimated line shares the free space
+    from the estimate (line 2 at 29.75, Chrome 31.25): 180 / 3600; it
+    needs the items measured before the share.
   Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
   1x / 4x:
 
