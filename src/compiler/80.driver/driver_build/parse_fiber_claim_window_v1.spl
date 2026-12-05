@@ -30,3 +30,41 @@ pub fn parse_fiber_claim_ring_window_v1(paths: [text], ring_offset: i64, steps_d
         if claim(paths[pos]):
             indices.push(pos)
     ParseFiberClaimWindowV1(indices: indices, next_index: next_step)
+
+# Carbon LPT (Longest-Processing-Time-First) index permutation: orders `indices`
+# by descending `weights[idx]` (tie-broken by smaller index) so heavy source
+# files enter the fiber scheduler first instead of straggling at the tail.
+# reason: flat dense i64 index/weight arrays matching Carbon DOD scheduler API
+@allow(primitive_api)
+pub fn parse_fiber_order_lpt_indices_v1(indices: [i64], weights: [i64]) -> [i64]:
+    val n = indices.len()
+    if n <= 1: return indices
+    var out: [i64] = []
+    for idx in indices: out.push(idx)
+    var i = 1
+    while i < n:
+        val key = out[i]
+        val key_w = if key >= 0 and key < weights.len(): weights[key] else: 0
+        var j = i - 1
+        while j >= 0:
+            val cur = out[j]
+            val cur_w = if cur >= 0 and cur < weights.len(): weights[cur] else: 0
+            val move_right = (cur_w < key_w) or (cur_w == key_w and cur > key)
+            if move_right:
+                out[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        out[j + 1] = key
+        i = i + 1
+    out
+
+# Claim a ring window and return indices ordered LPT (heaviest file first).
+# reason: mirrors parse_fiber_claim_ring_window_v1 with parallel byte-weight slice
+@allow(primitive_api)
+pub fn parse_fiber_claim_lpt_window_v1(paths: [text], weights: [i64], ring_offset: i64,
+        steps_done: i64, claim: fn(text) -> bool) -> ParseFiberClaimWindowV1:
+    val raw = parse_fiber_claim_ring_window_v1(paths, ring_offset, steps_done, claim)
+    ParseFiberClaimWindowV1(
+        indices: parse_fiber_order_lpt_indices_v1(raw.indices, weights),
+        next_index: raw.next_index)

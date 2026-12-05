@@ -30,7 +30,7 @@
 #                  for i in run.take_parse_requests(): ...; run.parse_done(i, tldr, err)
 #                  for key in run.take_fill_requests(): ...; run.module_loaded(key) / module_failed
 
-use std.common.task_runner.fiber_scheduler.{FiberSchedV1, FiberStepV1, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_abort, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_all_done, fiber_sched_runnable_count, fiber_step_done, fiber_step_yield, fiber_step_park}
+use std.common.task_runner.fiber_scheduler.{FiberSchedV1, FiberStepV1, FiberLaneCapsV1, fiber_lane_caps_unlimited, fiber_sched_new, fiber_sched_with_lanes, fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_sort_pending_lpt, fiber_sched_reclassify, fiber_sched_admit, fiber_sched_abort, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_all_done, fiber_sched_runnable_count, fiber_sched_carbon_receipt_sdn, fiber_step_done, fiber_step_yield, fiber_step_park, FIBER_WORK_IO_FILE, FIBER_WORK_IO_CACHE, FIBER_WORK_CPU_PARSE, FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET}
 use std.nogc_async_mut.fiber.io_reactor.{FiberIoReactorV1, fiber_io_new, fiber_io_close, fiber_io_submit_open, fiber_io_submit_read, fiber_io_submit_close, fiber_io_ready, fiber_io_result, fiber_io_data, fiber_io_forget, fiber_io_pump}
 use std.nogc_sync_mut.io_runtime.{file_size}
 use compiler.driver.cache.reader.tldr_table_v1.{TldrTableV1, TldrAsyncErrorV1}
@@ -51,13 +51,34 @@ val FILE_FIBER_PARSE: i64 = 2
 val FILE_FIBER_PUBLISH: i64 = 3
 val FILE_FIBER_DEPS: i64 = 4
 val FILE_FIBER_DONE: i64 = 5
+val FILE_FIBER_CACHE_CHECK: i64 = 6
+val FILE_FIBER_NET_FETCH: i64 = 7
+val FILE_FIBER_LOWER: i64 = 8
 
 # Park tokens live above every IO op id: module published / host parse done /
-# outside-run module filled.
+# outside-run module filled / cache check / net fetch / lowering.
 val FILE_FIBER_MODULE_TOKEN_BASE: i64 = 1000000000
 val FILE_FIBER_PARSE_TOKEN_BASE: i64 = 2000000000
 val FILE_FIBER_OUTSIDE_TOKEN_BASE: i64 = 3000000000
 val FILE_FIBER_TLDR_WAIT_TOKEN_BASE: i64 = 4000000000
+val FILE_FIBER_CACHE_TOKEN_BASE: i64 = 5000000000
+val FILE_FIBER_NET_TOKEN_BASE: i64 = 6000000000
+val FILE_FIBER_LOWER_TOKEN_BASE: i64 = 7000000000
+
+struct CarbonFileFiberOptionsV1:
+    enable_cache_check: bool
+    enable_net_fetch: bool
+    enable_lower: bool
+    sort_lpt: bool
+    lane_caps: FiberLaneCapsV1
+
+fn carbon_file_fiber_options_default() -> CarbonFileFiberOptionsV1:
+    CarbonFileFiberOptionsV1(
+        enable_cache_check: false,
+        enable_net_fetch: false,
+        enable_lower: false,
+        sort_lpt: false,
+        lane_caps: fiber_lane_caps_unlimited())
 
 struct FileFiberEntryV1:
     module_key: text
@@ -101,6 +122,21 @@ class FileFiberRunV1:
     parse_acknowledged: [bool]
     fill_dispatched: [text]
     fill_acknowledged: [text]
+    # Carbon full-pipeline async stages: local cache check, remote/net fetch, lowering.
+    enable_cache_check: bool
+    enable_net_fetch: bool
+    enable_lower: bool
+    cache_requests: [i64]
+    cache_dispatched: [bool]
+    cache_acknowledged: [bool]
+    cache_hits: i64
+    net_requests: [i64]
+    net_dispatched: [bool]
+    net_acknowledged: [bool]
+    net_hits: i64
+    lower_requests: [i64]
+    lower_dispatched: [bool]
+    lower_acknowledged: [bool]
 
     fn _index_of_key(key: text) -> i64:
         for i in 0..self.entries.len():
@@ -133,7 +169,16 @@ class FileFiberRunV1:
         if self.closed: return fiber_step_done()
         val e = self.entries[i]
         val st = self.stage[i]
+        if st == FILE_FIBER_CACHE_CHECK:
+            self.sched = fiber_sched_reclassify(self.sched, i, FIBER_WORK_IO_CACHE)
+            self.cache_requests = self.cache_requests.push(i)
+            return fiber_step_park(FILE_FIBER_CACHE_TOKEN_BASE + i)
+        if st == FILE_FIBER_NET_FETCH:
+            self.sched = fiber_sched_reclassify(self.sched, i, FIBER_WORK_NET)
+            self.net_requests = self.net_requests.push(i)
+            return fiber_step_park(FILE_FIBER_NET_TOKEN_BASE + i)
         if st == FILE_FIBER_OPEN:
+            self.sched = fiber_sched_reclassify(self.sched, i, FIBER_WORK_IO_FILE)
             val sub = fiber_io_submit_open(self.reactor, e.path)
             self.reactor = sub.reactor
             if sub.op <= 0: return self._fail(i, "open submit failed: {e.path}")
@@ -162,6 +207,11 @@ class FileFiberRunV1:
                 self.reactor = fiber_io_submit_close(self.reactor, self.fd[i]).reactor
                 self.op[i] = 0
                 if n < 0: return self._fail(i, "read failed ({n}): {e.path}")
+            val parse_cls = if self.sched.heavy_threshold_bytes > 0 and e.est_bytes >= self.sched.heavy_threshold_bytes:
+                FIBER_WORK_HEAVY
+            else:
+                FIBER_WORK_CPU_PARSE
+            self.sched = fiber_sched_reclassify(self.sched, i, parse_cls)
             self.parse_requests = self.parse_requests.push(i)
             return fiber_step_park(FILE_FIBER_PARSE_TOKEN_BASE + i)
         if st == FILE_FIBER_PUBLISH:
@@ -218,10 +268,155 @@ class FileFiberRunV1:
                     val _pending = self.table.deref(self.table.handle(key, ""))
                 self.dep_parks = self.dep_parks + 1
                 return fiber_step_park(FILE_FIBER_OUTSIDE_TOKEN_BASE + o)
+            if self.enable_lower:
+                self.stage[i] = FILE_FIBER_LOWER
+                val lower_cls = if self.sched.heavy_threshold_bytes > 0 and e.est_bytes >= self.sched.heavy_threshold_bytes:
+                    FIBER_WORK_HEAVY
+                else:
+                    FIBER_WORK_CPU_LOWER
+                self.sched = fiber_sched_reclassify(self.sched, i, lower_cls)
+                self.lower_requests = self.lower_requests.push(i)
+                return fiber_step_park(FILE_FIBER_LOWER_TOKEN_BASE + i)
+            self.stage[i] = FILE_FIBER_DONE
+            self.done_order = self.done_order.push(i)
+            return fiber_step_done()
+        if st == FILE_FIBER_LOWER:
             self.stage[i] = FILE_FIBER_DONE
             self.done_order = self.done_order.push(i)
             return fiber_step_done()
         fiber_step_done()
+
+    me take_cache_check_requests() -> [i64]:
+        if self.closed: return []
+        val out = self.cache_requests
+        self.cache_requests = []
+        for i in out:
+            if i >= 0 and i < self.cache_dispatched.len() and not self.cache_dispatched[i]:
+                self.cache_dispatched[i] = true
+        out
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cache_check_done", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me cache_check_done(i: i64, hit: bool, cached_tldr: text, error: text):
+        """Host result of async local cache check: hit skips disk read & parse."""
+        if self.closed or i < 0 or i >= self.cache_dispatched.len(): return
+        if not self.cache_dispatched[i] or self.cache_acknowledged[i]: return
+        self.cache_acknowledged[i] = true
+        if error != "":
+            self.error[i] = error
+            self.stage[i] = FILE_FIBER_DONE
+            if self.tldr_async_enabled:
+                unsafe(capabilities: [ffi]):
+                    val bridge = self.tldr_bridge.unwrap()
+                    match bridge.fail(self.table, self.entries[i].module_key, self.error[i]):
+                        case Err(why):
+                            self.error[i] = "{self.error[i]}; async failure publication failed: {why}"
+                            self.close_error = self.error[i]
+                        case Ok(_): ()
+            self.sched = fiber_sched_wake(self.sched, FILE_FIBER_MODULE_TOKEN_BASE + i)
+            self.sched = fiber_sched_wake(self.sched, FILE_FIBER_CACHE_TOKEN_BASE + i)
+            return
+        if hit and cached_tldr != "":
+            self.cache_hits = self.cache_hits + 1
+            self.tldr[i] = cached_tldr
+            self.stage[i] = FILE_FIBER_PUBLISH
+            if self.tldr_async_enabled:
+                unsafe(capabilities: [ffi]):
+                    val bridge = self.tldr_bridge.unwrap()
+                    match bridge.publish(self.table, self.entries[i].module_key, cached_tldr):
+                        case Err(pub_err):
+                            self.error[i] = "async TLDR publication failed: {pub_err}"
+                            self.stage[i] = FILE_FIBER_DONE
+                            match bridge.fail(self.table, self.entries[i].module_key, self.error[i]):
+                                case Err(fail_err):
+                                    self.error[i] = "{self.error[i]}; failure publication failed: {fail_err}"
+                                    self.close_error = self.error[i]
+                                case Ok(_): ()
+                        case Ok(_): ()
+            self.sched = fiber_sched_wake(self.sched, FILE_FIBER_CACHE_TOKEN_BASE + i)
+            return
+        if self.enable_net_fetch:
+            self.stage[i] = FILE_FIBER_NET_FETCH
+        else:
+            self.stage[i] = if self.source[i] != "": FILE_FIBER_PARSE else: FILE_FIBER_OPEN
+        self.sched = fiber_sched_wake(self.sched, FILE_FIBER_CACHE_TOKEN_BASE + i)
+
+    me take_net_fetch_requests() -> [i64]:
+        if self.closed: return []
+        val out = self.net_requests
+        self.net_requests = []
+        for i in out:
+            if i >= 0 and i < self.net_dispatched.len() and not self.net_dispatched[i]:
+                self.net_dispatched[i] = true
+        out
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in net_fetch_done", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+    me net_fetch_done(i: i64, hit: bool, remote_tldr: text, error: text):
+        """Host result of async remote/network cache probe."""
+        if self.closed or i < 0 or i >= self.net_dispatched.len(): return
+        if not self.net_dispatched[i] or self.net_acknowledged[i]: return
+        self.net_acknowledged[i] = true
+        if error != "":
+            self.error[i] = error
+            self.stage[i] = FILE_FIBER_DONE
+            if self.tldr_async_enabled:
+                unsafe(capabilities: [ffi]):
+                    val bridge = self.tldr_bridge.unwrap()
+                    match bridge.fail(self.table, self.entries[i].module_key, self.error[i]):
+                        case Err(why):
+                            self.error[i] = "{self.error[i]}; async failure publication failed: {why}"
+                            self.close_error = self.error[i]
+                        case Ok(_): ()
+            self.sched = fiber_sched_wake(self.sched, FILE_FIBER_MODULE_TOKEN_BASE + i)
+            self.sched = fiber_sched_wake(self.sched, FILE_FIBER_NET_TOKEN_BASE + i)
+            return
+        if hit and remote_tldr != "":
+            self.net_hits = self.net_hits + 1
+            self.tldr[i] = remote_tldr
+            self.stage[i] = FILE_FIBER_PUBLISH
+            if self.tldr_async_enabled:
+                unsafe(capabilities: [ffi]):
+                    val bridge = self.tldr_bridge.unwrap()
+                    match bridge.publish(self.table, self.entries[i].module_key, remote_tldr):
+                        case Err(pub_err):
+                            self.error[i] = "async TLDR publication failed: {pub_err}"
+                            self.stage[i] = FILE_FIBER_DONE
+                            match bridge.fail(self.table, self.entries[i].module_key, self.error[i]):
+                                case Err(fail_err):
+                                    self.error[i] = "{self.error[i]}; failure publication failed: {fail_err}"
+                                    self.close_error = self.error[i]
+                                case Ok(_): ()
+                        case Ok(_): ()
+            self.sched = fiber_sched_wake(self.sched, FILE_FIBER_NET_TOKEN_BASE + i)
+            return
+        self.stage[i] = if self.source[i] != "": FILE_FIBER_PARSE else: FILE_FIBER_OPEN
+        self.sched = fiber_sched_wake(self.sched, FILE_FIBER_NET_TOKEN_BASE + i)
+
+    me take_lower_requests() -> [i64]:
+        if self.closed: return []
+        val out = self.lower_requests
+        self.lower_requests = []
+        for i in out:
+            if i >= 0 and i < self.lower_dispatched.len() and not self.lower_dispatched[i]:
+                self.lower_dispatched[i] = true
+        out
+
+    me lower_done(i: i64, error: text):
+        """Host result of async HIR/MIR lowering stage for fiber `i`."""
+        if self.closed or i < 0 or i >= self.lower_dispatched.len(): return
+        if not self.lower_dispatched[i] or self.lower_acknowledged[i]: return
+        self.lower_acknowledged[i] = true
+        if error != "":
+            self.error[i] = error
+            self.stage[i] = FILE_FIBER_DONE
+        self.sched = fiber_sched_wake(self.sched, FILE_FIBER_LOWER_TOKEN_BASE + i)
+
+    fn carbon_receipt_sdn() -> text:
+        var out = fiber_sched_carbon_receipt_sdn(self.sched)
+        out = out + "cache_hits: {self.cache_hits}\n"
+        out = out + "net_hits: {self.net_hits}\n"
+        out = out + "dep_parks: {self.dep_parks}\n"
+        out = out + "done_count: {self.done_order.len()}\n"
+        out
 
     me take_parse_requests() -> [i64]:
         if self.closed: return []
@@ -301,41 +496,50 @@ class FileFiberRunV1:
         self.async_fut = keep_fut
         out
 
-    fn external_work_count() -> i64:
-        var outstanding_callbacks = 0
+    fn _carbon_outstanding_callbacks() -> i64:
+        var n = 0
         for i in 0..self.parse_dispatched.len():
-            if self.parse_dispatched[i] and not self.parse_acknowledged[i]:
-                outstanding_callbacks = outstanding_callbacks + 1
+            if self.parse_dispatched[i] and not self.parse_acknowledged[i]: n = n + 1
+        for i in 0..self.cache_dispatched.len():
+            if self.cache_dispatched[i] and not self.cache_acknowledged[i]: n = n + 1
+        for i in 0..self.net_dispatched.len():
+            if self.net_dispatched[i] and not self.net_acknowledged[i]: n = n + 1
+        for i in 0..self.lower_dispatched.len():
+            if self.lower_dispatched[i] and not self.lower_acknowledged[i]: n = n + 1
+        n
+
+    fn _carbon_queued_requests() -> i64:
+        self.parse_requests.len() + self.cache_requests.len() +
+            self.net_requests.len() + self.lower_requests.len()
+
+    fn external_work_count() -> i64:
+        val outstanding_callbacks = self._carbon_outstanding_callbacks()
         var outstanding_fills = 0
         for key in self.fill_dispatched:
             if not self.fill_acknowledged.contains(key): outstanding_fills = outstanding_fills + 1
         val bridge_work = if self.tldr_async_enabled:
             self.tldr_bridge.unwrap().pending_work()
         else: 0
-        self.reactor.in_flight + self.parse_requests.len() + self.table.fill_queue.len() +
+        self.reactor.in_flight + self._carbon_queued_requests() + self.table.fill_queue.len() +
             self.async_idx.len() + self.async_done.len() + outstanding_callbacks + outstanding_fills + bridge_work
 
     fn host_work_inflight() -> bool:
         if self.reactor.in_flight > 0 or self.async_idx.len() > 0 or self.async_done.len() > 0:
             return true
-        for i in 0..self.parse_dispatched.len():
-            if self.parse_dispatched[i] and not self.parse_acknowledged[i]: return true
+        if self._carbon_outstanding_callbacks() > 0: return true
         for key in self.fill_dispatched:
             if not self.fill_acknowledged.contains(key): return true
         false
 
     fn scheduler_external_work_count() -> i64:
-        var outstanding_callbacks = 0
-        for i in 0..self.parse_dispatched.len():
-            if self.parse_dispatched[i] and not self.parse_acknowledged[i]:
-                outstanding_callbacks = outstanding_callbacks + 1
+        val outstanding_callbacks = self._carbon_outstanding_callbacks()
         var outstanding_fills = 0
         for key in self.fill_dispatched:
             if not self.fill_acknowledged.contains(key): outstanding_fills = outstanding_fills + 1
         val bridge_work = if self.tldr_async_enabled:
             self.tldr_bridge.unwrap().deliverable_work()
         else: 0
-        self.reactor.in_flight + self.parse_requests.len() + self.table.fill_queue.len() +
+        self.reactor.in_flight + self._carbon_queued_requests() + self.table.fill_queue.len() +
             self.async_idx.len() + self.async_done.len() + outstanding_callbacks + outstanding_fills + bridge_work
 
     me take_fill_requests() -> [text]:
@@ -408,7 +612,7 @@ class FileFiberRunV1:
                 val result = self.step(pick.fiber, imports_of)
                 self.sched.external_inflight = self.scheduler_external_work_count()
                 self.sched = fiber_sched_complete(self.sched, w, pick.fiber, result)
-        val wait_ms = if fiber_sched_runnable_count(self.sched) > 0 or self.parse_requests.len() > 0 or self.async_done.len() > 0: 0 else: 50
+        val wait_ms = if fiber_sched_runnable_count(self.sched) > 0 or self._carbon_queued_requests() > 0 or self.async_done.len() > 0: 0 else: 50
         val pump = fiber_io_pump(self.reactor, self.sched, wait_ms)
         self.reactor = pump.reactor
         self.sched = pump.sched
@@ -448,8 +652,9 @@ class FileFiberRunV1:
                 self.stage[i] = FILE_FIBER_DONE
         self.sched = fiber_sched_abort(self.sched)
 
-fn file_fiber_begin_v1(entries: [FileFiberEntryV1], worker_sockets: [i64], budget: i64) -> FileFiberRunV1:
-    var sched = fiber_sched_new(worker_sockets, budget)
+fn file_fiber_begin_carbon_v1(entries: [FileFiberEntryV1], worker_sockets: [i64],
+        budget: i64, opts: CarbonFileFiberOptionsV1) -> FileFiberRunV1:
+    var sched = fiber_sched_with_lanes(fiber_sched_new(worker_sockets, budget), opts.lane_caps)
     var stage: [i64] = []
     # One fresh array per field: arrays are shared references in compiled
     # code, so `tldr: texts, error: texts` aliased the two and every
@@ -461,9 +666,31 @@ fn file_fiber_begin_v1(entries: [FileFiberEntryV1], worker_sockets: [i64], budge
     var sources: [text] = []
     var parse_dispatched: [bool] = []
     var parse_acknowledged: [bool] = []
+    var cache_dispatched: [bool] = []
+    var cache_acknowledged: [bool] = []
+    var net_dispatched: [bool] = []
+    var net_acknowledged: [bool] = []
+    var lower_dispatched: [bool] = []
+    var lower_acknowledged: [bool] = []
     for e in entries:
-        sched = fiber_sched_submit(sched, e.est_bytes)
-        stage = stage.push(if e.content != "": FILE_FIBER_PARSE else: FILE_FIBER_OPEN)
+        val initial_stage = if opts.enable_cache_check:
+            FILE_FIBER_CACHE_CHECK
+        elif opts.enable_net_fetch:
+            FILE_FIBER_NET_FETCH
+        elif e.content != "":
+            FILE_FIBER_PARSE
+        else:
+            FILE_FIBER_OPEN
+        val initial_cls = if initial_stage == FILE_FIBER_CACHE_CHECK:
+            FIBER_WORK_IO_CACHE
+        elif initial_stage == FILE_FIBER_NET_FETCH:
+            FIBER_WORK_NET
+        elif initial_stage == FILE_FIBER_OPEN:
+            FIBER_WORK_IO_FILE
+        else:
+            FIBER_WORK_CPU_PARSE
+        sched = fiber_sched_submit_in_lane(sched, e.est_bytes, initial_cls)
+        stage = stage.push(initial_stage)
         ops = ops.push(0)
         fds = fds.push(0)
         tldrs = tldrs.push("")
@@ -471,13 +698,32 @@ fn file_fiber_begin_v1(entries: [FileFiberEntryV1], worker_sockets: [i64], budge
         sources = sources.push(e.content)
         parse_dispatched = parse_dispatched.push(false)
         parse_acknowledged = parse_acknowledged.push(false)
+        cache_dispatched = cache_dispatched.push(false)
+        cache_acknowledged = cache_acknowledged.push(false)
+        net_dispatched = net_dispatched.push(false)
+        net_acknowledged = net_acknowledged.push(false)
+        lower_dispatched = lower_dispatched.push(false)
+        lower_acknowledged = lower_acknowledged.push(false)
+    if opts.sort_lpt:
+        sched = fiber_sched_sort_pending_lpt(sched)
     FileFiberRunV1(entries: entries, stage: stage, op: ops, fd: fds, source: sources,
         tldr: tldrs, error: errs, done_order: [], parse_requests: [], outside_keys: [],
         outside_error: [], table: TldrTableV1.create(), reactor: fiber_io_new(64), sched: sched,
         dep_parks: 0, fills: 0, async_idx: [], async_fut: [], async_done: [], async_parks: 0,
         tldr_bridge: None, tldr_async_enabled: false, closed: false, close_error: "",
         parse_dispatched: parse_dispatched, parse_acknowledged: parse_acknowledged,
-        fill_dispatched: [], fill_acknowledged: [])
+        fill_dispatched: [], fill_acknowledged: [],
+        enable_cache_check: opts.enable_cache_check,
+        enable_net_fetch: opts.enable_net_fetch,
+        enable_lower: opts.enable_lower,
+        cache_requests: [], cache_dispatched: cache_dispatched, cache_acknowledged: cache_acknowledged,
+        cache_hits: 0,
+        net_requests: [], net_dispatched: net_dispatched, net_acknowledged: net_acknowledged,
+        net_hits: 0,
+        lower_requests: [], lower_dispatched: lower_dispatched, lower_acknowledged: lower_acknowledged)
+
+fn file_fiber_begin_v1(entries: [FileFiberEntryV1], worker_sockets: [i64], budget: i64) -> FileFiberRunV1:
+    file_fiber_begin_carbon_v1(entries, worker_sockets, budget, carbon_file_fiber_options_default())
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_fiber_begin_tldr_async_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn file_fiber_begin_tldr_async_v1(entries: [FileFiberEntryV1], worker_sockets: [i64],
@@ -618,6 +864,9 @@ fn file_fiber_abort_tldr_async_v1(run: FileFiberRunV1, reason: text) -> Result<b
     # Only queued, undispatched callbacks may be discarded. Dispatched work
     # above remains live until its real completion callback acknowledges it.
     run.parse_requests = []
+    run.cache_requests = []
+    run.net_requests = []
+    run.lower_requests = []
     run.table.fill_queue = []
     val failure = if reason != "": reason else: "FileFiber async abort"
     unsafe(capabilities: [ffi]):
@@ -715,8 +964,10 @@ fn file_fiber_run_tldr_async_v1<R: SourceReader>(entries: [FileFiberEntryV1], re
     Ok(run)
 
 export FileFiberEntryV1, FileFiberRunV1, FileFiberAsyncDoneV1
-export file_fiber_begin_v1, file_fiber_begin_tldr_async_v1, file_fiber_finished_v1, file_fiber_end_v1
+export CarbonFileFiberOptionsV1, carbon_file_fiber_options_default
+export file_fiber_begin_v1, file_fiber_begin_carbon_v1, file_fiber_begin_tldr_async_v1, file_fiber_finished_v1, file_fiber_end_v1
 export file_fiber_try_end_tldr_async_v1, file_fiber_abort_tldr_async_v1
 export file_fiber_run_v1, file_fiber_run_async_v1, file_fiber_run_tldr_async_v1
 export FILE_FIBER_OPEN, FILE_FIBER_READ, FILE_FIBER_PARSE, FILE_FIBER_PUBLISH, FILE_FIBER_DEPS, FILE_FIBER_DONE
-export FILE_FIBER_TLDR_WAIT_TOKEN_BASE
+export FILE_FIBER_CACHE_CHECK, FILE_FIBER_NET_FETCH, FILE_FIBER_LOWER
+export FILE_FIBER_TLDR_WAIT_TOKEN_BASE, FILE_FIBER_CACHE_TOKEN_BASE, FILE_FIBER_NET_TOKEN_BASE, FILE_FIBER_LOWER_TOKEN_BASE

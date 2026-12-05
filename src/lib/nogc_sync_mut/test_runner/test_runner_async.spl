@@ -27,6 +27,9 @@ use std.common.task_runner.execution_schedule.{TaskExecutionScheduleV1,
     task_execution_host_active_v1, task_execution_dispatch_v1,
     task_execution_reap_v1, task_execution_finish_v1,
     task_execution_spawn_denied_v1, task_execution_block_v1}
+use std.common.task_runner.fiber_scheduler.{
+    CarbonProcessPoolConfigV1, CarbonProcessPoolV1,
+    carbon_pool_config_default, carbon_pool_new}
 
 use std.io_runtime.{thread_sleep, getpid}
 use std.nogc_sync_mut.test_runner.worker_memory.{sample_worker_memory, worker_memory_can_spawn, worker_memory_supported, WORKER_MEMORY_SAMPLE_INTERVAL_US}
@@ -44,6 +47,42 @@ struct AsyncTestRun:
     timeout_ms: i64
     inventory_index: i64 = -1
     evidence_file: text = ""
+    dedicated_retry: bool = false
+    attempt: i64 = 1
+
+fn _test_exit_is_crash_v1(exit_code: i64, result: TestFileResult) -> bool:
+    """Detect process crash exits (signal >= 128, negative non-timeout exit, or
+    runtime abort/segfault) eligible for dedicated isolated process failover."""
+    if result.timed_out:
+        return false
+    if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):
+        return false
+    if exit_code >= 128 or (exit_code < 0 and exit_code != -2):
+        return true
+    val lower = result.error.lower()
+    if lower.contains("segmentation fault") or lower.contains("sigsegv") or lower.contains("sigabrt") or lower.contains("access violation") or lower.contains("crashed"):
+        return true
+    false
+
+fn test_runner_carbon_pool_begin_v1(files: [text], pool_size: i64,
+        fibers_per_process: i64) -> CarbonProcessPoolV1:
+    """Initialize a Carbon multi-process + multi-fiber test pool with LPT
+    heavy-spec-first ordering and dedicated-process crash failover."""
+    val env_fibers = (env_get("SIMPLE_TEST_POOL_FIBERS") ?? "").to_i64() ?? 0
+    val fibers = if fibers_per_process > 0:
+        fibers_per_process
+    elif env_fibers > 0:
+        env_fibers
+    else:
+        4
+    var cfg = carbon_pool_config_default(pool_size, fibers)
+    if (env_get("SIMPLE_TEST_CRASH_FAILOVER") ?? "1") == "0":
+        cfg.max_item_retries = 0
+    var weights: [i64] = []
+    for path in files:
+        val sz = if file_exists(path): file_size(path) else: 0
+        weights.push(if sz > 0: sz else: 1)
+    carbon_pool_new(cfg, weights)
 
 struct ScheduledAsyncTestResultV1:
     schedule: TaskExecutionScheduleV1
@@ -424,6 +463,10 @@ fn run_tests_parallel_with_monitoring(
         eligible.push(true)
     var schedule = task_execution_schedule_v1(statuses, host_ids)
     var active_runs: [AsyncTestRun] = []
+    var dedicated_failover_queue: [i64] = []
+    var dedicated_runs: [AsyncTestRun] = []
+    val crash_failover_enabled = (env_get("SIMPLE_TEST_CRASH_FAILOVER") ?? "1") != "0"
+    var dedicated_failovers_count = 0
     var poll_iteration = 0
     var admission_started = time_now_unix_micros()
     var admission_blocked = false
@@ -463,7 +506,7 @@ fn run_tests_parallel_with_monitoring(
     if worker_budget_kib > 0:
         print "  [parallel] Aggregate worker admission: {options.worker_memory_mb} MiB (CPU budget unchanged)"
 
-    while (not admission_blocked and schedule.next_pending < files.len()) or active_runs.len() > 0:
+    while (not admission_blocked and (schedule.next_pending < files.len() or dedicated_failover_queue.len() > 0)) or active_runs.len() > 0 or dedicated_runs.len() > 0:
         signal_dispatch_pending()
         if schedule.error != "":
             admission_blocked = true
@@ -534,7 +577,31 @@ fn run_tests_parallel_with_monitoring(
             memory_charged_kib = memory_charged_kib + memory_reserve_kib
             poll_iteration = 0
 
-        # Check for timeouts and completions
+        # Launch crash-isolated dedicated failover processes (1 process = 1 test)
+        # without blocking healthy pooled workers.
+        while not admission_blocked and dedicated_failover_queue.len() > 0 and (active_runs.len() + dedicated_runs.len()) < dynamic_max_workers:
+            if (active_runs.len() + dedicated_runs.len()) > 0 and proc_slot_active() >= proc_slot_max():
+                break
+            val retry_idx = dedicated_failover_queue[0]
+            var rest_ded: [i64] = []
+            var d_pos = 1
+            while d_pos < dedicated_failover_queue.len():
+                rest_ded.push(dedicated_failover_queue[d_pos])
+                d_pos = d_pos + 1
+            dedicated_failover_queue = rest_ded
+            var ded_run = spawn_async_test(files[retry_idx], options, retry_idx)
+            if ded_run.pid == -3:
+                cleanup_temp_files(stdout_file: ded_run.stdout_file, stderr_file: ded_run.stderr_file)
+                var requeued: [i64] = [retry_idx]
+                for q_id in dedicated_failover_queue: requeued.push(q_id)
+                dedicated_failover_queue = requeued
+                break
+            ded_run.dedicated_retry = true
+            ded_run.attempt = 2
+            dedicated_runs.push(ded_run)
+            poll_iteration = 0
+
+        # Check for timeouts and completions (pooled runs)
         var new_runs: [AsyncTestRun] = []
         val current_time = time_now_unix_micros()
         var had_completion = false
@@ -550,7 +617,13 @@ fn run_tests_parallel_with_monitoring(
                 if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):
                     admission_blocked = true
                     admission_reason = result.error
-                results[run.inventory_index] = Some(result)
+                    results[run.inventory_index] = Some(result)
+                elif crash_failover_enabled and not run.dedicated_retry and _test_exit_is_crash_v1(exit_code, result):
+                    dedicated_failovers_count = dedicated_failovers_count + 1
+                    print "  [parallel] crash failover #{dedicated_failovers_count}: {run.file_path} (exit={exit_code}) -> restarting in dedicated isolated process"
+                    dedicated_failover_queue.push(run.inventory_index)
+                else:
+                    results[run.inventory_index] = Some(result)
                 had_completion = true
                 continue
 
@@ -568,12 +641,32 @@ fn run_tests_parallel_with_monitoring(
                 new_runs.push(run)
 
         active_runs = new_runs
+
+        # Check for timeouts and completions (dedicated crash-failover processes)
+        var next_ded_runs: [AsyncTestRun] = []
+        for ded_run in dedicated_runs:
+            val exit_code = poll_tracked_process(ded_run.pid)
+            if exit_code != -2:
+                val ded_result = collect_async_result(ded_run, exit_code, false)
+                val _persisted = persist_collected_result(receipt_directory, ded_result, ded_run.inventory_index, ded_run.pid, exit_code, false, ded_run.stdout_file, ded_run.stderr_file, ded_run.evidence_file)
+                results[ded_run.inventory_index] = Some(ded_result)
+                had_completion = true
+                continue
+            val elapsed_ms = (current_time - ded_run.start_time) / 1000
+            if elapsed_ms > ded_run.timeout_ms:
+                val ded_result = collect_async_result(ded_run, -2, true)
+                val _persisted = persist_collected_result(receipt_directory, ded_result, ded_run.inventory_index, ded_run.pid, -2, true, ded_run.stdout_file, ded_run.stderr_file, ded_run.evidence_file)
+                results[ded_run.inventory_index] = Some(ded_result)
+                had_completion = true
+            else:
+                next_ded_runs.push(ded_run)
+        dedicated_runs = next_ded_runs
         if schedule.error != "":
             admission_blocked = true
             admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
-        if active_runs.len() > 0 or had_completion:
+        if active_runs.len() > 0 or dedicated_runs.len() > 0 or had_completion:
             admission_started = current_time
-        elif not admission_blocked and schedule.next_pending < files.len() and (current_time - admission_started) / 1000 >= admission_timeout_ms:
+        elif not admission_blocked and (schedule.next_pending < files.len() or dedicated_failover_queue.len() > 0) and (current_time - admission_started) / 1000 >= admission_timeout_ms:
             # Admission has its own finite deadline even when another owner
             # holds every process slot and this pool has nothing to poll.
             admission_blocked = true
@@ -586,6 +679,10 @@ fn run_tests_parallel_with_monitoring(
                         admission_reason, admission_duration_ms))
                     if schedule.error == "":
                         schedule = task_execution_block_v1(schedule, index)
+            for q_idx in dedicated_failover_queue:
+                results[q_idx] = Some(_parallel_admission_failure(files[q_idx],
+                    admission_reason, admission_duration_ms))
+            dedicated_failover_queue = []
             pending_closed = true
 
         # Only sleep after a full pass with no completion.
