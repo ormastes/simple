@@ -211,15 +211,27 @@ fi
 xargs -0 -r -n 200 perl -MDigest::SHA=sha256_hex -0ne '
     my $file = $ARGV;
     my @lines = split /\n/, $_, -1;
-    # cfg arm of the enclosing @when/@else region. Declarations in different
-    # arms are never compiled together, so they are one declaration per target
-    # and must not be counted as divergent signatures of one symbol.
-    my $arm = "none";
+    # cfg arm of the enclosing @when/@elif/@else region. Declarations in
+    # mutually exclusive arms are never compiled together, so they are one
+    # declaration per target and must not be counted as divergent signatures.
+    my @arm_stack;
     for (my $i = 0; $i <= $#lines; $i++) {
         my $line = $lines[$i];
-        if ($line =~ /^\@when\s*\(/) { $arm = "when"; }
-        elsif ($line =~ /^\@else\s*:/) { $arm = "else"; }
-        elsif ($line =~ /^\@end\b/) { $arm = "none"; }
+        if ($line =~ /^\s*\@when\s*\(/) {
+            push @arm_stack, { branch => "w", elif_n => 0 };
+        } elsif ($line =~ /^\s*\@elif\s*\(/) {
+            if (@arm_stack) {
+                $arm_stack[-1]{elif_n}++;
+                $arm_stack[-1]{branch} = "e" . $arm_stack[-1]{elif_n};
+            }
+        } elsif ($line =~ /^\s*\@else\b/) {
+            $arm_stack[-1]{branch} = "else" if @arm_stack;
+        } elsif ($line =~ /^\s*\@end\b/) {
+            pop @arm_stack if @arm_stack;
+        }
+        my $arm = @arm_stack
+            ? join("/", map { $_->{branch} } @arm_stack)
+            : "none";
         next if $line =~ /^\s*#/;
         my $symbol = "";
         my $decl_start = $i;
@@ -352,28 +364,30 @@ awk -F '\t' 'BEGIN { OFS="\t" }
 ' "$work/backing.tsv" "$work/admitted-symbols.tsv" "$work/contracts.tsv" >"$work/joined.tsv"
 
 {
-    printf 'symbol\tbacking\tprovider_language\tprovider_id\tsource_signature_sha256\tfile\tline\tunsafe_tag\tcontract\tcryptographic_admission\tevidence\tstate\tscoped_callsite_estimate\tbacking_first_declaring_file\tcfg_arm\n'
-    cat "$work/joined.tsv"
+    printf 'symbol\tbacking\tprovider_language\tprovider_id\tsource_signature_sha256\tfile\tline\tunsafe_tag\tcontract\tcryptographic_admission\tevidence\tstate\tscoped_callsite_estimate\tbacking_first_declaring_file\n'
+    cut -f1-14 "$work/joined.tsv"
 } >"$out"
 
 if [ -n "$symbols_out" ]; then
     awk -F '\t' 'BEGIN { OFS="\t" }
-        NR > 1 {
+        {
             symbol=$1
             if (!(symbol in backing)) backing[symbol]=$2
             if (!(symbol in language)) language[symbol]=$3
             declarations[symbol]++
-            signature_key=symbol SUBSEP $5
-            if (!(signature_key in seen_signature)) {
-                seen_signature[signature_key]=1
-                sig_symbol[signature_key]=symbol
+            sig=$5
+            arm=$15
+            if (arm == "") arm="none"
+            arm_key=symbol SUBSEP arm
+            if (!(arm_key in seen_symbol_arm)) {
+                seen_symbol_arm[arm_key]=1
+                symbol_arms[symbol]=(symbol in symbol_arms) ? (symbol_arms[symbol] "\t" arm) : arm
             }
-            # A signature is visible in a target when it is ungated or sits in
-            # that target arm; variants are counted per target, never across
-            # mutually exclusive @when/@else arms.
-            if ($15 == "when") in_when[signature_key]=1
-            else if ($15 == "else") in_else[signature_key]=1
-            else in_plain[signature_key]=1
+            sig_arm_key=symbol SUBSEP arm SUBSEP sig
+            if (!(sig_arm_key in seen_sig_arm)) {
+                seen_sig_arm[sig_arm_key]=1
+                sig_list_by_arm[arm_key]=(arm_key in sig_list_by_arm) ? (sig_list_by_arm[arm_key] "\t" sig) : sig
+            }
             if ($8 == "missing") unsafe_missing[symbol]++
             if ($9 == "missing") contract_missing[symbol]++
             if ($10 == "reverified") admitted[symbol]++
@@ -381,18 +395,31 @@ if [ -n "$symbols_out" ]; then
             if ($11 == "claim_present_unverified") evidence_claim[symbol]++
         }
         END {
-            for (key in sig_symbol) {
-                symbol = sig_symbol[key]
-                if (key in in_plain) { plain_n[symbol]++; when_n[symbol]++; else_n[symbol]++ }
-                else {
-                    if (key in in_when) when_n[symbol]++
-                    if (key in in_else) else_n[symbol]++
-                }
-            }
+            # A signature is visible in a target arm when it is ungated ("none"),
+            # sits in an enclosing parent arm prefix, or sits in that exact arm;
+            # variants are counted per target, never across mutually exclusive
+            # @when/@elif/@else arms.
             for (symbol in declarations) {
-                signatures[symbol] = plain_n[symbol] + 0
-                if (when_n[symbol] + 0 > signatures[symbol]) signatures[symbol] = when_n[symbol] + 0
-                if (else_n[symbol] + 0 > signatures[symbol]) signatures[symbol] = else_n[symbol] + 0
+                n_arms = split(symbol_arms[symbol], arms_arr, "\t")
+                max_sigs = 0
+                for (i = 1; i <= n_arms; i++) {
+                    target_arm = arms_arr[i]
+                    for (s in active_sigs) delete active_sigs[s]
+                    for (j = 1; j <= n_arms; j++) {
+                        decl_arm = arms_arr[j]
+                        if (decl_arm == "none" || decl_arm == target_arm ||
+                            (target_arm != "none" && substr(target_arm, 1, length(decl_arm) + 1) == (decl_arm "/"))) {
+                            n_sigs = split(sig_list_by_arm[symbol SUBSEP decl_arm], sigs_arr, "\t")
+                            for (k = 1; k <= n_sigs; k++) {
+                                active_sigs[sigs_arr[k]] = 1
+                            }
+                        }
+                    }
+                    arm_sig_count = 0
+                    for (s in active_sigs) arm_sig_count++
+                    if (arm_sig_count > max_sigs) max_sigs = arm_sig_count
+                }
+                signatures[symbol] = max_sigs
             }
             print "symbol", "backing", "provider_language", "declarations", \
                   "distinct_source_signatures", "unsafe_tag_missing", "contract_missing", \
@@ -412,7 +439,7 @@ if [ -n "$symbols_out" ]; then
                       admitted[symbol] + 0, evidence_missing[symbol] + 0, state
             }
         }
-    ' "$out" | { IFS= read -r header; printf '%s\n' "$header"; sort; } >"$symbols_out"
+    ' "$work/joined.tsv" | { IFS= read -r header; printf '%s\n' "$header"; sort; } >"$symbols_out"
 fi
 
 awk -F '\t' 'NR > 1 { count[$12]++ } END { for (state in count) print count[state], state }' "$out" \

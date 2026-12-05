@@ -85,10 +85,12 @@ pre-existing debt, measured; owner: SFFI authority lane.
 Measured on `release/1.0.0` @ 758ac251509 (source-only scan): 410 variants (ceiling 399 unchanged).
 Not raised. Two causes were separated:
 
-1. Arch-gated alternatives were counted as divergent signatures: `@when(arch="x86")` / `@else`
+1. Arch-gated alternatives were counted as divergent signatures: `@when(arch="x86")` / `@elif(...)` / `@else`
    arms (e.g. `windows_process_owner_abi.spl`, 31 Win32 symbols with u32 vs i64 slots) are never
-   compiled together. The audit now records a `cfg_arm` column (15) and counts variants per target
-   (ungated + that arm), taking the max.
+   compiled together. The audit tracks an internal `cfg_arm` stack (`@when`/`@elif`/`@else`/`@end`,
+   indentation-tolerant) during extraction and counts variants per target arm (ungated + enclosing
+   prefixes + that arm), taking the max, while keeping `$out` (`declarations.tsv`) strictly at its
+   stable 14-column schema for downstream consumers.
 2. Real divergent duplicates consolidated to the runtime ABI: `rt_exec` (test perf fixtures i64 -> i32,
    runtime returns i32), `rt_array_bytes_basis_ptr` (fixture Any -> [u8]), `async_yield` (`-> ()` -> unit).
 
@@ -96,5 +98,6 @@ Fail-closed changes: the ratchet now runs on every invocation (it was skipped wh
 was written), non-numeric ceilings exit 2 (they used to compare as false = PASS), and an empty
 ledger exits 2.
 
-Remaining real divergences (need runtime/caller work, not done): `rt_serial_read` (i32 vs i64 caller),
-`rt_random_getstate/setstate`, `rt_utf8_validate` ([i64] vs [u8]), `rt_mem_*_u8`, `native_*` host shims.
+Remaining real divergences (tracked in TODO `910`; need runtime/caller work, not done): `rt_serial_read`
+(i32 vs i64 caller), `rt_random_getstate/setstate`, `rt_utf8_validate` ([i64] vs [u8]), `rt_mem_*_u8`,
+`native_*` host shims.
