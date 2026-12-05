@@ -184,8 +184,15 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
   the seed: a callee's elements are admitted only as struct literals, fresh-struct calls or a parameter that
   keeps its entry copy (field / global / index place elements are not), and an Index place element is not
   snapshotted at all (`maybe_copy_struct_value` declines a decoded `i64` element). Spec:
-  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`. The twin does not yet cover the
-  `break` / `continue` and `for` edges or inner element blocks (#14325 seed only).
+  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`.
+  **Edges follow-up (twin of #14325, 2026-12-05):** `break` / `continue` release a fresh array whose frame sits
+  inside the innermost loop (`emit_pending_struct_releases_for_loop_exit_v1`, now also run under
+  `free_returned_structs` alone, restricted to array syms); `for e in r` with a scalar-only loop variable is an
+  exempt mention (`rsf_array_read_exempt_count_v1`); a literal local whose elements all list an inner block
+  (struct literal / ctor via `rsf_leaf_inner_indices_v1`, fresh-struct call via `fresh_inner_fields`; intersection
+  in `rsf_array_literal_inner_v1`) frees it under each element block (`array_release_inner_syms`). A literal
+  local of fresh-struct calls is now admitted (it was not before). Stage 2 still not run; inner blocks of a
+  fresh-array CALL result remain unfreed, as in the seed.
 
 ## Moved param element is owned again (2026-12-05, `work/seed-param-move-fresh-array-20261205`)
 
