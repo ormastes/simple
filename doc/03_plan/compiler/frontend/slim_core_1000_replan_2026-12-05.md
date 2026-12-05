@@ -14,9 +14,10 @@
 | PR #14257 (2026-12-04) | ~1,851 | 1,851 | 1,667 | `core_host_slim` default in P3/P4; optional apps & non-host backends removed |
 | PR #14430 (2026-12-05) | 1,674 | 1,770 | 1,644 | `simple test` routed to native `simple_test_runner` sibling (-69) |
 | PR #14452 (2026-12-05) | 1,656 | ~1,752 | 1,625 | Eliminated `app.io.mod` hub (-18/-19) + wired `core-host-slim` & `--closure-budget` into RC scripts |
-| **Wave 2 (this PR, 2026-12-05)** | **1,608** | **~1,708** | **1,528** | Eliminated `std.nogc_sync_mut.io` (-23 real), `spec/engine_probe` (-12), `std.platform` barrel (-8), and last `os.kernel.errno` edge in `dynlib.spl` (`os/kernel/*` = 0 on host) |
-| **Remaining gap to R1 (≤1,200)** | **-408** | **-508** | **-328** | Structural compiler + cache + stdlib cuts below |
-| **Remaining gap to R2 (≤1,000)** | **-608** | **-708** | **-528** | Full structural target |
+| PR #14458 / Wave 2 (2026-12-05) | 1,608 | ~1,708 | 1,528 | Eliminated `std.nogc_sync_mut.io` (-23 real), `spec/engine_probe` (-12), `std.platform` barrel (-8), and last `os.kernel.errno` edge in `dynlib.spl` (`os/kernel/*` = 0 on host) |
+| **Wave 3 (2026-12-05)** | **1,578** | **~1,678** | **1,504** | Eliminated `crypto_sffi` (-6), `database/atomic` (-6), `sosix/host_facade` (-6), `50.mir/__init__` barrel (-6), and `60.mir_opt -> 95.interp/tiered_jit` cycle (-6 net) |
+| **Remaining gap to R1 (≤1,200)** | **-378** | **-478** | **-304** | Structural compiler + cache + stdlib cuts below |
+| **Remaining gap to R2 (≤1,000)** | **-578** | **-678** | **-504** | Full structural target |
 
 ## 2. Why Remaining Cuts Require Structural Compiler/Cache Refactoring
 
