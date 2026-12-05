@@ -63,13 +63,13 @@ fn _cranelift_fnv1a_hex16(input: text) -> text:
     val prime: u64 = 1099511628211
     for b in bytes:
         hash = (hash xor (b as u64)) * prime
-    var out = ""
+    var hex_parts: [text] = []
     var shift: i64 = 60
     while shift >= 0:
         val nibble = ((hash >> (shift as u64)) & 15) as i64
-        out = out + _CRANELIFT_HEX_DIGITS.substring(nibble, nibble + 1)
+        hex_parts.push(_CRANELIFT_HEX_DIGITS.substring(nibble, nibble + 1))
         shift = shift - 4
-    out
+    hex_parts.join("")
 
 fn _cranelift_bound_module_label(raw_name: text, max_len: i64) -> text:
     val clean = if raw_name == "": "module" else: raw_name
@@ -91,10 +91,11 @@ fn _cranelift_bound_module_label(raw_name: text, max_len: i64) -> text:
         else:
             tail_bytes.push(95 as u8)
         i = i + 1
-    var tail = ""
+    var tail_parts: [text] = []
     for tb in tail_bytes:
         val code = tb as i64
-        tail = tail + _cranelift_ascii_char(code)
+        tail_parts.push(_cranelift_ascii_char(code))
+    val tail = tail_parts.join("")
     "{digest}_{tail}"
 
 fn _cranelift_ascii_char(code: i64) -> text:
@@ -1289,6 +1290,17 @@ fn cl_translate_instruction_with_promotion(
                 val index = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
                 val len = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
                 translate_runtime_import_call_i64(ctx, cl_module, "__simple_intrinsic_bounds_check", [index, len])
+            elif (name == "bit_rotate_left" or name == "bit_rotate_right") and args.len() >= 2:
+                if val bm_dest = dest:
+                    val bm_val = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+                    val bm_cnt = cl_translate_operand_promoted(ctx, cl_module, args[1], value_map, slot_map, promoted_scalars, func)
+                    val bm_res = cl_translate_rotate_intrinsic(ctx, bm_val, bm_cnt, operand_type(args[0], func), name == "bit_rotate_left")
+                    cl_record_local_write(ctx, bm_dest.id, bm_res, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
+            elif name == "bit_bswap" and args.len() >= 1:
+                if val bm_dest = dest:
+                    val bm_val = cl_translate_operand_promoted(ctx, cl_module, args[0], value_map, slot_map, promoted_scalars, func)
+                    val bm_res = cl_translate_bswap_intrinsic(ctx, bm_val, operand_type(args[0], func))
+                    cl_record_local_write(ctx, bm_dest.id, bm_res, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
             elif name == "__simple_ssa_phi" and dest.?:
                 # bug #135 (opus review Finding 3) +
                 # cranelift_ssa_phi_nary_join_guard_now_fires_2026-08-17:
@@ -2183,8 +2195,20 @@ fn cl_translate_call(
                             return cranelift_iconst(ctx, CL_TYPE_I64, 0)
                         val reference = cranelift_import_function(ctx, handle)
                         return cl_normalize_import_result(ctx, type_, cranelift_call(ctx, reference, arg_vals))
-                    if name == "rt_array_new" or name == "rt_array_push" or name == "rt_bytes_u8_at":
+                    if name == "rt_array_new" or name == "rt_array_push" or name == "rt_array_new_with_cap_f64" or name == "rt_typed_words_u32_at" or name == "rt_typed_words_u64_at" or name == "rt_typed_words_i64_at":
                         return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
+                    if name == "rt_bytes_u8_at" and arg_vals.len() == 2:
+                        return cl_inline_bytes_u8_at(ctx, cl_module, arg_vals[0], arg_vals[1])
+                    if name == "rt_typed_f64_at" and arg_vals.len() == 2:
+                        return cl_inline_typed_f64_at(ctx, cl_module, arg_vals[0], arg_vals[1])
+                    if name == "rt_typed_f64_set" and arg_vals.len() == 3:
+                        return cl_inline_typed_f64_set(ctx, cl_module, arg_vals[0], arg_vals[1], arg_vals[2])
+                    if name == "rt_typed_f64_push" and arg_vals.len() == 2:
+                        val raw_push_i8 = cl_call_rt_i64_f64_ret_i8(ctx, cl_module, name, arg_vals[0], arg_vals[1])
+                        return cranelift_uextend(ctx, CL_TYPE_I64, raw_push_i8)
+                    if name == "rt_typed_words_u32_push" or name == "rt_typed_words_u64_push" or name == "rt_typed_words_i64_push" or name == "rt_typed_words_u32_set" or name == "rt_typed_words_u64_set" or name == "rt_typed_words_i64_set":
+                        val raw_word_i8 = translate_runtime_import_call_i8(ctx, cl_module, name, arg_vals)
+                        return cranelift_uextend(ctx, CL_TYPE_I64, raw_word_i8)
                     val method = method_leaf_name(name)
                     if (method == "unwrap" or method == "unwrap_err" or method == "unwrap_or") and arg_vals.len() > 0:
                         return arg_vals[0]
@@ -2244,6 +2268,8 @@ fn cl_translate_call(
                     # a coincidentally named local body cannot capture them.
                     val owned_rt = cl_is_lowering_owned_runtime(name)
                     if owned_rt and not source_call:
+                        if name == "rt_array_len" and arg_vals.len() == 1:
+                            return cl_inline_array_len(ctx, cl_module, arg_vals[0])
                         return translate_runtime_import_call_i64(ctx, cl_module, name, arg_vals)
                     # Named function call. EXPLICIT returns: the implicit
                     # tail-value through match->if nesting yields 0 on the
@@ -2345,7 +2371,279 @@ fn method_leaf_name(name: text) -> text:
         return name
     name.substring(idx + 1)
 
+fn cl_call_rt_i64_i64_ret_f64(ctx: i64, cl_module: i64, name: text, arg0: i64, arg1: i64) -> i64:
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_set_return(sig, CL_TYPE_F64)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_fconst(ctx, CL_TYPE_F64, 0.0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    cranelift_call(ctx, func_ref, [arg0, arg1])
+
+fn cl_call_rt_i64_i64_f64_ret_i8(ctx: i64, cl_module: i64, name: text, arg0: i64, arg1: i64, arg2: i64) -> i64:
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_F64)
+    cranelift_sig_set_return(sig, CL_TYPE_I8)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_iconst(ctx, CL_TYPE_I8, 0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    cranelift_call(ctx, func_ref, [arg0, arg1, arg2])
+
+fn cl_call_rt_i64_f64_ret_i8(ctx: i64, cl_module: i64, name: text, arg0: i64, arg1: i64) -> i64:
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_add_param(sig, CL_TYPE_I64)
+    cranelift_sig_add_param(sig, CL_TYPE_F64)
+    cranelift_sig_set_return(sig, CL_TYPE_I8)
+    val handle = cl_declare_import_function(cl_module, name, sig)
+    if cl_jit_import_refused(cl_module, handle):
+        return cranelift_iconst(ctx, CL_TYPE_I8, 0)
+    val func_ref = cranelift_import_function(ctx, handle)
+    cranelift_call(ctx, func_ref, [arg0, arg1])
+
+fn cl_inline_typed_f64_at(ctx: i64, cl_module: i64, arr: i64, idx: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val bounds_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val load_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    val flags = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 1))
+    val f64_bit = cranelift_band(ctx, flags, cranelift_iconst(ctx, CL_TYPE_I64, 128))
+    val is_f64 = cranelift_icmp(ctx, CL_CMP_NE, f64_bit, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    val packed_ok = cranelift_band(ctx, isarr, is_f64)
+    cranelift_brif(ctx, packed_ok, bounds_block, slow_block)
+
+    cranelift_switch_to_block(ctx, bounds_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    # Unsigned < checks both 0 <= idx and idx < len; negative indices go to slow_block.
+    val inb = cranelift_icmp(ctx, CL_CMP_ULT, idx, len)
+    cranelift_brif(ctx, inb, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val dp = cranelift_load(ctx, CL_TYPE_I64, hp, 24)
+    val dp_ok = cranelift_icmp(ctx, CL_CMP_NE, dp, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    cranelift_brif(ctx, dp_ok, load_block, slow_block)
+
+    cranelift_switch_to_block(ctx, load_block)
+    val byte_off = cranelift_ishl(ctx, idx, cranelift_iconst(ctx, CL_TYPE_I64, 3))
+    val elem_addr = cranelift_iadd(ctx, dp, byte_off)
+    val elem_val = cranelift_load(ctx, CL_TYPE_F64, elem_addr, 0)
+    cranelift_store(ctx, elem_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_val = cl_call_rt_i64_i64_ret_f64(ctx, cl_module, "rt_typed_f64_at", arr, idx)
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_F64, result_addr, 0)
+
+fn cl_inline_typed_f64_set(ctx: i64, cl_module: i64, arr: i64, idx: i64, val_: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val bounds_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val store_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    val flags = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 1))
+    val f64_bit = cranelift_band(ctx, flags, cranelift_iconst(ctx, CL_TYPE_I64, 128))
+    val is_f64 = cranelift_icmp(ctx, CL_CMP_NE, f64_bit, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    val packed_ok = cranelift_band(ctx, isarr, is_f64)
+    cranelift_brif(ctx, packed_ok, bounds_block, slow_block)
+
+    cranelift_switch_to_block(ctx, bounds_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    val inb = cranelift_icmp(ctx, CL_CMP_ULT, idx, len)
+    cranelift_brif(ctx, inb, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val dp = cranelift_load(ctx, CL_TYPE_I64, hp, 24)
+    val dp_ok = cranelift_icmp(ctx, CL_CMP_NE, dp, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    cranelift_brif(ctx, dp_ok, store_block, slow_block)
+
+    cranelift_switch_to_block(ctx, store_block)
+    val byte_off = cranelift_ishl(ctx, idx, cranelift_iconst(ctx, CL_TYPE_I64, 3))
+    val elem_addr = cranelift_iadd(ctx, dp, byte_off)
+    cranelift_store(ctx, val_, elem_addr, 0)
+    cranelift_store(ctx, cranelift_iconst(ctx, CL_TYPE_I64, 1), result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_i8 = cl_call_rt_i64_i64_f64_ret_i8(ctx, cl_module, "rt_typed_f64_set", arr, idx, val_)
+    val fb_val = cranelift_uextend(ctx, CL_TYPE_I64, fb_i8)
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_inline_bytes_u8_at(ctx: i64, cl_module: i64, arr: i64, idx: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val bounds_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val load_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    val flags = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 1))
+    val bytes_bit = cranelift_band(ctx, flags, cranelift_iconst(ctx, CL_TYPE_I64, 8))
+    val is_bytes = cranelift_icmp(ctx, CL_CMP_NE, bytes_bit, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    val packed_ok = cranelift_band(ctx, isarr, is_bytes)
+    cranelift_brif(ctx, packed_ok, bounds_block, slow_block)
+
+    cranelift_switch_to_block(ctx, bounds_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    val inb = cranelift_icmp(ctx, CL_CMP_ULT, idx, len)
+    cranelift_brif(ctx, inb, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val dp = cranelift_load(ctx, CL_TYPE_I64, hp, 24)
+    val dp_ok = cranelift_icmp(ctx, CL_CMP_NE, dp, cranelift_iconst(ctx, CL_TYPE_I64, 0))
+    cranelift_brif(ctx, dp_ok, load_block, slow_block)
+
+    cranelift_switch_to_block(ctx, load_block)
+    val elem_addr = cranelift_iadd(ctx, dp, idx)
+    val elem_val = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, elem_addr, 0))
+    cranelift_store(ctx, elem_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_val = translate_runtime_import_call_i64(ctx, cl_module, "rt_bytes_u8_at", [arr, idx])
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_inline_array_len(ctx: i64, cl_module: i64, arr: i64) -> i64:
+    val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+    val hdr_block = cranelift_create_block(ctx)
+    val fast_block = cranelift_create_block(ctx)
+    val slow_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+
+    val tag = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, 7))
+    val istag = cranelift_icmp(ctx, CL_CMP_EQ, tag, cranelift_iconst(ctx, CL_TYPE_I64, 1))
+    val big = cranelift_icmp(ctx, CL_CMP_UGE, arr, cranelift_iconst(ctx, CL_TYPE_I64, 4096))
+    val ptr_ok = cranelift_band(ctx, istag, big)
+    cranelift_brif(ctx, ptr_ok, hdr_block, slow_block)
+
+    cranelift_switch_to_block(ctx, hdr_block)
+    val hp = cranelift_band(ctx, arr, cranelift_iconst(ctx, CL_TYPE_I64, -8))
+    val kind = cranelift_uextend(ctx, CL_TYPE_I64, cranelift_load(ctx, CL_TYPE_I8, hp, 0))
+    val isarr = cranelift_icmp(ctx, CL_CMP_EQ, kind, cranelift_iconst(ctx, CL_TYPE_I64, 2))
+    cranelift_brif(ctx, isarr, fast_block, slow_block)
+
+    cranelift_switch_to_block(ctx, fast_block)
+    val len = cranelift_load(ctx, CL_TYPE_I64, hp, 8)
+    cranelift_store(ctx, len, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, slow_block)
+    val fb_val = translate_runtime_import_call_i64(ctx, cl_module, "rt_array_len", [arr])
+    cranelift_store(ctx, fb_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
+
+fn cl_translate_rotate_intrinsic(ctx: i64, val_: i64, cnt: i64, op_type: MirType, is_left: bool) -> i64:
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    match op_type.kind:
+        case I32 | U32:
+            val mask32 = cranelift_iconst(ctx, CL_TYPE_I64, 4294967295)
+            val mask31 = cranelift_iconst(ctx, CL_TYPE_I64, 31)
+            val x = cranelift_band(ctx, val_, mask32)
+            val s = cranelift_band(ctx, cnt, mask31)
+            val inv = cranelift_band(ctx, cranelift_isub(ctx, zero, s), mask31)
+            val lo = if is_left: cranelift_ishl(ctx, x, s) else: cranelift_ushr(ctx, x, s)
+            val hi = if is_left: cranelift_ushr(ctx, x, inv) else: cranelift_ishl(ctx, x, inv)
+            return cranelift_band(ctx, cranelift_bor(ctx, lo, hi), mask32)
+        case _:
+            val mask63 = cranelift_iconst(ctx, CL_TYPE_I64, 63)
+            val s = cranelift_band(ctx, cnt, mask63)
+            val inv = cranelift_band(ctx, cranelift_isub(ctx, zero, s), mask63)
+            val lo = if is_left: cranelift_ishl(ctx, val_, s) else: cranelift_ushr(ctx, val_, s)
+            val hi = if is_left: cranelift_ushr(ctx, val_, inv) else: cranelift_ishl(ctx, val_, inv)
+            return cranelift_bor(ctx, lo, hi)
+
+fn cl_translate_bswap_intrinsic(ctx: i64, val_: i64, op_type: MirType) -> i64:
+    match op_type.kind:
+        case I8 | U8:
+            return val_
+        case I16 | U16:
+            val m_ff = cranelift_iconst(ctx, CL_TYPE_I64, 255)
+            val c8 = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+            val b0 = cranelift_ishl(ctx, cranelift_band(ctx, val_, m_ff), c8)
+            val b1 = cranelift_band(ctx, cranelift_ushr(ctx, val_, c8), m_ff)
+            return cranelift_bor(ctx, b0, b1)
+        case I32 | U32:
+            val m_ff = cranelift_iconst(ctx, CL_TYPE_I64, 255)
+            val m_ff00 = cranelift_iconst(ctx, CL_TYPE_I64, 65280)
+            val c8 = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+            val c24 = cranelift_iconst(ctx, CL_TYPE_I64, 24)
+            val b0 = cranelift_ishl(ctx, cranelift_band(ctx, val_, m_ff), c24)
+            val b1 = cranelift_ishl(ctx, cranelift_band(ctx, val_, m_ff00), c8)
+            val b2 = cranelift_band(ctx, cranelift_ushr(ctx, val_, c8), m_ff00)
+            val b3 = cranelift_band(ctx, cranelift_ushr(ctx, val_, c24), m_ff)
+            return cranelift_bor(ctx, cranelift_bor(ctx, b0, b1), cranelift_bor(ctx, b2, b3))
+        case _:
+            # 64-bit SWAR byte swap: swap adjacent bytes -> 16-bit pairs -> 32-bit halves.
+            val m8 = cranelift_iconst(ctx, CL_TYPE_I64, 71777214294589695)
+            val m16 = cranelift_iconst(ctx, CL_TYPE_I64, 281470681808895)
+            val c8 = cranelift_iconst(ctx, CL_TYPE_I64, 8)
+            val c16 = cranelift_iconst(ctx, CL_TYPE_I64, 16)
+            val c32 = cranelift_iconst(ctx, CL_TYPE_I64, 32)
+            val s1 = cranelift_bor(ctx, cranelift_ishl(ctx, cranelift_band(ctx, val_, m8), c8), cranelift_band(ctx, cranelift_ushr(ctx, val_, c8), m8))
+            val s2 = cranelift_bor(ctx, cranelift_ishl(ctx, cranelift_band(ctx, s1, m16), c16), cranelift_band(ctx, cranelift_ushr(ctx, s1, c16), m16))
+            return cranelift_bor(ctx, cranelift_ishl(ctx, s2, c32), cranelift_ushr(ctx, s2, c32))
+
 fn local_type(local_id: i64, func: MirFunction) -> MirType:
+    if local_id >= 0 and local_id < func.locals.len():
+        val direct = func.locals[local_id]
+        if direct.id.id == local_id:
+            return direct.type_
     for local in func.locals:
         # (vestigial local.? gate removed: `.?` on a loop-bound plain
         # struct is FALSE on the stage4 lane and skipped EVERY local.)

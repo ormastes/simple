@@ -181,33 +181,33 @@ impl MirToLlvm:
         self.builder.emit("declare void @rt_print_str(ptr, i64)")
         self.builder.emit("declare void @rt_println_str(ptr, i64)")
         self.builder.emit("declare void @rt_eprintln_str(ptr, i64)")
-        self.builder.emit("declare void @rt_panic(ptr, i64)")
-        self.builder.emit("declare ptr @rt_array_new(i64)")
-        self.builder.emit("declare void @rt_array_free(ptr)")
-        self.builder.emit("declare i64 @rt_array_len(ptr)")
+        self.builder.emit("declare void @rt_panic(ptr, i64) noreturn")
+        self.builder.emit("declare ptr @rt_array_new(i64) nounwind willreturn")
+        self.builder.emit("declare void @rt_array_free(ptr) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_array_len(ptr) nounwind willreturn")
         if self.bootstrap_mode_enabled():
-            self.builder.emit("declare ptr @rt_array_get(ptr, i64)")
+            self.builder.emit("declare ptr @rt_array_get(ptr, i64) nounwind willreturn")
         else:
-            self.builder.emit("declare i64 @rt_array_get(ptr, i64)")
-        self.builder.emit("declare i64 @rt_bytes_u8_at(ptr, i64)")
-        self.builder.emit("declare i64 @rt_typed_words_u32_at(ptr, i64)")
-        self.builder.emit("declare i64 @rt_typed_words_u64_at(ptr, i64)")
-        self.builder.emit("declare i8 @rt_typed_words_u64_push(ptr, i64)")
+            self.builder.emit("declare i64 @rt_array_get(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_bytes_u8_at(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_typed_words_u32_at(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_typed_words_u64_at(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_typed_words_u64_push(ptr, i64) nounwind willreturn")
         # Packed f64 array lane: raw double element in / out, no boxing.
-        self.builder.emit("declare ptr @rt_array_new_with_cap_f64(i64)")
-        self.builder.emit("declare double @rt_typed_f64_at(ptr, i64)")
-        self.builder.emit("declare i8 @rt_typed_f64_set(ptr, i64, double)")
-        self.builder.emit("declare i8 @rt_typed_f64_push(ptr, double)")
-        self.builder.emit("declare void @rt_array_set(ptr, i64, i64)")
-        self.builder.emit("declare i8 @rt_array_push(ptr, i64)")
-        self.builder.emit("declare i8 @rt_array_clear(ptr)")
+        self.builder.emit("declare ptr @rt_array_new_with_cap_f64(i64) nounwind willreturn")
+        self.builder.emit("declare double @rt_typed_f64_at(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_typed_f64_set(ptr, i64, double) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_typed_f64_push(ptr, double) nounwind willreturn")
+        self.builder.emit("declare void @rt_array_set(ptr, i64, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_array_push(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_array_clear(ptr) nounwind willreturn")
         # Bulk element copy between two array handles (engine2d span fast
         # path): returns count copied, -1 on out-of-bounds, 0 for count<=0.
-        self.builder.emit("declare i64 @rt_array_write_span(ptr, ptr, i64, i64, i64)")
+        self.builder.emit("declare i64 @rt_array_write_span(ptr, ptr, i64, i64, i64) nounwind willreturn")
         # Bulk in-place VOLATILE fill (secure-memory wipe owner): returns count
         # written, -1 on an invalid handle, 0 for count<=0.
-        self.builder.emit("declare i64 @rt_array_fill_span(ptr, i64, i64, i64)")
-        self.builder.emit("declare i8 @rt_array_extend_i64(ptr, ptr, i64)")
+        self.builder.emit("declare i64 @rt_array_fill_span(ptr, i64, i64, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_array_extend_i64(ptr, ptr, i64) nounwind willreturn")
         # Bug #149: `rt_array_repeat` (backs `[value; count]` fill literals)
         # had no static override here, so it fell back to the generic
         # `declare i64 @name(...)` auto-declare in core_codegen's
@@ -221,12 +221,12 @@ impl MirToLlvm:
         # rt_array_repeat genuinely returns `SplArray*` in C (same as
         # rt_array_new), so declare it `ptr` here to match every other
         # array-handle-returning rt_array_* function above.
-        self.builder.emit("declare ptr @rt_array_repeat(i64, i64)")
-        self.builder.emit("declare i64 @__simple_intrinsic_bounds_check(i64, i64)")
+        self.builder.emit("declare ptr @rt_array_repeat(i64, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
         if not self.debug_info:
             # Keep this branch inside a private function so inlining cannot
             # change the MIR block labels used to construct LLVM phi nodes.
-            self.builder.emit("define private void @simple.bounds.guard(i64 %index, i64 %len) alwaysinline {")
+            self.builder.emit("define private void @simple.bounds.guard(i64 %index, i64 %len) alwaysinline nounwind {")
             self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
             self.builder.emit("  %below = icmp slt i64 %index, %len")
             self.builder.emit("  %valid = and i1 %nonnegative, %below")
@@ -237,6 +237,255 @@ impl MirToLlvm:
             self.builder.emit("done:")
             self.builder.emit("  ret void")
             self.builder.emit("}")
+            val dense_os_ok = self.target_os == "linux" or self.target_os == "windows" or self.target_os == "macos" or self.target_os == "freebsd"
+            val dense_arch_ok = self.target_arch == "x86_64" or self.target_arch == "aarch64"
+            if dense_os_ok and dense_arch_ok:
+                # Private alwaysinline dense-array fast paths for hosted 64-bit
+                # targets (RtCoreArray / RuntimeArray layout: kind@0==2,
+                # flags@1, len@8, cap@16, data@24). Keeps caller MIR block
+                # labels intact while letting LLVM inline, LICM-hoist headers,
+                # and vectorize packed loops. Any non-packed, OOB, or invalid
+                # handle falls back to the canonical runtime helper.
+                self.builder.emit("define private double @simple.dense.f64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                self.builder.emit("  %is_f64 = icmp slt i8 %fl, 0")
+                self.builder.emit("  %packed_ok = and i1 %isarr, %is_f64")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("bounds:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                self.builder.emit("  br i1 %dp_ok, label %load_elem, label %slow")
+                self.builder.emit("load_elem:")
+                self.builder.emit("  %ep = getelementptr inbounds double, ptr %dp, i64 %nidx")
+                self.builder.emit("  %val = load double, ptr %ep, align 8")
+                self.builder.emit("  ret double %val")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call double @rt_typed_f64_at(ptr %arr, i64 %idx)")
+                self.builder.emit("  ret double %fb")
+                self.builder.emit("}")
+                self.builder.emit("define private i8 @simple.dense.f64_set(ptr %arr, i64 %idx, double %val) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                self.builder.emit("  %is_f64 = icmp slt i8 %fl, 0")
+                self.builder.emit("  %packed_ok = and i1 %isarr, %is_f64")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("bounds:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                self.builder.emit("  br i1 %dp_ok, label %store_elem, label %slow")
+                self.builder.emit("store_elem:")
+                self.builder.emit("  %ep = getelementptr inbounds double, ptr %dp, i64 %nidx")
+                self.builder.emit("  store double %val, ptr %ep, align 8")
+                self.builder.emit("  ret i8 1")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call i8 @rt_typed_f64_set(ptr %arr, i64 %idx, double %val)")
+                self.builder.emit("  ret i8 %fb")
+                self.builder.emit("}")
+                self.builder.emit("define private i64 @simple.dense.u8_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                self.builder.emit("  %fl_b = and i8 %fl, 8")
+                self.builder.emit("  %is_bytes = icmp ne i8 %fl_b, 0")
+                self.builder.emit("  %packed_ok = and i1 %isarr, %is_bytes")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("bounds:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                self.builder.emit("  br i1 %dp_ok, label %load_elem, label %slow")
+                self.builder.emit("load_elem:")
+                self.builder.emit("  %ep = getelementptr inbounds i8, ptr %dp, i64 %nidx")
+                self.builder.emit("  %b = load i8, ptr %ep, align 1")
+                self.builder.emit("  %val = zext i8 %b to i64")
+                self.builder.emit("  ret i64 %val")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call i64 @rt_bytes_u8_at(ptr %arr, i64 %idx)")
+                self.builder.emit("  ret i64 %fb")
+                self.builder.emit("}")
+                self.builder.emit("define private i64 @simple.dense.u64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                self.builder.emit("  %fl_mask = and i8 %fl, -104")
+                self.builder.emit("  %is_u64 = icmp eq i8 %fl_mask, 16")
+                self.builder.emit("  %packed_ok = and i1 %isarr, %is_u64")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("bounds:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                self.builder.emit("  br i1 %dp_ok, label %load_elem, label %slow")
+                self.builder.emit("load_elem:")
+                self.builder.emit("  %ep = getelementptr inbounds i64, ptr %dp, i64 %nidx")
+                self.builder.emit("  %val = load i64, ptr %ep, align 8")
+                self.builder.emit("  ret i64 %val")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call i64 @rt_typed_words_u64_at(ptr %arr, i64 %idx)")
+                self.builder.emit("  ret i64 %fb")
+                self.builder.emit("}")
+                self.builder.emit("define private i64 @simple.dense.u32_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                self.builder.emit("  %fl_mask = and i8 %fl, -104")
+                self.builder.emit("  %is_u64 = icmp eq i8 %fl_mask, 16")
+                self.builder.emit("  %packed_ok = and i1 %isarr, %is_u64")
+                self.builder.emit("  br i1 %packed_ok, label %bounds, label %slow")
+                self.builder.emit("bounds:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                self.builder.emit("  %inb = icmp ult i64 %nidx, %len")
+                self.builder.emit("  br i1 %inb, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                self.builder.emit("  br i1 %dp_ok, label %load_elem, label %slow")
+                self.builder.emit("load_elem:")
+                self.builder.emit("  %ep = getelementptr inbounds i64, ptr %dp, i64 %nidx")
+                self.builder.emit("  %raw_val = load i64, ptr %ep, align 8")
+                self.builder.emit("  %val = and i64 %raw_val, 4294967295")
+                self.builder.emit("  ret i64 %val")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call i64 @rt_typed_words_u32_at(ptr %arr, i64 %idx)")
+                self.builder.emit("  ret i64 %fb")
+                self.builder.emit("}")
+                self.builder.emit("define private i64 @simple.dense.array_len(ptr %arr) alwaysinline nounwind willreturn {")
+                self.builder.emit("entry:")
+                self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                self.builder.emit("  %tag = and i64 %raw, 7")
+                self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                self.builder.emit("  br i1 %ptr_ok, label %hdr, label %slow")
+                self.builder.emit("hdr:")
+                self.builder.emit("  %untagged = and i64 %raw, -8")
+                self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                self.builder.emit("  br i1 %isarr, label %fast, label %slow")
+                self.builder.emit("fast:")
+                self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                self.builder.emit("  ret i64 %len")
+                self.builder.emit("slow:")
+                self.builder.emit("  %fb = call i64 @rt_array_len(ptr %arr)")
+                self.builder.emit("  ret i64 %fb")
+                self.builder.emit("}")
+                self.defined_func_names["simple.dense.f64_at"] = true
+                self.remember_function_param_types("simple.dense.f64_at", ["ptr", "i64"])
+                self.remember_function_return_type("simple.dense.f64_at", "double")
+                self.defined_func_names["simple.dense.f64_set"] = true
+                self.remember_function_param_types("simple.dense.f64_set", ["ptr", "i64", "double"])
+                self.remember_function_return_type("simple.dense.f64_set", "i8")
+                self.defined_func_names["simple.dense.u8_at"] = true
+                self.remember_function_param_types("simple.dense.u8_at", ["ptr", "i64"])
+                self.remember_function_return_type("simple.dense.u8_at", "i64")
+                self.defined_func_names["simple.dense.u64_at"] = true
+                self.remember_function_param_types("simple.dense.u64_at", ["ptr", "i64"])
+                self.remember_function_return_type("simple.dense.u64_at", "i64")
+                self.defined_func_names["simple.dense.u32_at"] = true
+                self.remember_function_param_types("simple.dense.u32_at", ["ptr", "i64"])
+                self.remember_function_return_type("simple.dense.u32_at", "i64")
+                self.defined_func_names["simple.dense.array_len"] = true
+                self.remember_function_param_types("simple.dense.array_len", ["ptr"])
+                self.remember_function_return_type("simple.dense.array_len", "i64")
         self.builder.emit("declare ptr @rt_engine2d_simd_fill_row_u32(i64, i64)")
         self.builder.emit("declare ptr @rt_engine2d_simd_fill_rows_u32(i64, i64, i64, i64)")
         self.builder.emit("declare ptr @rt_engine2d_simd_copy_row_u32(ptr)")
@@ -249,22 +498,22 @@ impl MirToLlvm:
         self.builder.emit("declare i64 @rt_simd_engine2d_neon_hits()")
         self.builder.emit("declare i64 @rt_simd_engine2d_neon_reset()")
         # Enum runtime: exact portable C ABI.
-        self.builder.emit("declare i64 @rt_enum_new(i32, i32, i64)")
-        self.builder.emit("declare i64 @rt_enum_id(i64)")
-        self.builder.emit("declare i64 @rt_enum_discriminant(i64)")
-        self.builder.emit("declare i8 @rt_enum_check_discriminant(i64, i64)")
-        self.builder.emit("declare i8 @rt_enum_check_variant(i64, i64, i64)")
-        self.builder.emit("declare i64 @rt_enum_payload(i64)")
+        self.builder.emit("declare i64 @rt_enum_new(i32, i32, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_enum_id(i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_enum_discriminant(i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_enum_check_discriminant(i64, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_enum_check_variant(i64, i64, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_enum_payload(i64) nounwind willreturn")
         # Dict runtime (tagged i64 handle; keys/values are the flat i64 ABI).
         # rt_dict_set/rt_dict_contains return int8_t. Their insertion-failure
         # status is consumed by guarded collection lowering: unspecified
         # upper return-register bits must never become success evidence.
         # String helpers tag a raw char* literal key
         # into a heap RtCoreString so rt_native_eq compares by content.
-        self.builder.emit("declare i64 @rt_dict_new(i64)")
-        self.builder.emit("declare i64 @rt_dict_get(i64, i64)")
-        self.builder.emit("declare i8 @rt_dict_set(i64, i64, i64)")
-        self.builder.emit("declare i8 @rt_dict_contains(i64, i64)")
+        self.builder.emit("declare i64 @rt_dict_new(i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_dict_get(i64, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_dict_set(i64, i64, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_dict_contains(i64, i64) nounwind willreturn")
         # Volatile MMIO reads return narrow C unsigned integers (uint8_t/uint16_t/uint32_t/uint64_t).
         # Declaring exact return widths prevents -O0 builds from reading garbage upper %rax bits.
         self.builder.emit("declare i8 @rt_volatile_read_u8(i64)")
@@ -275,8 +524,8 @@ impl MirToLlvm:
         self.builder.emit("declare void @rt_volatile_write_u16(i64, i64)")
         self.builder.emit("declare void @rt_volatile_write_u32(i64, i64)")
         self.builder.emit("declare void @rt_volatile_write_u64(i64, i64)")
-        self.builder.emit("declare i64 @rt_strlen(ptr)")
-        self.builder.emit("declare ptr @rt_strcat(ptr, ptr)")
+        self.builder.emit("declare i64 @rt_strlen(ptr) nounwind willreturn")
+        self.builder.emit("declare ptr @rt_strcat(ptr, ptr) nounwind willreturn")
         # Concat-drop fix: rt_strcat_tagged is the tagged-result counterpart of
         # rt_strcat used by the `+` binop lowering (expr_dispatch.spl
         # bin_is_str_concat) -- the C signature is `int64_t
@@ -286,13 +535,13 @@ impl MirToLlvm:
         # gives every Opaque(_) type). x86-64 SysV passes/returns a pointer and
         # an i64 in the same integer register, so this is ABI-identical to an
         # i64 declaration.
-        self.builder.emit("declare ptr @rt_strcat_tagged(ptr, ptr)")
+        self.builder.emit("declare ptr @rt_strcat_tagged(ptr, ptr) nounwind willreturn")
         # Bug #136: string interpolation coerces each `{expr}` result to a raw
         # C string via rt_interp_cstr before rt_strcat splices it (see MIR
         # lower_string_interpolation).
-        self.builder.emit("declare ptr @rt_interp_cstr(i64)")
-        self.builder.emit("declare i64 @rt_text_eq_any(i64, i64)")
-        self.builder.emit("declare i64 @rt_text_cmp_any(i64, i64)")
+        self.builder.emit("declare ptr @rt_interp_cstr(i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_text_eq_any(i64, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_text_cmp_any(i64, i64) nounwind willreturn")
         self.builder.emit("declare i64 @rt_raw_u64_to_string(i64)")
         self.builder.emit("declare i64 @rt_raw_i64_to_string(i64)")
         # native print(bool) divergence fix: bool-typed print args must render
@@ -306,22 +555,22 @@ impl MirToLlvm:
         # independent of this `declare`'s i64 (same as rt_raw_bool_to_string
         # above -- see translate_call's param_ty lookup in core_codegen.spl).
         self.builder.emit("declare i64 @rt_raw_f64_to_string(double)")
-        self.builder.emit("declare i64 @rt_string_new(ptr, i64)")
+        self.builder.emit("declare i64 @rt_string_new(ptr, i64) nounwind willreturn")
         # Ordinary Opaque("str") literals are tagged RuntimeValue strings.
         # Keep the source byte length explicit: embedded NULs are valid text
         # bytes and must not be measured with strlen.
-        self.builder.emit("declare i64 @rt_string_new_literal(ptr, i64)")
+        self.builder.emit("declare i64 @rt_string_new_literal(ptr, i64) nounwind willreturn")
         # rt_string_free takes a tagged string VALUE (i64) and RETURNS i64
         # (1 = reclaimed, 0 = refused). NOT the `void @f(ptr)` shape
         # rt_array_free uses -- copying that signature would mis-declare both
         # the param and the discarded result.
-        self.builder.emit("declare i64 @rt_string_free(i64)")
+        self.builder.emit("declare i64 @rt_string_free(i64) nounwind willreturn")
         # rt_array_free_deep shares rt_string_free's (i64)->i64 value shape
         # (1 = whole structure reclaimed, 0 = refused, nothing freed), NOT
         # rt_array_free's `void @f(ptr)`.
-        self.builder.emit("declare i64 @rt_array_free_deep(i64)")
-        self.builder.emit("declare i64 @__simple_rt_string_char_code_at(i64, i64)")
-        self.builder.emit("declare i64 @__simple_rt_string_byte_at(i64, i64)")
+        self.builder.emit("declare i64 @rt_array_free_deep(i64) nounwind willreturn")
+        self.builder.emit("declare i64 @__simple_rt_string_char_code_at(i64, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @__simple_rt_string_byte_at(i64, i64) nounwind willreturn")
         # bootstrap_main's whole body is one extern call; without this declare
         # the .ll references @rt_native_build undefined and llc rejects the
         # module (the symbol itself is defined in libsimple_native_all.a).
@@ -618,7 +867,7 @@ impl MirToLlvm:
         self.builder.emit("  {p}hp = select i1 {p}ok1, ptr {p}rawp, ptr {zero}")
         self.builder.emit("  {p}kind = load i8, ptr {p}hp, align 1")
         self.builder.emit("  {p}isarr = icmp eq i8 {p}kind, 2")
-        self.builder.emit("  {p}lenp = getelementptr i8, ptr {p}hp, i64 8")
+        self.builder.emit("  {p}lenp = getelementptr inbounds i8, ptr {p}hp, i64 8")
         self.builder.emit("  {p}len = load i64, ptr {p}lenp, align 8")
         self.builder.emit("  {p}neg = icmp slt i64 {idx_i64}, 0")
         self.builder.emit("  {p}nidx0 = add i64 {p}len, {idx_i64}")
@@ -628,14 +877,14 @@ impl MirToLlvm:
         self.builder.emit("  {p}le = icmp sle i64 {p}nidx, {p}lim")
         self.builder.emit("  {p}inb = and i1 {p}ge, {p}le")
         self.builder.emit("  {p}ok = and i1 {p}inb, {p}isarr")
-        self.builder.emit("  {p}flp = getelementptr i8, ptr {p}hp, i64 1")
+        self.builder.emit("  {p}flp = getelementptr inbounds i8, ptr {p}hp, i64 1")
         self.builder.emit("  {p}fl = load i8, ptr {p}flp, align 1")
         self.builder.emit("  {p}fb = and i8 {p}fl, 8")
         self.builder.emit("  {p}packed = icmp ne i8 {p}fb, 0")
         self.builder.emit("  {p}okp = and i1 {p}ok, {p}packed")
         self.builder.emit("  {p}nop = xor i1 {p}packed, true")
         self.builder.emit("  {p}oks = and i1 {p}ok, {p}nop")
-        self.builder.emit("  {p}dpp = getelementptr i8, ptr {p}hp, i64 24")
+        self.builder.emit("  {p}dpp = getelementptr inbounds i8, ptr {p}hp, i64 24")
         self.builder.emit("  {p}dp = load ptr, ptr {p}dpp, align 8")
         self.builder.emit("  {p}pka = getelementptr i8, ptr {p}dp, i64 {p}nidx")
         self.builder.emit("  {p}pkas = select i1 {p}okp, ptr {p}pka, ptr {zero}")
@@ -819,14 +1068,74 @@ fn escape_llvm_string(value: text) -> text:
     """Escape special characters in strings for LLVM IR c\"...\" format.
 
     LLVM IR uses \\xx hex escapes for non-printable characters.
+    Single byte scan: zero-allocation fast return when no escapable byte is
+    present (safe for UTF-8 because none of 0/9/10/13/34/92 can occur inside
+    multi-byte sequences), single-pass span builder for ASCII with escapes,
+    and selective replacements when non-ASCII UTF-8 also has escapes.
     """
+    val n = value.byte_len()
+    var has_bs = false
+    var has_nul = false
+    var has_nl = false
+    var has_cr = false
+    var has_tab = false
+    var has_dq = false
+    var all_ascii = true
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b >= 128:
+            all_ascii = false
+        elif b == 92:
+            has_bs = true
+        elif b == 0:
+            has_nul = true
+        elif b == 10:
+            has_nl = true
+        elif b == 13:
+            has_cr = true
+        elif b == 9:
+            has_tab = true
+        elif b == 34:
+            has_dq = true
+        i = i + 1
+    if not (has_bs or has_nul or has_nl or has_cr or has_tab or has_dq):
+        return value
+    if all_ascii:
+        var parts: [text] = []
+        var span_start = 0
+        var j = 0
+        while j < n:
+            val b = value.byte_at(j)
+            var esc = ""
+            if b == 92:
+                esc = "\\5C"
+            elif b == 0:
+                esc = "\\00"
+            elif b == 10:
+                esc = "\\0A"
+            elif b == 13:
+                esc = "\\0D"
+            elif b == 9:
+                esc = "\\09"
+            elif b == 34:
+                esc = "\\22"
+            if esc != "":
+                if j > span_start:
+                    parts.push(value.substring(span_start, j))
+                parts.push(esc)
+                span_start = j + 1
+            j = j + 1
+        if span_start < n:
+            parts.push(value.substring(span_start, n))
+        return parts.join("")
     var s = value
-    s = s.replace("\\", "\\5C")
-    s = s.replace("\0", "\\00")
-    s = s.replace("\n", "\\0A")
-    s = s.replace("\r", "\\0D")
-    s = s.replace("\t", "\\09")
-    s = s.replace("\"", "\\22")
+    if has_bs: s = s.replace("\\", "\\5C")
+    if has_nul: s = s.replace("\0", "\\00")
+    if has_nl: s = s.replace("\n", "\\0A")
+    if has_cr: s = s.replace("\r", "\\0D")
+    if has_tab: s = s.replace("\t", "\\09")
+    if has_dq: s = s.replace("\"", "\\22")
     s
 
 fn escaped_string_byte_len(value: text) -> i64:
