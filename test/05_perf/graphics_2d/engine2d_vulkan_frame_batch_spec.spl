@@ -1,0 +1,189 @@
+# @req REQ-2D-OFFLOAD-002
+# @tag: perf, engine2d, vulkan, gpu_offload, batching
+"""Engine2D Vulkan: compute dispatches and image uploads per steady frame.
+
+Todo 800 (`engine2d_vulkan_jit`). The fixed 2D scene of
+`gpu_offload_2d_perf_spec.spl` makes 11 framebuffer draw calls a frame, but the
+lane recorded 90 compute dispatches: the circle outline was painted as 80 span
+rects, one dispatch each. The 32x32 patch is drawn twice a frame (copy, then
+blend). It is too large for the inline image key, so it was uploaded twice a
+frame, every frame, about 43 us each.
+
+This spec pins both by counter:
+
+- one framebuffer dispatch per draw call: 11 a frame
+  (`vulkan_last_frame_dispatch_count`);
+- the patch is uploaded once, on the first frame, and reused after that: 1
+  upload on the cold frame, 0 on each steady frame
+  (`vulkan_image_source_upload_total`);
+- a patch changed in place between frames is uploaded again, so reuse is
+  never stale;
+- 0 px against the software oracle, at 256x256 and on a 1536x1536 surface
+  with large, clipped and off-surface circles and r = 1.
+
+A host whose Vulkan probe does not initialise prints `not exercised`.
+
+Run: `bin/simple test test/05_perf/graphics_2d/engine2d_vulkan_frame_batch_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{vulkan_image_source_upload_total}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+val SIZE: i32 = 256
+val BIG: i32 = 1536
+val SCENE_DRAW_CALLS: i64 = 11
+
+fn make_2d_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val a = if ((x + y) % 5) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | 0x88u32)
+            x = x + 1
+        y = y + 1
+    px
+
+# Same scene as `gpu_offload_2d_perf_spec.spl`: 11 framebuffer draw calls
+# (clear, 3 rects, 3 rounded rects, filled circle, circle, triangle,
+# gradient) plus two composites of one patch.
+fn draw_scene(eng: Engine2D, patch: [u32]):
+    var e = eng
+    e.clear(0xFF101824u32)
+    e.draw_rect_filled(12, 12, 100, 64, 0xFF3B82F6u32)
+    e.draw_rect_filled(60, 40, 120, 72, 0x80EF4444u32)
+    e.draw_rounded_rect(20, 130, 110, 56, 12, 0xFF10B981u32)
+    e.draw_rounded_rect(80, 148, 120, 60, 14, 0xCC8B5CF6u32)
+    e.set_clip(40, 30, 170, 180)
+    e.draw_rect_filled(0, 0, 256, 48, 0x60F59E0Bu32)
+    e.draw_rounded_rect(30, 20, 90, 60, 10, 0xB0EC4899u32)
+    e.draw_circle_filled(190, 90, 28, 0xFF22D3EEu32)
+    e.draw_circle(190, 90, 32, 0xFFFACC15u32)
+    e.draw_triangle_filled(120, 110, 168, 172, 92, 178, 0xCC34D399u32)
+    e.clear_clip()
+    e.draw_gradient_rect(180, 170, 64, 64, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.draw_image(140, 16, 32, 32, patch)
+    e.draw_image_blend(156, 32, 32, 32, patch)
+    e.submit_batch()
+
+# High-resolution circle cases: a large radius, one cut by a clip, one partly
+# off the surface, r = 1, an outline over a translucent fill, and a patch drawn
+# twice. Not here: r = 0 (software draws nothing, emu stamps the centre, the
+# documented D2 divergence) and a translucent outline (software and the span
+# path blend different overlap pixels twice); both differ on base, and both
+# keep the per-rect path.
+fn draw_big_scene(eng: Engine2D, patch: [u32]):
+    var e = eng
+    e.clear(0xFF0B1020u32)
+    e.draw_circle(768, 768, 700, 0xFFFACC15u32)
+    e.draw_circle(10, 1500, 300, 0xFF22D3EEu32)
+    e.draw_circle(420, 400, 1, 0xFFEF4444u32)
+    e.draw_circle_filled(900, 500, 120, 0x8010B981u32)
+    e.draw_circle(900, 500, 120, 0xFF8B5CF6u32)
+    e.set_clip(600, 600, 500, 300)
+    e.draw_circle(800, 700, 260, 0xFF3B82F6u32)
+    e.clear_clip()
+    e.draw_image(1000, 100, 32, 32, patch)
+    e.draw_image_blend(1020, 120, 32, 32, patch)
+    e.submit_batch()
+
+describe "Engine2D Vulkan frame batching":
+    it "records one dispatch per draw call and uploads the patch once":
+        # @req REQ-2D-OFFLOAD-002
+        val patch = make_2d_patch(32, 32)
+        var sw = Engine2D.create_with_backend(SIZE, SIZE, "software")
+        draw_scene(sw, patch)
+        val oracle = sw.read_pixels_with_source().pixels
+        sw.shutdown()
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[batch] engine2d vulkan: not exercised (probe not initialized)"
+        else:
+            val created = Engine2D.create_requested_backend(SIZE, SIZE, "vulkan")
+            expect(created.is_ok()).to_equal(true)
+            if val Ok(live) = created:
+                var eng = live
+                step("Cold frame: the patch is uploaded once for both composites")
+                val u0 = vulkan_image_source_upload_total()
+                draw_scene(eng, patch)
+                val first = eng.read_pixels_with_source()
+                val cold_uploads = vulkan_image_source_upload_total() - u0
+                val cold_dispatches = eng.vulkan_last_frame_dispatch_count()
+                print "[batch] engine2d vulkan cold: dispatches={cold_dispatches} uploads={cold_uploads}"
+                expect(first.source).to_equal("device_readback")
+                expect(gpu_perf_count_mismatches(first.pixels, oracle)).to_equal(0)
+                expect(cold_dispatches).to_equal(SCENE_DRAW_CALLS)
+                expect(cold_uploads).to_equal(1)
+                step("Steady frames: one dispatch per draw call, no upload")
+                var n: i64 = 0
+                while n < 3:
+                    val u1 = vulkan_image_source_upload_total()
+                    draw_scene(eng, patch)
+                    val rb = eng.read_pixels_with_source()
+                    val uploads = vulkan_image_source_upload_total() - u1
+                    val dispatches = eng.vulkan_last_frame_dispatch_count()
+                    print "[batch] engine2d vulkan steady {n}: dispatches={dispatches} uploads={uploads}"
+                    expect(rb.source).to_equal("device_readback")
+                    expect(gpu_perf_count_mismatches(rb.pixels, oracle)).to_equal(0)
+                    expect(dispatches).to_equal(SCENE_DRAW_CALLS)
+                    expect(uploads).to_equal(0)
+                    n = n + 1
+                eng.shutdown()
+
+    it "uploads a patch again after it changes in place":
+        # @req REQ-2D-OFFLOAD-002
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[batch] engine2d vulkan: not exercised (probe not initialized)"
+        else:
+            var patch = make_2d_patch(32, 32)
+            val created = Engine2D.create_requested_backend(SIZE, SIZE, "vulkan")
+            expect(created.is_ok()).to_equal(true)
+            if val Ok(live) = created:
+                var eng = live
+                draw_scene(eng, patch)
+                val _warm = eng.read_pixels_with_source()
+                patch[37] = 0xFF00FF00u32
+                patch[1000] = 0x40FF0000u32
+                var sw = Engine2D.create_with_backend(SIZE, SIZE, "software")
+                draw_scene(sw, patch)
+                val oracle = sw.read_pixels_with_source().pixels
+                sw.shutdown()
+                val u0 = vulkan_image_source_upload_total()
+                draw_scene(eng, patch)
+                val rb = eng.read_pixels_with_source()
+                val uploads = vulkan_image_source_upload_total() - u0
+                print "[batch] engine2d vulkan changed patch: uploads={uploads}"
+                expect(uploads).to_equal(1)
+                expect(gpu_perf_count_mismatches(rb.pixels, oracle)).to_equal(0)
+                eng.shutdown()
+
+    it "matches software at 1536x1536 with large, clipped and off-surface circles":
+        # @req REQ-2D-OFFLOAD-002
+        val patch = make_2d_patch(32, 32)
+        var sw = Engine2D.create_with_backend(BIG, BIG, "software")
+        draw_big_scene(sw, patch)
+        val oracle = sw.read_pixels_with_source().pixels
+        sw.shutdown()
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[batch] engine2d vulkan: not exercised (probe not initialized)"
+        else:
+            val created = Engine2D.create_requested_backend(BIG, BIG, "vulkan")
+            expect(created.is_ok()).to_equal(true)
+            if val Ok(live) = created:
+                var eng = live
+                var n: i64 = 0
+                while n < 2:
+                    draw_big_scene(eng, patch)
+                    val rb = eng.read_pixels_with_source()
+                    val mismatches = gpu_perf_count_mismatches(rb.pixels, oracle)
+                    print "[batch] engine2d vulkan 1536: frame={n} dispatches={eng.vulkan_last_frame_dispatch_count()} mismatches={mismatches}"
+                    expect(rb.source).to_equal("device_readback")
+                    expect(mismatches).to_equal(0)
+                    n = n + 1
+                eng.shutdown()

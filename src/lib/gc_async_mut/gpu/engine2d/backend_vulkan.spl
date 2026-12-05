@@ -54,6 +54,7 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
 }
 use std.gpu.engine2d.backend_emu.{
     emu_draw_rect, emu_draw_line, emu_line_host_work_admitted_v1, emu_draw_circle, emu_draw_circle_filled,
+    emu_circle_outline_spans,
     emu_draw_rounded_rect, emu_draw_triangle_filled, emu_draw_gradient_rect,
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -573,6 +574,12 @@ class VulkanBackend:
     # interpreted box-blur profile build (todo 800). Bounded FIFO.
     shadow_profile_keys: [text]
     shadow_profile_words: [[u32]]
+    # Owned copies of recently uploaded images too large for the inline key,
+    # with the source key each upload was stamped with (todo 800). A repeat of
+    # the same pixels reuses the pooled source instead of uploading again.
+    # Bounded FIFO of `VK_IMAGE_REUSE_MEMO_CAPACITY` entries.
+    image_reuse_pixels: [[u32]]
+    image_reuse_keys: [i64]
     # Host-side coverage atlas for the built-in face, memoised on the SAME
     # identity the device-side generation cache keys on (scale + glyph height).
     font_atlas_cpu_scale: i64
@@ -768,6 +775,8 @@ class VulkanBackend:
             image_descriptor_pool: [],
             shadow_profile_keys: [],
             shadow_profile_words: [],
+            image_reuse_pixels: [],
+            image_reuse_keys: [],
             font_atlas_cpu_scale: -1,
             font_atlas_cpu_glyph_height: -1,
             font_atlas_cpu_pixels: [],
@@ -818,6 +827,16 @@ fn _vulkan_submission_is_proven(backend: VulkanBackend) -> bool:
     backend.observed_device_fence_count >= backend.observed_device_submit_count
 
 val VK_IMAGE_INLINE_KEY_MAX_PIXELS: i64 = 64
+# Unkeyed images above the inline-key bound and at or below this size are
+# remembered by an owned copy (todo 800). Comparing against the copy is one
+# native array compare (about 6.5 us for 32x32 under the JIT), while the typed
+# upload it saves measured about 43 us. The bound and the entry count cap the
+# copies at 256 KB per backend.
+val VK_IMAGE_REUSE_MAX_PIXELS: i64 = 16384
+val VK_IMAGE_REUSE_MEMO_CAPACITY: i64 = 4
+val VK_IMAGE_REUSE_KEY_SEED: i64 = 7046029254386353131
+# Process-wide, so one reuse key never names two different images.
+var _vk_image_reuse_serial: i64 = 0
 # Entries kept by `VulkanBackend._shadow_profile_words` (todo 800).
 val VK_SHADOW_PROFILE_MEMO_CAPACITY: i64 = 16
 # Device-shadow profiles actually built (memo misses), process-wide, so a spec
@@ -1932,6 +1951,20 @@ impl RenderBackend for VulkanBackend:
         # kernel is a distance-ring that diverges from the Bresenham-midpoint
         # contract, so it stays unwired.
         # See bug vulkan_raster_kernels_noop_and_divergent_2026-06-17.
+        #
+        # An opaque outline goes out as ONE rect list (todo 800): r = 32 is 80
+        # runs, and one dispatch per run was 80 of the 90 dispatches in the
+        # 2D perf scene. The runs come from the same `emu_circle_outline_spans`
+        # that `emu_draw_circle` paints, and same-colour opaque runs give the
+        # same pixels in any order. A translucent outline keeps the per-run
+        # path: its overlapping runs blend twice, which the list lane cannot
+        # express. `draw_rect_list_filled` itself falls back to per-rect draws
+        # under a mask or on the host surface.
+        if r > 0 and color_a(color) == 255:
+            val spans = emu_circle_outline_spans(cx, cy, r)
+            val colors: [u32] = [color; spans.len() / 4]
+            self.draw_rect_list_filled(spans, colors)
+            return
         emu_draw_circle(self, cx, cy, r, color)
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
@@ -2162,10 +2195,18 @@ impl RenderBackend for VulkanBackend:
         # cheaper than the staging pack plus the SFFI crossing it replaces, and
         # above it the pixels are never touched -- a per-frame digest of a large
         # image would cost more than the upload it saves.
+        # A larger unkeyed image is matched against owned copies of recent
+        # uploads instead (`_image_reuse_key`). The key names the source bytes
+        # only, so a copy and a blend of one image share one upload.
+        val reuse_candidate = (image_key == 0 and self.frame_batching_enabled and
+            pixel_count > VK_IMAGE_INLINE_KEY_MAX_PIXELS and
+            pixel_count <= VK_IMAGE_REUSE_MAX_PIXELS)
         val effective_key = if image_key != 0:
             image_key
         elif pixel_count <= VK_IMAGE_INLINE_KEY_MAX_PIXELS:
             inline_image_key(pixels, pixel_count, src_w, src_h, opacity_milli, composite_mode)
+        elif reuse_candidate:
+            self._image_reuse_key(pixels)
         else:
             0
         if effective_key != 0 and self.frame_batching_enabled:
@@ -2219,6 +2260,8 @@ impl RenderBackend for VulkanBackend:
             vulkan_image_source_upload_note()
             self.image_source_upload_bytes = self.image_source_upload_bytes + src_size
             self._record_image_source_key(d_src, effective_key)
+            if reuse_candidate and effective_key == 0:
+                self._remember_image_upload(d_src, pixels)
             return self._finish_image_composite(d_src, x, y, dst_w, dst_h, src_w, src_h,
                 opacity_milli, composite_mode)
         if vulkan_image_upload_u32_requested():
@@ -2270,8 +2313,44 @@ impl RenderBackend for VulkanBackend:
         vulkan_image_source_upload_note()
         self.image_source_upload_bytes = self.image_source_upload_bytes + src_size
         self._record_image_source_key(d_src, effective_key)
+        if reuse_candidate and effective_key == 0:
+            self._remember_image_upload(d_src, pixels)
         self._finish_image_composite(d_src, x, y, dst_w, dst_h, src_w, src_h,
             opacity_milli, composite_mode)
+
+    me _image_reuse_key(pixels: [u32]) -> i64:
+        """Reuse key of an earlier upload of exactly these pixels, or 0."""
+        var k: i64 = 0
+        while k < self.image_reuse_keys.len().to_i64():
+            if self.image_reuse_pixels[k] == pixels:
+                return self.image_reuse_keys[k]
+            k = k + 1
+        0
+
+    me _image_reuse_owns_key(key: i64) -> bool:
+        var k: i64 = 0
+        while k < self.image_reuse_keys.len().to_i64():
+            if self.image_reuse_keys[k] == key:
+                return true
+            k = k + 1
+        false
+
+    me _remember_image_upload(source: i64, pixels: [u32]):
+        """Stamp a new reuse key on `source`, which now holds `pixels`.
+
+        The memo keeps its own copy: a caller that changes its array in place
+        must not make the copy match pixels the source does not hold.
+        """
+        _vk_image_reuse_serial = _vk_image_reuse_serial + 1
+        var key = _fnv_mix_i64(VK_IMAGE_REUSE_KEY_SEED, _vk_image_reuse_serial)
+        if key == 0:
+            key = 1
+        self._record_image_source_key(source, key)
+        if self.image_reuse_keys.len().to_i64() >= VK_IMAGE_REUSE_MEMO_CAPACITY:
+            self.image_reuse_keys.remove(0)
+            self.image_reuse_pixels.remove(0)
+        self.image_reuse_keys.push(key)
+        self.image_reuse_pixels.push(pixels.clone())
 
     me _finish_image_composite(d_src: i64, x: i32, y: i32, dst_w: i32, dst_h: i32,
                                src_w: i32, src_h: i32, opacity_milli: i32,
