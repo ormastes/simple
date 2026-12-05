@@ -17,6 +17,18 @@ use compiler.mir.verification_call_identity.{ResolvedDirectCallManifestV1,
     validate_resolved_direct_call_manifest_v1,
     resolved_direct_call_callee_symbol_v1}
 use std.common.crypto.sha256.{sha256_text}
+use compiler.mir.verification_semantic_coverage.{SemanticClass, SemanticCoverageV1,
+    semantic_coverage_for_mir_instruction_v2,
+    semantic_coverage_for_mir_terminator_v2,
+    semantic_coverage_for_mir_type_v2,
+    semantic_coverage_hash_v2,
+    semantic_coverage_from_reachable_mir_v2}
+export use compiler.mir.verification_semantic_coverage.{SemanticClass, SemanticCoverageV1,
+    semantic_coverage_for_mir_instruction_v2,
+    semantic_coverage_for_mir_terminator_v2,
+    semantic_coverage_for_mir_type_v2,
+    semantic_coverage_hash_v2,
+    semantic_coverage_from_reachable_mir_v2}
 
 fn _vir_frame_text_v1(value: text) -> text:
     value.len().to_string() + ":" + value
@@ -25,46 +37,6 @@ fn _vir_frame_texts_v1(values: [text]) -> text:
     var framed: [text] = []
     for value in values: framed.push(_vir_frame_text_v1(value))
     values.len().to_string() + ":[" + framed.join("") + "]"
-
-enum SemanticClass:
-    Exact
-    AbstractedWithRefinement
-    ExternalWithContract
-    Unsupported
-
-impl SemanticClass:
-    fn name() -> text:
-        match self:
-            SemanticClass.Exact: "exact"
-            SemanticClass.AbstractedWithRefinement: "abstracted_with_refinement"
-            SemanticClass.ExternalWithContract: "external_with_contract"
-            SemanticClass.Unsupported: "unsupported"
-
-struct SemanticCoverageV1:
-    construct_variant: text
-    semantic_class: SemanticClass
-    lowering_owner: text
-    negative_test_owner: text
-
-impl SemanticCoverageV1:
-    fn diagnostic() -> text:
-        if self.construct_variant == "":
-            return "VIR-E-COVERAGE-VARIANT: construct variant is required"
-        if self.lowering_owner == "":
-            return "VIR-E-COVERAGE-LOWERING: lowering owner is required"
-        if self.negative_test_owner == "":
-            return "VIR-E-COVERAGE-NEGATIVE: negative-test owner is required"
-        ""
-
-    fn canonical_text() -> text:
-        "SemanticCoverageV1" + _vir_frame_text_v1(self.construct_variant) +
-            _vir_frame_text_v1(self.semantic_class.name()) +
-            _vir_frame_text_v1(self.lowering_owner) +
-            _vir_frame_text_v1(self.negative_test_owner)
-
-    fn hash() -> text:
-        if self.diagnostic() != "": return ""
-        sha256_text(self.canonical_text())
 
 fn _vir_effect_contains(effects: [VerificationEffectV1], candidate: VerificationEffectV1) -> bool:
     val atom = candidate.canonical_text()
@@ -488,6 +460,8 @@ struct VerificationIrFunction:
 
 impl VerificationIrFunction:
     fn closure_ready() -> bool:
+        if self.schema != "VerificationIR-v1" or self.symbol.id < 0 or self.name == "":
+            return false
         if self.diagnostic != "" or self.provenance.diagnostic() != "":
             return false
         if not self.return_type.closure_ready():
@@ -501,6 +475,14 @@ impl VerificationIrFunction:
         while effect_index < self.effects.len():
             if self.effects[effect_index].diagnostic() != "": return false
             effect_index = effect_index + 1
+        var seen_calls: Dict<i64, bool> = {}
+        var call_index = 0
+        while call_index < self.called_symbols.len():
+            val callee_id = self.called_symbols[call_index].id
+            if callee_id < 0 or seen_calls.has(callee_id):
+                return false
+            seen_calls[callee_id] = true
+            call_index = call_index + 1
         true
 
     fn canonical_text() -> text:
@@ -636,11 +618,26 @@ impl VerificationIrModuleV1:
         if (self.schema != "VerificationIRModule-v1" or self.module_name == "" or
                 self.effect_closure_hash == "" or self.semantic_hash == "" or
                 self.diagnostic != "" or self.functions.is_empty()): return false
+        var seen_symbols: Dict<i64, bool> = {}
+        var seen_names: Dict<text, bool> = {}
         var function_index = 0
         while function_index < self.functions.len():
-            if not self.functions[function_index].closure_ready() or
-                    not self.functions[function_index].semantic_identity_valid():
+            val func: VerificationIrFunction = self.functions[function_index]
+            if seen_symbols.has(func.symbol.id) or seen_names.has(func.name):
                 return false
+            seen_symbols[func.symbol.id] = true
+            seen_names[func.name] = true
+            if not func.closure_ready() or not func.semantic_identity_valid():
+                return false
+            function_index = function_index + 1
+        function_index = 0
+        while function_index < self.functions.len():
+            val func: VerificationIrFunction = self.functions[function_index]
+            var call_index = 0
+            while call_index < func.called_symbols.len():
+                if not seen_symbols.has(func.called_symbols[call_index].id):
+                    return false
+                call_index = call_index + 1
             function_index = function_index + 1
         self.semantic_hash == self.expected_semantic_hash()
 
@@ -662,15 +659,22 @@ impl VerificationIrModuleV1:
 pub struct ResolvedVerificationIrModuleV2:
     vir: VerificationIrModuleV1
     resolved_call_manifest_hash: text
+    semantic_coverage: [SemanticCoverageV1]
+    semantic_coverage_hash: text
     semantic_hash: text
     diagnostic: text
 
     fn closure_ready() -> bool:
+        val expected_coverage_hash = semantic_coverage_hash_v2(self.semantic_coverage)
         self.vir.closure_ready() and self.resolved_call_manifest_hash != "" and
+            self.semantic_coverage_hash != "" and
+            expected_coverage_hash != "" and
+            self.semantic_coverage_hash == expected_coverage_hash and
             self.diagnostic == "" and self.semantic_hash ==
                 sha256_text("ResolvedVerificationIRModule-v2|vir=" +
                     self.vir.semantic_hash + "|calls=" +
-                    self.resolved_call_manifest_hash)
+                    self.resolved_call_manifest_hash + "|coverage=" +
+                    self.semantic_coverage_hash)
 
 fn verification_ir_module_from_canonical_mir_v1(
     module: MirModule,
@@ -726,12 +730,12 @@ pub fn verification_ir_module_from_resolved_mir_v2(
     val call_closure = validate_resolved_direct_call_manifest_v1(module, calls)
     if not call_closure.closed(): return ResolvedVerificationIrModuleV2(
         VerificationIrModuleV1("VerificationIRModule-v1", module.name, "", [], "",
-            call_closure.diagnostic), "", "", call_closure.diagnostic)
+            call_closure.diagnostic), "", [], "", "", call_closure.diagnostic)
     val closure = verification_effect_closure_from_resolved_mir_module_v2(module,
         calls)
     if closure.diagnostic != "": return ResolvedVerificationIrModuleV2(
         VerificationIrModuleV1("VerificationIRModule-v1", module.name, "", [], "",
-            closure.diagnostic), "", "", closure.diagnostic)
+            closure.diagnostic), "", [], "", "", closure.diagnostic)
     var functions: [VerificationIrFunction] = []
     for function in verification_mir_functions_by_symbol_v1(module):
         val symbol_text = function.symbol.id.to_string()
@@ -740,7 +744,7 @@ pub fn verification_ir_module_from_resolved_mir_v2(
             case _: return ResolvedVerificationIrModuleV2(
                 VerificationIrModuleV1("VerificationIRModule-v1", module.name,
                     closure.hash(), [], "", "VIR-E-MODULE-EFFECTS: resolved closure omitted SymbolId " + symbol_text),
-                "", "", "VIR-E-MODULE-EFFECTS: resolved closure omitted SymbolId " + symbol_text)
+                "", [], "", "", "VIR-E-MODULE-EFFECTS: resolved closure omitted SymbolId " + symbol_text)
         var called_symbols: [SymbolId] = []
         for block_index in 0..function.blocks.len():
             val block: MirBlock = function.blocks[block_index]
@@ -752,7 +756,7 @@ pub fn verification_ir_module_from_resolved_mir_v2(
                             case Ok(value): value
                             case Err(message): return ResolvedVerificationIrModuleV2(
                                 VerificationIrModuleV1("VerificationIRModule-v1", module.name,
-                                    closure.hash(), [], "", message), "", "", message)
+                                    closure.hash(), [], "", message), "", [], "", "", message)
                         val symbol = SymbolId(id: callee.to_i64())
                         if not called_symbols.contains(symbol): called_symbols.push(symbol)
                     case _: continue
@@ -761,16 +765,24 @@ pub fn verification_ir_module_from_resolved_mir_v2(
             called_symbols)
         if not vir_function.closure_ready(): return ResolvedVerificationIrModuleV2(
             VerificationIrModuleV1("VerificationIRModule-v1", module.name,
-                closure.hash(), [], "", vir_function.diagnostic), "", "",
+                closure.hash(), [], "", vir_function.diagnostic), "", [], "", "",
             vir_function.diagnostic)
         functions.push(vir_function)
     val draft = VerificationIrModuleV1("VerificationIRModule-v1", module.name,
         closure.hash(), functions, "", "")
     val vir = VerificationIrModuleV1(draft.schema, draft.module_name,
         draft.effect_closure_hash, draft.functions, draft.expected_semantic_hash(), "")
+    val coverage = semantic_coverage_from_reachable_mir_v2(module)
+    val coverage_hash = semantic_coverage_hash_v2(coverage)
+    if coverage_hash == "": return ResolvedVerificationIrModuleV2(
+        VerificationIrModuleV1("VerificationIRModule-v1", module.name,
+            closure.hash(), [], "", "VIR-E-COVERAGE-HASH: invalid semantic coverage row"),
+        "", [], "", "", "VIR-E-COVERAGE-HASH: invalid semantic coverage row")
     val semantic_hash = sha256_text("ResolvedVerificationIRModule-v2|vir=" +
-        vir.semantic_hash + "|calls=" + calls.hash())
-    ResolvedVerificationIrModuleV2(vir, calls.hash(), semantic_hash, "")
+        vir.semantic_hash + "|calls=" + calls.hash() + "|coverage=" +
+        coverage_hash)
+    ResolvedVerificationIrModuleV2(vir, calls.hash(), coverage, coverage_hash,
+        semantic_hash, "")
 
 fn _verification_effect_sets_equal_v1(
     left: [VerificationEffectV1],

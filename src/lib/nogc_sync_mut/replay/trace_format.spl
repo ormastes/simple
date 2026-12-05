@@ -5,7 +5,7 @@
 # Provides manifest, index, and package abstractions for
 # reading/writing trace directories.
 
-use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_text, replay_read_text, replay_write_bytes_i32}
 use std.nogc_sync_mut.replay.types.{Arch, Endian, TargetDesc}
 
 # ============================================================================
@@ -155,42 +155,28 @@ class TracePackage:
 
     me fn write_manifest() -> Result<text, text>:
         val dir = self.base_dir
-        val mkdir_result = shell("mkdir -p '{dir}'")
-        if mkdir_result.exit_code != 0:
+        if not replay_ensure_dir(dir):
             return Err("failed to create trace directory: {dir}")
         val manifest_path = "{dir}/manifest.sdn"
         val sdn_content = self.manifest.to_sdn()
-        val write_result = shell("cat > '{manifest_path}' << 'SREPLAY_EOF'\n{sdn_content}\nSREPLAY_EOF")
-        if write_result.exit_code != 0:
+        if not replay_write_text(manifest_path, sdn_content):
             return Err("failed to write manifest: {manifest_path}")
         Ok(manifest_path)
 
     static fn read_manifest(base_dir: text) -> Result<TraceManifest, text>:
         val manifest_path = "{base_dir}/manifest.sdn"
-        val cat_result = shell("cat '{manifest_path}' 2>/dev/null")
-        if cat_result.exit_code != 0:
-            return Err("manifest not found: {manifest_path}")
-        TraceManifest.from_sdn(cat_result.stdout)
+        val sdn_content = match replay_read_text(manifest_path):
+            case Ok(text): text
+            case Err(_): return Err("manifest not found: {manifest_path}")
+        TraceManifest.from_sdn(sdn_content)
 
     me fn add_checkpoint(id: i32, data: [i32]) -> Result<text, text>:
         val dir = self.base_dir
-        val mkdir_result = shell("mkdir -p '{dir}/checkpoints'")
-        if mkdir_result.exit_code != 0:
+        if not replay_ensure_dir("{dir}/checkpoints"):
             return Err("failed to create checkpoints directory")
         val cp_path = "{dir}/checkpoints/cp_{id}.bin"
-        var hex_parts: [text] = []
-        for b in data:
-            val hi = hex_digit(b / 16)
-            val lo = hex_digit(b % 16)
-            hex_parts.push(hi)
-            hex_parts.push(lo)
-        val hex_str = hex_parts.join("")
-        if hex_str.len() > 0:
-            val write_result = shell("echo -n '{hex_str}' | xxd -r -p > '{cp_path}'")
-            if write_result.exit_code != 0:
-                return Err("failed to write checkpoint: {cp_path}")
-        else:
-            shell("touch '{cp_path}'")
+        if not replay_write_bytes_i32(cp_path, data):
+            return Err("failed to write checkpoint: {cp_path}")
         self._checkpoint_ids.push(id)
         self.manifest.checkpoint_count = self._checkpoint_ids.len() as i32
         Ok(cp_path)
@@ -202,19 +188,10 @@ class TracePackage:
             self._event_data.push(b)
         # Each event is 80 bytes
         self.manifest.event_count = (self._event_data.len() / 80) as i64
-        var hex_parts: [text] = []
-        for b in self._event_data:
-            val hi = hex_digit(b / 16)
-            val lo = hex_digit(b % 16)
-            hex_parts.push(hi)
-            hex_parts.push(lo)
-        val hex_str = hex_parts.join("")
-        if hex_str.len() > 0:
-            val mkdir_result = shell("mkdir -p '{dir}'")
-            if mkdir_result.exit_code != 0:
+        if self._event_data.len() > 0:
+            if not replay_ensure_dir(dir):
                 return Err("failed to create trace directory")
-            val write_result = shell("echo -n '{hex_str}' | xxd -r -p > '{events_path}'")
-            if write_result.exit_code != 0:
+            if not replay_write_bytes_i32(events_path, self._event_data):
                 return Err("failed to write events: {events_path}")
         Ok(events_path)
 
@@ -238,27 +215,3 @@ class TracePackage:
         lines.push("  events: {self.manifest.event_count}")
         lines.push("  checkpoints: {self.manifest.checkpoint_count}")
         lines.join("\n")
-
-# ============================================================================
-# Hex helper (matches event_log.spl)
-# ============================================================================
-
-fn hex_digit(v: i32) -> text:
-    match v:
-        0: "0"
-        1: "1"
-        2: "2"
-        3: "3"
-        4: "4"
-        5: "5"
-        6: "6"
-        7: "7"
-        8: "8"
-        9: "9"
-        10: "a"
-        11: "b"
-        12: "c"
-        13: "d"
-        14: "e"
-        15: "f"
-        _: "0"

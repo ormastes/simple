@@ -1,7 +1,7 @@
 
 use std.replay.adapters.jit_replay_event.JitReplayEventKind
 use std.replay.adapters.jit_replay_event.JitReplayEvent
-use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_bytes_i32, replay_read_bytes_i32}
 
 enum JitReplayMode:
     Off
@@ -103,8 +103,7 @@ class JitReplayAdapter:
     #   seq_id:i64, kind:i32, function_hash:i64, module_hash:i64,
     #   args_hash:i64, result:i64, timestamp:i64
     me fn save_trace():
-        val mkdir_res = shell("mkdir -p '{self.trace_path}'")
-        if mkdir_res.exit_code != 0:
+        if not replay_ensure_dir(self.trace_path):
             return
         val events_path = "{self.trace_path}/jit_events.bin"
         var all_bytes: [i32] = []
@@ -175,39 +174,16 @@ class JitReplayAdapter:
             all_bytes.push(((t / 1099511627776) % 256) as i32)
             all_bytes.push(((t / 281474976710656) % 256) as i32)
             all_bytes.push(((t / 72057594037927936) % 256) as i32)
-        if all_bytes.len() > 0:
-            var hex_parts: [text] = []
-            for b in all_bytes:
-                val hi_v = b / 16
-                val lo_v = b % 16
-                val hi_c = if hi_v < 10: hi_v.to_text() else if hi_v == 10: "a" else if hi_v == 11: "b" else if hi_v == 12: "c" else if hi_v == 13: "d" else if hi_v == 14: "e" else: "f"
-                val lo_c = if lo_v < 10: lo_v.to_text() else if lo_v == 10: "a" else if lo_v == 11: "b" else if lo_v == 12: "c" else if lo_v == 13: "d" else if lo_v == 14: "e" else: "f"
-                hex_parts.push(hi_c)
-                hex_parts.push(lo_c)
-            val hex_str = hex_parts.join("")
-            shell("echo -n '{hex_str}' | xxd -r -p > '{events_path}'")
-        else:
-            shell("touch '{events_path}'")
+        replay_write_bytes_i32(events_path, all_bytes)
 
     # Decode 52-byte records from jit_events.bin back into self.events.
     me fn load_trace():
         val events_path = "{self.trace_path}/jit_events.bin"
-        val hex_result = shell("xxd -p '{events_path}' 2>/dev/null | tr -d '\\n'")
-        if hex_result.exit_code != 0:
+        val bytes = match replay_read_bytes_i32(events_path):
+            case Ok(b): b
+            case Err(_): return
+        if bytes.len() == 0:
             return
-        val hex_str = hex_result.stdout.trim()
-        if hex_str.len() == 0:
-            return
-        # Parse hex into bytes
-        var bytes: [i32] = []
-        var i = 0
-        while i + 1 < hex_str.len():
-            val hi_c = hex_str[i]
-            val lo_c = hex_str[i + 1]
-            val hi_v = if hi_c == "0": 0 else if hi_c == "1": 1 else if hi_c == "2": 2 else if hi_c == "3": 3 else if hi_c == "4": 4 else if hi_c == "5": 5 else if hi_c == "6": 6 else if hi_c == "7": 7 else if hi_c == "8": 8 else if hi_c == "9": 9 else if hi_c == "a" or hi_c == "A": 10 else if hi_c == "b" or hi_c == "B": 11 else if hi_c == "c" or hi_c == "C": 12 else if hi_c == "d" or hi_c == "D": 13 else if hi_c == "e" or hi_c == "E": 14 else: 15
-            val lo_v = if lo_c == "0": 0 else if lo_c == "1": 1 else if lo_c == "2": 2 else if lo_c == "3": 3 else if lo_c == "4": 4 else if lo_c == "5": 5 else if lo_c == "6": 6 else if lo_c == "7": 7 else if lo_c == "8": 8 else if lo_c == "9": 9 else if lo_c == "a" or lo_c == "A": 10 else if lo_c == "b" or lo_c == "B": 11 else if lo_c == "c" or lo_c == "C": 12 else if lo_c == "d" or lo_c == "D": 13 else if lo_c == "e" or lo_c == "E": 14 else: 15
-            bytes.push(hi_v * 16 + lo_v)
-            i = i + 2
         # Decode 52-byte records
         val record_size: i64 = 52
         self.events = []
