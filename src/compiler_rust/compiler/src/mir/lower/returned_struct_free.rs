@@ -127,6 +127,11 @@ pub(crate) struct StructReturnReleases {
     /// (a) for arrays: `HirStmt::Expr` statements (by address) that are a
     /// direct call to a fresh-array function whose value nothing reads.
     pub discarded_array_calls: HashSet<usize>,
+    /// Closure-call snapshots that die with the call: callee expression
+    /// (by address, a `Local` bound once to a lambda) -> argument positions
+    /// whose call-site copy (`copy_if_value_type`, indirect-call arm) may be
+    /// freed right after the call. See [`plan_closure_snapshot_frees`].
+    pub closure_snapshot_frees: HashMap<usize, Vec<usize>>,
 }
 
 /// What `compute_struct_return_releases` needs to know about a type: the
@@ -1194,6 +1199,9 @@ pub(crate) fn compute_struct_return_releases(
             }
         });
     }
+    if !func.has_suspension && !has_transient_scope_control(&func.body) {
+        plan_closure_snapshot_frees(func, &mut plan.closure_snapshot_frees);
+    }
     visit_lists(&func.body, &mut |list| {
         // An inlined sspec example in this list: its `return` jumps forward to
         // `rt_bdd_it_end` past `Let`s, so a list-end or exit release here
@@ -1864,4 +1872,93 @@ pub(super) fn array_literal_param_moves(
         }
     }
     moves
+}
+
+/// Closure calls whose call-site snapshot of a value-struct argument dies with
+/// the call (`val f = \x: x.length; f(b)`): the callee is a local bound by one
+/// `Let` to a lambda and every other mention of it is the callee of a call
+/// (never reassigned, passed, stored or captured, so the lambda is the only
+/// code `f(..)` can run); the lambda's parameter at the position is only read
+/// through scalar field chains and never escapes; and the call yields a raw
+/// scalar. Anything else keeps the snapshot (the documented +1 block per call).
+fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<usize>>) {
+    fn scalar(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+        )
+    }
+    let mut lambdas: HashMap<usize, &HirExpr> = HashMap::new();
+    visit_lists(&func.body, &mut |list| {
+        for stmt in list {
+            if let HirStmt::Let {
+                local_index,
+                value: Some(v),
+                ..
+            } = stmt
+            {
+                if matches!(v.kind, HirExprKind::Lambda { .. }) {
+                    lambdas.insert(*local_index, v);
+                }
+            }
+        }
+    });
+    if lambdas.is_empty() {
+        return;
+    }
+    let mut sites: HashMap<usize, Vec<&HirExpr>> = HashMap::new();
+    visit_exprs(&func.body, &mut |e| {
+        if let HirExprKind::Call { func: callee, .. } = &e.kind {
+            if let HirExprKind::Local(f) = &callee.kind {
+                if lambdas.contains_key(f) {
+                    sites.entry(*f).or_default().push(e);
+                }
+            }
+        }
+    });
+    for (f, calls) in sites {
+        let mentions: usize = func.body.iter().map(|s| count_mentions_stmt(s, f)).sum();
+        // The binding `Let` plus exactly one callee mention per call site.
+        if mentions != 1 + calls.len() {
+            continue;
+        }
+        let HirExprKind::Lambda {
+            param_local_indices,
+            body,
+            ..
+        } = &lambdas[&f].kind
+        else {
+            continue;
+        };
+        let lambda_body = [HirStmt::Expr((**body).clone())];
+        let readonly: Vec<bool> = param_local_indices
+            .iter()
+            .map(|p| {
+                !local_escapes_except(&lambda_body, *p, &EscapeExempt::default())
+                    && mentions_are_scalar_field_reads(&lambda_body, *p)
+            })
+            .collect();
+        for call in calls {
+            let HirExprKind::Call { func: callee, args } = &call.kind else {
+                continue;
+            };
+            if !scalar(call.ty) || args.len() != readonly.len() {
+                continue;
+            }
+            let positions: Vec<usize> = (0..args.len()).filter(|i| readonly[*i]).collect();
+            if !positions.is_empty() {
+                out.insert(&**callee as *const HirExpr as usize, positions);
+            }
+        }
+    }
 }

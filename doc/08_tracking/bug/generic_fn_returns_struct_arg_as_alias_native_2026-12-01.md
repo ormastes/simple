@@ -237,10 +237,26 @@ decision of 2026-11-29; fixed, see
      value-struct argument is snapshotted at the call site
      (`copy_if_value_type`, `lowering_expr_call.rs`). Class/int/text and
      declared-typed slots are untouched. Cost: the copy is owned by nobody
-     (+1 block per call, documented leak, never a free, so no double-free
-     risk). Not covered: a `fn` value called by global name
+     (+1 block per call, documented leak) EXCEPT the safe case below. Not covered: a `fn` value called by global name
      (`function_value_globals` arm) and a closure stored in a field/element
      called as a method.
+     **Snapshot freed (2026-12-05, seed):** `returned_struct_free::plan_closure_snapshot_frees`
+     plans a free of the call-site copy, with its deep-copied inner blocks, right
+     after the indirect call when (a) the callee is a local bound by ONE `Let` to
+     a lambda and every other mention of it is the callee of a call (never
+     reassigned, passed, stored or captured), (b) the lambda parameter at that
+     position is only read through scalar field chains and never escapes
+     (`local_escapes_except` + `mentions_are_scalar_field_reads`), and (c) the
+     call yields a raw scalar. `val f = \x: x.length; f(b)` x100k: 100,013 -> 13
+     live blocks (LD_PRELOAD shim, `native-build`, 0 unknown frees, seed
+     `c1194f0ecb50ecf9` before, `e2aaae944dc7917b` after; `MALLOC_CHECK_=3`
+     clean). Still +1 per call (documented leak): a lambda that returns, stores,
+     captures or passes the parameter, a reassigned or passed `f`, a non-scalar
+     result, a callee that is not a local lambda (a parameter, field, element or
+     global `fn` value), and a function with suspension or transient-scope
+     control. Tests: `compiler/tests/closure_call_copy_free.rs` (MIR free counts,
+     positives and six negatives) and `jit_error_paths_parity.rs`
+     `closure_snapshot_free_keeps_value_semantics`.
   3. **`any` param** (`fn set_len(x: any)`) in SAFE code: a call that passes a
      value struct to an `any`-declared slot is a compile error
      `E-ANY-VALUE-STRUCT` (HIR `lower_call`, next to the None-to-non-optional
@@ -343,3 +359,13 @@ still copies plus moves. Ownership follows the same predicate:
 `array_element_owned` treats an un-snapshotted place as NOT owned, so a fresh
 array release frees the buffer only, never that element. Known divergence: the
 interpreter still snapshots a single-mention place.
+
+## Separate item (2026-12-05): closure passed to an `any` parameter fails in strict JIT
+
+`val f = \x: x.length; take(f)` with `fn take(g: any) -> i64` exits 1 on the JIT
+(`Cranelift JIT compile: ... function 'main' creates a lambda/closure the JIT closure
+ABI cannot compile (the closure handle is scalar-boxed (an any-typed slot) ...)`);
+the interpreter prints `r=3 b=3` (rc 0). Identical on seed `c1194f0ecb50ecf9` (base)
+and `e2aaae944dc7917b` (PR #14409), so it is pre-existing and unrelated to the closure
+snapshot free. Not fixed here. Repro: `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1
+SIMPLE_JIT_STRICT_ALL=1`.
