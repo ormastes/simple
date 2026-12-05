@@ -1512,6 +1512,30 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   the payload as a runtime value. Spec
   `test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`; bug
   `doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md`.
+
+## 2026-12-05 — a `var` keeps its presence bit in a mutable bool slot
+
+- The Let copy path gives every presence-word binding (`val` and `var`) its
+  own bool slot: `presence_word_locals[binding] = slot`, `slot = copy(bit)`.
+  A `val y = x` therefore snapshots `x`'s bit instead of aliasing its slot.
+- `lower_assign_var` routes a write to such a `var` through
+  `assign_presence_word_var`, which always writes the word AND the slot:
+  another presence word copies both; `nil` writes word 3 and `false`; a
+  provably scalar payload (`x = 5`) writes the raw word and `true` (no
+  `rt_enum_new`); any other optional value is classified once at the write
+  (`rt_is_some` + `rt_unwrap_or_self`). The var's markers and HIR type are
+  never changed there.
+- The slot is a mutable local, so loops and `if` merges are sound by
+  construction. Never remap or erase a var's `presence_word_locals` entry
+  after its binding: the maps are flow-insensitive, and a reader lowered
+  before the write (a loop body) would disagree with one lowered after it.
+- Consumers that do NOT read the bit get the handle it describes,
+  `presence_word_as_option_handle` (`switch_operators_calls.spl`):
+  `bit ? Some(word) : nil`. Wired at `ensure_option_handle` (returns,
+  arguments, Optional-typed stores and bindings), the `lower_enum_match_flat`
+  scrutinee, and every Option method except `is_some`/`is_none`/`unwrap`. The
+  runtime classifier used to read a present 3 as nil there and decode the
+  already-decoded word again.
 ## 2026-12-04 — pure-Simple twin, slice 5: owned nested class-literal fields (todo 611)
 
 - A released literal-bound local (`val o = Outer(inner: Pt(..), n: ..)`) also
