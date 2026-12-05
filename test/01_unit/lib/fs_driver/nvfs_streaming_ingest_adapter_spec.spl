@@ -10,6 +10,20 @@ fn _device_nvfs() -> NvfsDriver:
         "stream-ingest", MemBlockDevice.new(1024u64, 512u32), 0i64, 1024i64
     ).unwrap()
 
+fn _filled(count: i64) -> [u8]:
+    var bytes: [u8] = []
+    var i: i64 = 0
+    while i < count:
+        bytes.push(5u8)
+        i = i + 1
+    bytes
+
+fn _put(driver: NvfsDriver, target: text, bytes: [u8]) -> bool:
+    val lease = driver.stream_ingest_begin_v1(target, bytes.len() as i64).unwrap()
+    if driver.stream_ingest_append_v1(lease, 0i64, bytes).is_err():
+        return false
+    driver.stream_ingest_finish_v1(lease, sha256_u8_hex(bytes)).is_ok()
+
 describe "NVFS DBFS-backed bounded atomic streaming ingest adapter":
     it "publishes an exact-size multi-chunk object only after verified finish":
         val driver = _device_nvfs()
@@ -62,3 +76,72 @@ describe "NVFS DBFS-backed bounded atomic streaming ingest adapter":
         ).unwrap_err()).to_equal(FsError.Corrupt)
         expect(driver.open_path(Path(raw: "/mismatch"), OpenFlags.read_only()).is_err()).to_equal(true)
         expect(driver.stream_ingest_abort_v1(lease).unwrap()).to_equal(true)
+
+    it "refuses a lease presented to a different driver instance":
+        val owner = _device_nvfs()
+        val other = _device_nvfs()
+        val bytes: [u8] = [4u8]
+        val lease = owner.stream_ingest_begin_v1("/owned", 1i64).unwrap()
+        expect(other.stream_ingest_append_v1(lease, 0i64, bytes).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(other.stream_ingest_finish_v1(lease, sha256_u8_hex(bytes)).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(other.stream_ingest_abort_v1(lease).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(owner.stream_ingest_append_v1(lease, 0i64, bytes).is_ok()).to_equal(true)
+        expect(owner.stream_ingest_finish_v1(lease, sha256_u8_hex(bytes)).is_ok()).to_equal(true)
+
+    it "enforces the 64 KiB chunk bound exactly":
+        val driver = _device_nvfs()
+        val lease = driver.stream_ingest_begin_v1("/chunky", 70000i64).unwrap()
+        expect(driver.stream_ingest_append_v1(lease, 0i64, _filled(65537i64)).unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(driver.stream_ingest_append_v1(lease, 0i64, _filled(65536i64)).unwrap()).to_equal(65536i64)
+        expect(driver.stream_ingest_abort_v1(lease).unwrap()).to_equal(true)
+
+    it "caps open sessions at 64 and reports TooLarge for the 65th":
+        # Hosted driver: a device namespace snapshot must fit one sector and
+        # holds fewer than 64 staging entries on a 512-byte-sector device.
+        val driver = NvfsDriver.new("stream-ingest-cap")
+        var opened = 0
+        while opened < 64:
+            expect(driver.stream_ingest_begin_v1("/s" + opened.to_text(), 1i64).is_ok()).to_equal(true)
+            opened = opened + 1
+        expect(driver.stream_ingest_begin_v1("/s64", 1i64).unwrap_err()).to_equal(FsError.TooLarge)
+
+    it "makes a second finish on the same lease stale":
+        val driver = _device_nvfs()
+        val bytes: [u8] = [8u8]
+        val lease = driver.stream_ingest_begin_v1("/twice", 1i64).unwrap()
+        expect(driver.stream_ingest_append_v1(lease, 0i64, bytes).is_ok()).to_equal(true)
+        expect(driver.stream_ingest_finish_v1(lease, sha256_u8_hex(bytes)).is_ok()).to_equal(true)
+        expect(driver.stream_ingest_finish_v1(lease, sha256_u8_hex(bytes)).unwrap_err()).to_equal(FsError.StaleHandle)
+
+    it "refuses a directory target at begin and when one appears before finish":
+        val driver = _device_nvfs()
+        expect(driver.mkdir_path("/dir", 0o755u32).is_ok()).to_equal(true)
+        expect(driver.stream_ingest_begin_v1("/dir", 1i64).unwrap_err()).to_equal(FsError.InvalidArg)
+        val bytes: [u8] = [3u8]
+        val lease = driver.stream_ingest_begin_v1("/late", 1i64).unwrap()
+        expect(driver.stream_ingest_append_v1(lease, 0i64, bytes).is_ok()).to_equal(true)
+        expect(driver.mkdir_path("/late", 0o755u32).is_ok()).to_equal(true)
+        expect(driver.stream_ingest_finish_v1(lease, sha256_u8_hex(bytes)).unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(driver.stream_ingest_abort_v1(lease).unwrap()).to_equal(true)
+
+    it "replaces an existing target atomically on finish":
+        val driver = _device_nvfs()
+        val replacement: [u8] = [2u8, 3u8]
+        expect(_put(driver, "/replace", [1u8])).to_equal(true)
+        expect(_put(driver, "/replace", replacement)).to_equal(true)
+        val handle = driver.open_path(Path(raw: "/replace"), OpenFlags.read_only()).unwrap()
+        expect(driver.pread_bounded_bytes_handle(handle, 0i64, 2i64).unwrap()).to_equal(replacement)
+
+    it "rejects targets inside the staging directory":
+        val driver = _device_nvfs()
+        expect(driver.stream_ingest_begin_v1("/.dbfs-ingest/1", 1i64).unwrap_err()).to_equal(FsError.InvalidArg)
+
+    it "skips a leftover staging inode instead of failing every later begin":
+        val driver = _device_nvfs()
+        val probe = driver.stream_ingest_begin_v1("/probe", 1i64).unwrap()
+        val next_id = probe._dbfs_lease.session_id + 1u64
+        expect(driver.stream_ingest_abort_v1(probe).unwrap()).to_equal(true)
+        val leftover = "/.dbfs-ingest/" + next_id.to_text()
+        expect(driver.open_path(Path(raw: leftover), OpenFlags.create_write()).is_ok()).to_equal(true)
+        val lease = driver.stream_ingest_begin_v1("/after-leftover", 1i64)
+        expect(lease.is_ok()).to_equal(true)
