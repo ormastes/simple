@@ -8,7 +8,9 @@
 # failed with "unresolved external COFF symbol '__imp_mkdir'".
 
 use std.spec.*
-use compiler.backend.linker.coff.coff_link.{CoffLinkRequest, coff_link_amd64}
+use std.spec.step
+use compiler.backend.linker.coff.coff_link.{CoffLinkRequest, coff_link_amd64, coff_link_amd64_retained_image_policy_gc}
+use compiler.backend.linker.coff.pe_image_writer.{PeImagePolicy, PE_AMD64_IMAGE_BASE}
 use compiler.backend.linker.pe_inspect.{pe_inspect}
 
 fn _cl_u16(bytes: [u8], value: i64) -> [u8]:
@@ -95,27 +97,34 @@ fn _cl_archive(member: [u8]) -> [u8]:
     if member.len() % 2 != 0: bytes = bytes.push(0x0a)
     bytes
 
-fn _cl_ref_object(defined: text, referenced: text) -> [u8]:
-    # One RET section; `defined` is defined there and `referenced` is undefined.
+fn _cl_ref_object(defined: text, referenced: text, jump: bool = false) -> [u8]:
+    # A RET, or a REL32 jump for GC tests; `defined` is defined there and `referenced` is undefined.
     var bytes: [u8] = []
     bytes = _cl_u16(bytes, 0x8664)
     bytes = _cl_u16(bytes, 1)
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, 61)
+    bytes = _cl_u32(bytes, if jump: 75 else: 61)
     bytes = _cl_u32(bytes, 2)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_name(bytes, ".text")
     bytes = _cl_u32(bytes, 0)
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, 1)
+    bytes = _cl_u32(bytes, if jump: 5 else: 1)
     bytes = _cl_u32(bytes, 60)
+    bytes = _cl_u32(bytes, if jump: 65 else: 0)
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u16(bytes, 0)
+    bytes = _cl_u16(bytes, if jump: 1 else: 0)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u32(bytes, 0x60000020)
-    bytes = bytes.push(0xc3)
+    if jump:
+        bytes = bytes.push(0xe9)
+        bytes = _cl_u32(bytes, 0)
+        bytes = _cl_u32(bytes, 1)
+        bytes = _cl_u32(bytes, 1)
+        bytes = _cl_u16(bytes, 4)
+    else:
+        bytes = bytes.push(0xc3)
     bytes = _cl_name(bytes, defined)
     bytes = _cl_u32(bytes, 0)
     bytes = _cl_u16(bytes, 1)
@@ -160,7 +169,7 @@ fn _cl_weak_alias_object(alias: text, target: text, machine: i64) -> [u8]:
     bytes = bytes.push(0)
     _cl_u32(bytes, 4)
 
-fn _cl_weak_def_object(alias: text, target: text) -> [u8]:
+fn _cl_weak_def_object(alias: text, target: text, section_name: text = ".text") -> [u8]:
     # clang `weak` definition: one RET section, weak external `alias`
     # (SEARCH_ALIAS) whose default is the external `target` defined there.
     var bytes: [u8] = []
@@ -171,7 +180,7 @@ fn _cl_weak_def_object(alias: text, target: text) -> [u8]:
     bytes = _cl_u32(bytes, 3)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u16(bytes, 0)
-    bytes = _cl_name(bytes, ".text")
+    bytes = _cl_name(bytes, section_name)
     bytes = _cl_u32(bytes, 0)
     bytes = _cl_u32(bytes, 0)
     bytes = _cl_u32(bytes, 1)
@@ -229,3 +238,24 @@ describe "COFF weak alias archive members":
             archives: [], entry: "_start"))
         if linked.is_err(): print("link error: {linked.unwrap_err()}")
         expect(linked.is_ok()).to_equal(true)
+
+    it "keeps a cross-object weak fallback reached by a live REL32 relocation":
+        step("link a jump through the weak alias into a collectible subsection")
+        val request = CoffLinkRequest(objects: [_cl_ref_object("_start", "wfn", true),
+            _cl_weak_def_object("wfn", "wfn_def", ".text$w")], archives: [], entry: "_start")
+        val image = coff_link_amd64_retained_image_policy_gc(request, [],
+            PeImagePolicy.default(), PE_AMD64_IMAGE_BASE, true).unwrap()
+        val section = pe_inspect(image).unwrap().sections[0]
+        expect(section.virtual_size).to_equal(6)
+        expect(image[section.raw_pointer]).to_equal(0xe9)
+        for i in 1..5:
+            expect(image[section.raw_pointer + i]).to_equal(0)
+        expect(image[section.raw_pointer + 5]).to_equal(0xc3)
+
+    it "keeps a collectible weak fallback explicitly named as a root":
+        step("retain the alias without a relocation to its target")
+        val request = CoffLinkRequest(objects: [_cl_object("_start", 1),
+            _cl_weak_def_object("wfn", "wfn_def", ".text$w")], archives: [], entry: "_start")
+        val image = coff_link_amd64_retained_image_policy_gc(request, ["wfn"],
+            PeImagePolicy.default(), PE_AMD64_IMAGE_BASE, true).unwrap()
+        expect(pe_inspect(image).unwrap().sections[0].virtual_size).to_equal(2)

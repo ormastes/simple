@@ -1,0 +1,209 @@
+# Regression guards for DOM/layout/DrawIR/sparse-update fixes (#14272 follow-up).
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl 1%
+# @tag: unit, browser_engine, layout, draw_ir
+
+use std.spec.*
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.web.browser_session.{
+    BrowserRenderRevisions, BrowserRenderSnapshot
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result,
+    SimpleWebSparseUpdate
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    compute_styles_with_material
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    extract_css
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{
+    apply_decls
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    parse_html, build_child_index
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{
+    _html_draw_ir_style_props
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    renderer_default_style
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_render_session.{
+    SimpleWebRenderSession
+}
+use common.ui.draw_ir.{DrawIrStyleProp}
+
+fn _prop_val(props: [DrawIrStyleProp], key: text) -> text:
+    for p in props:
+        if p.key == key:
+            return p.value
+    "<absent>"
+
+fn _rev(n: i64) -> BrowserRenderRevisions:
+    BrowserRenderRevisions(
+        document_revision: n,
+        style_revision: n,
+        resource_revision: n
+    )
+
+describe "DOM/Layout/DrawIR regression guards":
+
+    it "keeps non-zero geometry on list item ::marker boxes":
+        val res = simple_web_layout_render_html_draw_ir_result(
+            "<html><body><ul><li>Alpha</li><li>Beta</li></ul></body></html>",
+            320, 240
+        )
+        val nodes = res.hit_index.nodes
+        val boxes = res.hit_index.boxes
+        var marker_count = 0
+        var i = 0
+        while i < nodes.len():
+            if nodes[i].tag == "::marker":
+                marker_count = marker_count + 1
+                expect(boxes.bw[i]).to_be_greater_than(0)
+                expect(boxes.bh[i]).to_be_greater_than(0)
+            i = i + 1
+        expect(marker_count).to_equal(2)
+
+    it "does not alias shared cached Style in whitespace collapsing (vector_fonts false and true)":
+        val html = "<html><body><div><p>One</p> <p>Two</p></div><div><span>A</span> <span>B</span></div></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        for vf in [false, true]:
+            var mat_e: [text] = ["", ""]
+            var mat_c: [i64] = [0, 0]
+            var cpu_n: [i32] = []
+            var sol_n: [i32] = []
+            val styles = compute_styles_with_material(
+                nodes, rules, child_index, false, vf, mat_e, mat_c, cpu_n, sol_n, 320, 240
+            )
+            var found_interblock_ws = false
+            var found_inline_ws = false
+            var text_visible = 0
+            var i = 0
+            while i < nodes.len():
+                val nd = nodes[i]
+                if nd.tag == "#text":
+                    val p = nd.parent as i32
+                    if nd.text_trimmed != "":
+                        expect(styles[i].display != "none").to_equal(true)
+                        text_visible = text_visible + 1
+                    elif p >= 0 and nodes[p].tag == "div":
+                        val prev = if i > 0: i - 1 else: -1
+                        if child_index.first_child[p] >= 0:
+                            val first = child_index.first_child[p]
+                            if nodes[first].tag == "p":
+                                found_interblock_ws = true
+                                expect(styles[i].display).to_equal("none")
+                            elif nodes[first].tag == "span":
+                                found_inline_ws = true
+                                expect(styles[i].display != "none").to_equal(true)
+                i = i + 1
+            expect(text_visible).to_equal(4)
+            expect(found_interblock_ws).to_equal(true)
+            expect(found_inline_ws).to_equal(true)
+
+    it "returns non-aliased DrawIR style props and handles negative signatures safely":
+        val doc = parse_html("<html><body><div id='a' class='ca'>x</div><span id='b' class='cb'>y</span></body></html>")
+        var idx_a = -1
+        var idx_b = -1
+        var i = 0
+        while i < doc.len():
+            if doc[i].id_attr == "a":
+                idx_a = i
+            elif doc[i].id_attr == "b":
+                idx_b = i
+            i = i + 1
+        expect(idx_a).to_be_greater_than(0)
+        expect(idx_b).to_be_greater_than(0)
+        val shared_st = apply_decls(renderer_default_style(), "width:50%;margin-top:-12px;z-index:-5", 16)
+        var pa = _html_draw_ir_style_props(doc[idx_a], shared_st)
+        pa.push(DrawIrStyleProp(key: "device-clip-x", value: "1,2"))
+        val pb = _html_draw_ir_style_props(doc[idx_b], shared_st)
+        expect(_prop_val(pa, "tag")).to_equal("div")
+        expect(_prop_val(pa, "id")).to_equal("a")
+        expect(_prop_val(pa, "class")).to_equal("ca")
+        expect(_prop_val(pb, "tag")).to_equal("span")
+        expect(_prop_val(pb, "id")).to_equal("b")
+        expect(_prop_val(pb, "class")).to_equal("cb")
+        expect(_prop_val(pb, "device-clip-x")).to_equal("<absent>")
+
+    it "includes parent display in elem_fast_key for display:inherit":
+        val html = "<html><head><style>.p1{display:block}.p2{display:inline}.c{display:inherit}</style></head><body><div class='p1'><i id='i1' class='c'>a</i></div><div class='p2'><i id='i2' class='c'>b</i></div></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        var mat_e: [text] = ["", ""]
+        var mat_c: [i64] = [0, 0]
+        var cpu_n: [i32] = []
+        var sol_n: [i32] = []
+        val styles = compute_styles_with_material(
+            nodes, rules, child_index, false, false, mat_e, mat_c, cpu_n, sol_n, 320, 240
+        )
+        var d1 = ""
+        var d2 = ""
+        var i = 0
+        while i < nodes.len():
+            if nodes[i].id_attr == "i1":
+                d1 = styles[i].display
+            elif nodes[i].id_attr == "i2":
+                d2 = styles[i].display
+            i = i + 1
+        expect(d1).to_equal("block")
+        expect(d2).to_equal("inline")
+
+    it "handles sparse updates safely on opacity documents, preserves scroll_y, and falls back on z-index":
+        val session_op = SimpleWebRenderSession.create()
+        val html_op = "<html><body><div id='box' style='opacity:0.5'>hi</div></body></html>"
+        session_op.render(
+            BrowserRenderSnapshot(revisions: _rev(1), document_generation: 1, document_html: Some(html_op), resources_changed: false),
+            200, 160, 0, 0, browser_text_input_overlay_empty(), [], []
+        )
+        val res_op = session_op.render_sparse_updates(
+            [SimpleWebSparseUpdate.set_text_by_id("box", "updated")],
+            _rev(2), []
+        )
+        expect(res_op.composition.batches.len() > 0).to_equal(true)
+        session_op.close()
+
+        val session_sc = SimpleWebRenderSession.create()
+        val html_sc = "<html><body><div style='height:400px'>tall</div><div id='t' style='position:relative;z-index:1;opacity:0.5'>x</div></body></html>"
+        session_sc.render(
+            BrowserRenderSnapshot(revisions: _rev(1), document_generation: 1, document_html: Some(html_sc), resources_changed: false),
+            200, 120, 0, 20, browser_text_input_overlay_empty(), [], []
+        )
+        val res_sc = session_sc.render_sparse_updates(
+            [SimpleWebSparseUpdate.set_style_prop_by_id("t", "z-index", "5")],
+            _rev(2), []
+        )
+        expect(res_sc.resolved_scroll_y).to_equal(20)
+        session_sc.close()
+
+        val session_local = SimpleWebRenderSession.create()
+        val html_local = "<html><body><div id='c' style='color:#111111;width:80px;height:30px'>hi</div></body></html>"
+        session_local.render(
+            BrowserRenderSnapshot(revisions: _rev(1), document_generation: 1, document_html: Some(html_local), resources_changed: false),
+            200, 120, 0, 0, browser_text_input_overlay_empty(), [], []
+        )
+        session_local.render_sparse_updates(
+            [SimpleWebSparseUpdate.set_style_prop_by_id("c", "color", "#dc2626")],
+            _rev(2), []
+        )
+        expect(session_local.last_damage_stage).to_equal("local")
+        session_local.close()
+
+        val session_z = SimpleWebRenderSession.create()
+        val html_z = "<html><body><div id='a' style='position:relative;z-index:1;width:50px;height:50px'>A</div><div id='b' style='position:relative;z-index:2;width:50px;height:50px'>B</div></body></html>"
+        session_z.render(
+            BrowserRenderSnapshot(revisions: _rev(1), document_generation: 1, document_html: Some(html_z), resources_changed: false),
+            200, 200, 0, 0, browser_text_input_overlay_empty(), [], []
+        )
+        session_z.render_sparse_updates(
+            [SimpleWebSparseUpdate.set_style_prop_by_id("a", "z-index", "10")],
+            _rev(2), []
+        )
+        expect(session_z.last_damage_stage).to_equal("full")
+        session_z.close()

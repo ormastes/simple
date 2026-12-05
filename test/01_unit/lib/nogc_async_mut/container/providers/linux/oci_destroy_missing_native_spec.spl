@@ -1,0 +1,157 @@
+# Linux OCI provider: destroy reclaims an attempt whose native workload is gone.
+#
+# @req ORCH-006
+# **Requirements:** N/A
+# **Plan:** N/A
+# **Design:** N/A
+# **Research:** doc/00_llm_process/feature_expert/simple_orchestrator/skill.md
+#
+# ## Overview
+#
+# A durable intent can record a created workload (phase past PREPARED, or a
+# native ID) after the engine lost that workload, for example after a host
+# restart. `create` then refuses with `previous-native-workload-missing`,
+# because recreating it could duplicate side effects. Destroy is the only way
+# to retire such an attempt. It used to refuse: with no cached state it said
+# `attempt-not-prepared`, and with the PREPARED state of a refused create it
+# hit a native-ID mismatch. The journal and its state then stayed forever.
+#
+# These examples check the reclaim. Destroy inspects the exact native ID.
+# On a definitive not-found it writes the DESTROYED tombstone and keeps the
+# lock files. A live or ambiguous workload is never reclaimed.
+#
+# ## Examples
+
+use std.spec.*
+use std.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists}
+use std.common.contracts.container.runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+
+val BOOT = "boot-reclaim"
+val IMAGE = "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn reclaim_request(index: i64) -> LinuxOciRequestV1:
+    LinuxOciRequestV1(pod_uid: "reclaim-" + index.to_text(), attempt: 1,
+        operation_id: "op-" + index.to_text(), image: IMAGE, bundle_path: "",
+        command: ["/bin/busybox", "true"], args: [], timeout_ms: 5000,
+        cpu_limit_millis: 500, memory_limit_bytes: 67108864, pid_limit: 64,
+        network_policy: "bridge", filesystem_policy: "read-only")
+
+fn reclaim_result(command: RuntimeCommandV1, stdout: text, stderr: text,
+        exit_code: i64) -> ScriptedCommandResultV1:
+    ScriptedCommandResultV1(operation: command.operation, program: command.program,
+        args: command.args, stdout: stdout, stderr: stderr, exit_code: exit_code)
+
+fn reclaim_dir() -> text:
+    match secure_temp_dir("/tmp", "simpleorch-destroy-reclaim-"):
+        case Ok(path): path
+        case Err(_): ""
+
+fn reclaim_provider(dir: text, results: [ScriptedCommandResultV1]) -> LinuxOciRuntimeProviderV1:
+    LinuxOciRuntimeProviderV1.scripted("linux", OCI_ENGINE_PODMAN, dir, BOOT, 1, results, 5000, true)
+
+fn reclaim_journal(dir: text, index: i64) -> text:
+    dir + "/runtime-intent-reclaim-" + index.to_text() + "-1-1"
+
+fn native_id(index: i64) -> text:
+    "ctr-" + index.to_text()
+
+# A previous provider lifetime created the workload, so the journal says
+# CREATED with its native ID.
+fn created_earlier(dir: text, index: i64) -> bool:
+    val r = reclaim_request(index)
+    val create = build_create_command(OCI_ENGINE_PODMAN, dir, r, r.operation_id, 1, BOOT).1
+    val earlier = reclaim_provider(dir, [reclaim_result(create, native_id(index) + "\n", "", 0)])
+    val created = earlier.create(r)
+    created.status == RUNTIME_STATUS_OK and created.state.phase == RUNTIME_PHASE_CREATED
+
+fn inspect_absent(dir: text, index: i64) -> ScriptedCommandResultV1:
+    val inspect = build_inspect_command(OCI_ENGINE_PODMAN, dir, native_id(index)).1
+    reclaim_result(inspect, "", "Error: no such object: " + native_id(index), 125)
+
+fn inspect_live(dir: text, index: i64, status: text) -> ScriptedCommandResultV1:
+    val inspect = build_inspect_command(OCI_ENGINE_PODMAN, dir, native_id(index)).1
+    val r = reclaim_request(index)
+    reclaim_result(inspect, [r.pod_uid, "1", BOOT, "1", r.operation_id, native_id(index),
+        status].join("|"), "", 0)
+
+describe "Linux OCI provider destroy of a missing native workload":
+
+    it "reclaims a restarted attempt whose recorded workload is definitively gone":
+        val dir = reclaim_dir()
+        expect(dir).to_not_equal("")
+        expect(created_earlier(dir, 1)).to_equal(true)
+        val r = reclaim_request(1)
+        val provider = reclaim_provider(dir, [inspect_absent(dir, 1)])
+        val destroyed = provider.destroy(r, false)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(destroyed.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(destroyed.state.identity.native_id).to_equal(native_id(1))
+        expect(destroyed.reason).to_equal("reclaimed missing native workload")
+        expect(provider.executor_call_count()).to_equal(1)
+        expect(provider.intent_for(r).phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        # The lock files stay: removing one races a concurrent flock holder.
+        expect(file_exists(reclaim_journal(dir, 1) + ".lock")).to_equal(true)
+        # The tombstone is durable: a later lifetime destroys idempotently
+        # with no engine call and never recreates the attempt.
+        val later = reclaim_provider(dir, [])
+        val again = later.destroy(r, false)
+        expect(again.status).to_equal(RUNTIME_STATUS_OK)
+        expect(again.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(later.create(r).reason).to_equal("attempt-already-destroyed")
+        expect(later.executor_call_count()).to_equal(0)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "reclaims the PREPARED residue of a create refused as previous-native-workload-missing":
+        val dir = reclaim_dir()
+        expect(dir).to_not_equal("")
+        expect(created_earlier(dir, 2)).to_equal(true)
+        val r = reclaim_request(2)
+        val provider = reclaim_provider(dir, [inspect_absent(dir, 2), inspect_absent(dir, 2)])
+        val refused = provider.create(r)
+        expect(refused.reason).to_equal("previous-native-workload-missing")
+        expect(provider.state_for(r).phase).to_equal(RUNTIME_PHASE_PREPARED)
+        val destroyed = provider.destroy(r, false)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(destroyed.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(provider.state_for(r).phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(provider.intent_for(r).phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        # Idempotent: a second destroy needs no engine call.
+        val again = provider.destroy(r, false)
+        expect(again.status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.executor_call_count()).to_equal(2)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "never reclaims a live workload":
+        val dir = reclaim_dir()
+        expect(dir).to_not_equal("")
+        expect(created_earlier(dir, 3)).to_equal(true)
+        val r = reclaim_request(3)
+        val provider = reclaim_provider(dir, [inspect_live(dir, 3, "running")])
+        val refused = provider.destroy(r, false)
+        expect(refused.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(refused.reason).to_equal("running-workload-requires-force")
+        expect(provider.intent_for(r).phase).to_equal(RUNTIME_PHASE_CREATED)
+        # A live stopped workload is destroyed through the engine, not reclaimed.
+        val rm = build_destroy_command(OCI_ENGINE_PODMAN, dir, native_id(3), false).1
+        val second = reclaim_provider(dir, [inspect_live(dir, 3, "exited"), reclaim_result(rm, "", "", 0)])
+        val destroyed = second.destroy(r, false)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(destroyed.reason).to_equal("destroyed")
+        expect(second.executor_call_count()).to_equal(2)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps the journal when the engine cannot say whether the workload exists":
+        val dir = reclaim_dir()
+        expect(dir).to_not_equal("")
+        expect(created_earlier(dir, 4)).to_equal(true)
+        val r = reclaim_request(4)
+        val inspect = build_inspect_command(OCI_ENGINE_PODMAN, dir, native_id(4)).1
+        val provider = reclaim_provider(dir,
+            [reclaim_result(inspect, "", "connection reset by peer", 125)])
+        val refused = provider.destroy(r, false)
+        expect(refused.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(refused.reason).to_equal("native-recover-inspect-failed")
+        expect(provider.intent_for(r).phase).to_equal(RUNTIME_PHASE_CREATED)
+        expect(dir_remove_all(dir)).to_equal(true)

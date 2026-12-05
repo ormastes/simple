@@ -181,3 +181,13 @@ awaits the admitted compiler. Status: fix-implemented-verification-pending
   the RGB drift on an identical-colour overlap as a blend bug.
 
 Status unchanged: fix-implemented-verification-pending.
+
+## 2026-12-05 REQ-026 owner decision (blend result accepted)
+
+Owner accepted the blend-path result for REQ-LIB-GPU-VKMASK-026: a translucent
+fill through a stencil mask goes SRC_OVER via `draw_image_blend` /
+`blend_solid`, not the image-copy result. Re-run on the carbon seed showed the
+real overlap pixel is `0xC0112134`; the `0xC0112234` in the 2026-12-04 note
+above was a mis-transcription (G byte 0x22 is wrong). Hand check,
+color.spl:80-83 (dst alpha 128): oa=192; G=34 -> p=25 -> 33=0x21; B=51 ->
+52=0x34; R=17. Oracle is now `0xC0112134`, reason `image-blend-host-fallback`.

@@ -61,7 +61,18 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
   only: an op that saves nothing (recover) leaves the previous value in place.
   `intent-journal-update-failed` carries it as a `: <step>` suffix.
   `intent-journal-write-failed` stays byte-exact, because
-  `pipeline_runner.spl:380` matches it. Errno is still not surfaced.
+  `pipeline_runner.spl:380` matches it.
+- Errno is surfaced since 2026-12-05. On `write-failed` / `stage-write-failed`,
+  `_journal_reject` keeps the atomic-write failure word
+  (`file_atomic_write_last_error_code`, #14221).
+  `last_journal_failure_detail_v1()` renders it through
+  `oci_journal_failure_text_v1`, e.g. `write-failed (step=write errno=28 (ENOSPC:
+  no space left on device))`. The update-failed reason carries that detail.
+  A failed create's PREPARED save keeps the byte-exact reason and puts the
+  detail in the refusal's `stderr`.
+  - The errno depends on the lane. The C runtime records the errno. The Rust
+    interpreter's mode writer records `provider/0` for `temp-open`, because
+    `tempfile` hides the OS error. So the spec pins only the step.
   Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_journal_failure_step_spec.spl`.
   The scripted churn collector's 15-of-10,000 burst was a ~4 s host window,
   not a provider cascade: one injected failure gives exactly one failed
@@ -82,6 +93,24 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
 - `.lock` / `.create.lock` files are never pruned, on purpose: `rt_file_lock`
   is `open(O_CREAT)+flock` with no inode revalidation in any runtime, so
   unlinking a held lock lets two processes both hold it.
+- Since 2026-12-05, destroy reclaims a `previous-native-workload-missing`
+  attempt. Before that, an attempt whose journal recorded a created workload
+  (phase past PREPARED, or a native ID) was stuck once the engine had lost it.
+  After a restart, destroy said `attempt-not-prepared`. On the PREPARED
+  residue of the refused create, it hit a native-ID mismatch.
+  - Now, with no live cached state, destroy first runs `recover` on the exact
+    native ID:
+    - live: the recovered state is destroyed natively (RUNNING still needs
+      force);
+    - `native-recover-not-found`: `_reclaim_missing_native_v1` publishes the
+      DESTROYED tombstone first, then retires the state (reason
+      `reclaimed missing native workload`);
+    - anything else (ambiguous inspect, identity mismatch): that rejection is
+      returned, and the journal is kept.
+  - Lock files stay.
+  - The disk re-read runs only when no live cached state exists, so the
+    ordinary destroy path costs nothing extra.
+  - Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_destroy_missing_native_spec.spl`.
 - Scripted results seem to be consumed in order and once each, so script a
   repeated inspect twice and put it before the create. This was inferred from
   the spec fixture, not checked in the executor.

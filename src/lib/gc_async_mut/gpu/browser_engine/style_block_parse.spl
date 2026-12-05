@@ -486,15 +486,38 @@ pub fn parse_declarations(text_val: text) -> [CssDecl]:
         val prop_raw = trimmed.slice(0, colon)
         val prop = prop_raw.trim()
         val value_raw = trimmed.slice(colon + 1, trimmed.byte_len())
-        val value = value_raw.trim()
+        var value = value_raw.trim()
+        val marker = sb_important_marker_start(value)
+        val important = marker >= 0
+        if important:
+            value = value.slice(0, marker).trim()
         if prop.len() > 0 and value.len() > 0:
             val expanded = expand_shorthand(prop, value)
             var ex_idx = 0
             while ex_idx < expanded.len() and decls.len() < 256:
                 val e = expanded[ex_idx]
                 ex_idx = ex_idx + 1
-                decls.push(e)
+                if important:
+                    decls.push(CssDecl(property: e.property, value: e.value, important: true))
+                else:
+                    decls.push(e)
     decls
+
+# Byte offset of the `!` of a trailing `!important` (ASCII case-insensitive,
+# whitespace allowed between `!` and `important`), or -1 when there is none.
+fn sb_important_marker_start(value: text) -> i64:
+    if not value.lower().ends_with("important"):
+        return -1
+    var pos = value.byte_len() - 10
+    while pos >= 0:
+        val ch = value.slice(pos, pos + 1)
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+            pos = pos - 1
+        else:
+            break
+    if pos >= 0 and value.slice(pos, pos + 1) == "!":
+        return pos
+    -1
 
 pub fn collect_css_vars(rules: [CssRule]) -> [CssDecl]:
     var vars: [CssDecl] = []
@@ -579,7 +602,8 @@ pub fn resolve_css_vars_in_rules(rules: [CssRule], vars: [CssDecl]) -> [CssRule]
             di = di + 1
             decls.push(CssDecl(
                 property: decl.property,
-                value: resolve_css_vars_in_value(decl.value, vars)
+                value: resolve_css_vars_in_value(decl.value, vars),
+                important: decl.important
             ))
         out.push(CssRule(selector: rule.selector, declarations: decls))
     out

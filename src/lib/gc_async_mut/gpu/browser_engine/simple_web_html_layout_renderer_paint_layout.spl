@@ -47,7 +47,7 @@ use common.ui.draw_ir.{
 use std.gc_async_mut.gpu.browser_engine.containment.{contain_value_contains_paint}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{chrome_disc_spans, chrome_disc_spans_device}
-export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_draw_ir.{_html_draw_ir_component_id, _html_draw_ir_non_negative, _html_draw_ir_shadow_layer_count, _html_draw_ir_clamp_i64, _html_draw_ir_wm_fallback_color, _text_decoration_line_text, _html_draw_ir_style_props, _html_draw_ir_codepoint_advances, _html_draw_ir_resolved_text_command, _html_draw_ir_radial_geometry_prop, _html_draw_ir_gradient_layer_props, _html_draw_ir_gradient_layers_tiled, _html_draw_ir_command, _html_draw_ir_aligned_line_x, _html_draw_ir_wrap_extra_line_commands, _html_draw_ir_inline_fragment_boxes, _html_draw_ir_inline_element_box, _html_draw_ir_image_index, _html_draw_ir_fit_size, _html_draw_ir_background_edge, _html_draw_ir_background_offset, HtmlDrawIrBackgroundLayer, _html_draw_ir_two_url_background_layers, _html_draw_ir_single_url_witness, _html_draw_ir_background_layers, _html_draw_ir_background_border_overlay, _html_draw_ir_effective_border_style, _html_draw_ir_rendered_border_width, _html_draw_ir_scale_color_opacity, _html_draw_ir_styled_span_commands, _html_draw_ir_side_is_custom_style, _html_draw_ir_styled_border_commands, _html_draw_ir_select_arrow_commands, _html_draw_ir_native_frame_commands, _html_draw_ir_input_value_command, _html_draw_ir_textarea_grip_commands, _html_draw_ir_has_input_text, _html_draw_ir_input_text_command_from_plan, _html_draw_ir_overlay_rect, _html_svg_round_milli, _html_draw_ir_svg_shape_commands, _html_draw_ir_replaced_media_commands, _html_draw_ir_checkable_commands, _html_draw_ir_chrome_span_commands}
+export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_draw_ir.{_html_draw_ir_set_pass_flags, _html_draw_ir_component_id, _html_draw_ir_non_negative, _html_draw_ir_shadow_layer_count, _html_draw_ir_clamp_i64, _html_draw_ir_wm_fallback_color, _text_decoration_line_text, _html_draw_ir_style_props, _html_draw_ir_codepoint_advances, _html_draw_ir_resolved_text_command, _html_draw_ir_radial_geometry_prop, _html_draw_ir_gradient_layer_props, _html_draw_ir_gradient_layers_tiled, _html_draw_ir_command, _html_draw_ir_aligned_line_x, _html_draw_ir_wrap_extra_line_commands, _html_draw_ir_inline_fragment_boxes, _html_draw_ir_inline_element_box, _html_draw_ir_image_index, _html_draw_ir_fit_size, _html_draw_ir_background_edge, _html_draw_ir_background_offset, HtmlDrawIrBackgroundLayer, _html_draw_ir_two_url_background_layers, _html_draw_ir_single_url_witness, _html_draw_ir_background_layers, _html_draw_ir_background_border_overlay, _html_draw_ir_effective_border_style, _html_draw_ir_rendered_border_width, _html_draw_ir_scale_color_opacity, _html_draw_ir_styled_span_commands, _html_draw_ir_side_is_custom_style, _html_draw_ir_styled_border_commands, _html_draw_ir_select_arrow_commands, _html_draw_ir_native_frame_commands, _html_draw_ir_input_value_command, _html_draw_ir_textarea_grip_commands, _html_draw_ir_has_input_text, _html_draw_ir_input_text_command_from_plan, _html_draw_ir_overlay_rect, _html_svg_round_milli, _html_draw_ir_svg_shape_commands, _html_draw_ir_replaced_media_commands, _html_draw_ir_checkable_commands, _html_draw_ir_chrome_span_commands}
 
 fn _html_draw_ir_image_index_by_uri(
     images: [SimpleOsHostGpuImageResource]
@@ -861,18 +861,115 @@ fn _html_draw_ir_visible(
         return false
     true
 
+fn _html_draw_ir_is_node_visible_local(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult,
+    clip_cache: PaintClipCache, doc_bottom_y: i32, i: i32, parent_hidden: bool
+) -> bool:
+    val st = styles[i]
+    val nd = nodes[i]
+    if i <= 0 or parent_hidden or st.opacity_pct <= 0 or st.display == "none" or st.visibility_hidden:
+        return false
+    val box_w = boxes.bw[i]
+    val box_h = boxes.bh[i]
+    if box_w <= 0 or box_h <= 0:
+        return false
+    if html_text_paint_fully_transparent(nd, st):
+        return false
+    val def = clip_cache.default_clip
+    val clip = if not clip_cache.has_node_clips:
+        if doc_bottom_y <= def.y1: def else: ClipRect(x0: def.x0, y0: def.y0, x1: def.x1, y1: doc_bottom_y)
+    else:
+        _html_draw_ir_effective_clip(nodes, styles, boxes, clip_cache, i, doc_bottom_y)
+    if clip.x1 <= clip.x0 or clip.y1 <= clip.y0:
+        return false
+    val effect_x = (
+        st.outline_w.to_i64() + _html_draw_ir_abs_i32(st.outline_offset_px) +
+        _html_draw_ir_abs_i32(st.box_shadow_x_px) +
+        st.box_shadow_blur_px.to_i64() +
+        _html_draw_ir_abs_i32(st.text_shadow_x_px)
+    )
+    val effect_y = (
+        st.outline_w.to_i64() + _html_draw_ir_abs_i32(st.outline_offset_px) +
+        _html_draw_ir_abs_i32(st.box_shadow_y_px) +
+        st.box_shadow_blur_px.to_i64() +
+        _html_draw_ir_abs_i32(st.text_shadow_y_px) +
+        _html_draw_ir_abs_i32(st.text_underline_offset_px) +
+        st.text_decoration_thickness_px.to_i64()
+    )
+    var x0 = boxes.bx[i].to_i64() - effect_x
+    var y0 = boxes.by[i].to_i64() - effect_y
+    var x1 = boxes.bx[i].to_i64() + box_w.to_i64() + effect_x
+    var y1 = boxes.by[i].to_i64() + box_h.to_i64() + effect_y
+    if st.box_shadow_raw != "":
+        val layers = split_top_level_commas(st.box_shadow_raw)
+        for layer in layers:
+            if not layer.contains("inset"):
+                val prefix = shadow_length_prefix(layer)
+                val ox = parse_signed_nth_int(prefix, 0)
+                val oy = parse_signed_nth_int(prefix, 1)
+                if ox != -1000000 and oy != -1000000:
+                    var blur = parse_signed_nth_int(prefix, 2)
+                    if blur == -1000000 or blur <= 0:
+                        blur = 1
+                    var sp = parse_signed_nth_int(prefix, 3)
+                    if sp == -1000000 or sp < 0:
+                        sp = 0
+                    val shadow_pad = blur.to_i64() + sp.to_i64()
+                    val shadow_x0 = boxes.bx[i].to_i64() + ox.to_i64() - shadow_pad
+                    val shadow_y0 = boxes.by[i].to_i64() + oy.to_i64() - shadow_pad
+                    val shadow_x1 = boxes.bx[i].to_i64() + ox.to_i64() + box_w.to_i64() + shadow_pad
+                    val shadow_y1 = boxes.by[i].to_i64() + oy.to_i64() + box_h.to_i64() + shadow_pad
+                    if shadow_x0 < x0: x0 = shadow_x0
+                    if shadow_y0 < y0: y0 = shadow_y0
+                    if shadow_x1 > x1: x1 = shadow_x1
+                    if shadow_y1 > y1: y1 = shadow_y1
+    not (x1 <= clip.x0.to_i64() or y1 <= clip.y0.to_i64() or x0 >= clip.x1.to_i64() or y0 >= clip.y1.to_i64())
+
+fn _html_draw_ir_node_visible_for_sparse(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult,
+    clip_cache: PaintClipCache, doc_bottom_y: i32, i: i32
+) -> bool:
+    if i <= 0 or i >= nodes.len():
+        return false
+    var cur = nodes[i].parent
+    var parent_hidden = false
+    while cur >= 0:
+        if (styles[cur].display == "none" or styles[cur].content_visibility_hidden or nodes[cur].tag == "iframe" or styles[cur].opacity_pct <= 0):
+            parent_hidden = true
+            break
+        cur = nodes[cur].parent
+    _html_draw_ir_is_node_visible_local(nodes, styles, boxes, clip_cache, doc_bottom_y, i, parent_hidden)
+
 fn _html_draw_ir_visible_nodes(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
     clip_cache: PaintClipCache
 ) -> [bool]:
     var visible: [bool] = [false; nodes.len()]
+    var hidden_subtree: [bool] = [false; nodes.len()]
     val doc_bottom_y = _html_draw_ir_doc_bottom_y(boxes, clip_cache.default_clip)
     var i: i32 = 0
-    # cpu-lane-loop-ok: one visibility decision per node into a reusable [bool] mask so downstream Draw IR emission does not recompute visibility; bound is nodes.len()
+    # cpu-lane-loop-ok: one visibility decision per node in preorder into a reusable [bool] mask, propagating ancestor-hidden in O(1) per node instead of O(depth) ancestor walks; bound is nodes.len()
     while i < nodes.len():
-        visible[i] = _html_draw_ir_visible(
-            nodes, styles, boxes, i, _html_draw_ir_effective_clip(nodes, styles, boxes, clip_cache, i, doc_bottom_y)
-        )
+        val st = styles[i]
+        val nd = nodes[i]
+        val p = nd.parent
+        val parent_hidden = if p >= 0 and p < i:
+            hidden_subtree[p]
+        elif p >= i:
+            var cur = p
+            var found_hidden = false
+            while cur >= 0:
+                if (styles[cur].display == "none" or styles[cur].content_visibility_hidden or nodes[cur].tag == "iframe" or styles[cur].opacity_pct <= 0):
+                    found_hidden = true
+                    break
+                cur = nodes[cur].parent
+            found_hidden
+        else:
+            false
+        val self_subtree_hidden = parent_hidden or st.display == "none" or st.content_visibility_hidden or nd.tag == "iframe" or st.opacity_pct <= 0
+        hidden_subtree[i] = self_subtree_hidden
+        if _html_draw_ir_is_node_visible_local(nodes, styles, boxes, clip_cache, doc_bottom_y, i, parent_hidden):
+            visible[i] = true
         i = i + 1
     visible
 
@@ -887,36 +984,33 @@ fn _html_draw_ir_opens_group(st: Style) -> bool:
 fn _html_draw_ir_lays_out_items(st: Style) -> bool:
     st.display == "flex" or st.display == "inline-flex" or st.display == "grid" or st.display == "inline-grid"
 
-fn _html_draw_ir_emit_scope(
+fn _html_draw_ir_emit_scope_into(
     nodes: [HNode], styles: [Style],
-    scope_self: [i32], scope_blocks: [[i32]], scope_floats: [[i32]], scope_inlines: [[i32]],
-    child_contexts: [[i32]], scope_id: i32, emit_contexts: bool, order: [i32]
-) -> [i32]:
-    var result = order
-    if scope_id >= 0 and scope_id < scope_self.len():
-        val root_node = scope_self[scope_id]
+    ctx_to_slot: [i32], scope_self: [i32], scope_blocks: [[i32]], scope_floats: [[i32]], scope_inlines: [[i32]],
+    child_contexts: [[i32]], slot_id: i32, emit_contexts: bool, mut result: [i32]
+):
+    if slot_id >= 0 and slot_id < scope_self.len():
+        val root_node = scope_self[slot_id]
         if root_node >= 0:
             result.push(root_node)
     # Child stacking contexts, z ascending, ties in tree order.
     var children: [i32] = []
     var next_child = 0
     if emit_contexts:
-        children = _sort_positive_z_indices(
-            child_contexts[scope_id],
-            child_contexts[scope_id].len(),
-            styles
-        )
+        val ctx_list = child_contexts[slot_id]
+        if ctx_list.len() > 0:
+            children = _sort_positive_z_indices(ctx_list, ctx_list.len(), styles)
     # The document's Steps 1-2: the root element's box, and `body` when its
     # background is the propagated canvas one, paint under negative contexts.
     var early_root = -1
     var early_html = -1
     var early_body = -1
-    if scope_id == 0 and children.len() > 0 and styles[children[0]].z_index < 0:
+    if slot_id == 0 and children.len() > 0 and styles[children[0]].z_index < 0:
         # cpu-lane-loop-ok: scans the document scope's leading block members for #root/html/body; stops at the first other block
         for b in scope_blocks[0]:
             # An opacity/backdrop root is a Step 8 layer (emitted there whole),
             # so it and every root box after it stay in their own steps.
-            if scope_self[b + 1] == b:
+            if ctx_to_slot[b + 1] >= 0:
                 break
             if nodes[b].tag == "#root" and early_root < 0:
                 early_root = b
@@ -939,36 +1033,37 @@ fn _html_draw_ir_emit_scope(
         # context's own background, before its in-flow blocks.
         # cpu-lane-loop-ok: recurses into the z<0 prefix of the sorted child contexts once each
         while next_child < children.len() and styles[children[next_child]].z_index < 0:
-            result = _html_draw_ir_emit_scope(
-                nodes, styles, scope_self, scope_blocks, scope_floats, scope_inlines,
-                child_contexts, children[next_child] + 1, true, result
+            _html_draw_ir_emit_scope_into(
+                nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+                child_contexts, ctx_to_slot[children[next_child] + 1], true, result
             )
             next_child = next_child + 1
     # CSS 2.2 Appendix E Step 4: non-positioned normal-flow blocks in tree order.
     # A block-level opacity/backdrop sub-scope is a layer: it waits for Step 8.
     var has_layer = false
     # cpu-lane-loop-ok: appends normal-flow block members of one scope once each
-    for b in scope_blocks[scope_id]:
-        if scope_self[b + 1] == b:
+    for b in scope_blocks[slot_id]:
+        if ctx_to_slot[b + 1] >= 0:
             has_layer = true
         elif b != early_root and b != early_html and b != early_body:
             result.push(b)
     # CSS 2.2 Appendix E Step 5: non-positioned floats & their non-positioned subtrees.
     # cpu-lane-loop-ok: appends each float subtree of one scope once after normal-flow blocks
-    for f in scope_floats[scope_id]:
-        result = _html_draw_ir_emit_scope(
-            nodes, styles, scope_self, scope_blocks, scope_floats, scope_inlines,
-            child_contexts, f + 1, false, result
+    for f in scope_floats[slot_id]:
+        _html_draw_ir_emit_scope_into(
+            nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+            child_contexts, ctx_to_slot[f + 1], false, result
         )
     # CSS 2.2 Appendix E Step 7: non-positioned inline boxes & #text runs. An
     # atomic inline (`inline-*`), a flex or grid item and an inline
     # opacity/backdrop group are sub-scopes: each paints whole at its tree slot.
     # cpu-lane-loop-ok: appends normal-flow inline/#text nodes of one scope once after floats
-    for inl in scope_inlines[scope_id]:
-        if scope_self[inl + 1] == inl:
-            result = _html_draw_ir_emit_scope(
-                nodes, styles, scope_self, scope_blocks, scope_floats, scope_inlines,
-                child_contexts, inl + 1, false, result
+    for inl in scope_inlines[slot_id]:
+        val inl_slot = ctx_to_slot[inl + 1]
+        if inl_slot >= 0:
+            _html_draw_ir_emit_scope_into(
+                nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+                child_contexts, inl_slot, false, result
             )
         else:
             result.push(inl)
@@ -977,21 +1072,21 @@ fn _html_draw_ir_emit_scope(
     # a later block pulled up under it).
     if has_layer:
         # cpu-lane-loop-ok: second pass over one scope's block members, layers only
-        for b in scope_blocks[scope_id]:
-            if scope_self[b + 1] == b:
-                result = _html_draw_ir_emit_scope(
-                    nodes, styles, scope_self, scope_blocks, scope_floats, scope_inlines,
-                    child_contexts, b + 1, false, result
+        for b in scope_blocks[slot_id]:
+            val b_slot = ctx_to_slot[b + 1]
+            if b_slot >= 0:
+                _html_draw_ir_emit_scope_into(
+                    nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+                    child_contexts, b_slot, false, result
                 )
     # CSS 2.2 Appendix E Steps 8-9: z-index 0 / auto, then positive contexts.
     # cpu-lane-loop-ok: recurses into the z>=0 rest of the sorted child contexts once each
     while next_child < children.len():
-        result = _html_draw_ir_emit_scope(
-            nodes, styles, scope_self, scope_blocks, scope_floats, scope_inlines,
-            child_contexts, children[next_child] + 1, true, result
+        _html_draw_ir_emit_scope_into(
+            nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+            child_contexts, ctx_to_slot[children[next_child] + 1], true, result
         )
         next_child = next_child + 1
-    result
 
 # Context id per node, as `_html_draw_ir_node_paint_order` groups them: 0 is
 # the document, a context-opening node i is i + 1.
@@ -1076,23 +1171,17 @@ fn _html_draw_ir_node_paint_order(
     # groups stay contiguous.
     var node_context: [i32] = [0; node_count]
     var node_scope: [i32] = [0; node_count]
-    var scope_self: [i32] = [-1; node_count + 1]
-    var scope_blocks: [[i32]] = []
-    var scope_floats: [[i32]] = []
-    var scope_inlines: [[i32]] = []
-    var child_contexts: [[i32]] = []
-    var ctx_init: i32 = 0
-    # cpu-lane-loop-ok: allocate distinct mutable buckets per context/sub-scope
-    while ctx_init <= node_count:
-        var empty_b: [i32] = []
-        var empty_f: [i32] = []
-        var empty_i: [i32] = []
-        var empty_c: [i32] = []
-        scope_blocks.push(empty_b)
-        scope_floats.push(empty_f)
-        scope_inlines.push(empty_i)
-        child_contexts.push(empty_c)
-        ctx_init = ctx_init + 1
+    var ctx_to_slot: [i32] = [-1; node_count + 1]
+    ctx_to_slot[0] = 0
+    var scope_self: [i32] = [-1]
+    var root_b: [i32] = []
+    var root_f: [i32] = []
+    var root_i: [i32] = []
+    var root_c: [i32] = []
+    var scope_blocks: [[i32]] = [root_b]
+    var scope_floats: [[i32]] = [root_f]
+    var scope_inlines: [[i32]] = [root_i]
+    var child_contexts: [[i32]] = [root_c]
     # Generated `::before`/`::after` nodes sit after the parsed arena; members
     # are registered in TREE order so they paint where Chrome paints them.
     val has_generated = html_generated_start(nodes) >= 0
@@ -1109,51 +1198,86 @@ fn _html_draw_ir_node_paint_order(
         val parent_scope = if parent_valid: node_scope[parent] else: 0
         val st = styles[i]
         if _html_draw_ir_opens_context(st):
+            val new_slot = scope_self.len() as i32
+            ctx_to_slot[i + 1] = new_slot
+            scope_self.push(i)
+            var nb: [i32] = []
+            var nf: [i32] = []
+            var ni: [i32] = []
+            var nc: [i32] = []
+            scope_blocks.push(nb)
+            scope_floats.push(nf)
+            scope_inlines.push(ni)
+            child_contexts.push(nc)
             child_contexts[parent_context].push(i)
-            node_context[i] = i + 1
-            node_scope[i] = i + 1
-            scope_self[i + 1] = i
+            node_context[i] = new_slot
+            node_scope[i] = new_slot
         else:
             node_context[i] = parent_context
             val is_text = nodes[i].tag == "#text"
-            # A flex or grid item ignores `float` and paints atomically. An
-            # absolute / fixed child is out of flow, not an item. Defensive:
-            # every absolute / fixed box opens a context above, so none
-            # reaches this branch today.
             val is_item = not is_text and parent_valid and _html_draw_ir_lays_out_items(styles[parent]) and not (st.position_absolute or st.position_fixed)
             if st.float_mode != 0 and not is_item:
+                val new_slot = scope_self.len() as i32
+                ctx_to_slot[i + 1] = new_slot
+                scope_self.push(i)
+                var nb: [i32] = []
+                var nf: [i32] = []
+                var ni: [i32] = []
+                var nc: [i32] = []
+                scope_blocks.push(nb)
+                scope_floats.push(nf)
+                scope_inlines.push(ni)
+                child_contexts.push(nc)
                 scope_floats[parent_scope].push(i)
-                node_scope[i] = i + 1
-                scope_self[i + 1] = i
+                node_scope[i] = new_slot
             elif _html_draw_ir_opens_group(st):
+                val new_slot = scope_self.len() as i32
+                ctx_to_slot[i + 1] = new_slot
+                scope_self.push(i)
+                var nb: [i32] = []
+                var nf: [i32] = []
+                var ni: [i32] = []
+                var nc: [i32] = []
+                scope_blocks.push(nb)
+                scope_floats.push(nf)
+                scope_inlines.push(ni)
+                child_contexts.push(nc)
                 if is_text or st.display == "inline":
                     scope_inlines[parent_scope].push(i)
                 else:
                     scope_blocks[parent_scope].push(i)
-                node_scope[i] = i + 1
-                scope_self[i + 1] = i
-            # ponytail: a block-level form control is also a sub-scope with the
-            # inline content, in tree order, where spec order is Step 4: its
-            # value text has no font identity and Engine2D `draw_text` paints
-            # it with the face the previous text command selected (bug
-            # engine2d_plain_text_inherits_selected_face_2026-11-28). A
-            # sub-scope keeps a `<button>`'s block children over its own
-            # background. Upgrade by giving the value run its own face, then
-            # drop the form-control test here.
+                node_scope[i] = new_slot
             elif is_item or (not is_text and (st.display.starts_with("inline-") or _html_draw_ir_is_form_control_box(nodes[i]))):
+                val new_slot = scope_self.len() as i32
+                ctx_to_slot[i + 1] = new_slot
+                scope_self.push(i)
+                var nb: [i32] = []
+                var nf: [i32] = []
+                var ni: [i32] = []
+                var nc: [i32] = []
+                scope_blocks.push(nb)
+                scope_floats.push(nf)
+                scope_inlines.push(ni)
+                child_contexts.push(nc)
                 scope_inlines[parent_scope].push(i)
-                node_scope[i] = i + 1
-                scope_self[i + 1] = i
+                node_scope[i] = new_slot
             else:
                 node_scope[i] = parent_scope
                 if is_text or st.display == "inline":
                     scope_inlines[parent_scope].push(i)
                 else:
                     scope_blocks[parent_scope].push(i)
-    _html_draw_ir_emit_scope(
-        nodes, styles, scope_self, scope_blocks, scope_floats, scope_inlines,
-        child_contexts, 0, true, []
+    if scope_self.len() == 1:
+        var fast_out = scope_blocks[0]
+        for inl in scope_inlines[0]:
+            fast_out.push(inl)
+        return fast_out
+    var result: [i32] = []
+    _html_draw_ir_emit_scope_into(
+        nodes, styles, ctx_to_slot, scope_self, scope_blocks, scope_floats, scope_inlines,
+        child_contexts, 0, true, result
     )
+    result
 
 fn _html_draw_ir_descendant_bottom(
     nodes: [HNode], styles: [Style], boxes: LayoutResult
@@ -1254,6 +1378,404 @@ fn _html_draw_ir_k1_snapped_boxes(nodes: [HNode], boxes: LayoutResult) -> Layout
     out.bw = bw
     out
 
+fn _html_draw_ir_emit_node_commands(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult,
+    width: i32, height: i32, vector_fonts: bool,
+    target_keys: [text], overlay: BrowserTextInputOverlay,
+    node_visible: bool, images: [SimpleOsHostGpuImageResource],
+    image_index_by_uri: Dict<text, i32>, clip_cache: PaintClipCache,
+    doc_bottom_y: i32, widget_mode: bool, canvas_src: i32,
+    node_contexts: [i32], i: i32, parent_id: text,
+    mut commands: [DrawIrCommand], mut owner_nodes: [i32],
+    mut pending_outlines: [DrawIrCommand], mut pending_outline_owners: [i32],
+    pending_context: i32
+) -> i32:
+    var out_pending_context = pending_context
+    # Legacy widget mode never paints a #text node as a text run: the
+    # generated chrome text or the sparse offset text (both emitted after
+    # this loop, as the raster `paint` does) replaces its glyphs.
+    val widget_replaces_text = widget_mode and nodes[i].tag == "#text"
+    if node_visible and not widget_replaces_text:
+        val node_clip = _html_draw_ir_effective_clip(
+            nodes, styles, boxes, clip_cache, i, doc_bottom_y
+        )
+        val component_id = _html_draw_ir_component_id(nodes[i], i)
+        var node_command = _html_draw_ir_command(
+            nodes, styles, boxes, i, node_clip, vector_fonts
+        )
+        node_command.parent_id = parent_id
+        # Device scale k > 1: a form control's box is its DEVICE height
+        # (Chrome 159 at k=4: text input 133, select 139, where 4 x the
+        # CSS box is 132 / 140).
+        val control_extra_h = if layout_device_scale() > 1 and _html_draw_ir_is_form_control_box(nodes[i]): box_device_extra_h_at(i) else: 0
+        # ... and any other box its snapped device bottom: a block or flex box
+        # ending at a sub-px cursor (19.5 px lines at k=4) paints round(k x
+        # bottom) - round(k x top) rows, so stacked backgrounds meet.
+        val block_extra_h = if layout_device_scale() > 1 and not _html_draw_ir_is_form_control_box(nodes[i]) and nodes[i].tag != "#text": _html_box_device_extra_h(nodes, styles, boxes, i) else: 0
+        if block_extra_h != 0:
+            node_command.computed_style.push(draw_ir_style_prop("device-extra-height", block_extra_h.to_text()))
+        if control_extra_h != 0:
+            node_command.computed_style.push(draw_ir_style_prop("device-extra-height", control_extra_h.to_text()))
+        # ... and its DEVICE width (a default text input 719, 4 x 185 is 740;
+        # an absolute box, a float, an inline-block, an authored-width block or an
+        # auto-width block at a fractional margin
+        # spans to round(k x its exact right edge)).
+        val control_extra_w = if layout_device_scale() > 1 and nodes[i].tag != "#text": box_device_extra_w_at(i) else: 0
+        # ... and a collapsed-table cell's box spans Chrome's fractional
+        # column edges (`_html_draw_ir_cell_device_edges`). Its left shift
+        # is pushed here with the subtree shift folded in: the scaler reads
+        # the FIRST `device-x-offset`, so `_html_draw_ir_device_dx`'s later
+        # one for the same node is ignored.
+        val cell_edges = if layout_device_scale() > 1 and styles[i].display == "table-cell": _html_draw_ir_cell_device_edges(nodes, styles, boxes, i) else: (0, 0)
+        if cell_edges.0 != 0:
+            node_command.computed_style.push(draw_ir_style_prop("device-x-offset", (cell_edges.0 + box_device_dx_total(nodes, i)).to_text()))
+        val box_extra_w = control_extra_w + cell_edges.1 - cell_edges.0
+        if box_extra_w != 0:
+            node_command.computed_style.push(draw_ir_style_prop("device-extra-width", box_extra_w.to_text()))
+        if i == canvas_src:
+            val canvas = canvas_background_extent(
+                nodes, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
+            val root_layers = canvas_gradient_layers(
+                nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, i)
+            node_command = _html_draw_ir_root_canvas_gradient(
+                node_command, root_layers, boxes.bx[i], boxes.by[i], canvas[0], canvas[1])
+        # Legacy widget mode box suppression, as the raster `paint`
+        # passes 1-4: the html/body background (skip_widget_page_bg) and
+        # the whole box paint of a widget-* / icon-image node
+        # (skip_widget_node_bg). The command stays, carrying no paint.
+        val widget_node_box_skipped = widget_mode and (
+            nodes[i].has_widget_class or nodes[i].has_icon_image_class
+        )
+        val widget_page_bg_skipped = widget_mode and (
+            nodes[i].tag == "html" or nodes[i].tag == "body"
+        )
+        if widget_node_box_skipped or widget_page_bg_skipped:
+            # A body background stack with layers keeps its gradient
+            # base: the raster paints it under the radial layers.
+            val keep_gradient = (
+                not widget_node_box_skipped and nodes[i].tag == "body" and
+                styles[i].bg_layers_raw != ""
+            )
+            node_command = _html_draw_ir_widget_suppressed_box(
+                node_command, widget_node_box_skipped, keep_gradient
+            )
+            if keep_gradient and background_gradient_layers_paintable(styles[i]):
+                # The body gradient layer list is the canvas background
+                # too: re-resolve every layer on the canvas (the raster's
+                # fb_gradient_layers_clip on canvas_background_extent).
+                val canvas = canvas_background_extent(
+                    nodes, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
+                node_command = _html_draw_ir_canvas_gradient_layers(
+                    node_command, styles[i], boxes.bx[i], boxes.by[i], canvas[0], canvas[1])
+            elif keep_gradient and styles[i].background_gradient_is_radial:
+                # Chrome propagates the body background to the canvas:
+                # the radial is positioned on, and paints, the canvas
+                # (the raster's fb_background_radial_stack_clip twin).
+                val canvas = canvas_background_extent(
+                    nodes, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
+                node_command = _html_draw_ir_canvas_radial(
+                    node_command, styles[i], boxes.bx[i], boxes.by[i], canvas[0], canvas[1])
+        # Chrome 159 rounds the native frame of a control the author did
+        # not restyle: it is painted from vector spans right after this
+        # box, which then paints nothing of its own.
+        val native_frame = not widget_mode and styles[i].native_frame != 0 and boxes.bw[i] > 0 and boxes.bh[i] > 0
+        if native_frame:
+            node_command = _html_draw_ir_widget_suppressed_box(node_command, true, false)
+        # Chrome 159 paints no author box under a checkbox / radio: the
+        # vector parts after it are the whole control (a padded, bordered
+        # radio is pixel-identical to a plain one at k = 1 and 4). Only the
+        # border and background go: an author outline / box-shadow stays,
+        # as in the raster twin (checkable_author_box_hidden).
+        elif not widget_mode and nodes[i].tag == "input" and checkable_author_box_hidden(nodes[i], styles[i]):
+            node_command = _html_draw_ir_author_box_zeroed(_html_draw_ir_widget_suppressed_box(node_command, false, false))
+        if not widget_mode and styles[i].outline_w > 0 and i < node_contexts.len() and _html_draw_ir_outline_deferrable(nodes, styles, i, node_contexts[i]):
+            pending_outlines.push(_html_draw_ir_outline_phase_command(node_command))
+            pending_outline_owners.push(i)
+            out_pending_context = node_contexts[i]
+            node_command = _html_draw_ir_without_outline(node_command)
+        if nodes[i].tag == "#text" and styles[i].text_shadow_raw != "":
+            # cpu-lane-loop-ok: shadow copies of this #text run; bound is its text-shadow layer list
+            for shadow_command in _html_draw_ir_text_shadow_commands(nodes[i], styles[i], node_command):
+                var shadow = shadow_command
+                shadow.parent_id = parent_id
+                commands.push(shadow)
+                owner_nodes.push(i)
+        # A wrapped plain inline element paints one box per line fragment
+        # in place of its whole-line-box strip.
+        if not widget_mode and styles[i].display == "inline" and nodes[i].tag != "#text":
+            val fragments = _html_draw_ir_inline_fragment_boxes(nodes, styles, boxes, i, node_command)
+            if fragments.len() > 0:
+                # cpu-lane-loop-ok: this element's line fragments; bound is its wrapped line count
+                for fragment in fragments:
+                    var frag = fragment
+                    frag.parent_id = parent_id
+                    commands.push(frag)
+                    owner_nodes.push(i)
+            else:
+                # An unwrapped plain inline element's box is its device content area at k > 1.
+                commands.push(_html_draw_ir_inline_element_box(nodes, styles, boxes, i, node_command))
+                owner_nodes.push(i)
+        else:
+            commands.push(node_command)
+            owner_nodes.push(i)
+        if native_frame:
+            # cpu-lane-loop-ok: the frame rects of one native control; bound is that frame's span count
+            for frame_cmd in _html_draw_ir_native_frame_commands(
+                nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
+                layout_device_scale(), control_extra_w, control_extra_h
+            ):
+                commands.push(frame_cmd)
+                owner_nodes.push(i)
+        if nodes[i].tag == "#text":
+            var text_runs: [DrawIrCommand] = [node_command]
+            if boxes.wrap_starts[i].len() > 1 and not styles[i].text_overflow_ellipsis:
+                # cpu-lane-loop-ok: pushes the Draw IR text commands for wrapped
+                # lines 2..N of one #text node; bound is that node's own
+                # layout-precomputed wrap-line count (see
+                # _html_draw_ir_wrap_extra_line_commands), empty for every other
+                # node kind and for single-line text
+                for extra_line_command in _html_draw_ir_wrap_extra_line_commands(
+                    nodes, styles, boxes, i, node_clip, vector_fonts
+                ):
+                    if styles[i].text_shadow_raw != "":
+                        # cpu-lane-loop-ok: shadow copies of this wrapped line; bound is its text-shadow layer list
+                        for shadow_command in _html_draw_ir_text_shadow_commands(nodes[i], styles[i], extra_line_command):
+                            var shadow = shadow_command
+                            shadow.parent_id = parent_id
+                            commands.push(shadow)
+                            owner_nodes.push(i)
+                    var extra_line = extra_line_command
+                    extra_line.parent_id = parent_id
+                    commands.push(extra_line)
+                    owner_nodes.push(i)
+                    text_runs.push(extra_line)
+            if styles[i].text_decoration_underline:
+                # cpu-lane-loop-ok: underline rules for this #text node's runs; bound is its line count
+                for underline_command in _html_draw_ir_underline_commands(nodes[i], styles[i], text_runs):
+                    var underline = underline_command
+                    underline.parent_id = parent_id
+                    commands.push(underline)
+                    owner_nodes.push(i)
+        if nodes[i].tag == "::marker" and styles[i].display == "marker":
+            # cpu-lane-loop-ok: the commands of one ::marker node: a label, a box, or one rect per span of a 1x disc (at most side x side), none otherwise
+            for list_marker_command in _html_draw_ir_list_marker_commands(
+                nodes, styles, boxes, i, node_clip, vector_fonts
+            ):
+                var list_marker = list_marker_command
+                list_marker.parent_id = component_id
+                commands.push(list_marker)
+                owner_nodes.push(i)
+        if nodes[i].is_details_summary and styles[i].display == "list-item":
+            if val summary_marker = _html_draw_ir_summary_marker_command(
+                nodes, styles, boxes, i, node_clip
+            ):
+                commands.push(summary_marker)
+                owner_nodes.push(i)
+        # The raster paints the placeholder only outside widget mode.
+        if not widget_mode and nodes[i].tag == "img" and nodes[i].has_widget_image_class:
+            val ph = widget_image_placeholder_rects(
+                boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
+                styles[i].object_fit, styles[i].object_position
+            )
+            val ph_clip = draw_ir_rect_bounds(
+                node_clip.x0, node_clip.y0,
+                node_clip.x1 - node_clip.x0, node_clip.y1 - node_clip.y0
+            )
+            var k = 0
+            # cpu-lane-loop-ok: at most 3 placeholder rects for one img
+            while k * 4 < ph.len():
+                commands.push(draw_ir_rect_clipped(
+                    component_id + "::placeholder-{k}", ph[k * 4],
+                    ph[k * 4 + 1], ph[k * 4 + 2], ph[k * 4 + 3],
+                    WIDGET_IMAGE_PLACEHOLDER_COLORS[k], ph_clip, component_id
+                ))
+                owner_nodes.push(i)
+                k = k + 1
+        # A widget-mode suppressed box lowers no URL background layer and
+        # no border overlay (which would repaint the suppressed border).
+        if (
+            not widget_node_box_skipped and not widget_page_bg_skipped and
+            (styles[i].background_image_uri != "" or styles[i].bg_layers_raw != "")
+        ):
+            val background_layers = _html_draw_ir_background_layers(styles[i])
+            var backgrounds_ready = background_layers.len() > 0
+            for layer in background_layers:
+                if _html_draw_ir_image_index(image_index_by_uri, layer.image_uri) < 0:
+                    backgrounds_ready = false
+            var background_index = background_layers.len() - 1
+            var lowered_backgrounds: [DrawIrCommand] = []
+            # cpu-lane-loop-ok: lowers the declared background layers back-to-front; bound is background_layers.len(), which _html_draw_ir_two_url_background_layers caps at 2 (or 1 for the single-image form)
+            while backgrounds_ready and background_index >= 0:
+                if val background_command = _html_draw_ir_background_image_command(
+                    nodes, styles, boxes, i, images, image_index_by_uri,
+                    node_clip, width, height,
+                    background_layers[background_index]
+                ):
+                    var background = background_command
+                    background.parent_id = component_id
+                    lowered_backgrounds.push(background)
+                else:
+                    # A declared pair is atomic: no command survives if either
+                    # layer cannot lower through the canonical typed path.
+                    backgrounds_ready = false
+                background_index = background_index - 1
+            if backgrounds_ready and lowered_backgrounds.len() > 0:
+                # cpu-lane-loop-ok: pushes the already-lowered background commands in declared order; bound is the same background layer count of at most 2
+                for background in lowered_backgrounds:
+                    commands.push(background)
+                    owner_nodes.push(i)
+                var border_overlay = _html_draw_ir_background_border_overlay(
+                    nodes, styles, boxes, i, node_clip, vector_fonts
+                )
+                border_overlay.parent_id = component_id
+                commands.push(border_overlay)
+                owner_nodes.push(i)
+        val st_cur = styles[i]
+        if not widget_node_box_skipped and (st_cur.border_l > 0 or st_cur.border_t > 0 or st_cur.border_r > 0 or st_cur.border_b > 0):
+            val has_custom_b = (
+                (st_cur.border_style_l != "none" and st_cur.border_style_l != "solid") or
+                (st_cur.border_style_t != "none" and st_cur.border_style_t != "solid") or
+                (st_cur.border_style_r != "none" and st_cur.border_style_r != "solid") or
+                (st_cur.border_style_b != "none" and st_cur.border_style_b != "solid")
+            )
+            if has_custom_b:
+                # cpu-lane-loop-ok: dashed/dotted/double border side commands for one node; bound is its four sides
+                for border_cmd in _html_draw_ir_styled_border_commands(
+                    nodes[i], st_cur, boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip
+                ):
+                    var styled_cmd = border_cmd
+                    styled_cmd.parent_id = component_id
+                    commands.push(styled_cmd)
+                    owner_nodes.push(i)
+        # The raster paints the select chevron and the checkbox / radio
+        # accent control only outside widget mode.
+        if not widget_mode and nodes[i].tag == "select":
+            for arrow_cmd in _html_draw_ir_select_arrow_commands(
+                nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
+                layout_device_scale(), control_extra_w, control_extra_h
+            ):
+                var select_cmd = arrow_cmd
+                select_cmd.parent_id = component_id
+                commands.push(select_cmd)
+                owner_nodes.push(i)
+        if not widget_mode and nodes[i].tag == "textarea":
+            # cpu-lane-loop-ok: the resize grip rects of one textarea; bound is the grip's span count
+            for grip_cmd in _html_draw_ir_textarea_grip_commands(
+                nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
+                layout_device_scale(), control_extra_w, control_extra_h
+            ):
+                commands.push(grip_cmd)
+                owner_nodes.push(i)
+        # The raster paints inline svg shapes only outside widget mode
+        # (it paints no video / audio in either mode).
+        if (nodes[i].tag == "svg" and not widget_mode) or nodes[i].tag == "video" or nodes[i].tag == "audio":
+            # cpu-lane-loop-ok: pushes the replaced-media sub-part commands (svg rects, video surface, audio pill) for one element; bound is that element's shape count
+            for media_command in _html_draw_ir_replaced_media_commands(
+                nodes, styles, boxes, i, node_clip, vector_fonts
+            ):
+                commands.push(media_command)
+                owner_nodes.push(i)
+        if nodes[i].tag == "img" or nodes[i].tag == "video" or nodes[i].tag == "canvas":
+            if val image_command = _html_draw_ir_image_command(
+                nodes, styles, boxes, i, images, image_index_by_uri, node_clip
+            ):
+                var image = image_command
+                image.parent_id = component_id
+                commands.push(image)
+                owner_nodes.push(i)
+        if not widget_mode and nodes[i].tag == "input" and checkable_author_box_hidden(nodes[i], styles[i]):
+            # cpu-lane-loop-ok: pushes the checkbox/radio sub-part commands (frame, border edges, checked indicator) for one input; bound is the fixed small command set _html_draw_ir_checkable_commands builds
+            for control_command in _html_draw_ir_checkable_commands(
+                nodes[i], styles[i], i,
+                boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
+                node_clip, layout_device_scale()
+            ):
+                commands.push(control_command)
+                owner_nodes.push(i)
+        val overlay_target = (
+            i < target_keys.len() and
+            target_keys[i] != "" and
+            target_keys[i] == overlay.target_key and
+            input_accepts_text_overlay(nodes[i])
+        )
+        # The raster paints static input value text only outside widget
+        # mode; a live edit overlay (Draw IR only) still paints.
+        if (
+            overlay_target or (not widget_mode and nodes[i].tag == "input" and _html_draw_ir_has_input_text(
+            nodes[i], styles[i], boxes.bw[i]
+            ))
+        ):
+            val node_overlay = if overlay_target:
+                overlay
+            else:
+                browser_text_input_overlay_empty()
+            val plan = input_text_paint_plan_with_overlay(
+                nodes[i], styles[i],
+                boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
+                node_clip, node_overlay
+            )
+            if plan.selection_present:
+                var selection = _html_draw_ir_overlay_rect(
+                    component_id + "_selection",
+                    plan.selection_rect,
+                    plan.selection_color,
+                    plan.clip
+                )
+                selection.parent_id = component_id
+                commands.push(selection)
+                owner_nodes.push(i)
+            if plan.text_value != "":
+                var input_text = _html_draw_ir_input_value_command(
+                    nodes, styles, boxes.bw, i, plan, boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
+                    vector_fonts and not overlay_target
+                )
+                input_text.parent_id = component_id
+                val value_pen_origin = text_pen_origin_at(boxes.pen_origin_milli, i)
+                if value_pen_origin != 0 and input_text.advance_widths.len() > 0:
+                    input_text.computed_style.push(draw_ir_style_prop("pen-origin-milli", "{value_pen_origin}"))
+                commands.push(input_text)
+                owner_nodes.push(i)
+            if plan.caret_present:
+                var caret = _html_draw_ir_overlay_rect(
+                    component_id + "_caret",
+                    plan.caret_rect,
+                    plan.caret_color,
+                    plan.clip
+                )
+                caret.parent_id = component_id
+                commands.push(caret)
+                owner_nodes.push(i)
+    out_pending_context
+
+fn _html_draw_ir_rebuild_node_commands(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult,
+    width: i32, height: i32, vector_fonts: bool,
+    images: [SimpleOsHostGpuImageResource],
+    image_index_by_uri: Dict<text, i32>, clip_cache: PaintClipCache,
+    doc_bottom_y: i32, has_any_fixed: bool, has_any_lang: bool, i: i32
+) -> [DrawIrCommand]:
+    val vis = _html_draw_ir_node_visible_for_sparse(nodes, styles, boxes, clip_cache, doc_bottom_y, i)
+    if not vis:
+        return []
+    val parent = nodes[i].parent
+    val parent_id = if parent >= 0 and parent < nodes.len():
+        _html_draw_ir_component_id(nodes[parent], parent)
+    else:
+        ""
+    _html_draw_ir_set_pass_flags(has_any_fixed, has_any_lang)
+    var commands: [DrawIrCommand] = []
+    var owner_nodes: [i32] = []
+    var pending_outlines: [DrawIrCommand] = []
+    var pending_outline_owners: [i32] = []
+    val _pc = _html_draw_ir_emit_node_commands(
+        nodes, styles, boxes, width, height, vector_fonts,
+        [], browser_text_input_overlay_empty(), true, images,
+        image_index_by_uri, clip_cache, doc_bottom_y, false, -1, [],
+        i, parent_id, commands, owner_nodes, pending_outlines, pending_outline_owners, -1
+    )
+    _html_draw_ir_set_pass_flags(true, true)
+    commands
+
 fn _html_draw_ir_commands(
     nodes: [HNode], styles: [Style], layout_boxes: LayoutResult,
     raw_boxes: LayoutResult,
@@ -1272,11 +1794,23 @@ fn _html_draw_ir_commands(
     var commands: [DrawIrCommand] = []
     var owner_nodes: [i32] = []
     var scrollbar_lowering = false
-    # cpu-lane-loop-ok: existence scan over the style list to decide whether scrollbar lowering is needed at all; bound is style count, one pass, result is a single bool
-    for st in styles:
+    var has_any_fixed = false
+    var has_any_lang = false
+    var scan_ni: i32 = 0
+    val scan_n = styles.len() as i32
+    # cpu-lane-loop-ok: existence scan over style/node lists to decide whether scrollbar lowering, fixed gray-text, and lang ancestor walks are needed; bound is node count, one pass
+    while scan_ni < scan_n:
+        val st = styles[scan_ni]
         # The raster paints scrollbar chrome only outside legacy widget mode.
         if st.overflow_auto_y and not widget_mode:
             scrollbar_lowering = true
+        if st.position_fixed:
+            has_any_fixed = true
+        if not has_any_lang:
+            val sattrs = nodes[scan_ni].attrs_raw
+            if sattrs.len() >= 4 and sattrs.contains("lang"):
+                has_any_lang = true
+        scan_ni = scan_ni + 1
     val paint_order = _html_draw_ir_node_paint_order(nodes, styles)
     val node_contexts = _html_draw_ir_node_contexts(nodes, styles)
     var pending_outlines: [DrawIrCommand] = []
@@ -1488,6 +2022,9 @@ fn _html_draw_ir_commands(
     # raster `_paint_passes` twin): its command paints the canvas, positioned
     # on the html box, and not its own box.
     val canvas_src = if widget_mode: -1 else: canvas_gradient_source(nodes, styles)
+    _html_draw_ir_set_pass_flags(has_any_fixed, has_any_lang)
+    var last_p_idx: i32 = -2
+    var last_p_comp_id = ""
     var paint_index: i32 = 0
     # cpu-lane-loop-ok: the Draw IR emission pass: one command group per node in stacking-context paint order. Bound is paint_order.len() == node_count; emitting per node is the whole purpose of this producer
     while paint_index < paint_order.len():
@@ -1501,345 +2038,25 @@ fn _html_draw_ir_commands(
                 owner_nodes.push(oo)
             pending_outlines = []
             pending_outline_owners = []
-        # Legacy widget mode never paints a #text node as a text run: the
-        # generated chrome text or the sparse offset text (both emitted after
-        # this loop, as the raster `paint` does) replaces its glyphs.
-        val widget_replaces_text = widget_mode and nodes[i].tag == "#text"
-        if i < visible_nodes.len() and visible_nodes[i] and not widget_replaces_text:
-            val node_clip = _html_draw_ir_effective_clip(
-                nodes, styles, boxes, clip_cache, i, doc_bottom_y
-            )
-            val component_id = _html_draw_ir_component_id(nodes[i], i)
+        val node_visible = i < visible_nodes.len() and visible_nodes[i]
+        var parent_id = ""
+        if node_visible and not (widget_mode and nodes[i].tag == "#text"):
             val parent = nodes[i].parent
-            val parent_id = if parent >= 0 and parent < nodes.len():
-                _html_draw_ir_component_id(nodes[parent], parent)
-            else:
-                ""
-            var node_command = _html_draw_ir_command(
-                nodes, styles, boxes, i, node_clip, vector_fonts
-            )
-            node_command.parent_id = parent_id
-            # Device scale k > 1: a form control's box is its DEVICE height
-            # (Chrome 159 at k=4: text input 133, select 139, where 4 x the
-            # CSS box is 132 / 140).
-            val control_extra_h = if layout_device_scale() > 1 and _html_draw_ir_is_form_control_box(nodes[i]): box_device_extra_h_at(i) else: 0
-            # ... and any other box its snapped device bottom: a block or flex box
-            # ending at a sub-px cursor (19.5 px lines at k=4) paints round(k x
-            # bottom) - round(k x top) rows, so stacked backgrounds meet.
-            val block_extra_h = if layout_device_scale() > 1 and not _html_draw_ir_is_form_control_box(nodes[i]) and nodes[i].tag != "#text": _html_box_device_extra_h(nodes, styles, boxes, i) else: 0
-            if block_extra_h != 0:
-                node_command.computed_style.push(draw_ir_style_prop("device-extra-height", block_extra_h.to_text()))
-            if control_extra_h != 0:
-                node_command.computed_style.push(draw_ir_style_prop("device-extra-height", control_extra_h.to_text()))
-            # ... and its DEVICE width (a default text input 719, 4 x 185 is 740;
-            # an absolute box, a float, an inline-block, an authored-width block or an
-            # auto-width block at a fractional margin
-            # spans to round(k x its exact right edge)).
-            val control_extra_w = if layout_device_scale() > 1 and nodes[i].tag != "#text": box_device_extra_w_at(i) else: 0
-            # ... and a collapsed-table cell's box spans Chrome's fractional
-            # column edges (`_html_draw_ir_cell_device_edges`). Its left shift
-            # is pushed here with the subtree shift folded in: the scaler reads
-            # the FIRST `device-x-offset`, so `_html_draw_ir_device_dx`'s later
-            # one for the same node is ignored.
-            val cell_edges = if layout_device_scale() > 1 and styles[i].display == "table-cell": _html_draw_ir_cell_device_edges(nodes, styles, boxes, i) else: (0, 0)
-            if cell_edges.0 != 0:
-                node_command.computed_style.push(draw_ir_style_prop("device-x-offset", (cell_edges.0 + box_device_dx_total(nodes, i)).to_text()))
-            val box_extra_w = control_extra_w + cell_edges.1 - cell_edges.0
-            if box_extra_w != 0:
-                node_command.computed_style.push(draw_ir_style_prop("device-extra-width", box_extra_w.to_text()))
-            if i == canvas_src:
-                val canvas = canvas_background_extent(
-                    nodes, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
-                val root_layers = canvas_gradient_layers(
-                    nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, i)
-                node_command = _html_draw_ir_root_canvas_gradient(
-                    node_command, root_layers, boxes.bx[i], boxes.by[i], canvas[0], canvas[1])
-            # Legacy widget mode box suppression, as the raster `paint`
-            # passes 1-4: the html/body background (skip_widget_page_bg) and
-            # the whole box paint of a widget-* / icon-image node
-            # (skip_widget_node_bg). The command stays, carrying no paint.
-            val widget_node_box_skipped = widget_mode and (
-                nodes[i].has_widget_class or nodes[i].has_icon_image_class
-            )
-            val widget_page_bg_skipped = widget_mode and (
-                nodes[i].tag == "html" or nodes[i].tag == "body"
-            )
-            if widget_node_box_skipped or widget_page_bg_skipped:
-                # A body background stack with layers keeps its gradient
-                # base: the raster paints it under the radial layers.
-                val keep_gradient = (
-                    not widget_node_box_skipped and nodes[i].tag == "body" and
-                    styles[i].bg_layers_raw != ""
-                )
-                node_command = _html_draw_ir_widget_suppressed_box(
-                    node_command, widget_node_box_skipped, keep_gradient
-                )
-                if keep_gradient and background_gradient_layers_paintable(styles[i]):
-                    # The body gradient layer list is the canvas background
-                    # too: re-resolve every layer on the canvas (the raster's
-                    # fb_gradient_layers_clip on canvas_background_extent).
-                    val canvas = canvas_background_extent(
-                        nodes, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
-                    node_command = _html_draw_ir_canvas_gradient_layers(
-                        node_command, styles[i], boxes.bx[i], boxes.by[i], canvas[0], canvas[1])
-                elif keep_gradient and styles[i].background_gradient_is_radial:
-                    # Chrome propagates the body background to the canvas:
-                    # the radial is positioned on, and paints, the canvas
-                    # (the raster's fb_background_radial_stack_clip twin).
-                    val canvas = canvas_background_extent(
-                        nodes, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
-                    node_command = _html_draw_ir_canvas_radial(
-                        node_command, styles[i], boxes.bx[i], boxes.by[i], canvas[0], canvas[1])
-            # Chrome 159 rounds the native frame of a control the author did
-            # not restyle: it is painted from vector spans right after this
-            # box, which then paints nothing of its own.
-            val native_frame = not widget_mode and styles[i].native_frame != 0 and boxes.bw[i] > 0 and boxes.bh[i] > 0
-            if native_frame:
-                node_command = _html_draw_ir_widget_suppressed_box(node_command, true, false)
-            # Chrome 159 paints no author box under a checkbox / radio: the
-            # vector parts after it are the whole control (a padded, bordered
-            # radio is pixel-identical to a plain one at k = 1 and 4). Only the
-            # border and background go: an author outline / box-shadow stays,
-            # as in the raster twin (checkable_author_box_hidden).
-            elif not widget_mode and checkable_author_box_hidden(nodes[i], styles[i]):
-                node_command = _html_draw_ir_author_box_zeroed(_html_draw_ir_widget_suppressed_box(node_command, false, false))
-            if not widget_mode and _html_draw_ir_outline_deferrable(nodes, styles, i, node_contexts[i]):
-                pending_outlines.push(_html_draw_ir_outline_phase_command(node_command))
-                pending_outline_owners.push(i)
-                pending_context = node_contexts[i]
-                node_command = _html_draw_ir_without_outline(node_command)
-            # cpu-lane-loop-ok: shadow copies of this #text run; bound is its text-shadow layer list
-            for shadow_command in _html_draw_ir_text_shadow_commands(nodes[i], styles[i], node_command):
-                var shadow = shadow_command
-                shadow.parent_id = parent_id
-                commands.push(shadow)
-                owner_nodes.push(i)
-            # A wrapped plain inline element paints one box per line fragment
-            # in place of its whole-line-box strip.
-            val fragments = if widget_mode: [] else: _html_draw_ir_inline_fragment_boxes(nodes, styles, boxes, i, node_command)
-            if fragments.len() > 0:
-                # cpu-lane-loop-ok: this element's line fragments; bound is its wrapped line count
-                for fragment in fragments:
-                    var frag = fragment
-                    frag.parent_id = parent_id
-                    commands.push(frag)
-                    owner_nodes.push(i)
-            else:
-                # An unwrapped plain inline element's box is its device content area at k > 1.
-                commands.push(if widget_mode: node_command else: _html_draw_ir_inline_element_box(nodes, styles, boxes, i, node_command))
-                owner_nodes.push(i)
-            if native_frame:
-                # cpu-lane-loop-ok: the frame rects of one native control; bound is that frame's span count
-                for frame_cmd in _html_draw_ir_native_frame_commands(
-                    nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
-                    layout_device_scale(), control_extra_w, control_extra_h
-                ):
-                    commands.push(frame_cmd)
-                    owner_nodes.push(i)
-            var text_runs: [DrawIrCommand] = [node_command]
-            # cpu-lane-loop-ok: pushes the Draw IR text commands for wrapped
-            # lines 2..N of one #text node; bound is that node's own
-            # layout-precomputed wrap-line count (see
-            # _html_draw_ir_wrap_extra_line_commands), empty for every other
-            # node kind and for single-line text
-            for extra_line_command in _html_draw_ir_wrap_extra_line_commands(
-                nodes, styles, boxes, i, node_clip, vector_fonts
-            ):
-                # cpu-lane-loop-ok: shadow copies of this wrapped line; bound is its text-shadow layer list
-                for shadow_command in _html_draw_ir_text_shadow_commands(nodes[i], styles[i], extra_line_command):
-                    var shadow = shadow_command
-                    shadow.parent_id = parent_id
-                    commands.push(shadow)
-                    owner_nodes.push(i)
-                var extra_line = extra_line_command
-                extra_line.parent_id = parent_id
-                commands.push(extra_line)
-                owner_nodes.push(i)
-                text_runs.push(extra_line)
-            # cpu-lane-loop-ok: underline rules for this #text node's runs; bound is its line count
-            for underline_command in _html_draw_ir_underline_commands(nodes[i], styles[i], text_runs):
-                var underline = underline_command
-                underline.parent_id = parent_id
-                commands.push(underline)
-                owner_nodes.push(i)
-            # cpu-lane-loop-ok: the commands of one ::marker node: a label, a box, or one rect per span of a 1x disc (at most side x side), none otherwise
-            for list_marker_command in _html_draw_ir_list_marker_commands(
-                nodes, styles, boxes, i, node_clip, vector_fonts
-            ):
-                var list_marker = list_marker_command
-                list_marker.parent_id = component_id
-                commands.push(list_marker)
-                owner_nodes.push(i)
-            if val summary_marker = _html_draw_ir_summary_marker_command(
-                nodes, styles, boxes, i, node_clip
-            ):
-                commands.push(summary_marker)
-                owner_nodes.push(i)
-            # The raster paints the placeholder only outside widget mode.
-            if not widget_mode and nodes[i].tag == "img" and nodes[i].has_widget_image_class:
-                val ph = widget_image_placeholder_rects(
-                    boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
-                    styles[i].object_fit, styles[i].object_position
-                )
-                val ph_clip = draw_ir_rect_bounds(
-                    node_clip.x0, node_clip.y0,
-                    node_clip.x1 - node_clip.x0, node_clip.y1 - node_clip.y0
-                )
-                var k = 0
-                # cpu-lane-loop-ok: at most 3 placeholder rects for one img
-                while k * 4 < ph.len():
-                    commands.push(draw_ir_rect_clipped(
-                        component_id + "::placeholder-{k}", ph[k * 4],
-                        ph[k * 4 + 1], ph[k * 4 + 2], ph[k * 4 + 3],
-                        WIDGET_IMAGE_PLACEHOLDER_COLORS[k], ph_clip, component_id
-                    ))
-                    owner_nodes.push(i)
-                    k = k + 1
-            # A widget-mode suppressed box lowers no URL background layer and
-            # no border overlay (which would repaint the suppressed border).
-            if (
-                not widget_node_box_skipped and not widget_page_bg_skipped and
-                (styles[i].background_image_uri != "" or styles[i].bg_layers_raw != "")
-            ):
-                val background_layers = _html_draw_ir_background_layers(styles[i])
-                var backgrounds_ready = background_layers.len() > 0
-                for layer in background_layers:
-                    if _html_draw_ir_image_index(image_index_by_uri, layer.image_uri) < 0:
-                        backgrounds_ready = false
-                var background_index = background_layers.len() - 1
-                var lowered_backgrounds: [DrawIrCommand] = []
-                # cpu-lane-loop-ok: lowers the declared background layers back-to-front; bound is background_layers.len(), which _html_draw_ir_two_url_background_layers caps at 2 (or 1 for the single-image form)
-                while backgrounds_ready and background_index >= 0:
-                    if val background_command = _html_draw_ir_background_image_command(
-                        nodes, styles, boxes, i, images, image_index_by_uri,
-                        node_clip, width, height,
-                        background_layers[background_index]
-                    ):
-                        var background = background_command
-                        background.parent_id = component_id
-                        lowered_backgrounds.push(background)
-                    else:
-                        # A declared pair is atomic: no command survives if either
-                        # layer cannot lower through the canonical typed path.
-                        backgrounds_ready = false
-                    background_index = background_index - 1
-                if backgrounds_ready and lowered_backgrounds.len() > 0:
-                    # cpu-lane-loop-ok: pushes the already-lowered background commands in declared order; bound is the same background layer count of at most 2
-                    for background in lowered_backgrounds:
-                        commands.push(background)
-                        owner_nodes.push(i)
-                    var border_overlay = _html_draw_ir_background_border_overlay(
-                        nodes, styles, boxes, i, node_clip, vector_fonts
-                    )
-                    border_overlay.parent_id = component_id
-                    commands.push(border_overlay)
-                    owner_nodes.push(i)
-            if not widget_node_box_skipped:
-                # cpu-lane-loop-ok: dashed/dotted/double border side commands for one node; bound is its four sides
-                for border_cmd in _html_draw_ir_styled_border_commands(
-                    nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip
-                ):
-                    var styled_cmd = border_cmd
-                    styled_cmd.parent_id = component_id
-                    commands.push(styled_cmd)
-                    owner_nodes.push(i)
-            # The raster paints the select chevron and the checkbox / radio
-            # accent control only outside widget mode.
-            if not widget_mode and nodes[i].tag == "select":
-                for arrow_cmd in _html_draw_ir_select_arrow_commands(
-                    nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
-                    layout_device_scale(), control_extra_w, control_extra_h
-                ):
-                    var select_cmd = arrow_cmd
-                    select_cmd.parent_id = component_id
-                    commands.push(select_cmd)
-                    owner_nodes.push(i)
-            if not widget_mode and nodes[i].tag == "textarea":
-                # cpu-lane-loop-ok: the resize grip rects of one textarea; bound is the grip's span count
-                for grip_cmd in _html_draw_ir_textarea_grip_commands(
-                    nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
-                    layout_device_scale(), control_extra_w, control_extra_h
-                ):
-                    commands.push(grip_cmd)
-                    owner_nodes.push(i)
-            # The raster paints inline svg shapes only outside widget mode
-            # (it paints no video / audio in either mode).
-            if (nodes[i].tag == "svg" and not widget_mode) or nodes[i].tag == "video" or nodes[i].tag == "audio":
-                # cpu-lane-loop-ok: pushes the replaced-media sub-part commands (svg rects, video surface, audio pill) for one element; bound is that element's shape count
-                for media_command in _html_draw_ir_replaced_media_commands(
-                    nodes, styles, boxes, i, node_clip, vector_fonts
-                ):
-                    commands.push(media_command)
-                    owner_nodes.push(i)
-            if val image_command = _html_draw_ir_image_command(
-                nodes, styles, boxes, i, images, image_index_by_uri, node_clip
-            ):
-                var image = image_command
-                image.parent_id = component_id
-                commands.push(image)
-                owner_nodes.push(i)
-            if not widget_mode and checkable_author_box_hidden(nodes[i], styles[i]):
-                # cpu-lane-loop-ok: pushes the checkbox/radio sub-part commands (frame, border edges, checked indicator) for one input; bound is the fixed small command set _html_draw_ir_checkable_commands builds
-                for control_command in _html_draw_ir_checkable_commands(
-                    nodes[i], styles[i], i,
-                    boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
-                    node_clip, layout_device_scale()
-                ):
-                    commands.push(control_command)
-                    owner_nodes.push(i)
-            val overlay_target = (
-                i < target_keys.len() and
-                target_keys[i] != "" and
-                target_keys[i] == overlay.target_key and
-                input_accepts_text_overlay(nodes[i])
-            )
-            # The raster paints static input value text only outside widget
-            # mode; a live edit overlay (Draw IR only) still paints.
-            if (
-                overlay_target or (not widget_mode and _html_draw_ir_has_input_text(
-                nodes[i], styles[i], boxes.bw[i]
-                ))
-            ):
-                val node_overlay = if overlay_target:
-                    overlay
+            if parent >= 0 and parent < nodes.len():
+                if parent == last_p_idx:
+                    parent_id = last_p_comp_id
                 else:
-                    browser_text_input_overlay_empty()
-                val plan = input_text_paint_plan_with_overlay(
-                    nodes[i], styles[i],
-                    boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
-                    node_clip, node_overlay
-                )
-                if plan.selection_present:
-                    var selection = _html_draw_ir_overlay_rect(
-                        component_id + "_selection",
-                        plan.selection_rect,
-                        plan.selection_color,
-                        plan.clip
-                    )
-                    selection.parent_id = component_id
-                    commands.push(selection)
-                    owner_nodes.push(i)
-                if plan.text_value != "":
-                    var input_text = _html_draw_ir_input_value_command(
-                        nodes, styles, boxes.bw, i, plan, boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
-                        vector_fonts and not overlay_target
-                    )
-                    input_text.parent_id = component_id
-                    val value_pen_origin = text_pen_origin_at(boxes.pen_origin_milli, i)
-                    if value_pen_origin != 0 and input_text.advance_widths.len() > 0:
-                        input_text.computed_style.push(draw_ir_style_prop("pen-origin-milli", "{value_pen_origin}"))
-                    commands.push(input_text)
-                    owner_nodes.push(i)
-                if plan.caret_present:
-                    var caret = _html_draw_ir_overlay_rect(
-                        component_id + "_caret",
-                        plan.caret_rect,
-                        plan.caret_color,
-                        plan.clip
-                    )
-                    caret.parent_id = component_id
-                    commands.push(caret)
-                    owner_nodes.push(i)
+                    parent_id = _html_draw_ir_component_id(nodes[parent], parent)
+                    last_p_idx = parent
+                    last_p_comp_id = parent_id
+        pending_context = _html_draw_ir_emit_node_commands(
+            nodes, styles, boxes, width, height, vector_fonts,
+            target_keys, overlay, node_visible, images,
+            image_index_by_uri, clip_cache, doc_bottom_y, widget_mode, canvas_src,
+            node_contexts, i, parent_id,
+            commands, owner_nodes, pending_outlines, pending_outline_owners,
+            pending_context
+        )
         if scrollbar_lowering:
             # cpu-lane-loop-ok: flushes the scrollbar commands bucketed at this paint index; bound is the commands queued for this index, a track+thumb pair per owning scrollport
             for scrollbar_command in scrollbar_commands_at[paint_index]:
@@ -1848,6 +2065,7 @@ fn _html_draw_ir_commands(
             for scrollbar_owner in scrollbar_owners_at[paint_index]:
                 owner_nodes.push(scrollbar_owner)
         paint_index = paint_index + 1
+    _html_draw_ir_set_pass_flags(true, true)
     # cpu-lane-loop-ok: flushes the last context's deferred outlines; bound is its outlined members
     for oc in pending_outlines:
         commands.push(oc)

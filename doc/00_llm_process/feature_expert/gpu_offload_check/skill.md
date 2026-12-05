@@ -851,6 +851,40 @@ window floor stays at a maximized window (7,372,800 px). Traps:
   device start (316-334 ms) runs on the compositor loop after present and
   recurs after every settled resize, which is why the floor was not lowered
   to the 2560x1440 0.5x crossover.
-- The native IDE host (`gui_native_host.spl`) still defaults to software; the
-  band covers compositor GUI content windows only. `engine2d_auto_lane`'s GUI
-  workload and the web workload stay software.
+- `engine2d_auto_lane`'s GUI workload and the web workload stay software.
+
+## Decision: the native IDE window renders on Vulkan (2026-12-05)
+
+Owner decision 2026-12-01. `run_ide_native_gui` presents an unpinned window's
+first frame on software, then `ide_native_upgrade_backend` moves it to
+`ide_native_auto_gpu_lane` (vulkan while the D1 band setting is on, hosted
+Linux only; a pinned backend passes through). The 4K output floor is not
+applied: the IDE window is fixed at 960x600 and starts its device once.
+At 960x600 steady vulkan is 2.3-2.6 ms vs software 2.9-5.6 ms (5 alternated
+rounds, 0 px); device start 336-476 ms after present. Fail-closed: a frame
+that did not render on the lane (no ICD -> `cpu` demotion, or a CPU fallback)
+puts the window back on a software engine (`ide_native_gpu_default_spec`).
+`--gui-frame-once` stays software (a fresh engine per call would pay the
+device start every time).
+
+## Trap: a one-shot vulkan frame re-uploads keyed images (2026-12-05, todo 800)
+
+`ide_render_gui_frame` builds a fresh engine per frame. The cost the ratio spec
+saw at 1120x720 was not fixed GPU overhead: engine create and shutdown are
+about 30 us, because the shared `VulkanSession` survives. The cost was 57
+keyed text-image uploads a frame, about 53 us each, which the previous engine
+had already uploaded. The per-surface image-source pool died at `shutdown()`.
+
+The keyed sources now park on the shared session after the frame fence, and
+the next backend on the same shared session instance adopts them
+(`vulkan_shared_session_park_image_source` / `_adopt_image_sources` in
+`vulkan_session.spl`). Measured: ide_vulkan_jit went from 1101-1653 to
+353-389 permille, at 0 px.
+
+- To profile, run `SIMPLE_VK_TIMING=1` with `vulkan_timing_count` /
+  `vulkan_timing_total_us`. Bucket 21 (`upload`) now also times the typed u32
+  image upload.
+- `vulkan_image_source_upload_total()` is the process-wide upload count. The
+  per-backend counters die with the backend.
+- An image key must stay process-wide: same key, same pixels. Never key on
+  per-backend state.
