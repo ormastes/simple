@@ -337,38 +337,39 @@ fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
     }
 }
 
-/// `SIMPLE_LAZY_SCAN=fast` still defers a plain unused lazy module, but it
-/// does not read field defaults: a `T(...)` whose default runs code stays
-/// deferred, which `full` (the default) loads. An unknown value warns and
-/// means `full`.
+/// `SIMPLE_LAZY_SCAN=fast` skips the tree scan (#13923's guard: binding names
+/// only). It still defers a plain unused lazy module, and it also defers one
+/// the default `full` scan loads eagerly (a calling global initializer, a
+/// field default that runs code): there the effect the eager `use` runs is
+/// lost. An unknown value warns and means `full`.
 #[test]
-fn jit_lazy_scan_fast_defers_plain_module_and_skips_field_defaults() {
+fn jit_lazy_scan_fast_skips_the_scan_and_defers_what_full_loads() {
     let dir = tempfile::tempdir().unwrap();
     let um = "\npub fn um() -> i64:\n    0\n";
+    let side = "fn side() -> i64:\n    print \"RAN\"\n    1\n\n";
     write(dir.path(), "plain.spl", um);
-    write(
-        dir.path(),
-        "fdef.spl",
-        &format!("fn side() -> i64:\n    print \"RAN\"\n    1\n\nstruct A:\n    x: i64 = side()\nstruct H:\n    a: A\nG = H(a: A())\n{um}"),
-    );
+    write(dir.path(), "glob_init.spl", &format!("{side}G = side()\n{um}"));
+    write(dir.path(), "fdef.spl", &format!("{side}struct A:\n    x: i64 = side()\nstruct H:\n    a: A\nG = H(a: A())\n{um}"));
     let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
-    let plain = write(dir.path(), "plain_lazy.spl", &format!("use lazy plain.{{um}}{main}"));
-    let fdef = write(dir.path(), "fdef_lazy.spl", &format!("use lazy fdef.{{um}}{main}"));
-    let fdef_eager = write(dir.path(), "fdef_eager.spl", &format!("use fdef.{{um}}{main}"));
-    let deferred = |trace: &str| trace.contains("(use lazy deferred)") && trace.contains("complete=true");
+    let deferred = |trace: &str| trace.contains("(use lazy deferred)");
 
+    let plain = write(dir.path(), "plain_lazy.spl", &format!("use lazy plain.{{um}}{main}"));
     let (out, trace) = jit_run(&plain, Some("fast"));
-    assert!(trace.contains("use lazy scan mode=fast"), "fast mode is traced: {trace}");
+    assert!(trace.contains("use lazy scan skipped (SIMPLE_LAZY_SCAN=fast)"), "fast skips the scan: {trace}");
     assert!(deferred(&trace) && out.contains("main"), "fast defers the plain module: {trace}");
 
-    let (want, _) = jit_run(&fdef_eager, None);
-    assert!(want.contains("RAN"), "the eager closure runs the field default: {want:?}");
-    let (out, trace) = jit_run(&fdef, Some("fast"));
-    assert!(deferred(&trace) && !out.contains("RAN"), "fast does not read field defaults: {out:?} {trace}");
-    for mode in [Some("full"), None, Some("bogus")] {
-        let (out, trace) = jit_run(&fdef, mode);
-        assert!(trace.contains("use lazy scan eager:") && out == want, "{mode:?} reads field defaults: {out:?} {trace}");
+    for module in ["glob_init", "fdef"] {
+        let lazy = write(dir.path(), &format!("{module}_lazy.spl"), &format!("use lazy {module}.{{um}}{main}"));
+        let eager = write(dir.path(), &format!("{module}_eager.spl"), &format!("use {module}.{{um}}{main}"));
+        let (want, _) = jit_run(&eager, None);
+        assert!(want.contains("RAN"), "{module}: the eager closure runs the effect: {want:?}");
+        for mode in [Some("full"), None, Some("bogus")] {
+            let (out, trace) = jit_run(&lazy, mode);
+            assert!(trace.contains("use lazy scan eager:") && out == want, "{module} {mode:?}: loaded eagerly: {out:?} {trace}");
+        }
+        let (out, trace) = jit_run(&lazy, Some("fast"));
+        assert!(deferred(&trace) && !out.contains("RAN"), "{module}: fast keeps it deferred: {out:?} {trace}");
     }
-    let (_, trace) = jit_run(&fdef, Some("bogus"));
+    let (_, trace) = jit_run(&plain, Some("bogus"));
     assert!(trace.contains("SIMPLE_LAZY_SCAN=\"bogus\" is not `full` or `fast`"), "unknown value warns: {trace}");
 }

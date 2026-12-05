@@ -2273,10 +2273,10 @@ fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
     Some(names)
 }
 
-/// `SIMPLE_LAZY_SCAN`, read once: `full` (the default) also reads struct and
-/// class field defaults, so a `T(...)` whose defaults run code loads the
-/// module; `fast` skips them and that guarantee with them. Any other value
-/// warns once and means `full`.
+/// `SIMPLE_LAZY_SCAN`, read once: `full` (the default) scans the deferred
+/// trees ([`scan_deferred_lazy_trees`]); `fast` skips that scan and guards
+/// only the binding names, as #13923 did, giving up every guarantee the scan
+/// gives. Any other value warns once and means `full`.
 fn lazy_scan_full() -> bool {
     static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FULL.get_or_init(|| match std::env::var("SIMPLE_LAZY_SCAN").ok().as_deref() {
@@ -2301,7 +2301,6 @@ fn scan_deferred_lazy_trees(
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
     let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
-    let full = lazy_scan_full();
     let started = std::time::Instant::now();
     let stat_misses = crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed);
     LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
@@ -2331,7 +2330,7 @@ fn scan_deferred_lazy_trees(
         files += 1;
         // An unscannable file forces the reload; the walk goes on so that,
         // if the reload fails, the names of the rest still guard the prune.
-        let Some(scanned) = scan_lazy_tree_file(&path, full) else {
+        let Some(scanned) = scan_lazy_tree_file(&path) else {
             complete = false;
             continue;
         };
@@ -2346,9 +2345,8 @@ fn scan_deferred_lazy_trees(
         let counters = LAZY_SCAN_COUNTERS.with(Cell::get);
         let total = started.elapsed();
         eprintln!(
-            "[rust-jit] use lazy scan mode={} files={files} complete={complete} total_ms={:.1} resolve_ms={:.1} resolves={} \
+            "[rust-jit] use lazy scan files={files} complete={complete} total_ms={:.1} resolve_ms={:.1} resolves={} \
              stdlib_root_calls={} stdlib_root_misses={} stat_misses={} canonicalize_ms={:.1} read_and_lines_ms={:.1}",
-            if full { "full" } else { "fast" },
             total.as_secs_f64() * 1e3,
             counters.resolve_time.as_secs_f64() * 1e3,
             counters.resolves,
@@ -2561,10 +2559,8 @@ struct ScannedFile {
 /// fn`, a global initializer that is not only literals -- or when the scan cannot
 /// tell: an unreadable file, `use` lines that do not parse, a foreign impl
 /// member that is not a plain method, an inline `mod` body, or a column-0
-/// line it does not recognise. `None` only for an unreadable file. With
-/// `full` false (`SIMPLE_LAZY_SCAN=fast`) field defaults are not read: a type
-/// whose default runs code still counts as a plain record.
-fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
+/// line it does not recognise. `None` only for an unreadable file.
+fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     let raw = peek_module_source_text(path).ok()?;
     let stripped;
     let source: &str = if raw.contains("@when") {
@@ -2680,7 +2676,7 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
                     {
                         hooked_types.insert(type_name.clone());
                     }
-                    if !method && full {
+                    if !method {
                         default = member
                             .char_indices()
                             .find(|&(at, c)| {
@@ -2888,8 +2884,7 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
             }
         }
     }
-    // A field default that constructs a hooked type is a hook too (`fast`
-    // read no defaults: `type_needs` is empty and this pass ends at once).
+    // A field default that constructs a hooked type is a hook too.
     loop {
         let hooked_before = hooked_types.len();
         for (type_name, needs) in &type_needs {
@@ -3107,6 +3102,12 @@ impl DeferredLazyLoad {
             names.extend(self.binding_names.iter().cloned());
             names
         };
+        if !lazy_scan_full() {
+            if std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1") {
+                eprintln!("[rust-jit] use lazy scan skipped (SIMPLE_LAZY_SCAN=fast)");
+            }
+            return Ok(with_bindings(HashSet::new()));
+        }
         scan_deferred_lazy_trees(&self.deferred, &self.closure).map(with_bindings).map_err(with_bindings)
     }
 }
@@ -5027,7 +5028,7 @@ mod tests {
         let scan = |name: &str, src: &str| {
             let file = temp.path().join(name);
             fs::write(&file, src).unwrap();
-            scan_lazy_tree_file(&file, true).filter(|scanned| !scanned.eager).map(|scanned| (scanned.names, scanned.imports))
+            scan_lazy_tree_file(&file).filter(|scanned| !scanned.eager).map(|scanned| (scanned.names, scanned.imports))
         };
         let decls = "\"\"\"doc\"\"\"\n@inline\npub fn f() -> i64:\n    g(1)\nstruct Pt:\n    x: i64\nimpl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\nval LIMIT = 5\nval TABLE = [\n    1,\n]\nexport f\n";
         let (names, imports) = scan("decls.spl", decls).expect("declarations only");
@@ -5148,22 +5149,13 @@ mod tests {
         ] {
             assert!(scan(&format!("{}.spl", label.replace(' ', "_")), src).is_none(), "{label}");
         }
-        assert!(scan_lazy_tree_file(&temp.path().join("missing.spl"), true).is_none(), "unreadable file");
+        assert!(scan_lazy_tree_file(&temp.path().join("missing.spl")).is_none(), "unreadable file");
         // A module that must load eagerly still yields its names (the guard
         // keeps them if that reload fails).
         fs::write(temp.path().join("broken.spl"), "this is ((( garbage ]]\nfn y() -> i64:\n    1\n").unwrap();
-        let broken = scan_lazy_tree_file(&temp.path().join("broken.spl"), true).expect("readable");
+        let broken = scan_lazy_tree_file(&temp.path().join("broken.spl")).expect("readable");
         assert!(broken.eager);
         assert_eq!(broken.names, ["y"]);
-        // `SIMPLE_LAZY_SCAN=fast` does not read field defaults: a default that
-        // runs code no longer makes `T(...)` load the module.
-        let fdef = temp.path().join("fdef.spl");
-        fs::write(&fdef, "fn side() -> i64:\n    1\nstruct A:\n    x: i64 = side()\nG = A()\nfn plain() -> i64:\n    0\n")
-            .unwrap();
-        assert!(scan_lazy_tree_file(&fdef, true).expect("readable").eager, "full reads the field default");
-        let fast = scan_lazy_tree_file(&fdef, false).expect("readable");
-        assert!(!fast.eager, "fast skips field defaults");
-        assert_eq!(fast.names, ["side", "A", "G", "plain"]);
 
         let (_, imports) = scan("multi.spl", "use a.a_fn, b.b_fn\n").expect("comma import");
         let mut imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
