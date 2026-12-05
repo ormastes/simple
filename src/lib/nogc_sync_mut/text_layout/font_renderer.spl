@@ -547,7 +547,7 @@ use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
 use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoint_is_cluster_extend}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
-use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
+use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
 use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
 use std.nogc_sync_mut.encoding.font_registry_io.{register_selected_font_fixture, selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path, selected_font_asset_physical_path, validate_selected_font_asset_host}
@@ -1779,6 +1779,9 @@ class FontRenderer:
     # LCD atlas cell is (avg << 24) | (r << 16) | (g << 8) | b; a grayscale
     # cell keeps rgb = 0xFFFFFF, so single-alpha consumers still see coverage.
     lcd_text: bool = false
+    # LCD glyphs light-hinted (Chrome at device scale 1) or unhinted (Chrome
+    # above it: `sfnt_lcd_glyph_outline_unhinted`). Set by `set_lcd_hinting`.
+    lcd_hinting: bool = true
     # Set by `stage_text_with_advances_configured` around its own staging pass:
     # `get_glyph` may then answer an unrastered phase-0 LCD cell with its
     # metrics alone (`CachedGlyph.lcd_frame_only`). Never set between calls.
@@ -2112,6 +2115,26 @@ class FontRenderer:
         self.atlas_parks = []
         self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
 
+    me set_lcd_hinting(enabled: bool):
+        """Light-hint LCD glyphs (Chrome at device scale 1) or not (Chrome
+        above it turns subpixel positioning on and hinting off). A change
+        drops every cached glyph and atlas cell, as `set_lcd_text` does; the
+        shared caches key the mode apart (`_lcd_hint_tag`)."""
+        if enabled == self.lcd_hinting:
+            return
+        self.lcd_hinting = enabled
+        var cache = self.cache
+        cache.invalidate()
+        self.cache = cache
+        self._retain_staged_runs("", "", -1, true)
+        self.atlas_parks = []
+        self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+
+    # Key suffix of an LCD glyph's hinting mode, for every cache shared
+    # across renderers (raster keys, phase cells, outlines).
+    fn _lcd_hint_tag() -> text:
+        if self.lcd_hinting: "" else: "|u"
+
     fn _lcd_applies(font_size: i32) -> bool:
         self.lcd_text and font_size <= FONT_LCD_MAX_SIZE_PX and self.selected_outline.bytes.len() > 0
 
@@ -2171,16 +2194,18 @@ class FontRenderer:
     # The selected face's LCD outline, from `_lcd_outlines` when the rasterizer
     # identity names the selected blob (the `_selected_outline_gid` guard).
     # `gray`: the unhinted, gray-framed outline (`sfnt_gray_glyph_outline`) of
-    # a glyph above the LCD cutoff, cached beside the LCD ones.
+    # a glyph above the LCD cutoff, cached beside the LCD ones. An LCD glyph
+    # with `lcd_hinting` off takes the unhinted outline (`|u`).
     fn _lcd_outline(selector_kind: i64, selector_value: i64, font_size: i32, x_milli: i64, gray: bool = false) -> SfntLcdOutline?:
+        val unhinted = not gray and not self.lcd_hinting
         var key = ""
         if val Some(rasterizer) = self.ttf_rasterizer:
             if rasterizer.has_glyph_reads_selected_blob():
-                key = "{rasterizer.cache_identity()}|{selector_kind}|{selector_value}|{font_size}|{x_milli}" + (if gray: "|g" else: "")
+                key = "{rasterizer.cache_identity()}|{selector_kind}|{selector_value}|{font_size}|{x_milli}" + (if gray: "|g" else if unhinted: "|u" else: "")
         if key != "":
             if val Some(hit) = _lcd_outlines.get(key):
                 return Some(hit)
-        val built = if gray: sfnt_gray_glyph_outline(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli) else: sfnt_lcd_glyph_outline(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli)
+        val built = if gray: sfnt_gray_glyph_outline(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli) else if unhinted: sfnt_lcd_glyph_outline_unhinted(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli) else: sfnt_lcd_glyph_outline(self.selected_outline.bytes, selector_kind, selector_value, font_size.to_i64(), x_milli)
         if key != "":
             if val Some(outline) = built:
                 if _lcd_outline_count >= LCD_OUTLINE_CACHE_LIMIT:
@@ -2462,7 +2487,7 @@ class FontRenderer:
                 val base = self.get_glyph(cp, font_size)
                 if base.lcd_pixels.len() > 0 or base.lcd_frame_only or (gray and base.width > 0):
                     val cell_index = (cell_first - phase - cell_base).to_i32()
-                    val key = "{self.atlas_font_identity}|{self.atlas_face_generation}|{cp}|{font_size}|{phase}|{x_milli}"
+                    val key = "{self.atlas_font_identity}|{self.atlas_face_generation}|{cp}|{font_size}|{phase}|{x_milli}" + self._lcd_hint_tag()
                     var pg = base
                     var fresh = false
                     if val Some(hit) = _lcd_phase_glyphs.get(key):
@@ -3042,7 +3067,7 @@ class FontRenderer:
             "fallback=bitmap"
         else:
             "fallback=none"
-        val raster_lcd = if self._lcd_applies(font_size): ";lcd" else if self._gray_applies(font_size): ";gray" else: ""
+        val raster_lcd = if self._lcd_applies(font_size): ";lcd" + self._lcd_hint_tag() else if self._gray_applies(font_size): ";gray" else: ""
         val raster_key = "{raster_identity};cp={codepoint};fs={font_size}{raster_lcd}"
         var raster_idx = 0
         var raster_hit: CachedGlyph? = None
@@ -4952,7 +4977,7 @@ class FontRenderer:
                         val phase = q - whole * 4
                         if phase != 0 and glyph.lcd_pixels.len() > 0:
                             cell_cp = -2 - phase
-                            val key = "sel|{identity}|{generation}|{glyph_id}|{font_size}|{phase}"
+                            val key = "sel|{identity}|{generation}|{glyph_id}|{font_size}|{phase}" + self._lcd_hint_tag()
                             if val Some(hit) = _lcd_phase_glyphs.get(key):
                                 cell = hit
                             else:
