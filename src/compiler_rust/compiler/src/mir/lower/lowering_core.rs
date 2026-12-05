@@ -87,6 +87,9 @@ pub struct LoopContext {
     pub continue_target: BlockId,
     /// Block to jump to on `break`
     pub break_target: BlockId,
+    /// Defer-stack length at the loop body's start: `break`/`continue`
+    /// leave only the body's defer scopes, never the enclosing ones.
+    pub defer_depth: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2844,31 +2847,39 @@ impl<'a> MirLowerer<'a> {
         self.state.try_defer_stack_mut().map(|stack| stack.push(body))
     }
 
-    /// Emit the defers registered at or above `depth` in LIFO order, keeping
-    /// the tail value (see `emit_deferred_blocks`). Used on a lambda's exits:
-    /// the lambda's own defers, never the enclosing function's.
-    pub(super) fn emit_deferred_blocks_from(&mut self, depth: usize) -> MirLowerResult<()> {
+    /// Defer-stack length where a block scope (a loop body, an `if`/`else`
+    /// branch, a block expression) begins; see `close_defer_scope`.
+    pub(super) fn defer_scope_depth(&self) -> MirLowerResult<usize> {
+        Ok(self.state.try_defer_stack()?.len())
+    }
+
+    /// A block falls through its end: run the defers it registered (LIFO)
+    /// and pop them. Every block is a defer scope, as in the interpreter
+    /// (`exit_block_scope`), so a loop-body defer runs once per iteration and
+    /// an untaken branch's defer never runs. The stack used to be popped only
+    /// at function exit, so such a defer ran once there, whether or not its
+    /// block ever executed.
+    pub(super) fn close_defer_scope(&mut self, depth: usize, contract: Option<&HirContract>) -> MirLowerResult<()> {
+        self.emit_deferred_blocks_from(depth, contract)?;
+        self.state.try_defer_stack_mut()?.truncate(depth);
+        Ok(())
+    }
+
+    /// Emit the defers registered at or above `depth` in LIFO order (reverse
+    /// of registration order), keeping the tail value. `depth` 0 is every
+    /// open scope (a `return`); a loop's depth is its body (`break`/`continue`);
+    /// a lambda's depth is its own defers, never the enclosing function's.
+    pub(super) fn emit_deferred_blocks_from(
+        &mut self,
+        depth: usize,
+        contract: Option<&HirContract>,
+    ) -> MirLowerResult<()> {
         let deferred: Vec<Vec<HirStmt>> = self
             .state
             .try_defer_stack()?
             .get(depth..)
             .map(|d| d.to_vec())
             .unwrap_or_default();
-        let tail_value = self.last_expr_value;
-        for body in deferred.iter().rev() {
-            for stmt in body {
-                self.lower_stmt(stmt, None)?;
-            }
-        }
-        self.last_expr_value = tail_value;
-        Ok(())
-    }
-
-    /// Emit all deferred blocks in LIFO order (reverse of defer registration order).
-    /// This should be called at scope exit points: return, break, continue, end of function.
-    pub(super) fn emit_deferred_blocks(&mut self, contract: Option<&HirContract>) -> MirLowerResult<()> {
-        // Clone the defer stack so we can iterate without borrowing self
-        let deferred: Vec<Vec<HirStmt>> = self.state.try_defer_stack()?.clone();
 
         // Deferred code runs AFTER the scope's value is computed and must not
         // replace it: the implicit-tail return reads `last_expr_value` after
@@ -2877,16 +2888,19 @@ impl<'a> MirLowerer<'a> {
         // handle). See doc/08_tracking/bug/
         // seed_mir_defer_clobbers_implicit_tail_return_2026-11-06.md
         let tail_value = self.last_expr_value;
-
-        // Iterate in reverse (LIFO) order
         for body in deferred.iter().rev() {
             for stmt in body {
                 self.lower_stmt(stmt, contract)?;
             }
         }
-
         self.last_expr_value = tail_value;
         Ok(())
+    }
+
+    /// Emit all deferred blocks in LIFO order: the exit of every open scope
+    /// (`return`, end of function).
+    pub(super) fn emit_deferred_blocks(&mut self, contract: Option<&HirContract>) -> MirLowerResult<()> {
+        self.emit_deferred_blocks_from(0, contract)
     }
 
     /// Helper to set jump target if block terminator is still Unreachable
