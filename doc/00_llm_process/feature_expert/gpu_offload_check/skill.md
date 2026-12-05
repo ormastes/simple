@@ -888,3 +888,30 @@ the next backend on the same shared session instance adopts them
   per-backend counters die with the backend.
 - An image key must stay process-wide: same key, same pixels. Never key on
   per-backend state.
+
+## Trap: interpreter GUI lanes pay host loops, not the device (2026-12-05, todo 800)
+
+`gui_vulkan` / `gui_cuda_vulkan` in interpreter ratio mode (152x84 settings
+form) were over budget because of host work redone every steady frame, not
+device time. `sffi_submit_and_wait` was about 0.5 ms a frame. To find the cost, use
+`SIMPLE_INTERP_SAMPLE=1 SIMPLE_INTERP_SAMPLE_OUT=<file>`. Profile N=1 and N=16
+steady frames and subtract: the difference is per-frame cost without startup.
+The four costs, per frame, before the fix:
+
+- font evidence walk, 70-150 ms: `vulkan_font_promote_flushed_batch_for`
+  folds a checksum over every readback pixel. The GUI frame never returns font
+  evidence, so `_gui_render_content_on_engine` now calls
+  `set_vulkan_font_frame_evidence(false)`, as the web lane already did. Counter:
+  `vulkan_font_evidence_pixels_walked`.
+- `wm_content_frame_checksum`, 50 ms (shared with software): the index term
+  is now a running u64 sum, 27 ms, same value.
+- device-shadow profiles, about 33 ms: `engine2d_blur_step_profile` box blurs
+  per shadow. Memoised per backend (`_shadow_profile_words`, 16 entries).
+  Counter: `vulkan_shadow_profile_builds`.
+- atlas identity digest, about 17 ms: an interpreted SHA-256 per text run on a
+  reused atlas slot. Last-input memo. Counter:
+  `vulkan_font_identity_digests_computed`.
+
+Pinned by `test/05_perf/gui/gui_vulkan_steady_host_work_spec.spl`. Under the
+interpreter, a u64 loop costs about 2-4 us per element. Look for per-pixel
+evidence or checksum loops before you suspect the device.
