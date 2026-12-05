@@ -3535,8 +3535,10 @@ fn _decl_width_frac_milli(raw: text, font_px: i32, whole: i32) -> i32:
     if exact == CSS_LENGTH_NONE or exact < 0:
         return -1
     # A plain length is truncated onto the DEVICE LayoutUnit grid (Chrome 159
-    # at k = 4: `99.12px` is 25374/256 = 99.1171875, not 99.109375).
-    val device = _css_length_layout_unit_milli(v, font_px)
+    # at k = 4: `99.12px` is 25374/256 = 99.1171875, not 99.109375), held to
+    # the nearest milli: sibling widths sum, and three truncated `33.3px`
+    # fell 2.6 milli short, a 1/64 device px glyph phase off Chrome.
+    val device = _css_length_layout_unit_milli(v, font_px, true)
     val lu = if device != CSS_LENGTH_NONE and device >= 0: device else: _css_layout_unit_floor_milli(exact)
     val frac = lu - (whole as i64) * 1000
     if frac >= 0 and frac < 1000: frac as i32 else: -1
@@ -3724,11 +3726,11 @@ pub fn css_layout_unit_device_scale_set(k: i32):
 # from the EXACT number rather than a milli-px parse. Blink converts the
 # float px value with LayoutUnit(float), truncating toward zero; measured on
 # Chrome 159: 8.484375px stays 543/64, -8.495px is -543/64, and at k=4
-# 8.4883px is 2173/256. The milli result is that LayoutUnit rounded to the nearest
-# milli (543/64 -> 8484, 8524/256 -> 33297): truncating lost up to a
-# milli per length, and three 33.3px widths summed 2.6 milli short at k = 4,
-# a 1/64 device px glyph phase off Chrome. CSS_LENGTH_NONE when `t` is not such a length.
-fn _css_length_layout_unit_milli(t: text, font_px: i32) -> i64:
+# 8.4883px is 2173/256. The milli result is that LayoutUnit truncated toward
+# zero (543/64 -> 8484); `round_milli` rounds it to the nearest milli instead
+# (8524/256 -> 33297), for lengths that are summed: truncation loses up to a
+# milli each. CSS_LENGTH_NONE when `t` is not such a length.
+fn _css_length_layout_unit_milli(t: text, font_px: i32, round_milli: bool = false) -> i64:
     val num = _css_number_parts_at(t, 0)
     if num[2] == 0:
         return CSS_LENGTH_NONE
@@ -3756,7 +3758,7 @@ fn _css_length_layout_unit_milli(t: text, font_px: i32) -> i64:
         px = max_px
     val grid = 64 * g_css_layout_unit_device_scale
     val units = (px * (grid as f64)) as i64
-    val milli = (units * 1000 + grid / 2) / grid
+    val milli = if round_milli: (units * 1000 + grid / 2) / grid else: units * 1000 / grid
     if num[0] < 0: 0 - milli else: milli
 
 # A signed margin length (calc() included) as milli-px with its magnitude
