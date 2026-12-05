@@ -549,7 +549,7 @@ separators or `..` and equal comparisons are rejected without publishing.
   | grid buttons, start + stretch (btnplace/bg) | 21806 / 342961 | 27 / 588 |
   | float buttons (btnplace/bt) | 184 / 0 | 0 / 0 |
 
-  Residuals, not fixed: the bg rest is the LABEL of an 80 px (sized or
+  Residuals, not fixed (the 4x label and float width: FIXED, next entry): the bg rest is the LABEL of an 80 px (sized or
   stretched) button. At 4x every sized button label is 294 px off, normal
   flow included (base too); at 1x after a 99.25 track it is 27 px, where a
   normal-flow `width:80px;margin-left:99.25px` button is 230 px off. A grid
@@ -563,6 +563,47 @@ separators or `..` and equal comparisons are rejected without publishing.
   input and textarea ignore `justify-*`. The GPU layout lane does not admit
   a grid with `justify-items`, an item with `justify-self`, or a grid with
   a definite height (adapter.spl), so the lanes cannot disagree.
+- Sized `<button>` label and float `<button>` width (2026-12-05,
+  button_label_centre_device_layout_unit_chrome159_spec red 2/8 -> 8/8,
+  button_float_exact_width_chrome159_spec red 0/4 -> 4/4). Fixes the first
+  and fourth residual above.
+  - 4x label, 294 px: at k > 1 Chrome lays a centred or right-aligned line
+    out in DEVICE LayoutUnits. It shapes the text at k x the font size
+    (unhinted) and halves the slack in device 1/64. `Alpha` at 13.333 px is
+    34.09375 at 1x but 136.40625 device px at 4x. So the label of an 80 px
+    button (content 64) starts at device 59.796875, not 4 x 14.953125 =
+    59.8125, and that 1/64 px moves the `l` and `h` across a quarter-px
+    phase. `_html_draw_ir_aligned_pen_milli` does this in device units at
+    k > 1. This was never button-specific: centred and right-aligned 64 px
+    divs were 294 and 175 px off at 4x. A probe of 12 labels x (90 px
+    button, centred 97 px div, right 97 px div) at 4x went from 2514 px to
+    0, so returning the device delta as CSS milli-px leaves no tie residue.
+  - 1x label: a sized button now records its line-start error, as an auto
+    one did, and its centred label adds it (`ll <button
+    style=width:80px>`: 242 / 963 -> 0 / 0). A `width:80.5px` button is laid
+    out 81 px with box_frac_w +500, which no longer describes the box. The
+    sized-button remainder then falls back to the authored width (230 /
+    294 -> 0 / 0).
+  - Float: an auto-width float `<button>` is its exact label wide. A right
+    float snaps its left from 249.906 (paints 250..299, device 1000..1199)
+    and keeps its right edge. A left float ends for its follower at its
+    exact right edge, snapped (50, not 51). Device-edge extra width at
+    k > 1. Probe fr: 661 / 7125 -> 46 / 1153.
+  - Residuals:
+    - A line beside a float opens at the float's whole-px edge
+      (`inline_pen_err` returns the block's line_start_err, not the float
+      edge's 94 milli). Chrome starts it at 50.09375 (device 200.40625).
+      That is the rest of the fr probe.
+    - An inline-block's own fractional `margin-left` is not in its box x:
+      `margin-left:10.5px` paints from 10, Chrome 11. The fraction only
+      reaches what FOLLOWS the box (inline loop, `margin_l_err_milli`).
+      So a `width:80px;margin-left:99.25px` button label is still 230 px
+      at 1x.
+    - A centred div with a fractional width or padding (64.5 px,
+      `padding-left:10.25px`) centres in its whole-px box: 690 / 2608 px
+      over 3 rows. That is the fractional-layout lane's box geometry;
+      aligned-pen only reads the button owner's remainder.
+    - bg 1x 27 px (a grid-stretched button in a 99.25 track) is unchanged.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)

@@ -1519,7 +1519,40 @@ fn _html_draw_ir_aligned_pen_milli(
     if not st.direction_rtl and line_i == 0:
         chrome_m = chrome_m + ind64 * 1000 / 64
         engine_m = engine_m + (ind_px as i64) * 1000
-    val d = chrome_m - engine_m
+    var d = chrome_m - engine_m
+    # At k > 1 Chrome lays the line out in DEVICE LayoutUnits: the text is
+    # shaped at k x the font size (unhinted) and the slack is k x the box
+    # minus that width, halved in device 1/64. `Alpha` at 13.333 px is
+    # 34.09375 at 1x but 136.40625 device px at k = 4, so a centred line in a
+    # 64 px box starts at device 59.796875, not k x 14.953125 = 59.8125; the
+    # 1/64 device px moves the `l` and `h` a quarter-px phase (an 80 px
+    # `<button>` label: 294 px at 4x). The device delta goes back as CSS
+    # milli-px; the device pass multiplies it by k again.
+    val k = layout_device_scale()
+    if k > 1:
+        val k64 = k as i64
+        val md = resolve_font_metrics_with_language_milli(family, txt.slice(start, endv), font_milli_of(st.font_size, st.font_size_milli) * k, "")
+        if md.valid and md.width_milli > 0:
+            val exact_dev = md.width_milli + spaced_extra_milli(text_codepoints(txt.slice(start, endv)), st.letter_spacing_milli * k, st.word_spacing_milli * k)
+            val w64_dev = (exact_dev * 64 + 961) / 1000
+            val ind64_dev = if line_i == 0: (indent_exact * k64 * 64 + 500) / 1000 else: 0
+            val box64_dev = ((box_w + ind_px) as i64) * k64 * 64 - ind64_dev + button_frac64 * k64
+            if exact_dev > 0 and box64_dev >= w64_dev:
+                val slack64_dev = if align == "right": box64_dev - w64_dev else: (box64_dev - w64_dev) / 2
+                var chrome_dev = slack64_dev * 1000 / 64
+                var engine_dev = (slack_px as i64) * k64 * 1000
+                if not st.direction_rtl and line_i == 0:
+                    chrome_dev = chrome_dev + ind64_dev * 1000 / 64
+                    engine_dev = engine_dev + (ind_px as i64) * k64 * 1000
+                val dd = chrome_dev - engine_dev
+                d = if dd >= 0: (dd + k64 / 2) / k64 else: 0 - ((0 - dd + k64 / 2) / k64)
+    # A sized `<button>` centres from its exact content left: the line-start
+    # error its line recorded for it (what is left after the device column at
+    # k > 1). Chrome 159: `width:80px;margin-left:99.25px` pens `Alpha` at
+    # 99.25 + 8 + 14.953125 = 122.203, not 121.953.
+    val owner_i = nodes[i].parent as i32
+    if owner_i >= 0 and nodes[owner_i].tag == "button":
+        d = d + box_line_start_err_at(owner_i)
     # A sized button's exact width adds up to half a px to a centred pen.
     val d_max: i64 = if button_frac64 > 0: 1500 else: 1000
     if d <= -1000 or d >= d_max:
@@ -2799,12 +2832,19 @@ fn _html_draw_ir_sized_button_frac64(nodes: [HNode], styles: [Style], bw: [i32],
     val owner = nodes[i].parent as i32
     if owner < 0 or owner >= styles.len() or owner >= bw.len() or nodes[owner].tag != "button":
         return 0
-    # A flex item hands its exact width over as `box_frac_w`.
-    val frac = box_frac_w_at(owner)
-    val outer = if frac != BOX_FRAC_W_UNSET and frac != 0: (bw[owner] as i64) * 1000 + (frac as i64) else: sized_button_outer_milli(nodes, styles, owner, bw)
-    if outer < 0:
-        return 0
+    # A flex item hands its exact width over as `box_frac_w`. In normal flow
+    # the k = 1 snap can widen the box after that remainder was recorded (a
+    # `width:80.5px` button is 81 px with +500 left over), so a remainder that
+    # does not describe `box_w` falls back to the authored width.
     val ost = styles[owner]
     val frame = ((ost.pad_l + ost.pad_r + ost.border_l + ost.border_r) as i64) * 1000
+    val frac = box_frac_w_at(owner)
+    if frac != BOX_FRAC_W_UNSET and frac != 0:
+        val frac_rest = (bw[owner] as i64) * 1000 + (frac as i64) - frame - (box_w as i64) * 1000
+        if frac_rest > 0 and frac_rest < 1000:
+            return frac_rest * 64 / 1000
+    val outer = sized_button_outer_milli(nodes, styles, owner, bw)
+    if outer < 0:
+        return 0
     val rest = outer - frame - (box_w as i64) * 1000
     if rest <= 0 or rest >= 1000: 0 else: rest * 64 / 1000
