@@ -56,3 +56,17 @@ open lexical-ownership gap; owner: SFFI/torch facade lane.
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with p3-misc-b: introducing private always-inline lexical raw owners across the ~129 dynamic-facade wrapper paths (one per distinct ABI contract family), plus the static audit, Result-outcome matrix, cross-engine registration parity, and the no-overhead benchmark evidence this record's acceptance list demands, is SFFI/torch-facade lane work — not a bounded P3 fix; a partial wrap would be worse than none (it would look audited while leaving gaps). No in-lane change. Owner: SFFI/torch facade lane (unsafe-only label stands until sealed-complete admission).
+
+---
+
+## Lane disposition 2026-12-05 (sffi-torch) — VERIFICATION-PENDING (2026-12-05)
+
+Re-audit on release/1.0.0: the "~129 paths" figure is stale. The canonical facade
+`src/lib/nogc_sync_mut/torch/dyn_sffi_ops.spl` already routes every raw call through private
+always-inline `_raw` lexical owners (PR #13948). The only unowned raw calls left were 6 in
+`src/lib/common/torch/dyn_sffi_tensor_ops.spl` (`rt_ps_torch_tensor_from_data` x2, `rt_alloc`,
+`rt_free` x2, `rt_ptr_read_i32`); they now sit behind `_dyn_torch_*_raw` owners and the local
+`rt_ps_torch_tensor_from_data` extern gained `@unsafe(... capabilities: [ffi])`.
+Static audit: `sh scripts/check/check-torch-dyn-facade-lexical-owner.shs` (fail-closed, selftest,
+empty baseline, stale-entry detection). Remaining acceptance items (benchmark, JIT/native parity,
+sealed admission) are tracked in todo 911. Not natively executed (needs a native binary).
