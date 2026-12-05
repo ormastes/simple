@@ -97,6 +97,31 @@ int main(void) {
     CHECK(access(sub, F_OK) != 0, "sub is gone");
     CHECK(rt_dir_create(PL(sub), false) && rt_dir_remove(PL(sub), false), "non-recursive remove of empty dir");
 
+    /* rt_dir_remove_all is a DIRECTORY remover. The Rust seed
+     * (directory.rs rt_dir_remove_all -> std::fs::remove_dir_all) refuses a
+     * regular file; until 2026-12-05 the core-C owner unlinked it and
+     * returned true. Children inside a removed tree are still deleted. */
+    CHECK(!rt_dir_remove_all(PL(a)), "rt_dir_remove_all refuses a regular file");
+    CHECK(access(a, F_OK) == 0, "refused regular file is left in place");
+    CHECK(!rt_dir_remove(PL(a), true), "recursive rt_dir_remove refuses a regular file");
+    CHECK(access(a, F_OK) == 0, "regular file survives recursive rt_dir_remove");
+    char tree[256], tree_file[256], link_path[256];
+    snprintf(tree, sizeof tree, "%s/tree", root);
+    snprintf(tree_file, sizeof tree_file, "%s/tree/child.txt", root);
+    snprintf(link_path, sizeof link_path, "%s/tree_link", root);
+    CHECK(rt_dir_create(PL(tree), false), "mkdir tree");
+    FILE* tf = fopen(tree_file, "wb");
+    CHECK(tf && fputs("x", tf) >= 0 && fclose(tf) == 0, "write tree/child.txt");
+    /* Pinned, unchanged: a root symlink is unlinked, never followed. */
+    CHECK(symlink(tree, link_path) == 0, "symlink tree_link -> tree");
+    CHECK(rt_dir_remove_all(PL(link_path)), "root symlink is unlinked");
+    CHECK(access(link_path, F_OK) != 0 && access(tree_file, F_OK) == 0,
+          "symlink removal leaves the target tree intact");
+    CHECK(rt_dir_remove_all(PL(tree)), "rt_dir_remove_all removes a tree with files");
+    CHECK(access(tree, F_OK) != 0, "tree is gone");
+    /* Pinned, unchanged: an absent path is already removed (ENOENT). */
+    CHECK(rt_dir_remove_all(PL(tree)), "absent path reports removed");
+
     int64_t out = rt_shell_exec(t("printf 'hello %s' world"));
     CHECK(text_is(out, "hello world"), "rt_shell_exec captures stdout");
     CHECK(text_is(rt_shell_exec(t("true")), ""), "empty stdout is empty text, not nil");
