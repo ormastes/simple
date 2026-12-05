@@ -288,13 +288,14 @@ separators or `..` and equal comparisons are rejected without publishing.
   Fixed 2026-12-05: the UA font carries `Style.font_size_thirds` = 40
   (40/3 px) beside milli 13333. Text commands emit Draw IR
   `font-size-thirds`, and `_dir_scale_style` sets device milli to
-  floor(40000k/3): 13333, 26666, 40000, 53333. So 1x, 2x and 4x are
-  byte-identical and only 3x moves. An authored `font-size` or a sized
+  floor(40000k/3): 13333, 26666, 40000, 53333. 4x moves 53332 -> 53333,
+  which keeps the 26.6 size, so only 3x changes in pixels. An authored `font-size` or a sized
   `font` clears it (`_authored_font_size_thirds`), and a size that no
   longer matches drops it (`font_size_thirds_of`). 3x on the page went
   from 109 to 0 px (`ua_control_font_exact_third_dsf3_chrome159_spec`).
   Still open: an authored `13.333333px` (Chrome 40.0, ours 39.999,
-  51 px) and the `em` children of a control.
+  51 px, `authored_font_size_sub_milli_3x_2026-12-05.md`). The `em`
+  children of a control (unmeasured) are also open.
   Trap found on the way: the `_lcd_phase_glyphs` key (26.6 size, phase)
   lacked the atlas cell index (`-5 - phase - 4*size_milli`). Two sizes with
   one 26.6 size on a page (53332 and 53333 at 4x) shared an entry, and the
