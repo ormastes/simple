@@ -1142,7 +1142,17 @@ fn keeps_span_that_write_span_does_not_only_borrow() {
     // A class with its own `write_span` that keeps the source.
     let src = "class Kp:\n    kept: [u32]\n\n    me write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        self.kept = src\n        n\n\nfn f(kp: Kp, c: u32) -> i64:\n    val span = [c; 4]\n    kp.write_span(span, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
-    // A free `write_span` in the unit could take the call from the builtin.
+    // A free `write_span` in the unit turns the rule off (defensive guard).
     let src = "fn write_span(dst: [u32], src: [u32], a: i64, b: i64, n: i64) -> i64:\n    g_keep = src\n    n\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+}
+
+#[test]
+fn keeps_span_outside_the_write_span_source_shape() {
+    // Receiver and source are the same local: the receiver use keeps it.
+    let src = "fn f(c: u32) -> i64:\n    var span = [c; 8]\n    span.write_span(span, 4, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+    // A method declared on the array type turns the rule off.
+    let src = "impl Array:\n    fn write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        n\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
 }

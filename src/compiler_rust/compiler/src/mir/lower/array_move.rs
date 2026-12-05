@@ -551,9 +551,10 @@ struct Analysis<'a> {
     span_lend: bool,
 }
 
-/// A co-compiled function that an array receiver's `.write_span(..)` could
-/// bind in place of the builtin: a free function (UFCS) or a method declared
-/// on the array type itself.
+/// Names under which a co-compiled function would share an array receiver's
+/// `.write_span(..)`: a method declared on the array type, or a free
+/// function of that name. Defensive: with one present the lend is not
+/// admitted at all, whatever the call would bind to.
 fn user_array_write_span(name: &str) -> bool {
     matches!(name, "write_span" | "Array.write_span" | "array.write_span")
 }
