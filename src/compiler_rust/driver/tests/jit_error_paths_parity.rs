@@ -1059,6 +1059,21 @@ fn array_literal_of_struct_local_twice_holds_two_values() {
     );
 }
 
+/// A place mentioned once in an array literal is stored as-is: it aliases the
+/// original (the self-hosted compiler promotes `[self.builder]` and expects the
+/// real struct block), and a transient promote through the array element must
+/// leave the original live. A repeated place is still two values.
+/// Bug: doc/08_tracking/bug/stage2_segv_array_literal_snapshot_transient_promote_2026-12-05.md
+#[test]
+fn array_literal_single_place_aliases_and_dup_copies() {
+    let name = "array_lit_single_place.spl";
+    let jit = run("jit", name, "struct Inner:\n    a: i64\n\nstruct Outer:\n    inner: Inner\n\nfn bump(xs: [Inner]):\n    xs[0].a = 7\n\nfn main():\n    var o = Outer(inner: Inner(a: 1))\n    bump([o.inner])\n    print \"single={o.inner.a}\"\n    var d = [o.inner, o.inner]\n    d[0].a = 99\n    print \"dup={d[1].a} o={o.inner.a}\"\n");
+    assert_ran_on_jit(name, &jit);
+    assert_eq!(jit.code, Some(0), "{name}: JIT exit code; stderr: {}", jit.stderr);
+    // JIT-only: the interpreter still snapshots a single-mention place.
+    assert_eq!(jit.stdout, "single=7\ndup=7 o=7\n");
+}
+
 /// Negatives: a class element stays shared, scalars are unchanged.
 #[test]
 fn array_literal_class_stays_shared_and_ints_unchanged() {
