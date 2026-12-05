@@ -85,3 +85,22 @@ The published Windows x86-64 MSVC RC71 P4 compiler (SHA-256 3cc67ee38ab1fdf46576
 The direct subprocess controller measured launch through exit with captured output, two warmups and 20 observations per artifact, rotating the language order. Comparator SHA-256 values matched their prior Windows correctness receipts. The long tails prevent a reliable language ranking. The table gives file sizes as built. The RC71 hosted Windows composition and each comparator's original toolchain settings differ from the Linux artifacts and their stripping settings. The Windows measurement applied no additional stripping. The Simple PE imported KERNEL32.dll, WS2_32.dll, MSWSOCK.dll, VCRUNTIME140.dll, and UCRT API sets for stdio, environment, string, runtime, heap, math and locale.
 
 RC71 also attempted M10. It exited with Windows access violation 0xC0000005 during frontend work, with host_path.spl the last file logged. The retained RC75 MSVC compiler (SHA-256 7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a) attempted M10, M20 and M30 independently with a private runtime cache containing 53 verified objects. All three MIR workers reported 0xC0000005 before claiming any module; the compiler refused the unbounded unsharded fallback. None produced a PE. The Hello, argument and greeting cases therefore remain open on Windows, as does qualification with a current Windows producer.
+
+## Default print and direct ANSI companions, 2026-12-06
+
+The retained x86-64 Linux P1 producer from CI 47112955590 independently built the repository's M10 default-text fixture through its ordinary LLVM native-build hosted entry with the core-c-bootstrap runtime (0420ce10). The single Simple statement `print "Hello World"` produced exactly `Hello World\n`, empty stderr and exit 0. Redirecting stdout to /dev/full also gave empty stderr and exit 0. Keep the checked byte-output M10 as the fixture for write failures.
+
+| M10 application | ELF bytes | .text | .rodata | .data | .bss | Launch median ms | p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Default text print | 23,488 | 4,736 | 1,464 | 896 | 49,467 | 1.262 | 1.471 |
+| Checked byte output | 84,032 | 25,232 | 216 | 912 | 533,505 | 1.462 | 1.751 |
+
+The WSL comparison used two warmups followed by 20 fresh direct launches of each artifact through exit, alternating order and capturing stdout/stderr. The print executable called rt_println_str and listed libc.so.6 and ld-linux-x86-64.so.2 in DT_NEEDED. The checked writer also listed libm.so.6 and retained the byte-buffer packing path, rt_mem_guard_slots and rt_enum_intern_table. Both included the renderer startup check. The .bss figure describes a virtual section and does not measure resident memory.
+
+The core-C print and println string entry points return void. The lower-level rt_fd_write takes an explicit pointer and length, can return a short count, and returns -1 on Windows in this runtime owner. It does not establish a portable checked-text stdout API. The verified public descriptor writer takes a byte array and returns a success flag. A checked-text companion would need a supported text representation and portable complete-write and failure semantics.
+
+### U01 direct ANSI-owner profile
+
+The [direct terminal-mode fixture](../../../../test/05_perf/fixtures/tui_startup/direct_ansi_entry.spl) introduced in [PR #14584](https://github.com/ormastes/simple/pull/14584) imported the four ANSI producers from their canonical owner. The historical P1 processed two source files and produced a 66,320-byte ELF. The executable exited 0 with empty stderr. Its six newline-terminated stdout records contained alternate-screen entry, cursor hide, Simple TUI, cursor show, alternate-screen exit and UI closed. The four controls had hex bytes 1b5b3f3130343968, 1b5b3f32356c, 1b5b3f323568 and 1b5b3f313034396c, respectively.
+
+The existing screen-facade fixture selected a 126-file source surface. Its emitted application object matched the direct fixture's application object byte for byte (SHA-256 a8fe76d9fbe03f9d13e49c14879d6d2b62f0b2115120f68aad22937a82950c02). The full facade build reached its 300-second limit. Across 20 direct companion launches, completion median/p95 were 1.831/1.914 ms. The controller observed the complete stdout sequence at 1.842/1.924 ms median/p95. Observation could occur after exit. Actual terminal presentation and current product qualification remain unmeasured.
