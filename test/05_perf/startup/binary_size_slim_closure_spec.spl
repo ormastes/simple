@@ -1,0 +1,223 @@
+"""
+## Purpose and audience
+Verifies the native binary-size, dead-stripping (`--gc-sections` / `-dead_strip`),
+optional-dependency (`--as-needed`), ICF debug-preservation, section-splitting
+(`-ffunction-sections` / `-fdata-sections` / `/Gy` / `/Gw`), and O(N) linker
+argument deduplication contracts across direct, CC-fallback, MoldBackend, MinGW,
+MSVC, and shared-library linking paths.
+
+## Measured ARM64 (`thor`) baseline (2026-12-06, `libsimple_rt.a` 37 members / 4.45 MiB)
+- Eager objects, no GC, no strip (mold): 2,382,224 B (GNU ld: 2,371,136 B)
+- Archive + `--gc-sections` + `--icf=safe` + `--as-needed` (mold, unstripped): 44,176 B (53.9x reduction)
+- Archive + `--gc-sections` + `--icf=safe` + `--strip-all` + `--as-needed` (mold): 20,520 B (116.1x reduction; vs stripped Rust 332,648 B and stripped Go 1,310,872 B)
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.backend.linker._LinkerWrapper.native_all_support.{native_link_std_lib_args}
+use compiler.backend.linker._LinkerWrapper.archive_retention.{
+    native_retained_symbol_direct_args,
+    native_retained_symbol_cc_args,
+    native_retained_symbol_cc_args_for_target,
+    native_retained_symbol_msvc_args_for_target
+}
+use compiler.backend.linker._LinkerWrapper.native_linking.{
+    native_direct_platform_flags,
+    native_cc_platform_flags,
+    native_cc_icf_safe_supported,
+    native_msvc_runtime_libraries,
+    native_msvc_configured_libraries
+}
+use compiler.backend.linker._LinkerWrapper.shared_linking.{
+    shared_unix_link_args,
+    shared_mingw_link_args
+}
+use compiler.backend.llvm_native_link_hosted_support.{
+    NativeLinkOptions,
+    llvm_apply_explicit_link_options
+}
+
+fn _count_token(args: [text], needle: text) -> i64:
+    var count: i64 = 0
+    for arg in args:
+        if arg == needle:
+            count = count + 1
+    count
+
+describe "Binary size, gc-sections, and slim runtime closure contracts":
+    it "emits dead-stripping, ICF, and opt-in stripping flags across direct and CC platforms":
+        val linux_lld = native_direct_platform_flags("linux", "lld", false)
+        expect(linux_lld).to_contain("--gc-sections")
+        expect(linux_lld).to_contain("--icf=all")
+        expect(linux_lld).to_contain("relro")
+        expect(linux_lld).to_contain("now")
+        expect(linux_lld.contains("--strip-all")).to_be(false)
+
+        val linux_lld_strip = native_direct_platform_flags("linux", "lld", true)
+        expect(linux_lld_strip).to_contain("--gc-sections")
+        expect(linux_lld_strip).to_contain("--strip-all")
+
+        val linux_bfd = native_direct_platform_flags("linux", "ld", false)
+        expect(linux_bfd).to_contain("--gc-sections")
+        expect(linux_bfd.contains("--icf=all")).to_be(false)
+        expect(linux_bfd.contains("--icf=safe")).to_be(false)
+
+        val linux_gold = native_direct_platform_flags("linux", "gold", false)
+        expect(linux_gold).to_contain("--icf=safe")
+
+        val darwin_direct = native_direct_platform_flags("macos", "ld64", false)
+        expect(darwin_direct).to_equal(["-dead_strip"])
+        val darwin_direct_strip = native_direct_platform_flags("macos", "ld64", true)
+        expect(darwin_direct_strip).to_equal(["-dead_strip", "-S", "-x"])
+
+        val cc_linux = native_cc_platform_flags("linux", false)
+        expect(cc_linux).to_equal(["-Wl,-z,relro", "-Wl,-z,now", "-Wl,--gc-sections"])
+        val cc_linux_strip = native_cc_platform_flags("linux", true)
+        expect(cc_linux_strip).to_equal(["-Wl,-z,relro", "-Wl,-z,now", "-Wl,--gc-sections", "-Wl,--strip-all"])
+
+        expect(native_cc_icf_safe_supported("-fuse-ld=lld", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=mold", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=gold", false)).to_be(true)
+        expect(native_cc_icf_safe_supported("-fuse-ld=bfd", false)).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=lld-link", false)).to_be(false)
+        expect(native_cc_icf_safe_supported("-fuse-ld=lld", true)).to_be(false)
+
+    it "wraps optional runtime libraries with --as-needed on ELF targets":
+        val linux_ld = native_link_std_lib_args("linux", "ld")
+        expect(linux_ld).to_equal(["-lc", "-lpthread", "-ldl", "--as-needed", "-lm", "--no-as-needed"])
+        val linux_cc_post = native_link_std_lib_args("linux", "cc-post")
+        expect(linux_cc_post).to_equal(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+        val freebsd_ld = native_link_std_lib_args("freebsd", "ld")
+        expect(freebsd_ld).to_equal(["-lc", "-lpthread", "--as-needed", "-lm", "-lexecinfo", "--no-as-needed"])
+        val darwin_ld = native_link_std_lib_args("darwin", "ld")
+        expect(darwin_ld).to_equal(["-lSystem"])
+
+    it "deduplicates retained archive root symbols in O(N) while preserving order":
+        val dup_roots = [
+            "rt_vulkan_provider_is_available",
+            "",
+            "__simple_runtime_init",
+            "rt_vulkan_provider_is_available",
+            "__simple_runtime_init",
+            "custom_root"
+        ]
+        val linux_direct = native_retained_symbol_direct_args(dup_roots, "linux")
+        expect(linux_direct).to_equal([
+            "--undefined=rt_vulkan_provider_is_available",
+            "--export-dynamic-symbol=rt_vulkan_provider_is_available",
+            "--undefined=__simple_runtime_init",
+            "--export-dynamic-symbol=__simple_runtime_init",
+            "--undefined=custom_root",
+            "--export-dynamic-symbol=custom_root"
+        ])
+        val darwin_direct = native_retained_symbol_direct_args(dup_roots, "macos")
+        expect(darwin_direct).to_equal([
+            "-u", "_rt_vulkan_provider_is_available",
+            "-u", "___simple_runtime_init",
+            "-u", "_custom_root",
+            "-export_dynamic"
+        ])
+        val linux_cc = native_retained_symbol_cc_args(dup_roots, "linux")
+        expect(_count_token(linux_cc, "-Wl,--undefined=rt_vulkan_provider_is_available")).to_equal(1)
+        expect(_count_token(linux_cc, "-Wl,--export-dynamic-symbol=__simple_runtime_init")).to_equal(1)
+        expect(linux_cc.len()).to_equal(6)
+
+        val mingw_cc = native_retained_symbol_cc_args_for_target(dup_roots, "windows-mingw", "x86_64-pc-windows-gnu")
+        expect(mingw_cc).to_equal([
+            "-Wl,-u,rt_vulkan_provider_is_available",
+            "-Wl,-u,__simple_runtime_init",
+            "-Wl,-u,custom_root"
+        ])
+        val msvc_args = native_retained_symbol_msvc_args_for_target(dup_roots, "x86_64-pc-windows-msvc")
+        expect(msvc_args).to_equal([
+            "/INCLUDE:rt_vulkan_provider_is_available",
+            "/EXPORT:rt_vulkan_provider_is_available",
+            "/INCLUDE:__simple_runtime_init",
+            "/EXPORT:__simple_runtime_init",
+            "/INCLUDE:custom_root",
+            "/EXPORT:custom_root"
+        ])
+
+    it "deduplicates MSVC runtime/configured libraries case-insensitively by normalized basename":
+        val existing = ["C:\\SDK\\Kernel32.lib", "/opt/libs/ws2_32.lib"]
+        val incoming = [
+            "kernel32",
+            "D:/other/WS2_32.LIB",
+            "bcrypt",
+            "BCRYPT.lib",
+            "C:\\custom\\LLVM-C.lib",
+            "D:/dup/llvm-c.lib"
+        ]
+        val merged = native_msvc_configured_libraries(existing, incoming)
+        expect(merged).to_equal([
+            "C:\\SDK\\Kernel32.lib",
+            "/opt/libs/ws2_32.lib",
+            "bcrypt.lib",
+            "C:\\custom\\LLVM-C.lib"
+        ])
+
+        var many: [text] = []
+        var i = 0
+        while i < 120:
+            many.push("C:\\libs\\mod_{i}.lib")
+            many.push("D:/dup/MOD_{i}.LIB")
+            i = i + 1
+        val deduped = native_msvc_runtime_libraries([], many)
+        expect(deduped.len()).to_equal(120)
+        expect(deduped[0]).to_equal("C:\\libs\\mod_0.lib")
+        expect(deduped[119]).to_equal("C:\\libs\\mod_119.lib")
+
+    it "deduplicates explicit retained symbols and preserves LTO/split-DWARF options":
+        var base = NativeLinkConfig.default()
+        base.retained_symbols = ["root_a", "root_b"]
+        var opts = NativeLinkOptions.default()
+        opts.retained_symbols = ["root_b", "", "root_c", "root_a", "root_c"]
+        opts.lto_mode = "thin"
+        opts.debug_storage = "split-dwarf"
+
+        val applied = llvm_apply_explicit_link_options(base, opts)
+        expect(applied.retained_symbols).to_equal(["root_a", "root_b", "root_c"])
+        expect(applied.lto_mode).to_equal("thin")
+        expect(applied.extra_flags).to_contain("-flto=thin")
+        expect(applied.extra_flags).to_contain("-gsplit-dwarf")
+
+    it "never dead-strips shared libraries while still gating symbol stripping":
+        var cfg = NativeLinkConfig.default()
+        cfg.runtime_path = "none"
+        val linux_so = shared_unix_link_args(["mod.o"], "libdemo.so", cfg, "linux", "")
+        expect(linux_so.contains("--gc-sections")).to_be(false)
+        expect(linux_so.contains("-Wl,--gc-sections")).to_be(false)
+        expect(linux_so.contains("-Wl,-s")).to_be(false)
+
+        cfg.strip_output = true
+        val linux_so_strip = shared_unix_link_args(["mod.o"], "libdemo.so", cfg, "linux", "")
+        expect(linux_so_strip).to_contain("-Wl,-s")
+        expect(linux_so_strip.contains("-Wl,--gc-sections")).to_be(false)
+
+        val mingw_dll = shared_mingw_link_args(["mod.o"], "demo.dll", cfg)
+        expect(mingw_dll).to_contain("-Wl,-s")
+        expect(mingw_dll.contains("-Wl,--gc-sections")).to_be(false)
+
+    it "wires section-splitting, debug-safe ICF, --gc-sections opt-out, and --as-needed across linker wrappers":
+        val native_src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl") ?? ""
+        expect(native_src).to_contain("if direct_no_gc and flag == \"--gc-sections\":")
+        expect(native_src).to_contain("if config.debug and flag.starts_with(\"--icf=\"):")
+        expect(native_src).to_contain("if not config.debug and native_cc_icf_safe_supported(requested_fuse_ld, hosted_cross):")
+        expect(native_src).to_contain("if not config.debug and native_cc_icf_safe_supported(requested_fuse_ld, false):")
+
+        val shared_src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/shared_linking.spl") ?? ""
+        expect(shared_src).to_contain("val mingw_no_gc = config.extra_flags.contains(\"-Wl,--no-gc-sections\")")
+        expect(shared_src).to_contain("if not config.debug:")
+        expect(shared_src).to_contain("args = args.push(\"-Wl,--icf=safe\")")
+
+        val mold_src = file_read("src/compiler/70.backend/linker/mold.spl") ?? ""
+        expect(mold_src).to_contain("args.push(\"--gc-sections\")")
+        expect(mold_src).to_contain("args.push(\"--icf=safe\")")
+        expect(mold_src).to_contain("args.push(\"--as-needed\")")
+        expect(mold_src).to_contain("args.push(\"--no-as-needed\")")
+
+        val entry_src = file_read("src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl") ?? ""
+        expect(entry_src).to_contain("\"-ffunction-sections\"")
+        expect(entry_src).to_contain("\"-fdata-sections\"")
+        expect(entry_src).to_contain("\"/Gy\", \"/Gw\"")

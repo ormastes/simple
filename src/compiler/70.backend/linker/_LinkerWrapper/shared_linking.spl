@@ -223,9 +223,14 @@ fn _link_native_mingw(object_files: [text], output: text, config: NativeLinkConf
         else:
             args = args.push("-l{lib}")
 
-    # Dead code elimination is always safe; symbol stripping follows the
-    # public native-build --strip contract instead of happening implicitly.
-    args = args.push("-Wl,--gc-sections")
+    # Dead code elimination is always safe unless the caller opted out;
+    # ICF stays off on debug builds to preserve distinct function addresses;
+    # symbol stripping follows the public native-build --strip contract.
+    val mingw_no_gc = config.extra_flags.contains("-Wl,--no-gc-sections") or config.extra_flags.contains("--no-gc-sections")
+    if not mingw_no_gc:
+        args = args.push("-Wl,--gc-sections")
+        if not config.debug:
+            args = args.push("-Wl,--icf=safe")
     for flag in native_mingw_stack_reserve_args(config.extra_flags):
         args = args.push(flag)
     if config.strip_output:
@@ -502,8 +507,11 @@ pub fn shared_msvc_link_config(object_files: [text], config: NativeLinkConfig) -
             config.runtime_bundle, runtime_archives)
         msvc_config.libs = native_msvc_runtime_libraries(
             msvc_config.libs, selected_runtime_libs)
+        for el in msvc_config.libs:
+            lib_seen[el] = true
         for wlib in native_all_msvc_support_libraries(msvc_config.libs):
-            if not msvc_config.libs.contains(wlib):
+            if not lib_seen.has(wlib):
+                lib_seen[wlib] = true
                 msvc_config.libs.push(wlib)
 
     # Extra flags. Filtered at the source too, not only in build_args()
