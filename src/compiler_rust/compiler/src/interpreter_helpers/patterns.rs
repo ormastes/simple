@@ -1340,6 +1340,18 @@ fn handle_method_call_with_self_update_inner(
         generic_args,
     } = value_expr
     {
+        if let Some(presence) = crate::interpreter::interpreter_method::try_declared_optional_presence(
+            receiver,
+            method,
+            args,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )? {
+            return Ok((presence, None));
+        }
         if let Some(default_arr) = crate::interpreter::expr::try_eval_array_repeat_default(
             receiver,
             method,

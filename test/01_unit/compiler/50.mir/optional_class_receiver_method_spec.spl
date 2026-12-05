@@ -42,6 +42,9 @@ val OPTION_API_SRC = "class Note:\n    v: i64\n\n    fn expect(m: text) -> i64:\
 # negative: an optional primitive has no class owner to dispatch to
 val PRIM_SRC = "fn bad(x: i64?) -> i64:\n    x.no_such_method()\n\nfn main() -> i64:\n    0\n"
 
+# Option presence vs a same-named user method / top-level fn (non-bool is_some)
+val PRESENCE_SRC = "class Maybe:\n    v: i64\n\n    fn is_some() -> i64:\n        self.v\n\n    fn is_none() -> bool:\n        false\n\nclass MHolder:\n    m: Maybe?\n\nimpl MHolder:\n    fn field_some() -> bool:\n        self.m.is_some()\n\nfn is_some(x: i64?) -> bool:\n    false\n\nfn param_some(p: Maybe?) -> bool:\n    p.is_some()\n\nfn param_none(p: Maybe?) -> bool:\n    p.is_none()\n\nfn prim_some(x: i64?) -> bool:\n    x.is_some()\n\nfn plain(c: Maybe) -> i64:\n    c.is_some()\n\nfn main() -> i64:\n    0\n"
+
 struct Lowered:
     errors: [text]
     callees: [text]
@@ -74,6 +77,15 @@ fn count_matching(names: [text], needle: text) -> i64:
     var n = 0
     for name in names:
         if name.contains(needle):
+            n = n + 1
+    n
+
+# Calls to a user-level is_some/is_none (anything but the rt_ presence helper
+# and the class method counted separately).
+fn count_user_presence_fn(names: [text]) -> i64:
+    var n = 0
+    for name in names:
+        if (name.contains("is_some") or name.contains("is_none")) and not name.contains("rt_") and not name.contains("Maybe."):
             n = n + 1
     n
 
@@ -128,3 +140,13 @@ describe "stage2 MIR method call on an optional class receiver":
     it "keeps an Option API name away from a same-named class method":
         val lowered = lower_source(OPTION_API_SRC)
         expect(count_matching(lowered.callees, "Note.expect")).to_equal(0)
+
+    it "keeps is_some/is_none presence on an optional receiver over a user method":
+        # Fable decision 2026-12-05 Q1: on a `T?` receiver presence wins over a
+        # class method or top-level fn named is_some/is_none, even a non-bool one;
+        # a non-optional receiver still calls the class method.
+        val lowered = lower_source(PRESENCE_SRC)
+        expect(lowered.errors).to_equal([])
+        expect(count_matching(lowered.callees, "Maybe.is_some")).to_equal(1)
+        expect(count_matching(lowered.callees, "Maybe.is_none")).to_equal(0)
+        expect(count_user_presence_fn(lowered.callees)).to_equal(0)

@@ -74,3 +74,50 @@ fn main() -> i32:
         0
     );
 }
+
+#[test]
+fn destructuring_rebind_drops_the_stale_narrow_width() {
+    assert_eq!(
+        run(r#"
+trait Tr:
+    fn tag() -> i64
+impl Tr for i32:
+    fn tag() -> i64: 32
+impl Tr for i64:
+    fn tag() -> i64: 64
+fn main() -> i32:
+    val y: i32 = 1
+    val (y, z) = (2, 3)
+    if y.tag() != 64: return 1
+    0
+"#),
+        0
+    );
+}
+
+/// A no-init `var y: i32` records its declared width like the initialised
+/// form does, so a later `y = 1; y.tag()` picks the i32 impl (the JIT agrees),
+/// and a no-init `var y: i64` redeclaration replaces an earlier i32 mark.
+#[test]
+fn noinit_var_declaration_records_its_declared_width() {
+    assert_eq!(
+        run(r#"
+trait Tr:
+    fn tag() -> i64
+impl Tr for i32:
+    fn tag() -> i64: 32
+impl Tr for i64:
+    fn tag() -> i64: 64
+fn main() -> i32:
+    var y: i32
+    y = 1
+    if y.tag() != 32: return 1
+    var z: i32 = 1
+    var z: i64
+    z = 1
+    if z.tag() != 64: return 2
+    0
+"#),
+        0
+    );
+}

@@ -115,6 +115,13 @@ fn plain_binding_name(pattern: &simple_parser::ast::Pattern) -> Option<&str> {
 /// `interpreter_call/block_execution.rs`).
 pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env) {
     let Some(name) = plain_binding_name(&let_stmt.pattern) else {
+        // A destructuring Let (`val (q, r) = ..`, `val [q, r] = ..`) rebinds
+        // every name it binds without a declared mark of its own: clear them.
+        let mut names: Vec<&str> = Vec::new();
+        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| names.push(n));
+        for n in names {
+            env.set_declared_int_width(n, None);
+        }
         return;
     };
     let annotation: Option<&Type> = match &let_stmt.ty {
@@ -128,7 +135,7 @@ pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, 
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
     let width = match annotation {
-        Some(_) => Env::narrow_signed_width_of(annotation),
+        Some(_) => Env::declared_binding_mark_of(annotation),
         None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
             _ => None,
@@ -679,35 +686,39 @@ pub(crate) fn exec_node(
                 record_let_declared_width(let_stmt, env);
                 let is_mutable = let_stmt.mutability.is_mutable();
                 bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
-            } else if let Some(value) =
-                zero_filled_fixed_array_decl(let_stmt, env, functions, classes, enums, impl_methods)
-            {
-                // `var a: [T; N]` with no initializer is zero-filled storage, the
-                // same as the module evaluator's binding. Imported non-std
-                // modules are flattened into the entry program and reach their
-                // module-level `var`s here, so without this the name was never
-                // bound ("variable `q_active` not found",
-                // os_namespace_uninitialized_array_module_var_not_found_2026-08-02).
-                let is_mutable = let_stmt.mutability.is_mutable();
-                bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
-            } else if let Some(value) = noinit_named_type_default_decl(let_stmt, env, functions, classes, enums, impl_methods)
-            {
-                // `var g: SomeEnum` / `var g: SomeClass` with no initializer
-                // (owner decision 2026-11-09): first variant / default
-                // construction, never nil (bug
-                // noinit_module_var_nonlocal_type_nil_fallback_needs_hir_zero_2026-11-09).
-                let is_mutable = let_stmt.mutability.is_mutable();
-                bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
-            } else if strict_mem_enabled() {
-                // strict-mem (plan M5 §2): an initializer-less `let` binds no
-                // value at all today — the name is indistinguishable from one
-                // never declared, so a read can silently shadow-miss into an
-                // unrelated enclosing/global/function binding. Mark the
-                // pattern's name(s) uninit (no overlay entry) so a strict-mode
-                // read traps before that fallback cascade runs.
-                visit_pattern_binding_names(&let_stmt.pattern, &mut |name| {
-                    env.mark_uninit(name);
-                });
+            } else {
+                if let Some(value) =
+                    zero_filled_fixed_array_decl(let_stmt, env, functions, classes, enums, impl_methods)
+                {
+                    // `var a: [T; N]` with no initializer is zero-filled storage, the
+                    // same as the module evaluator's binding. Imported non-std
+                    // modules are flattened into the entry program and reach their
+                    // module-level `var`s here, so without this the name was never
+                    // bound ("variable `q_active` not found",
+                    // os_namespace_uninitialized_array_module_var_not_found_2026-08-02).
+                    let is_mutable = let_stmt.mutability.is_mutable();
+                    bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
+                } else if let Some(value) =
+                    noinit_named_type_default_decl(let_stmt, env, functions, classes, enums, impl_methods)
+                {
+                    // `var g: SomeEnum` / `var g: SomeClass` with no initializer
+                    // (owner decision 2026-11-09): first variant / default
+                    // construction, never nil (bug
+                    // noinit_module_var_nonlocal_type_nil_fallback_needs_hir_zero_2026-11-09).
+                    let is_mutable = let_stmt.mutability.is_mutable();
+                    bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
+                } else if strict_mem_enabled() {
+                    // strict-mem (plan M5 §2): an initializer-less `let` binds no
+                    // value at all today — the name is indistinguishable from one
+                    // never declared, so a read can silently shadow-miss into an
+                    // unrelated enclosing/global/function binding. Mark the
+                    // pattern's name(s) uninit (no overlay entry) so a strict-mode
+                    // read traps before that fallback cascade runs.
+                    visit_pattern_binding_names(&let_stmt.pattern, &mut |name| {
+                        env.mark_uninit(name);
+                    });
+                }
+                record_let_declared_width(let_stmt, env);
             }
             Ok(Control::Next)
         }
