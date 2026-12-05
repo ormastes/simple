@@ -64,6 +64,22 @@ fn g<T>(x: T?) -> bool:
 
 fn gn<T>(x: T?) -> bool:
     x.is_none()
+
+struct SMaybe:
+    has: bool
+    fn is_some() -> bool:
+        self.has
+    fn is_none() -> bool:
+        not self.has
+
+struct SW:
+    m: SMaybe?
+
+fn s_return(q: SMaybe?) -> bool:
+    return q.is_some()
+
+fn s_tail(q: SMaybe?) -> bool:
+    q.is_some()
 ";
 
 fn run(body: &str) -> i64 {
@@ -189,4 +205,74 @@ fn same_name_rebinding_restores_the_declared_optional_mark() {
     if q.is_some(): bits = bits + 8
     return bits");
     assert_eq!(bits, 1 + 2 + 4 + 8);
+}
+
+#[test]
+fn struct_value_object_optional_presence_on_self_update_return_tail_and_field_path() {
+    let bits = run("    val q: SMaybe? = SMaybe(has: false)
+    val qn: SMaybe? = nil
+    val w = SW(m: SMaybe(has: false))
+    val wn = SW(m: nil)
+    val plain = SMaybe(has: false)
+    var bits = 0
+    val r_some = q.is_some()
+    if r_some: bits = bits + 1
+    val r_none = q.is_none()
+    if not r_none: bits = bits + 2
+    if s_return(q): bits = bits + 4
+    if s_tail(q): bits = bits + 8
+    val tail_block = if true:
+        q.is_some()
+    else:
+        false
+    if tail_block: bits = bits + 16
+    val fw = w.m.is_some()
+    if fw: bits = bits + 32
+    val fwn = wn.m.is_none()
+    if fwn: bits = bits + 64
+    val r_nil_some = qn.is_some()
+    if not r_nil_some: bits = bits + 128
+    val r_nil_none = qn.is_none()
+    if r_nil_none: bits = bits + 256
+    val r_plain = plain.is_some()
+    if not r_plain: bits = bits + 512
+    return bits");
+    assert_eq!(bits, 1023);
+}
+
+#[test]
+fn noinit_var_optional_declaration_records_presence() {
+    let bits = run("    var q: Maybe?
+    q = Maybe(has: false)
+    var qn: Maybe?
+    qn = nil
+    var qs: SMaybe?
+    qs = SMaybe(has: false)
+    var bits = 0
+    if q.is_some(): bits = bits + 1
+    if not q.is_none(): bits = bits + 2
+    if not qn.is_some(): bits = bits + 4
+    if qn.is_none(): bits = bits + 8
+    val rs = qs.is_some()
+    if rs: bits = bits + 16
+    val clos = \\():
+        var cq: Maybe?
+        cq = Maybe(has: false)
+        cq.is_some()
+    if clos(): bits = bits + 32
+    return bits");
+    assert_eq!(bits, 63);
+}
+
+#[test]
+fn capability_wrapped_optional_type_tests_presence() {
+    let bits = run("    val qm: mut Maybe? = Maybe(has: false)
+    val qi: iso Maybe? = Maybe(has: false)
+    var bits = 0
+    if qm.is_some(): bits = bits + 1
+    if not qm.is_none(): bits = bits + 2
+    if qi.is_some(): bits = bits + 4
+    if not qi.is_none(): bits = bits + 8
+    return bits");
+    assert_eq!(bits, 15);
 }

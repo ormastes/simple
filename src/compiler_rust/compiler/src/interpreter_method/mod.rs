@@ -778,9 +778,17 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
                 Some(Value::Object { class, .. }) => class,
                 _ => return false,
             };
-            classes
-                .get(&class_name)
-                .and_then(|class_def| class_def.fields.iter().find(|f| &f.name == field))
+            let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, &class_name)
+                .ok()
+                .flatten()
+                .or_else(|| classes.get(&class_name).cloned())
+            else {
+                return false;
+            };
+            class_def
+                .fields
+                .iter()
+                .find(|f| &f.name == field)
                 .is_some_and(|decl| Env::is_optional_type(Some(&decl.ty)))
         }
         _ => false,
@@ -789,15 +797,16 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
 
 /// Value of an `ident(.field)*` path read from `env` without evaluation.
 fn static_field_path_value(expr: &Expr, env: &Env) -> Option<Value> {
-    match expr {
-        Expr::Identifier(name) => env.get(name).cloned(),
+    let val = match expr {
+        Expr::Identifier(name) => env.get(name).cloned()?,
         Expr::FieldAccess { receiver, field } => match static_field_path_value(receiver, env)? {
-            Value::ClassInstance(inst) => inst.field(field),
-            Value::Object { fields, .. } => fields.get(field).cloned(),
-            _ => None,
+            Value::ClassInstance(inst) => inst.field(field)?,
+            Value::Object { fields, .. } => fields.get(field).cloned()?,
+            _ => return None,
         },
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(val.deref_pointer())
 }
 
 fn use_bare_module_fallback(receiver_in_env: bool, receiver_is_class: bool, receiver_is_enum: bool) -> bool {
@@ -2227,6 +2236,11 @@ pub(crate) fn evaluate_method_call_with_self_update(
 ) -> Result<(Value, Option<Value>), CompileError> {
     if std::env::var("SIMPLE_DEBUG_WBMA").is_ok() {
         eprintln!("[eval-method-call-self-update] method={} argc={}", method, args.len());
+    }
+    if let Some(presence) =
+        try_declared_optional_presence(receiver, method, args, env, functions, classes, enums, impl_methods)?
+    {
+        return Ok((presence, None));
     }
     // Builtin text static methods — intercept before evaluate_expr to avoid
     // "variable `text` not found" when the receiver is the builtin type name.

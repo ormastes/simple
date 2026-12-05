@@ -1570,6 +1570,7 @@ impl CowEnv {
         match ty {
             Some(simple_parser::ast::Type::Optional(_)) => true,
             Some(simple_parser::ast::Type::Generic { name, .. }) => name == "Option",
+            Some(simple_parser::ast::Type::Capability { inner, .. }) => Self::is_optional_type(Some(inner)),
             _ => false,
         }
     }
