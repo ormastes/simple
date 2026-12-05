@@ -191,6 +191,15 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
   in `rsf_array_literal_inner_v1`) frees it under each element block (`array_release_inner_syms`). A literal
   local of fresh-struct calls is now admitted (it was not before). Stage 2 still not run; inner blocks of a
   fresh-array CALL result remain unfreed, as in the seed.
+  **Shapes follow-up (twin of #14363 / #14411 / #14443, 2026-12-05, `work/twin-array-shapes-20261205`):**
+  a primitive layout (`RSF_PRIM_LAYOUT_V1`, buffer only, no element loop) for literal locals, fresh calls
+  (kept or discarded) and push-built locals; `var r: [S] = []` whose every `r.push(x)` is a fresh block of
+  `S` owns its elements (`rsf_push_scan_v1`, `rsf_pushed_leaf_local_ok_v1`), a pushed place frees the buffer
+  only; a parameter's single bare mention in a returned literal moves its entry copy in
+  (`rsf_literal_moves_param_v1`); bare `r[i]` and `for e in r` of a primitive array are read-only. Untyped
+  flat-HIR primitive elements (`n`, `n + 1`, `not a`) are recognised by `rsf_elem_is_prim_v1`.
+  `array_literal_release_spec` 34/34 (28/34 before); 11 other 50.mir release specs and
+  `test/02_integration/compiler/if_val_optional_text_array_spec.spl` green. Stage 2 not run.
 
 ## Moved param element is owned again (2026-12-05, `work/seed-param-move-fresh-array-20261205`)
 
