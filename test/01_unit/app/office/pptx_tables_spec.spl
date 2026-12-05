@@ -19,12 +19,36 @@ use std.spec.step
 use std.spec
 use std.fs.{File}
 use std.process.{run}
+use std.io_runtime.{env_get, mkdir_p, file_delete}
 use std.nogc_sync_mut.archive.zip.{zip_extract_text}
 use app.office.pptx_export.{deck_to_pptx_bytes, pptx_bytes_to_deck}
 use app.office.slides.deck_format.{parse_deck, deck_to_text}
 use app.office.slides.html_render.{render_slide_html}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
-val _SCRATCH = "/tmp/claude-1000/-home-ormastes-dev-pub-simple/de80534b-2c68-466d-a211-9ec2529fed18/scratchpad"
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _pptx_tbl_scratch_dir() -> text:
+    val dir = "{TMP_ROOT}/simple_office_spec"
+    mkdir_p(dir)
+    dir
+
+fn _pptx_tbl_zip_test(path: text):
+    val res = run("unzip", ["-t", path])
+    if res.exit_code != -1:
+        expect(res.exit_code).to_equal(0)
+        return
+    val py = run("python", ["-m", "zipfile", "-t", path])
+    expect(py.exit_code).to_equal(0)
+
+fn _pptx_tbl_zip_print(path: text, entry: text) -> text:
+    val res = run("unzip", ["-p", path, entry])
+    if res.exit_code != -1:
+        expect(res.exit_code).to_equal(0)
+        return res.stdout
+    val py = run("python", ["-c", "import zipfile,sys; sys.stdout.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]).decode('utf-8'))", path, entry])
+    expect(py.exit_code).to_equal(0)
+    py.stdout
 
 val _DECK_SRC = "Tables\nbefore line\n| h1 | h2 | h3 |\n| --- | --- | --- |\n| a | b | c |\n| d | e | f |\nafter line"
 
@@ -60,10 +84,10 @@ describe "PPTX tables: export emits a:tbl in a graphicFrame":
         expect(slide1).to_contain("<a:t>h1</a:t>")
         expect(slide1).to_contain("<a:t>f</a:t>")
         # persist for the system-unzip cross-check (ground truth)
-        val out_path = "{_SCRATCH}/pptx_tables_spec_3col.pptx"
+        val out_path = "{_pptx_tbl_scratch_dir()}/pptx_tables_spec_3col.pptx"
         File.write_bytes(out_path, pptx)
-        val test_result = run("unzip", ["-t", out_path])
-        expect(test_result.exit_code).to_equal(0)
+        _pptx_tbl_zip_test(out_path)
+        file_delete(out_path)
 
     it "escapes cell text and system unzip validates the archive":
         val deck = parse_deck("Esc\n| A&B | <ok> |\n| --- | --- |\n| x | y |")
@@ -71,14 +95,13 @@ describe "PPTX tables: export emits a:tbl in a graphicFrame":
         val slide1 = zip_extract_text(pptx, "ppt/slides/slide1.xml")
         expect(slide1).to_contain("<a:t>A&amp;B</a:t>")
         expect(slide1).to_contain("<a:t>&lt;ok&gt;</a:t>")
-        val out_path = "{_SCRATCH}/pptx_tables_spec.pptx"
+        val out_path = "{_pptx_tbl_scratch_dir()}/pptx_tables_spec.pptx"
         File.write_bytes(out_path, pptx)
-        val test_result = run("unzip", ["-t", out_path])
-        expect(test_result.exit_code).to_equal(0)
-        # system cross-check: unzip -p shows the a:tbl in the slide part
-        val cat_result = run("unzip", ["-p", out_path, "ppt/slides/slide1.xml"])
-        expect(cat_result.stdout).to_contain("<a:tbl>")
-        expect(cat_result.stdout).to_contain("<a:gridCol ")
+        _pptx_tbl_zip_test(out_path)
+        val slide1_cat = _pptx_tbl_zip_print(out_path, "ppt/slides/slide1.xml")
+        file_delete(out_path)
+        expect(slide1_cat).to_contain("<a:tbl>")
+        expect(slide1_cat).to_contain("<a:gridCol ")
 
 describe "PPTX tables: import round-trip":
     it "preserves the table block in position through deck -> pptx -> deck":

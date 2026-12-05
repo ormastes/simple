@@ -28,21 +28,42 @@
 
 use std.cli.cli_util.{get_cli_args}
 use std.io_runtime.{
-    env_get, env_set, file_exists, file_delete, file_size, is_dir,
-    dir_list_or_empty, dir_remove, shell_output_trimmed, cwd, time_now_unix_micros
+    env_get, env_set, file_exists, remove_file_if_exists, file_size_signed, is_dir,
+    dir_list_or_empty, dir_remove, cwd, time_now_unix_micros
 }
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.io.file_ops.{file_modified_time}
 
 # -----------------------------------------------------------------------------
 # Pure path helpers (unit-tested in test/01_unit/app/clean/clean_spec.spl)
 # -----------------------------------------------------------------------------
 
+fn _has_drive_prefix(p: text) -> bool:
+    if p.len() < 2:
+        return false
+    val c = p.substring(0, 1)
+    if not "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(c):
+        return false
+    if p.substring(1, 2) != ":":
+        return false
+    p.len() == 2 or p.substring(2, 3) == "/"
+
+fn _is_abs_path(p: text) -> bool:
+    p.starts_with("/") or (p.len() >= 3 and _has_drive_prefix(p))
+
 # Lexically resolve `p` against `base` (used when p is relative) and collapse
 # ".", ".." and "//" segments. No symlink resolution — combined with the
 # hardcoded never-touch prefixes this is the containment gate for deletion.
 fn normalize_path(base: text, p: text) -> text:
-    val joined = if p.starts_with("/"): p else: base + "/" + p
-    val parts = joined.split("/")
+    val base_fwd = base.replace("\\", "/")
+    val p_fwd = p.replace("\\", "/")
+    val joined = if _is_abs_path(p_fwd): p_fwd else: base_fwd + "/" + p_fwd
+    var drive = ""
+    var rest = joined
+    if _has_drive_prefix(joined):
+        drive = joined.substring(0, 2)
+        rest = joined.substring(2)
+    val parts = rest.split("/")
     var out: [text] = []
     var i = 0
     while i < parts.len():
@@ -61,6 +82,10 @@ fn normalize_path(base: text, p: text) -> text:
     while j < out.len():
         res = res + "/" + out[j]
         j = j + 1
+    if drive != "":
+        if res == "":
+            return drive + "/"
+        return drive + res
     if res == "":
         return "/"
     res
@@ -88,11 +113,12 @@ fn is_never_touch(rel: text) -> bool:
 # Containment gate. `roots` entries ending in "_" are treated as filename
 # prefixes (e.g. "/tmp/simple_"); everything else as directory roots.
 fn can_delete_with_roots(path: text, repo_root: text, roots: [text]) -> bool:
-    val abs = normalize_path(repo_root, path)
-    if abs == repo_root:
+    val norm_root = normalize_path(repo_root, ".")
+    val abs = normalize_path(norm_root, path)
+    if abs == norm_root:
         return false
-    if abs.starts_with(repo_root + "/"):
-        val rel = abs.substring(repo_root.len() + 1)
+    if abs.starts_with(norm_root + "/"):
+        val rel = abs.substring(norm_root.len() + 1)
         if is_never_touch(rel):
             return false
     var ok = false
@@ -102,8 +128,10 @@ fn can_delete_with_roots(path: text, repo_root: text, roots: [text]) -> bool:
         if r.ends_with("_"):
             if abs.starts_with(r):
                 ok = true
-        elif _is_prefix_dir(abs, r):
-            ok = true
+        else:
+            val norm_r = normalize_path(norm_root, r)
+            if _is_prefix_dir(abs, norm_r):
+                ok = true
         i = i + 1
     ok
 
@@ -166,14 +194,16 @@ fn delete_paths(paths: [text], repo_root: text, roots: [text], dry_run: bool) ->
             print "clean: REFUSED (never-touch or outside allowed roots): {abs}"
         elif dry_run:
             print "clean: would delete {abs}"
-        elif is_dir(abs):
-            if dir_remove(abs, true):
-                deleted = deleted + 1
-                print "clean: deleted {abs}"
-        elif file_exists(abs):
-            if file_delete(abs):
-                deleted = deleted + 1
-                print "clean: deleted {abs}"
+        else:
+            val native = host_path_native(abs)
+            if is_dir(native):
+                if dir_remove(native, true):
+                    deleted = deleted + 1
+                    print "clean: deleted {abs}"
+            elif file_exists(native):
+                if remove_file_if_exists(native):
+                    deleted = deleted + 1
+                    print "clean: deleted {abs}"
         i = i + 1
     deleted
 
@@ -181,20 +211,46 @@ fn delete_paths(paths: [text], repo_root: text, roots: [text], dry_run: bool) ->
 # Target enumeration
 # -----------------------------------------------------------------------------
 
+fn _calc_size_rec(path: text, depth: i64) -> i64:
+    if depth > 16:
+        return 0
+    val native = host_path_native(path)
+    if not is_dir(native):
+        val sz = file_size_signed(native)
+        return if sz > 0: sz else: 0
+    var total = 0
+    val names = dir_list_or_empty(native)
+    var i = 0
+    while i < names.len():
+        val n = names[i]
+        if n != "." and n != "..":
+            total = total + _calc_size_rec(path + "/" + n, depth + 1)
+        i = i + 1
+    total
+
 fn _du_bytes(path: text) -> i64:
-    # Fail-open: 0 on any error.
-    val out = shell_output_trimmed("du -sb '" + path + "' 2>/dev/null | cut -f1", "0")
-    val n = out.to_i64()
-    if n > 0: n else: 0
+    # Fail-open: 0 on any error. Pure Simple walk (portable across Windows/POSIX).
+    _calc_size_rec(path, 0)
 
 fn _du_human(path: text) -> text:
-    shell_output_trimmed("du -sh '" + path + "' 2>/dev/null | cut -f1", "0")
+    val b = _du_bytes(path)
+    if b >= 1073741824:
+        val g = b / 1073741824
+        return "{g}G"
+    if b >= 1048576:
+        val m = b / 1048576
+        return "{m}M"
+    if b >= 1024:
+        val k = b / 1024
+        return "{k}K"
+    "{b}B"
 
 fn _repo_allowed_roots(root: text) -> [text]:
+    val norm_root = normalize_path(root, ".")
     var roots: [text] = []
-    roots.push(root + "/build")
-    roots.push(root + "/src/compiler_rust/target")
-    roots.push(root + "/target")
+    roots.push(norm_root + "/build")
+    roots.push(norm_root + "/src/compiler_rust/target")
+    roots.push(norm_root + "/target")
     roots.push("/tmp/simple_")
     roots.push("/tmp/spl_")
     roots

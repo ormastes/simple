@@ -1,0 +1,70 @@
+#!/usr/bin/env simple
+# Resolved-HIR per-call SFFI rows (REQ-SFFI-AMBIENT-001..003).
+# Bug: doc/08_tracking/bug/sffi_authority_census_ambient_call_gap_2026-08-24.md
+# Repro: before sffi_hir_call_rows existed the resolved inventory was
+# aggregate-only, so no per-call row, provider owner or alias identity existed.
+
+use std.spec
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
+use compiler.tools.sffi_audit.hir_inventory.{SffiHirCallRow, sffi_hir_call_rows}
+
+fn rows_for(provider_src: text, consumer_src: text) -> [SffiHirCallRow]:
+    val logger = Logger(level: 0)
+    val provider = parse_full_frontend(provider_src, "ffi_provider.spl", "ffi_provider", logger)
+    val consumer = parse_full_frontend(consumer_src, "ffi_consumer.spl", "ffi_consumer", logger)
+    var modules: Dict<text, Module> = {}
+    modules["ffi_provider"] = provider
+    modules["ffi_consumer"] = consumer
+    val sources = [
+        SourceFile(path: "ffi_provider.spl", content: provider_src, module_name: "ffi_provider"),
+        SourceFile(path: "ffi_consumer.spl", content: consumer_src, module_name: "ffi_consumer")
+    ]
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(surfaces):
+            var lowering = hirlowering_for_module("ffi_consumer.spl", surfaces)
+            val hir = lowering.lower_module(consumer)
+            if lowering.errors.len() > 0:
+                fail("fixture must lower without diagnostics")
+                return []
+            val (_ignored, _) = resolve_methods_quiet(hir)
+            sffi_hir_call_rows(resolve_methods_module_owner ?? hir)
+        case Err(_):
+            fail("fixture surfaces must resolve")
+            []
+
+describe "resolved HIR SFFI call rows":
+    it "emits exactly one row for a call with no local declaration or sffi import":
+        step("Given an extern declared only in the provider module")
+        val rows = rows_for("pub extern fn rt_env_get(k: text) -> text\n",
+            r"use ffi_provider.{rt_env_get}" + "\nfn f() -> text:\n    rt_env_get(\"X\")\n")
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].canonical).to_equal("rt_env_get")
+
+    it "does not classify a local pure-Simple rt_* function as foreign":
+        step("Given a consumer defining its own rt_ named function")
+        val rows = rows_for("pub extern fn other(x: i64)\n",
+            "fn rt_helper(x: i64) -> i64:\n    x\nfn f() -> i64:\n    rt_helper(1)\n")
+        expect(rows.len()).to_equal(0)
+
+    it "keeps the canonical provider identity through an alias":
+        step("Given an aliased import of a provider extern")
+        val rows = rows_for("pub extern fn device_poke(x: i64)\n",
+            r"use ffi_provider.{device_poke as poke}" + "\nfn f():\n    poke(1)\n")
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].displayed).to_equal("poke")
+        expect(rows[0].canonical).to_equal("device_poke")
+        expect(rows[0].kind).to_equal("aliased")
+        expect(rows[0].owner != "ffi_consumer").to_equal(true)
+
+    it "does not create a row for a safe wrapper around an extern":
+        step("Given a provider wrapper hiding the extern")
+        val rows = rows_for("extern fn device_poke(x: i64) -> i64\npub fn checked(x: i64) -> i64:\n    device_poke(x)\n",
+            r"use ffi_provider.{checked}" + "\nfn f() -> i64:\n    checked(1)\n")
+        expect(rows.len()).to_equal(0)

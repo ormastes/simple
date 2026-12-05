@@ -211,20 +211,45 @@ fn _sdn_index_of(s: text, ch: text) -> i64:
         i = i + 1
     -1
 
+fn _sdn_strip_inline_comment(s: text) -> text:
+    val n = s.byte_len()
+    var in_str = false
+    var escaped = false
+    var i = 0
+    while i < n:
+        val c = s.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif c == 92:
+                escaped = true
+            elif c == 34:
+                in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            elif c == 35:
+                return s.slice(0, i)
+        i = i + 1
+    s
+
 fn _sdn_split_lines(s: text) -> [text]:
     # Slice-based: emit s[start:i] at each '\n' instead of accumulating
     # `cur = cur + c` per character, which was O(line_bytes^2) per line
     # (a 1 MiB single-line document cost ~5e11 byte copies before parse).
+    # Strip trailing '\r' from CRLF line endings so line slices stay clean.
     var out: [text] = []
     var start = 0
     var i = 0
     val n = s.byte_len()
     while i < n:
         if s.byte_at(i) == 10:
-            out.push(s.slice(start, i))
+            val line_end = if i > start and s.byte_at(i - 1) == 13: i - 1 else: i
+            out.push(s.slice(start, line_end))
             start = i + 1
         i = i + 1
-    out.push(s.slice(start, n))
+    val last_end = if n > start and s.byte_at(n - 1) == 13: n - 1 else: n
+    out.push(s.slice(start, last_end))
     out
 
 fn _sdn_parse_mapping(source: text) -> Result<SdnValue, text>:
@@ -287,7 +312,7 @@ fn _sdn_parse_block(lines: [text], start: i64, indent: i64) -> Result<(SdnValue,
                         i = tbl.1
                 else:
                     val key = t.slice(0, ci).trim()
-                    val valstr = t.slice(ci + 1, t.byte_len()).trim()
+                    val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     if valstr == "":
                         # Nested block. A deeper-indented run of `- ` lines is a
                         # block SEQUENCE, not a mapping whose keys start with a
@@ -366,7 +391,7 @@ fn _sdn_parse_seq(lines: [text], start: i64, indent: i64) -> Result<([SdnValue],
             else:
                 var rest = ""
                 if t.byte_len() > 1:
-                    rest = t.slice(2, t.byte_len()).trim()
+                    rest = _sdn_strip_inline_comment(t.slice(2, t.byte_len())).trim()
                 # Item body: the dash line rewritten as a plain line at the
                 # item's own column, followed by its deeper-indented children.
                 var body: [text] = []
@@ -479,6 +504,10 @@ fn _sdn_top_sep(s: text) -> i64:
         else:
             if c == 34:
                 in_str = true
+            elif c == 35:
+                while i < length and s.byte_at(i) != 10:
+                    i = i + 1
+                continue
             else:
                 if c == 123 or c == 91:        # { or [
                     depth = depth + 1
@@ -839,7 +868,7 @@ fn _sdn_span_seq(lines: [text], start: i64, indent: i64, prefix: text, line_base
                 var content_start = ind + 1
                 while content_start < line.byte_len() and line.substring(content_start, content_start + 1) == " ":
                     content_start = content_start + 1
-                val rest = line.slice(content_start, line.byte_len()).trim()
+                val rest = _sdn_strip_inline_comment(line.slice(content_start, line.byte_len())).trim()
                 val path = _sdn_join_path(prefix, index.to_text())
                 var body: [text] = [_sdn_spaces(ind + 2) + rest]
                 var j = i + 1
@@ -897,7 +926,7 @@ fn _sdn_span_block(lines: [text], start: i64, indent: i64, prefix: text, line_ba
                     i = i + 1
                 else:
                     val key = t.slice(0, ci).trim()
-                    val valstr = t.slice(ci + 1, t.byte_len()).trim()
+                    val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     val path = _sdn_join_path(prefix, key)
                     out.push(SdnSpanEntry(path: path, line: line_base + i + 1, col: ind + 1))
                     if valstr == "":
@@ -986,7 +1015,7 @@ fn _sdn_issue_seq(lines: [text], start: i64, indent: i64, prefix: text, line_bas
                 var content_start = ind + 1
                 while content_start < line.byte_len() and line.substring(content_start, content_start + 1) == " ":
                     content_start = content_start + 1
-                val rest = line.slice(content_start, line.byte_len()).trim()
+                val rest = _sdn_strip_inline_comment(line.slice(content_start, line.byte_len())).trim()
                 val path = _sdn_join_path(prefix, index.to_text())
                 var body: [text] = [_sdn_spaces(ind + 2) + rest]
                 var j = i + 1
@@ -1044,7 +1073,7 @@ fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_b
                     i = i + 1
                 else:
                     val key = t.slice(0, ci).trim()
-                    val valstr = t.slice(ci + 1, t.byte_len()).trim()
+                    val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     val path = _sdn_join_path(prefix, key)
                     if _sdn_list_has(seen, key):
                         out.push(SdnIssue(kind: "duplicate_key", path: path, message: "duplicate key '" + key + "'", line: line_base + i + 1, col: ind + 1))

@@ -1219,6 +1219,47 @@ remains open. Evidence:
 `C:/dev/wt-perf/a06-latest-p1-20261205/` (summary/raw/checks,
 independent oracle, provenance and emitted disassembly).
 
+### 8.17 Recorded A12 owned allocation/traverse/release diagnostic (2026-12-05)
+
+**Historical native diagnostic only.** Exact fixture from 4eddfc50ac8dc12daabab4545ee1b2f868bb2c9e, source SHA-256 c65cc8fc97ea1bdbdf1efb116d3a8b4bfcb8e674d456e69e3b7ce717f029cefb. The retained Linux P1 LLVM producer 0420ce10 (compiler SHA-256 765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b) built the actual source closure, including the genuine host-heap and runtime facade modules, with prod/standard object-only exit 0. Emitted aggregate SHA-256 927e5a12f2693a8b4a825b9ddb69b3c2a0cbab8430827780a6fa75968f652073. The first narrow runtime link correctly refused missing rt_is_interpreter_runtime; the next canonical three-unit composition resolved it but lacked rt_alloc/rt_free. The final link uses all 53 genuine retained core-c-bootstrap standalone objects from §19.4's runtime cache, no generated entry object and no substitute runtime; every SHA-256 matches the original warm-cache manifest. The resulting diagnostic executable SHA-256 is 03aa4da48017b09130cc3425d2956225910b83ec4aa0a89b4a4e18e98795009c.
+
+The complete matched kernel allocates one sixteen-u32 record at a time, fills every element, consumes it into an exact modular digest and releases it before the next iteration. C uses malloc with the fixture's allocation escape barrier; Rust uses Vec.try_reserve_exact, black_box and drop. The Simple fixture rejects by-value/interpreter and ambient active/paused transient-array scope; the same linked artifact runs its actual witness mode before the non-witness timing lane. The witness distinctly checks a capacity increase for each record and restoration after release. All twelve witness invocations pass (eleven nonzero, 333,018 witnessed record lifetimes), and their before/after array capacity counter is 0 B. All timed Simple calls also restore the capacity baseline. This counter is owned runtime array-element capacity, not accumulated allocated bytes, total live heap, RSS, PSS or a lifetime memory peak; those quantities were not measured by this combined diagnostic harness.
+
+WSL CPU 46, C/Rust O3, three independent processes × five interleaved timed calls per language and size (135 timed, 171 normal digest-validated calls including untimed controls/warmups, plus twelve witness calls). The independent Python integer oracle covers n=0,1,17 and the timed rows. The timing includes allocation/fill/traverse/release, not process launch or witness work. The Simple returned digest/support tuple is verified and freed outside the timed boundary.
+
+| Records (16 u32 each) | Simple p50 ms | C p50 ms | Rust p50 ms | Simple/C |
+|---|---:|---:|---:|---:|
+| 1,000 | 0.7198 | 0.1152 | 0.1188 | 6.25 |
+| 10,000 | 7.0698 | 1.1368 | 1.1041 | 6.22 |
+| 100,000 | 66.6052 | 10.5569 | 11.2172 | 6.31 |
+
+The actual emitted code includes one generic rt_array_repeat and sole-owner release wrapper per record, rt_array_set and checked length in the fill loop, typed u32 read and repeated length checks in the traversal loop, and fixed modular arithmetic. Witness-only capacity reads are gated off for the timed non-witness branch. There is no existing WSL perf executable in this environment, so the relative CPU cost of allocation/free versus traversal dispatch is not independently attributed by this measurement. Static call counts are not CPU samples. The same dense-storage and verified-invariant opportunities remain; do not discard bounds, alter allocation lifetime, or remove actual release work to win a benchmark.
+
+Retained evidence: C:/dev/wt-perf/a12-latest-p1-20261205/{provenance.txt,provenance.json,build.log,summary.txt,raw.tsv,witness.tsv,oracle.json,alloc.disasm.txt,link-nonstandalone.log,link-canonical-three.log,measure-final-canonical.py}. Current release and standalone allocation-memory qualification remain open.
+
+### 8.18 Recorded A14 blocked FP64 matrix diagnostic (2026-12-05)
+
+**Historical native diagnostic only.** Same retained P1 native LLVM producer, prod/standard object-only route and genuine three-unit 0420ce10 runtime from §8.8. Exact matrix source from 1e87a80428bcfd58b283fcc7820335777eae52b3, SHA-256 33a4f946f75c631efa51211c1d916b953339193680cae6acdc83a438171de26c and bench SHA-256 0616121384e212f702a6d3f1ae865f618691736763eec4431c8bcf656044893c were independently matched to release 4723a4ae9a566b4fa36059bbf961e8abdaad6c99. Aggregate emitted object SHA-256 6ce3c73953b2eb0ff214b8605967fbb905ce9dd53113f469c85cd39770cd8b1f; actual object compilation exit 0 (approximately 3.34 s internal build-session landmark). C/Rust O3, C explicitly disables contraction/fast-math; the inputs are dyadic, so every product and sum is exactly representable. The independent integer oracle sums each cell and scales by 1/64; the harness checks all output cells bit-for-bit, as well as complete digest. Block width16, dimensions 17 (tail), 32,128 timed, and independent boundary controls 0,1,2,16. Timed cells use one process per dimension/phase, nine rotated calls per language (243 timed calls, 306 measured/warmup-or-control function invocations across all phases/languages); these are descriptive sample medians, not independent process-level qualification. WSL CPU49.
+
+The matrix function itself constructs A/B/C and computes the blocked matrix; **compute+construction** is not a prepared-input pure matrix kernel. The separate prepared-digest phase consumes an already built matrix. Complete task includes construction, multiplication and digest. Allocation and construction appropriate to each phase are timed; byte/cell validation and output release are outside the interval. A/b/c element lifetimes are the actual fixture's, not separately measured memory. The result digest controls n17=914254697, n32=52531990, n128=460280814. All retained raw outputs pass; the single-process phase medians must not be subtracted to allocate causal cost or hide timing noise.
+
+| Dimension | Boundary | Simple p50 ms | C p50 ms | Rust p50 ms |
+|---|---|---:|---:|---:|
+| 17 | Compute+construction | 0.1439 | 0.0040 | 0.0077 |
+| 17 | Prepared digest | 0.0084 | 0.0016 | 0.0016 |
+| 17 | Complete | 0.1577 | 0.0060 | 0.0099 |
+| 32 | Compute+construction | 1.0157 | 0.0184 | 0.0425 |
+| 32 | Prepared digest | 0.0295 | 0.0053 | 0.0054 |
+| 32 | Complete | 0.9894 | 0.0364 | 0.0413 |
+| 128 | Compute+construction | 68.8156 | 1.1518 | 2.5533 |
+| 128 | Prepared digest | 0.5628 | 0.0923 | 0.1082 |
+| 128 | Complete | 56.4995 | 1.0450 | 2.3709 |
+
+The emitted matrix code uses the actual packed FP64 constructors (rt_array_new_with_cap_f64), typed push/get/set calls and strict scalar mulsd/addsd, yet each inner output update still passes through checked length and runtime getter/setter dispatch. The prepared digest's for-loop emits generic rt_array_get plus rt_value_as_float; the packed representation does not by itself remove all generic iteration overhead. C/Rust use direct dense loads/stores and mulpd/addpd across independent output columns, without FMA/reassociation. No FMA or reassociation is necessary for the oracle, and no benchmark-specific rewriting was used. The packed/ordinary storage distinction and charged provider/guard cost remain visible.
+
+The existing fresh local byte-array proof is read-only and narrowly runtime-admitted, not a proof for mutable FP64 arrays. The source audit also found no admitted validated FP64 basis-access ABI and no packed-FP64 pure-Simple runtime provider; the CLI dimension bound is not a kernel-level proof. For direct-access/vectorization of this blocked kernel, prove final runtime ABI and packed storage stability, three distinct nonescaping arrays with no reallocation after the borrow, correct pointer/index/size bounds and overflow, no aliasing or mutation from callbacks, and a bounded lifetime ending before result escape. Preserve each output cell's accumulation order; vectorize across independent columns only where the target ABI and numeric policy allow it. Require positive native full-cell/digest controls, negative alias/mutation/reallocation/zero-trip and overflow cases, and final provider proof. Do not broaden the byte proof or remove required checks on this evidence. A14 dimension512 and current release qualification remain open.
+
+Retained evidence: C:/dev/wt-perf/a14-latest-p1-20261205/{timing.c,timing-tmpfs.sh,tmpfs-evidence/provenance.txt,tmpfs-evidence/result.sdn,tmpfs-evidence/results.tsv,tmpfs-evidence/oracle.tsv,tmpfs-evidence/kernel.disasm,tmpfs-evidence/c.disasm,tmpfs-evidence/rust.disasm}. The current-source audit did not establish a safe existing mutable direct-access proof; no source optimization was accepted.
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property

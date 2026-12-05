@@ -32,6 +32,10 @@
 use std.common.debug.capability.{
     CapLevel, cap_level_name, cap_level_from_name, cap_level_is_usable
 }
+use std.common.debug.contracts_v1.{
+    DebugVerificationV1, DebugPerturbationV1,
+    debug_verification_name_v1, debug_perturbation_name_v1
+}
 use std.common.debug.profile_target.{
     ProfileReport, PROFILE_ABSENT, profile_report_new, profile_report_unavailable,
     profile_report_summary, profile_has_steps
@@ -120,7 +124,7 @@ impl CapabilityRegistry:
 # The pending-stream note a target reports when nothing has registered it.
 fn pending_note(target: text) -> text:
     if target == "host":
-        return "no DebugTarget registered for 'host' — pending P3 src/app/dap/host_debug_target.spl"
+        return "no DebugTarget registered for 'host' — not live-verified; pending P3 src/app/dap/host_debug_target.spl"
     if target == "cuda" or target == "vulkan":
         return "no DebugTarget registered for '{target}' — pending P6 {target}_debug_session.spl"
     if target == "metal":
@@ -346,8 +350,97 @@ pub fn doctor_detail_lines(rows: [DoctorRow]) -> text:
             lines.push("  {row.target} profile: {row.profile.detail}")
     lines.join("\n")
 
-export RegisteredCapability, CapabilityRegistry, DoctorRow
+pub struct DoctorCapabilityReportV1:
+    target: text
+    operation: text
+    support: CapLevel
+    verification: DebugVerificationV1
+    perturbation: DebugPerturbationV1
+    required_privilege: text
+    tool_version: text
+    reason: text
+
+fn _row_debug_capability_v1(row: DoctorRow, tool_version: text) -> DoctorCapabilityReportV1:
+    if not row_is_attachable(row):
+        return DoctorCapabilityReportV1(
+            target: row.target,
+            operation: "debug",
+            support: row.debug_level,
+            verification: DebugVerificationV1.Blocked,
+            perturbation: DebugPerturbationV1.Stopping,
+            required_privilege: "debug",
+            tool_version: tool_version,
+            reason: row.attach,
+        )
+    var verification = DebugVerificationV1.Unverified
+    if (row.target == "ref" or row.target == "host") and cap_level_is_usable(row.debug_level):
+        verification = DebugVerificationV1.LiveVerified
+    elif not cap_level_is_usable(row.debug_level):
+        verification = DebugVerificationV1.Blocked
+    val reason = if row.debug_detail != "": row.debug_detail else: row_debug_cell(row)
+    DoctorCapabilityReportV1(
+        target: row.target,
+        operation: "debug",
+        support: row.debug_level,
+        verification: verification,
+        perturbation: DebugPerturbationV1.Stopping,
+        required_privilege: "debug",
+        tool_version: tool_version,
+        reason: reason,
+    )
+
+fn _row_profile_capability_v1(row: DoctorRow, tool_version: text) -> DoctorCapabilityReportV1:
+    if not row_is_attachable(row):
+        return DoctorCapabilityReportV1(
+            target: row.target,
+            operation: "profile",
+            support: row.profile.level,
+            verification: DebugVerificationV1.Blocked,
+            perturbation: DebugPerturbationV1.Passive,
+            required_privilege: "observe",
+            tool_version: tool_version,
+            reason: row.attach,
+        )
+    var verification = DebugVerificationV1.Unverified
+    if (row.target == "ref" or row.target == "host") and cap_level_is_usable(row.profile.level):
+        verification = DebugVerificationV1.LiveVerified
+    elif not cap_level_is_usable(row.profile.level):
+        verification = DebugVerificationV1.Blocked
+    val reason = if row.profile.detail != "": row.profile.detail else: profile_report_summary(row.profile)
+    DoctorCapabilityReportV1(
+        target: row.target,
+        operation: "profile",
+        support: row.profile.level,
+        verification: verification,
+        perturbation: DebugPerturbationV1.Passive,
+        required_privilege: "observe",
+        tool_version: tool_version,
+        reason: reason,
+    )
+
+pub fn doctor_capabilities_v1(rows: [DoctorRow], tool_version: text) -> [DoctorCapabilityReportV1]:
+    """Emit operation-specific V1 capability truth records for every row."""
+    var reports: [DoctorCapabilityReportV1] = []
+    for row in rows:
+        reports.push(_row_debug_capability_v1(row, tool_version))
+        reports.push(_row_profile_capability_v1(row, tool_version))
+    reports
+
+pub fn render_doctor_capabilities_v1(reports: [DoctorCapabilityReportV1]) -> text:
+    """Render V1 capability truth records with all required verification fields."""
+    var lines: [text] = []
+    for r in reports:
+        lines.push(
+            "{r.target} {r.operation} support={cap_level_name(r.support)} " +
+            "verification={debug_verification_name_v1(r.verification)} " +
+            "perturbation={debug_perturbation_name_v1(r.perturbation)} " +
+            "privilege={r.required_privilege} tool_version={r.tool_version} reason={r.reason}"
+        )
+    lines.join("\n")
+
+export RegisteredCapability, CapabilityRegistry, DoctorRow, DoctorCapabilityReportV1
 export doctor_rows, host_row, gpu_row, ref_row, render_doctor_matrix
+export doctor_capabilities_v1, render_doctor_capabilities_v1
 export doctor_detail_lines, measure_host_wall_ns, pending_note
 export row_is_attachable, row_can_debug, row_debug_cell, row_attach_cell
 export DOCTOR_REF_PROGRAM
