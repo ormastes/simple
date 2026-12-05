@@ -1012,6 +1012,8 @@ impl MirLowering:
         self.fresh_wrapped_returns = {}
         self.fresh_wrapped_enum = {}
         self.fresh_wrapped_inner = {}
+        self.fresh_wrapped_array_returns = {}
+        self.fresh_wrapped_array_enum = {}
         self.entry_copy_params = {}
         self.literal_struct_releases = false
         self.literal_lend_params = {}
@@ -1064,6 +1066,7 @@ impl MirLowering:
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
         self.compute_fresh_array_returns_v1(module)
+        self.compute_fresh_wrapped_array_returns_v1(module)
         self.compute_entry_copy_params_v1(module)
         self.compute_literal_lend_params_v1(module)
 
@@ -1663,7 +1666,11 @@ impl MirLowering:
         """Resolved link name if `expr` is a direct Call targeting `fresh_wrapped_returns`."""
         self.rsf_expr_call_link_in_v1(expr, true)
 
-    fn rsf_expr_call_link_in_v1(expr: HirExpr, wrapped: bool) -> text:
+    fn rsf_expr_wrapped_array_call_link_v1(expr: HirExpr) -> text:
+        """Resolved link name if `expr` is a direct Call targeting `fresh_wrapped_array_returns`."""
+        self.rsf_expr_call_link_in_v1(expr, false, true)
+
+    fn rsf_expr_call_link_in_v1(expr: HirExpr, wrapped: bool, wrapped_array: bool = false) -> text:
         match expr.kind:
             case HirExprKind.Call(callee, _, _):
                 var direct_symbol = SymbolId(id: -1)
@@ -1682,6 +1689,10 @@ impl MirLowering:
                 val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
                 val resolved_name = self.provider_callable_symbol_name(direct_symbol, source_name)
                 if resolved_name != "":
+                    if wrapped_array:
+                        if self.fresh_wrapped_array_returns.has(resolved_name):
+                            return resolved_name
+                        return ""
                     if wrapped and self.fresh_wrapped_returns.has(resolved_name):
                         return resolved_name
                     if not wrapped and self.fresh_struct_returns.has(resolved_name):
@@ -2354,6 +2365,183 @@ impl MirLowering:
             if not bad_links.has(link_name) and not bad_names.has(bare_of[link_name]):
                 self.fresh_array_returns[link_name] = layouts[link_name]
 
+    # ------------------------------------------------------------------
+    # Fresh `Option<[S]>` / `Result<[S], E>` (twin of the seed's
+    # `fresh_wrapped_array_returns`, `wrapped_array_locals`,
+    # `discarded_wrapped_array_calls`, `emit_wrapped_array_release`).
+    # ------------------------------------------------------------------
+
+    fn rsf_wrapped_array_elem_layout_v1(t: HirType) -> text:
+        """Element layout when `t` is `Option<[S]>` / `[S]?` / `Result<[S], E>` with S a value struct, else empty."""
+        val parts = self.rsf_wrapped_parts_v1(t)
+        if parts.len() == 0:
+            return ""
+        self.rsf_array_value_elem_layout_v1(parts[0])
+
+    fn rsf_def_returns_fresh_wrapped_array_v1(fn_def: HirFunction, enum_name: text, layout: text) -> bool:
+        """Every result leaf is `Some(<lit>)` / `None` or `Ok(<lit>)` / `Err(..)`, at least one payload leaf, each
+        payload a non-empty array literal whose every element is a struct literal of the element type or a
+        fresh-struct call. Narrower than the seed: a parameter element is never admitted (its entry-copy move is
+        planned only for a bare literal leaf, `compute_array_literal_moves_v1`)."""
+        if not self.rsf_def_shape_eligible_v1(fn_def):
+            return false
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
+        val leaves = leaves_opt ?? []
+        if leaves.len() == 0:
+            return false
+        val payload_name = if enum_name == "Option": "Some" else: "Ok"
+        var payloads = 0
+        for leaf in leaves:
+            val ctor = self.rsf_wrapper_ctor_name_v1(leaf)
+            if ctor == payload_name:
+                match leaf.kind:
+                    case HirExprKind.Call(_, args, _):
+                        match args[0].value.kind:
+                            case HirExprKind.ArrayLit(elems, _):
+                                if elems.len() == 0:
+                                    return false
+                                for el in elems:
+                                    if not self.rsf_array_elem_owned_in_def_v1(fn_def, el, layout, false):
+                                        return false
+                                payloads = payloads + 1
+                            case _: return false
+                    case _: return false
+            elif ctor == "Err" and enum_name == "Result":
+                ()
+            elif ctor == "None" and enum_name == "Option":
+                ()
+            else:
+                return false
+        payloads > 0
+
+    me compute_fresh_wrapped_array_returns_v1(module: HirModule):
+        """Functions whose every result is a fresh Option/Result around a fresh array literal of owned value-struct
+        elements. The caller frees the payload only behind the Some/Ok variant test (`emit_wrapped_release_v1`
+        with `array_payload`), so a None/Err payload is never read as an array."""
+        self.fresh_wrapped_array_returns = {}
+        self.fresh_wrapped_array_enum = {}
+        val fn_values: [HirFunction] = module.functions.values()
+        var bad_names: Dict<text, bool> = {}
+        var bad_links: Dict<text, bool> = {}
+        var layouts: Dict<text, text> = {}
+        var enums: Dict<text, text> = {}
+        var order: [text] = []
+        var bare_of: Dict<text, text> = {}
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                if not rsf_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id):
+                    bad_names[fn_def.name] = true
+                    bad_links[link_name] = true
+                    continue
+                val parts = self.rsf_wrapped_parts_v1(fn_def.return_type)
+                val enum_name = if parts.len() == 1: "Option" else: "Result"
+                val layout = self.rsf_wrapped_array_elem_layout_v1(fn_def.return_type)
+                if layout == "" or not self.rsf_def_returns_fresh_wrapped_array_v1(fn_def, enum_name, layout):
+                    bad_names[fn_def.name] = true
+                    bad_links[link_name] = true
+                    continue
+                if layouts.has(link_name):
+                    if layouts[link_name] != layout or enums[link_name] != enum_name:
+                        bad_names[fn_def.name] = true
+                        bad_links[link_name] = true
+                else:
+                    layouts[link_name] = layout
+                    enums[link_name] = enum_name
+                    bare_of[link_name] = fn_def.name
+                    order.push(link_name)
+        for link_name in order:
+            if not bad_links.has(link_name) and not bad_names.has(bare_of[link_name]):
+                self.fresh_wrapped_array_returns[link_name] = layouts[link_name]
+                self.fresh_wrapped_array_enum[link_name] = enums[link_name]
+
+    fn rsf_variant_test_count_v1(body: HirBlock, target_id: i64) -> i64:
+        """Mentions of `target_id` that are the bare receiver of an argumentless variant test (`is_some` /
+        `is_none` / `is_ok` / `is_err`): they read the box, never the payload (seed `variant_test_exempt`)."""
+        var count: i64 = 0
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            var descend = true
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(receiver, method, args, _):
+                            if args.len() == 0 and (method == "is_ok" or method == "is_err" or method == "is_some" or method == "is_none"):
+                                match receiver.kind:
+                                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                                        if symbol.id == target_id:
+                                            count = count + 1
+                                            descend = false
+                                    case _: ()
+                        case HirExprKind.Lambda(_, _, _):
+                            descend = false
+                        case _: ()
+                case _: ()
+            if descend:
+                for child in hir_children_of(node):
+                    work = work.push(child)
+        count
+
+    me scan_wrapped_array_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, link: text):
+        """Admit `val r = fresh_wrapped_array_fn(..)` (seed `wrapped_array_locals` twin): one `Let`, every mention
+        after it in its own list, every other mention the bare receiver of a variant test. A bound payload
+        (`if val Some(a) = r`, `match`, `unwrap`, `?`, `.ok` / `.err`, any field chain) is an escape."""
+        if rsf_let_type_present_v1(stmt.kind):
+            val declared: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+            var inferred = false
+            match declared.kind:
+                case HirTypeKind.Infer(_, _): inferred = true
+                case _: ()
+            if not inferred and self.rsf_wrapped_array_elem_layout_v1(declared) != self.fresh_wrapped_array_returns[link]:
+                return
+        val tests = self.rsf_variant_test_count_v1(fn_.body, sid)
+        if rsf_escape_scan_ex_v1(fn_.body, sid, sid, true) != tests:
+            return
+        val total = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
+        val later = rsf_count_symbol_mentions_tail_v1(blk.stmts, stmt_index + 1, blk.has, blk.value, sid)
+        if total != 1 + later or total != 1 + tests:
+            return
+        self.returned_struct_wrapped_array_syms[sid] = self.fresh_wrapped_array_enum[link]
+
+    fn is_plain_wrapped_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
+        """`expr` is a direct call to a `fresh_wrapped_array_returns` function that lowered through the plain
+        call arm into exactly `result_local` (seed `is_plain_wrapped_array_call`)."""
+        if not self.free_returned_structs or result_local.id < 0 or self.fresh_wrapped_array_returns.len() == 0:
+            return false
+        val link = self.rsf_expr_wrapped_array_call_link_v1(expr)
+        link != "" and self.last_plain_struct_call_local == result_local.id and self.last_plain_struct_call_name == link
+
+    me maybe_register_wrapped_array_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
+        """The Let of an admitted wrapped-array local just lowered: register it with the release frame only when
+        its binding holds the plain call result (the same register, or a plain word `Copy` of it)."""
+        if not self.free_returned_structs or not self.returned_struct_wrapped_array_syms.has(sym_id):
+            return
+        if self.returned_struct_release_frames.len() == 0 or bound_local.id < 0 or init_local.id < 0:
+            return
+        if bound_local.id != init_local.id and not self.array_binding_is_word_copy_v1(bound_local, init_local):
+            return
+        if not self.is_plain_wrapped_array_call_v1(init_expr, init_local):
+            return
+        self.returned_struct_bound_locals[sym_id] = bound_local.id
+        val top_idx = self.returned_struct_release_frames.len() - 1
+        var top: [i64] = self.returned_struct_release_frames[top_idx]
+        top = top.push(sym_id)
+        self.returned_struct_release_frames[top_idx] = top
+
+    me maybe_free_discarded_wrapped_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
+        """A discarded call statement / loop-body value of a fresh wrapped-array function. True when released."""
+        if self.builder.current_block_has_explicit_terminator() or not self.is_plain_wrapped_array_call_v1(expr, result_local):
+            return false
+        self.emit_wrapped_release_v1(result_local, self.fresh_wrapped_array_enum[self.rsf_expr_wrapped_array_call_link_v1(expr)], [], true)
+        self.consume_temp_object_mark_v1(result_local.id)
+        true
+
     me rsf_array_read_exempt_count_v1(body: HirBlock, sid: i64, elem_layout: text) -> i64:
         """Mentions of the array local `sid` a release may ignore: `sid.len()` and a scalar field read (or
         write) through an index, `sid[i].f.g`, the index not mentioning `sid`. Those read the buffer or one
@@ -2748,6 +2936,7 @@ impl MirLowering:
         self.returned_struct_bound_locals = {}
         self.returned_struct_inner_syms = {}
         self.returned_struct_wrapped_syms = {}
+        self.returned_struct_wrapped_array_syms = {}
         self.returned_struct_release_frames = []
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
@@ -2762,7 +2951,7 @@ impl MirLowering:
         self.last_literal_object_local = -1
         self.arg_temp_enabled = self.free_returned_structs and self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
         self.reset_object_release_function_state_v1(fn_)
-        val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0)
+        val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0 or self.fresh_wrapped_array_returns.len() > 0)
         val scan_literals = self.free_literal_object_locals and not self.literal_object_release_blocked
         val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_try_catch_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
         self.object_temp_enabled = scan_literals and fn_temp_ok
@@ -2838,6 +3027,10 @@ impl MirLowering:
                                         self.returned_struct_wrapped_syms[sid] = self.fresh_wrapped_enum[wrapped_link]
                                         if self.fresh_wrapped_inner.has(wrapped_link) and self.rsf_unwrap_chains_all_scalar_v1(fn_.body, sid, wrapped_layout):
                                             self.returned_struct_inner_syms[sid] = self.fresh_wrapped_inner[wrapped_link]
+                        elif scan_returns:
+                            val wrapped_array_link = self.rsf_expr_wrapped_array_call_link_v1(init_expr)
+                            if wrapped_array_link != "":
+                                self.scan_wrapped_array_let_v1(fn_, blk, si, stmt, sid, wrapped_array_link)
                 # Queue nested statement-list blocks (not lambdas) so Let bindings inside
                 # if/while/for/block statements are also inspected.
                 var stmt_work: [HirNode] = hir_children_of(HirNode.Stmt(stmt))
@@ -2987,10 +3180,13 @@ impl MirLowering:
         b.switch_to_block(join_block)
         self.builder = b
 
-    me emit_wrapped_release_v1(wrapped: LocalId, enum_name: text, inner_fields: [i64]):
+    me emit_wrapped_release_v1(wrapped: LocalId, enum_name: text, inner_fields: [i64], array_payload: bool = false):
         """Release a dropped fresh Result/Option (twin of seed `emit_wrapped_release`): read the payload
         word and variant, release the box through the fail-closed `rt_enum_release_fresh`, then free the
         payload's outer block only for the payload-carrying variant (`Ok` / `Some`, discriminant 0).
+        With `array_payload` (seed `emit_wrapped_array_release`) the payload is a fresh array literal of
+        owned value structs: each element block and the buffer are freed (`emit_fresh_array_release_v1`)
+        in that same branch, so a None/Err payload never reaches `rt_array_len`.
         `Err` / `None` payloads are never freed; with a heap Err type (`Result<S, text>`, #13963
         twin) the Err payload word may be a heap handle, which is why the gate is the variant read
         while the box is alive, not the heap guard."""
@@ -3014,7 +3210,10 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(has_payload), free_block, join_block)
         b.switch_to_block(free_block)
         self.builder = b
-        self.emit_guarded_struct_free_with_inner_v1(payload, inner_fields)
+        if array_payload:
+            self.emit_fresh_array_release_v1(payload, true)
+        else:
+            self.emit_guarded_struct_free_with_inner_v1(payload, inner_fields)
         b = self.builder
         b.terminate_goto(join_block)
         b.switch_to_block(join_block)
@@ -3023,6 +3222,8 @@ impl MirLowering:
     me maybe_free_discarded_call_stmt_v1(expr: HirExpr, result_local: LocalId):
         if not self.builder.current_block_has_explicit_terminator():
             if self.maybe_free_discarded_array_call_v1(expr, result_local):
+                return
+            if self.maybe_free_discarded_wrapped_array_call_v1(expr, result_local):
                 return
             if self.free_returned_structs and self.is_plain_fresh_struct_call_v1(expr, result_local):
                 val wrapped_link = self.rsf_expr_wrapped_call_link_v1(expr)
@@ -3043,6 +3244,8 @@ impl MirLowering:
                 val rv = result_local ?? LocalId(id: -1)
                 if rv.id >= 0:
                     if self.maybe_free_discarded_array_call_v1(block.value, rv):
+                        return
+                    if self.maybe_free_discarded_wrapped_array_call_v1(block.value, rv):
                         return
                     if self.free_returned_structs and self.is_plain_fresh_struct_call_v1(block.value, rv):
                         val wrapped_link = self.rsf_expr_wrapped_call_link_v1(block.value)
@@ -3162,6 +3365,7 @@ impl MirLowering:
         self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_struct_let_v1(sym_id, init_local, bound_local, literal_dest, bind_copied)
         self.maybe_register_array_let_v1(sym_id, init_expr, init_local, bound_local)
+        self.maybe_register_wrapped_array_let_v1(sym_id, init_expr, init_local, bound_local)
         if not self.free_returned_structs or not self.returned_struct_release_syms.has(sym_id):
             return
         # A wrapped call result is copied into its binding (the Result/Option handle word is the
@@ -3897,6 +4101,9 @@ impl MirLowering:
         if self.array_release_owned.has(sid):
             self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [])
             return
+        if self.returned_struct_wrapped_array_syms.has(sid):
+            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)
+            return
         if self.returned_struct_wrapped_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
         else:
@@ -3917,7 +4124,7 @@ impl MirLowering:
             if self.returned_struct_release_frame_loops[fi] >= loop_depth:
                 val frame: [i64] = self.returned_struct_release_frames[fi]
                 for sid in frame:
-                    if self.free_literal_object_locals or self.array_release_owned.has(sid):
+                    if self.free_literal_object_locals or self.array_release_owned.has(sid) or self.returned_struct_wrapped_array_syms.has(sid):
                         self.emit_object_release_for_sym_v1(sid)
             fi = fi + 1
 
