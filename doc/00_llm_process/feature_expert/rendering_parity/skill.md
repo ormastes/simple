@@ -731,9 +731,10 @@ separators or `..` and equal comparisons are rejected without publishing.
     from the summed advances; at k > 1 the last advance absorbs the device
     rounding (`word-spacing:0.5px` at 4x lost every gray cell, 1202 px).
     The end pen moves no glyph and no longer declines.
-  - Open: `letter-spacing` on a submit / `<button>` / `<select>` changes the
-    control's WIDTH in Chrome; the engine keeps the unspaced width (one row
-    of three controls: 1321 px at 1x, 16141 at 4x). Layout, not raster.
+  - Fixed 2026-12-06, see "Spaced intrinsic width" below: `letter-spacing`
+    on a submit / `<button>` / `<select>` changes the control's WIDTH in
+    Chrome; the engine kept the unspaced width (one row of three controls:
+    1321 px at 1x, 16141 at 4x).
   - Open: `<span>Wi</span> Alpha` (13.333px Arial, k = 4): the ` Alpha`
     run after the span is 230 px off, a quarter device px on `l`, `p`, `a`
     (same ink columns at a 100 threshold). Unspaced, so not the grid above:
@@ -917,12 +918,55 @@ separators or `..` and equal comparisons are rejected without publishing.
   `<b>` box is 33 px for 34.2) and, shrink-to-fit, its box is now the right
   width but still two lines (1099 -> 1134 px), and 16px
   `aaa <span>bbb</span>` items are +1 px. A shrink-to-fit line with
-  `letter-spacing` or `word-spacing` still wraps (unchanged). A
+  `letter-spacing` or `word-spacing` wrapped; fixed 2026-12-06 (see
+  "Spaced intrinsic width" below). A
   right-anchored shrink-to-fit box with a fractional `right` paints its
   left edge 1 px late (sole run too: 231..280 for Chrome's 230..279). A
   block input at `margin-left:10.5px` keeps the old width and its value
   sits 1 px right (217 px). `ab<span> cd</span> ef` text is ~1 px off
   (315 px, base 321).
+- Spaced intrinsic width (2026-12-06,
+  spaced_control_and_shrink_fit_width_chrome159_spec, red 0/4 -> 4/4).
+  Blink adds letter-spacing after every glyph (the last one too: a
+  `letter-spacing:2px` `Go now` submit is 12 px wider, six codepoints) and
+  word-spacing after each space, and a control's or a shrink-to-fit box's
+  max-content width is that spaced width. Fixes:
+  - Control labels: the measurers (`form_control_label_width_px`,
+    `_measure_button_label_width_milli`, and
+    `input_button_label_spaced_exact_milli` for the k = 1 button-input
+    arms) add `spaced_extra_milli` before their ceil / LayoutUnit step (k x
+    the spacing at k > 1). A `<button>` was already widened by its spaced
+    `#text`; its pen error (`inline_button_width_err_milli`) now takes the
+    spaced exact label, so it is not 1 px wide. A button input centres its
+    label on the spaced width (`_html_draw_ir_input_label_pen_milli`).
+  - Shrink-to-fit: a spaced run keeps no `resolved_font_width_milli` /
+    `resolved_space_milli` (they stay -1 / 0 on purpose; paint readers treat
+    >= 0 as unspaced). `spaced_run_exact_milli` gives its exact width and
+    its collapsed space (face space + letter + word), used by
+    `_inline_line_exact_walk`, `resolved_space_advance` (the space between
+    two runs was the bare half cell), `lead_space_exact_milli` and
+    `_spaced_item_width_err_milli` (the pen error now carries past a spaced
+    run). A spaced run on a line whose whole content is one exact line that
+    fits the box sets `run_fits_exact` (Chrome breaks on exact widths); only
+    for a box that owns its line, not an inline element on its parent's line.
+  Probe px (1x / 4x): controls 5548 -> 164 / 69519 -> 2387; shrink lines
+  (`Blpha` page) 5617 -> 0 / 78076 -> 699; with `Alpha` 5567 -> 611 /
+  77403 -> 5434; eight `Yo frac end` variants 0 at 1x.
+  Catalog: 0 px on all 8 pages at 1x and 4x. Open: (1) a spaced run's
+  collapsed space does not kern across nodes (`Wi <span>Alpha</span> Beta`
+  at 2px: Liberation Sans kerns space + `A`, the box is 1 px wide, 611 px
+  at 1x; `cross_node_kern` skips spaced runs); a space kerned against the
+  run's OWN edge glyph is missed too (` Yeta`: 1 px wide). (3) A float or
+  inline-block of several spaced runs still wraps, as its unspaced twin
+  does (the whole-px max-content walk, not this rule). A spaced span on its
+  parent's line wraps its last word early (`xxxx <span>Under gypsy
+  <b>strike</b></span> yy` in 190 px: `yy` on a third line), unchanged.
+  (4) Negative spacing is clamped to 0 in the control measurers (a
+  `-1px` `Go now` submit stays unspaced-wide; Chrome narrows it). (5) At 4x an
+  unspaced submit right after a `letter-spacing:3px` button input has the
+  right box but inks its label 1 device px left (1031 px); the select
+  residual is 3 device px at 4x, also pre-existing unspaced. (2) `<select>` with `Choice
+  A` is 1 px narrow with or without spacing (76 vs 77 px), pre-existing.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)

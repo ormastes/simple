@@ -10,7 +10,7 @@ use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_is_monospac
 use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, browser_normal_line_height_milli_px, browser_face_ascent_descent_milli_px, browser_face_ascent_descent_device_px, browser_used_face_line_ascent_descent_device_px}
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, spaced_extra_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
@@ -349,7 +349,15 @@ fn form_control_label_width_px(st: Style, label: text) -> i32:
     if not metrics.valid or metrics.width <= 0:
         return st.resolved_font_width
     val scale = den * over
-    (metrics.width + scale - 1) / scale
+    # Blink adds letter-spacing after every glyph (the last one too) and
+    # word-spacing after each space; the control sizes to the spaced label.
+    var spacing: i64 = 0
+    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
+        spacing = spaced_extra_milli(text_codepoints(label), st.letter_spacing_milli, st.word_spacing_milli)
+    if spacing <= 0:
+        return (metrics.width + scale - 1) / scale
+    val den_milli = (scale as i64) * 1000
+    (((metrics.width as i64) * 1000 + spacing * (scale as i64) + den_milli - 1) / den_milli) as i32
 
 fn form_control_text_children_label_px(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
     """Sum of the real-size label widths of `i`'s direct text children."""
@@ -685,7 +693,7 @@ pub fn input_auto_content_w(node: HNode, st: Style, cols: i32) -> i32:
     val label = input_button_label_text(node)
     if label == "":
         return 0
-    val exact = input_button_label_exact_milli(st, label)
+    val exact = input_button_label_spaced_exact_milli(st, label)
     if exact < 0:
         return form_control_label_width_px(st, label)
     # The box keeps the label's fractional width; a box at a whole-px x
@@ -723,6 +731,19 @@ pub fn input_button_label_exact_milli(st: Style, label: text) -> i64:
     if not metrics.valid or metrics.width_milli < 0:
         return -1
     metrics.width_milli
+
+# `input_button_label_exact_milli` plus the label's letter- and word-spacing:
+# the width a button-type `<input>` sizes to. Blink adds letter-spacing after
+# every glyph (the last one too) and word-spacing after each space (Chrome
+# 159: a `letter-spacing:2px` `Go now` submit is 12 px wider). -1 as above.
+# reason: style and label in, milli-px width out; a layout scalar.
+# @allow(primitive_api)
+pub fn input_button_label_spaced_exact_milli(st: Style, label: text) -> i64:
+    val exact = input_button_label_exact_milli(st, label)
+    if exact < 0 or (st.letter_spacing_milli == 0 and st.word_spacing_milli == 0):
+        return exact
+    val spacing = spaced_extra_milli(text_codepoints(label), st.letter_spacing_milli, st.word_spacing_milli)
+    if spacing > 0: exact + spacing else: exact
 
 # reason: column count and device scale in, device px out; all layout scalars.
 # @allow(primitive_api)
@@ -1061,6 +1082,36 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
         widest = widest + form_control_button_label_correction_px(nodes, styles, child_index, i)
     widest + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
 
+# Exact [run width, collapsed space advance] in milli-px of a letter- or
+# word-spaced text run, [-1, -1] when unknown. A spaced run keeps no exact
+# width of its own (its advances carry the spacing in whole px), so it is the
+# face's width plus the spacing: Blink adds letter-spacing after every glyph
+# (the last one too) and word-spacing after each space, and a collapsed space
+# between two runs takes both (Chrome 159: `Under gypsy <span>strike</span>`
+# at `letter-spacing:1.3px`, 15px Arial, keeps one line in its 148 px
+# shrink-to-fit box).
+# reason: a text run and its style in, milli-px widths out; layout scalars.
+# @allow(primitive_api)
+pub fn spaced_run_exact_milli(txt: text, cst: Style) -> [i64]:
+    if cst.resolved_font_identity == "" or cst.direction_rtl:
+        return [-1, -1]
+    if cst.text_transform != "" and cst.text_transform != "none":
+        return [-1, -1]
+    val family = browser_font_family_for_style(cst.font_family, cst.bold, cst.font_style_italic)
+    val font_milli = font_milli_of(cst.font_size, cst.font_size_milli)
+    val sp = resolve_font_metrics_with_language_milli(family, " ", font_milli, "")
+    if not sp.valid or sp.width_milli <= 0:
+        return [-1, -1]
+    val space = sp.width_milli + spaced_extra_milli([32], cst.letter_spacing_milli, cst.word_spacing_milli)
+    if space <= 0:
+        return [-1, -1]
+    if txt.len() == 0:
+        return [0, space]
+    val m = resolve_font_metrics_with_language_milli(family, txt, font_milli, "")
+    if not m.valid or m.width_milli < 0:
+        return [-1, -1]
+    [m.width_milli + spaced_extra_milli(text_codepoints(txt), cst.letter_spacing_milli, cst.word_spacing_milli), space]
+
 # Walk of `inline_line_exact_milli` over the children of `i`. State and result
 # are [sum, pending edge space, pieces] in milli-px; [-1, 0, 0] = not one
 # line of exactly measured inline text.
@@ -1076,19 +1127,22 @@ fn _inline_line_exact_walk(nodes: [HNode], styles: [Style], child_index: HtmlChi
                 return [-1, 0, 0]
             if nodes[c].text_trimmed.len() == 0:
                 if nodes[c].text_data.byte_len() > 0 and pieces > 0 and pending == 0:
-                    if cst.resolved_space_milli <= 0:
+                    val ws = if cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0: spaced_run_exact_milli("", cst)[1] else: cst.resolved_space_milli
+                    if ws <= 0:
                         return [-1, 0, 0]
-                    pending = cst.resolved_space_milli
+                    pending = ws
             else:
-                if cst.resolved_font_width_milli < 0 or cst.resolved_space_milli <= 0 or cst.word_spacing_px != 0:
+                val spaced = cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0
+                val run = if spaced: spaced_run_exact_milli(nodes[c].text_trimmed, cst) else: [cst.resolved_font_width_milli, cst.resolved_space_milli]
+                if run[0] < 0 or run[1] <= 0:
                     return [-1, 0, 0]
                 if pieces > 0 and pending == 0 and text_starts_with_collapsible_space(nodes[c].text_data):
-                    pending = if cst.resolved_lead_space_milli > 0: cst.resolved_lead_space_milli else: cst.resolved_space_milli
-                sum = sum + pending + cst.resolved_font_width_milli
+                    pending = if not spaced and cst.resolved_lead_space_milli > 0: cst.resolved_lead_space_milli else: run[1]
+                sum = sum + pending + run[0]
                 pieces = pieces + 1
                 pending = 0
                 if text_ends_with_collapsible_space(nodes[c].text_data):
-                    pending = if cst.resolved_trail_space_milli > 0: cst.resolved_trail_space_milli else: cst.resolved_space_milli
+                    pending = if not spaced and cst.resolved_trail_space_milli > 0: cst.resolved_trail_space_milli else: run[1]
         elif cst.display == "none":
             pass
         elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]) and nodes[c].tag != "br" and not cst.position_absolute and not cst.position_fixed and cst.float_mode == 0 and cst.pad_l == 0 and cst.pad_r == 0 and cst.border_l == 0 and cst.border_r == 0 and cst.margin_l == 0 and cst.margin_r == 0:
@@ -1224,6 +1278,13 @@ fn resolved_space_advance(st: Style, measured_cps: [i64]) -> i32:
     # half-cell fallback, which is 5.
     if st.resolved_space_milli > 0:
         return ((st.resolved_space_milli + 500) / 1000) as i32
+    # A spaced run keeps no face space of its own: the face's space plus the
+    # letter- and word-spacing Blink gives it (`Wi <span>Alpha</span> Beta`
+    # at `letter-spacing:2px`: the face's space plus 2 px before `Beta`).
+    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
+        val spaced = spaced_run_exact_milli("", st)[1]
+        if spaced > 0:
+            return ((spaced + 500) / 1000) as i32
     style_space_advance(st)
 
 # Box width of a one-line mid-line run whose lead space the inline loop
