@@ -214,13 +214,14 @@ fn releases_var_overwritten_by_fresh_literals() {
         jit_frees("", "        var a = [i, 2]\n        a = [a[0], a[1], 5]\n        acc = acc + a[2]\n"),
         2
     );
-    // Declared outside the loop, overwritten in it: one free per assignment
-    // site, one at the function's end; a `break` releases on its own edge.
+    // Declared outside the loop, overwritten in it: one free at the
+    // assignment site, one at the function end (the `break` leaves only the
+    // loop body, so it releases nothing).
     let mir = lower(
         "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a = [i, i]\n        if a[0] > 5:\n            break\n        i = i + 1\n    a.len()\n",
         true,
     );
-    assert!(frees_in(&mir, "f") >= 2, "assignment + block-end release expected");
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
 }
 
 /// Todo 878 negatives: any write that is not a fresh scalar literal of the
@@ -239,6 +240,8 @@ fn keeps_var_overwritten_by_non_fresh_or_escaping() {
     keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        g_slot = a\n");
     keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        acc = acc + keep_global(a)\n");
     keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    // Captured by a lambda.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val f = \\k: k + a[0]\n        acc = acc + f(1)\n");
     // Element type mismatch and boxed elements.
     keeps("", "        var a: [f64] = []\n        a = [1.5]\n        acc = acc + a.len()\n");
     // Returned: the caller owns the last buffer, so nothing is freed.

@@ -2483,8 +2483,7 @@ impl ReleaseScan<'_, '_> {
                 self.expr(condition);
                 self.stmts(body);
             }
-            HirStmt::Loop { body, .. } => self.stmts(body),
-            HirStmt::Defer { body } => self.stmts(body),
+            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => self.stmts(body),
             HirStmt::For {
                 pattern_local,
                 iterable,
