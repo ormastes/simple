@@ -359,3 +359,13 @@ still copies plus moves. Ownership follows the same predicate:
 `array_element_owned` treats an un-snapshotted place as NOT owned, so a fresh
 array release frees the buffer only, never that element. Known divergence: the
 interpreter still snapshots a single-mention place.
+
+## Separate item (2026-12-05): closure passed to an `any` parameter fails in strict JIT
+
+`val f = \x: x.length; take(f)` with `fn take(g: any) -> i64` exits 1 on the JIT
+(`Cranelift JIT compile: ... function 'main' creates a lambda/closure the JIT closure
+ABI cannot compile (the closure handle is scalar-boxed (an any-typed slot) ...)`);
+the interpreter prints `r=3 b=3` (rc 0). Identical on seed `c1194f0ecb50ecf9` (base)
+and `e2aaae944dc7917b` (PR #14409), so it is pre-existing and unrelated to the closure
+snapshot free. Not fixed here. Repro: `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1
+SIMPLE_JIT_STRICT_ALL=1`.
