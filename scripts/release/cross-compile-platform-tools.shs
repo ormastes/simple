@@ -223,7 +223,7 @@ resolve_tool() {
     simple_test_runner)
       TOOL_ENTRY="src/app/test_runner_new/main.spl"
       TOOL_KIND="cli"
-      TOOL_EXTRA_SOURCES="src/os src/plugins src/package_ownership src/compositions"
+      TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os src/plugins src/package_ownership src/compositions"
       ;;
     simple_build_runner)
       TOOL_ENTRY="src/app/buildrunner/main.spl"
@@ -232,7 +232,7 @@ resolve_tool() {
     simple_interpreter)
       TOOL_ENTRY="src/app/cli/interpreter_main.spl"
       TOOL_KIND="cli"
-      TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/os src/plugins src/package_ownership src/compositions"
+      TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os src/plugins src/package_ownership src/compositions"
       ;;
     serial_mcp)
       TOOL_ENTRY="src/app/serial_mcp/main.spl"
@@ -505,8 +505,12 @@ run_selftest() {
   printf '%s\n' "$_dry_mac" | grep -Fq 'TOOL_ARTIFACT=t32_mcp' || { echo "SELFTEST FAIL: missing t32_mcp" >&2; exit 1; }
   _dry_caret=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/caret" --tools caret --dry-run)
   printf '%s\n' "$_dry_caret" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple for caret" >&2; exit 1; }
+  printf '%s\n' "$_dry_caret" | grep -Fq 'CACHE_SCOPE=tools-darwin-arm64-release' || { echo "SELFTEST FAIL: missing shared cache scope" >&2; exit 1; }
+  printf '%s\n' "$_dry_caret" | grep -Fq 'src/compositions/backends_host_only' || { echo "SELFTEST FAIL: missing backends_host_only for caret" >&2; exit 1; }
   printf '%s\n' "$_dry_caret" | grep -Fqx 'TOOL_ARTIFACT=caret' || { echo "SELFTEST FAIL: missing caret" >&2; exit 1; }
   printf '%s\n' "$_dry_caret" | grep -Fqx 'TOOL_ARTIFACT=cs' || { echo "SELFTEST FAIL: missing cs" >&2; exit 1; }
+  _dry_core=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/core" --tools core --dry-run)
+  printf '%s\n' "$_dry_core" | grep -Fq 'TOOL_EXTRA_SOURCES=simple_interpreter:src/compositions/cuda_disabled src/compositions/backends_host_only' || { echo "SELFTEST FAIL: missing backends_host_only for simple_interpreter" >&2; exit 1; }
   echo "PASS — cross-compile-platform-tools selftest (11 platforms, 13 tools + dry-run verified)"
   exit 0
 }
@@ -612,10 +616,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "TARGET_TRIPLE=$T_TRIPLE"
   echo "FAMILY=$T_FAMILY"
   echo "VARIANT=$VARIANT"
+  echo "CACHE_SCOPE=tools-$T_PLATFORM-$VARIANT"
   echo "TOOLS=$TOOLS_CSV"
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     resolve_tool "$_t"
     echo "TOOL_ARTIFACT=${TOOL_NAME}${T_EXE}"
+    echo "TOOL_EXTRA_SOURCES=${TOOL_NAME}:${TOOL_EXTRA_SOURCES}"
   done
   exit 0
 fi
@@ -703,7 +709,7 @@ run_tool_build() {
           TEMP="$_np_tmp" \
           TMP="$_np_tmp" \
           SIMPLE_LIB="$_np_src" \
-          SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT-$_tlabel" \
+          SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$_np_fe" \
           SIMPLE_HIR_CACHE="1" \
@@ -746,7 +752,7 @@ run_tool_build() {
           LLVM_PREFIX="${LLVM_PREFIX:-}" \
           HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-}" \
           SIMPLE_LIB="$SOURCE_ROOT/src" \
-          SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT-$_tlabel" \
+          SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
           SIMPLE_HIR_CACHE="1" \
@@ -782,7 +788,7 @@ run_tool_build() {
           CC="$CC_WRAPPER" \
           SIMPLE_CC="$CC_WRAPPER" \
           SIMPLE_LIB="$SOURCE_ROOT/src" \
-          SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT-$_tlabel" \
+          SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
           SIMPLE_FRONTEND_CACHE="1" \
           SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend" \
           SIMPLE_HIR_CACHE="1" \
@@ -841,7 +847,7 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   _art_name="${TOOL_NAME}${T_EXE}"
   _art_path="$OUT_DIR/bin/$_art_name"
   _tlog="$OUT_DIR/logs/tool-${TOOL_NAME}.log"
-  _tcdir="$CACHE_DIR/tool-${TOOL_NAME}"
+  _tcdir="$CACHE_DIR"
   echo "=== [tools-rc:$T_PLATFORM:$VARIANT] Building $_art_name ($TOOL_ENTRY) ==="
 
   set -- \
@@ -870,6 +876,12 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
 
   _trc=0
   run_tool_build "$TOOL_NAME" "$_tlog" "$_tcdir" "$@" || _trc=$?
+  rm -rf "$OUT_DIR/tmp/$TOOL_NAME" \
+    "$CACHE_DIR/.native-build-leases" \
+    "$CACHE_DIR/build_cache.sdn.merge.lock" \
+    "$CACHE_DIR/hir"/queue-* \
+    "$CACHE_DIR/hir"/mir-queue-* \
+    "$CACHE_DIR/hir/owners" 2>/dev/null || true
 
   _tstatus="failed"
   _tsha="none"
