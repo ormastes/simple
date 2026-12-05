@@ -400,6 +400,11 @@ scan() {
         fi
     done < "$_work/extra"
 
+    # A git read that failed anywhere above left the scan with missing content.
+    if [ -e "$_work/readfail" ]; then
+        echo "READFAIL" > "$TMPROOT/result"
+        return 0
+    fi
     _nrewinds=$(sort -u "$_work/findings" 2>/dev/null | wc -l | tr -d " ")
     printf 'EV_COMMITS=%s\nEV_REWINDS=%s\n' "$_ncommits" "$_nrewinds" > "$TMPROOT/result"
     return 0
@@ -416,8 +421,18 @@ blob_lines() {
         return 0
     fi
     if [ ! -f "$_work/blob/$_sha" ]; then
-        ( cd "$_repo" && git cat-file blob "$_sha" 2>/dev/null ) \
-            | sed 's/[ 	]*$//' | grep -v '^$' | sort -u > "$_work/blob/$_sha" 2>/dev/null
+        # The read's own status decides, never a pipeline's: a blob that cannot
+        # be read (blob-filtered clone, promisor unreachable) is not an empty
+        # file. $_work/readfail makes the whole scan an ERROR.
+        if ! ( cd "$_repo" && git cat-file blob "$_sha" 2>/dev/null ) > "$_work/blob/$_sha.raw"; then
+            rm -f "$_work/blob/$_sha.raw"
+            : > "$_work/readfail"
+            : > "$_work/blob/EMPTY"
+            printf '%s\n' "$_work/blob/EMPTY"
+            return 0
+        fi
+        sed 's/[ 	]*$//' "$_work/blob/$_sha.raw" | grep -v '^$' | sort -u > "$_work/blob/$_sha" 2>/dev/null
+        rm -f "$_work/blob/$_sha.raw"
     fi
     printf '%s\n' "$_work/blob/$_sha"
 }
@@ -472,7 +487,7 @@ scan_commit() {
     # `-M` so a moved file is compared against its destination content, not
     # against an absent path (which would score 100% lost for every file of a
     # legitimate 20-file move).
-    ( cd "$_repo" && git diff --raw -M "$T" "$C" 2>/dev/null ) > "$_c/raw" || true
+    ( cd "$_repo" && git diff --raw -M "$T" "$C" 2>/dev/null ) > "$_c/raw" || : > "$_work/readfail"
     awk -F'\t' '
         {
             split($1, a, " ")
@@ -557,7 +572,7 @@ scan_commit() {
         # empty diff, i.e. a fail-open. `xargs -0` is the portable form.)
         tr '\n' '\0' < "$_c/cand" > "$_c/cand0"
         ( cd "$_repo" && xargs -0 git diff -U0 --no-color "$XP" "$X" -- \
-              < "$_c/cand0" 2>/dev/null ) > "$_c/xdiff" || true
+              < "$_c/cand0" 2>/dev/null ) > "$_c/xdiff" || : > "$_work/readfail"
         awk '
             /^\+\+\+ b\// { f = substr($0, 7); next }
             /^\+\+\+ / { f = ""; next }
@@ -1133,6 +1148,27 @@ This reverts commit $_parent_sha."
                 echo "  [selftest FAIL] a shallow clone admitted a sync merge whose first parent is behind the base"; _fail=$((_fail + 1))
             fi
         fi
+        # Blob-filtered clone whose promisor remote cannot be reached: a blob
+        # the scan needs cannot be read. That must be an ERROR, never "no
+        # content, nothing lost". With the remote back the same range FAILs.
+        FBP=$_st/base-anchor-partial
+        ( git -C "$FBR" config uploadpack.allowFilter true \
+          && git clone -q --filter=blob:none --no-checkout "file://$FBR" "$FBP" \
+          && git -C "$FBP" remote set-url origin "$FB/.git/no-such-remote.git" ) >/dev/null 2>&1
+        if [ -z "$(promisor_remote "$FBP")" ] \
+           || ! git -C "$FBP" rev-list --objects --missing=print origin/work/swap 2>/dev/null | grep -q '^?'; then
+            echo "  [selftest FAIL] partial-clone fixture was not built (blobs must be missing)"; _fail=$((_fail + 1))
+        else
+            scan "$FBP" "origin/release/9.9..origin/work/swap"
+            if ! grep -q '^READFAIL$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] unreadable blobs were scanned as empty content ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+            git -C "$FBP" remote set-url origin "file://$FBR" >/dev/null 2>&1
+            scan "$FBP" "origin/release/9.9..origin/work/swap"
+            if ! grep -q '^EV_REWINDS=6$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] the partial clone did not flag the rewind once its remote was reachable ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+        fi
         ( cd "$FB" && git remote set-url origin "$FB/.git/no-such-remote.git" ) >/dev/null 2>&1
         if _fm_adm "$FB" "t1..sync" >/dev/null 2>&1; then
             echo "  [selftest FAIL] a sync merge was admitted with the live remote unreachable"; _fail=$((_fail + 1))
@@ -1275,6 +1311,9 @@ fi
 
 if grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
     die_error "this shallow clone cannot show whether a merge parent in '$RANGE' carries history of the range base; fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
+fi
+if grep -q '^READFAIL$' "$TMPROOT/result" 2>/dev/null; then
+    die_error "git could not read an object the scan of '$RANGE' needs (a blob-filtered clone whose remote is unreachable?); the range scan is incomplete"
 fi
 if grep -q '^NOTGIT$' "$TMPROOT/result" 2>/dev/null; then
     die_error "not a git repository"
