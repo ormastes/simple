@@ -333,3 +333,8 @@ imports, closure unit scope; #10351 (1e7e5b3) `provider_entry` emits `.provider.
 runtime SVE/RVV VL query. **#10351 merged but review FAIL: the provider gate
 self-attests (it trusts the entry it generated); a fix PR is in progress.** Do
 not treat the provider gate as independent evidence until that lands.
+
+2026-12-05 rb-summaries: `hir_origin_table` now resolves multi-hop wrapper returns
+(`fn_ret`, single-file, cycle-safe, ffi adapter breaks the chain); `call` rows keep
+surface `origin: call` but `root_origin: extern_return`. Cross-module fn_ret via SIF
+and nested-return/cast wrappers remain (todo 902-904).
