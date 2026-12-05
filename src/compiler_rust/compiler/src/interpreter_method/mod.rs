@@ -778,10 +778,10 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
                 Some(Value::Object { class, .. }) => class,
                 _ => return false,
             };
-            let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, &class_name)
-                .ok()
-                .flatten()
-                .or_else(|| classes.get(&class_name).cloned())
+            let Some(class_def) = classes
+                .get(&class_name)
+                .cloned()
+                .or_else(|| crate::interpreter::resolve_class_in_scope(classes, &class_name).ok().flatten())
             else {
                 return false;
             };

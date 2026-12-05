@@ -80,6 +80,10 @@ fn s_return(q: SMaybe?) -> bool:
 
 fn s_tail(q: SMaybe?) -> bool:
     q.is_some()
+
+struct SP:
+    c: Maybe
+    n: i64
 ";
 
 fn run(body: &str) -> i64 {
@@ -296,8 +300,11 @@ fn destructuring_rebind_clears_the_declared_optional_mark() {
     val t: Maybe? = Maybe(has: false)
     val (t, u): (Maybe, i64) = (Maybe(has: false), 1)
     if not t.is_some(): bits = bits + 16
+    val c: Maybe? = Maybe(has: false)
+    val SP{c, n} = SP(c: Maybe(has: false), n: 1)
+    if not c.is_some(): bits = bits + 32
     return bits");
-    assert_eq!(bits, 1 + 2 + 4 + 8 + 16);
+    assert_eq!(bits, 1 + 2 + 4 + 8 + 16 + 32);
 }
 
 #[test]
@@ -317,4 +324,61 @@ main = main()
     );
     let module = Parser::new(&source).parse().expect("source must parse");
     assert_eq!(interpreter::evaluate_module(&module.items).expect("source must run"), 0);
+}
+
+/// The object's own class decides whether a field is declared optional, not
+/// the class of the same name the EXECUTING module sees. Module `a` declares
+/// `class W: m: Maybe2?`; `main` declares its own `class W: m: Maybe2` and
+/// passes that W into `a`'s untyped `a_probe`, so `w.m` is a plain `Maybe2`
+/// and `.is_some()` must call the user method (false). `a`'s own W keeps
+/// presence (true).
+#[test]
+fn field_optionality_follows_the_objects_class_not_the_executing_module() {
+    use std::collections::HashSet;
+    use simple_compiler::pipeline::module_loader::load_module_with_imports;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("a.spl"),
+        "class Maybe2:
+    has: bool
+    fn is_some() -> bool:
+        self.has
+
+class W:
+    m: Maybe2?
+
+fn a_w() -> W:
+    W(m: Maybe2(has: false))
+
+fn a_probe(w) -> bool:
+    w.m.is_some()
+",
+    )
+    .expect("write a.spl");
+    let main_path = dir.path().join("main.spl");
+    std::fs::write(
+        &main_path,
+        "use a.{a_w, a_probe, Maybe2}
+
+class W:
+    m: Maybe2
+
+fn main() -> i64:
+    var bits = 0
+    if not a_probe(W(m: Maybe2(has: false))): bits = bits + 1
+    if a_probe(a_w()): bits = bits + 2
+    bits
+main = main()
+",
+    )
+    .expect("write main.spl");
+
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = load_module_with_imports(&main_path, &mut HashSet::new()).expect("modules load");
+    interpreter::set_current_file(Some(main_path.clone()));
+    let bits = interpreter::evaluate_module(&module.items);
+    interpreter::set_current_file(None);
+    assert_eq!(bits.expect("source must run"), 1 + 2);
 }

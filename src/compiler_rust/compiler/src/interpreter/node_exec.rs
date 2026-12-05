@@ -117,18 +117,11 @@ pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, 
     let Some(name) = plain_binding_name(&let_stmt.pattern) else {
         // A destructuring Let (`val (q, r) = ..`, `val [q, r] = ..`) rebinds
         // every name it binds without a declared mark of its own: clear them.
-        fn clear_bound(pattern: &simple_parser::ast::Pattern, env: &mut Env) {
-            use simple_parser::ast::Pattern;
-            match pattern {
-                Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => {
-                    env.set_declared_int_width(n, None)
-                }
-                Pattern::Tuple(ps) | Pattern::Array(ps) => ps.iter().for_each(|p| clear_bound(p, env)),
-                Pattern::Typed { pattern, .. } => clear_bound(pattern, env),
-                _ => {}
-            }
+        let mut names: Vec<&str> = Vec::new();
+        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| names.push(n));
+        for n in names {
+            env.set_declared_int_width(n, None);
         }
-        clear_bound(&let_stmt.pattern, env);
         return;
     };
     let annotation: Option<&Type> = match &let_stmt.ty {
