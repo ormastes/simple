@@ -977,6 +977,24 @@ separators or `..` and equal comparisons are rejected without publishing.
     The GPU adapter also fences any percent height, a flex container with
     a definite height, and `align-items: center | flex-end | end`
     (gpu_web_layout_flex_height_admission_spec, red 2/4 -> 4/4).
+  - Follow-up (gridres/fu, 1260 / 20720 -> 0 / 0, ACs 17-18): a column
+    grower's exact target adds back its OWN base fraction (`base_frac[k]`;
+    10.5 px + 10 px growers in 61 px are 30.75 + 30.25, not 30.25 each),
+    and the fraction counts only when the base IS the height: a zero basis
+    or a `flex-basis` has none (measured: `flex:1;height:10.5px` grows
+    from 0). A content-box base includes its padding fractions. The
+    half-px carry applies to non-target items only (it double-counted with
+    the exact-target block), and at k = 1 a target that its own padding
+    fraction rounded 1 px up takes the target. The `sl_free` / `al_free`
+    passes gate on the EXACT free space (at k = 1 a 10.5 px item is an
+    11 px box with no whole-px room beside an 11 px sibling, and still
+    ends at 0.5). Wrap lines keep an exact cross size (`line_exact`: a
+    10.5 px item makes a 10.5 px line, the next line starts there, an
+    auto-height container ends on it). The GPU adapter also fences
+    `align-self: center | flex-end | end`.
+    Still open: a non-flexing column item with both `flex-basis` and
+    `height` uses its height (Chrome: the flex-basis; whole px too, base
+    behaviour); a `flex:1` item whose exact share is under 1 px is 1 px.
   Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
   1x / 4x:
 
