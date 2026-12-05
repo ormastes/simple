@@ -1,0 +1,42 @@
+use std.spec.*
+use std.io.{file_read_text}
+use std.nogc_sync_mut.io.volatile_ops.{
+    volatile_read_u8, volatile_read_u16, volatile_read_u32,
+    volatile_write_u8, volatile_write_u16, volatile_write_u32
+}
+
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(ptr: i64)
+
+describe "volatile narrow read zero extension and ABI":
+    it "masks upper bits on volatile_read_u8, u16, and u32":
+        val buf = rt_alloc(16)
+        expect(buf != 0).to_equal(true)
+        volatile_write_u8(buf, 0)
+        expect(volatile_read_u8(buf)).to_equal(0)
+        volatile_write_u8(buf, 0xAB)
+        expect(volatile_read_u8(buf)).to_equal(0xAB)
+
+        volatile_write_u16(buf, 0)
+        expect(volatile_read_u16(buf)).to_equal(0)
+        volatile_write_u16(buf, 0x8000)
+        expect(volatile_read_u16(buf)).to_equal(0x8000)
+        volatile_write_u16(buf, 0xFFFF)
+        expect(volatile_read_u16(buf)).to_equal(0xFFFF)
+
+        volatile_write_u32(buf, 0)
+        expect(volatile_read_u32(buf)).to_equal(0)
+        volatile_write_u32(buf, 0x80000001)
+        expect(volatile_read_u32(buf)).to_equal(0x80000001)
+        rt_free(buf)
+
+    it "declares exact C return widths and masks narrow reads":
+        val asm_src = file_read_text("src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl")
+        expect(asm_src).to_contain("declare i8 @rt_volatile_read_u8(i64)")
+        expect(asm_src).to_contain("declare i16 @rt_volatile_read_u16(i64)")
+        expect(asm_src).to_contain("declare i32 @rt_volatile_read_u32(i64)")
+        expect(asm_src).to_contain("remember_function_return_unsigned(\"rt_volatile_read_u16\", true)")
+        val lib_src = file_read_text("src/lib/nogc_sync_mut/io/volatile_ops.spl")
+        expect(lib_src).to_contain("& 0xFF)")
+        expect(lib_src).to_contain("& 0xFFFF)")
+        expect(lib_src).to_contain("& 0xFFFFFFFF)")
