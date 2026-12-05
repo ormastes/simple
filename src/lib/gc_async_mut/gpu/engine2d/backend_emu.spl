@@ -139,6 +139,7 @@ pub fn emu_circle_outline_spans(cx: i32, cy: i32, r: i32) -> [i32]:
         segs.push(y_last)
     var out: [i32] = []
     var s: i64 = 0
+    # cpu-lane-loop-ok: emits 8 batched outline span rects per constant-x midpoint segment, not per pixel
     while s + 2 < segs.len().to_i64():
         val sx = segs[s]
         val sy0 = segs[s + 1]
@@ -309,6 +310,7 @@ fn emu_draw_circle(mut core: RenderBackend, cx: i32, cy: i32, r: i32, color: u32
     # unchanged.
     val spans = emu_circle_outline_spans(cx, cy, r)
     var k: i64 = 0
+    # cpu-lane-loop-ok: flushes pre-batched circle outline span rects (4 ints per span), not per pixel
     while k + 3 < spans.len().to_i64():
         core.draw_rect_filled(spans[k], spans[k + 1], spans[k + 2], spans[k + 3], color)
         k = k + 4
@@ -330,6 +332,7 @@ pub fn emu_draw_circle_filled(mut core: RenderBackend, cx: i32, cy: i32, r: i32,
     if top < 0: top = 0
     if bottom >= core.height().to_i64(): bottom = core.height().to_i64() - 1
     var py = top
+    # cpu-lane-loop-ok: scanline row walk for filled circle; emits one horizontal span rect per visible row
     while py <= bottom:
         val dy = py - cy.to_i64()
         val remaining = r_sq - dy * dy
@@ -337,6 +340,7 @@ pub fn emu_draw_circle_filled(mut core: RenderBackend, cx: i32, cy: i32, r: i32,
         # radius. mid<=radius, so mid*mid cannot overflow signed i64.
         var low: i64 = 0
         var high = radius
+        # cpu-lane-loop-ok: binary floor isqrt over [0, radius], <= 31 iterations per row
         while low < high:
             val mid = low + (high - low + 1) / 2
             if mid * mid <= remaining:
@@ -598,6 +602,7 @@ pub fn emu_draw_gradient_rect(mut core: RenderBackend, x: i32, y: i32, w: i32, h
     if bottom > core.height().to_i64(): bottom = core.height().to_i64()
     val denominator = if h > 1: h.to_i64() - 1 else: 1
     var py = top
+    # cpu-lane-loop-ok: vertical gradient scanline walk; emits one horizontal span rect per visible row
     while py < bottom:
         val row = py - y.to_i64()
         val r = tr + (br - tr) * row / denominator
@@ -1315,6 +1320,7 @@ fn _emu_lgs_memo_entry_px(entry: EmuLinearGradientMemoEntry) -> i64:
 # Replays a stored box at (x, y); false when no entry has this key.
 fn _emu_lgs_memo_replay(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, row0: i32, row1: i32, angle_deg: i32, colors: [u32], positions: [i32]) -> bool:
     val memo = _emu_lgs_memo
+    # cpu-lane-loop-ok: linear scan over gradient memo cache bounded by EMU_LGS_MEMO_MAX_ENTRIES (4)
     for entry in memo:
         if (entry.w == w and entry.h == h and entry.row0 == row0 and entry.row1 == row1 and
             entry.angle_deg == angle_deg and entry.colors == colors and entry.positions == positions):
@@ -1391,6 +1397,7 @@ fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i3
     # two, and one `draw_rect_filled` per colour run made the catalog `html`
     # page render 212 s -> 334 s (its 120deg header alone).
     var any_alpha = false
+    # cpu-lane-loop-ok: checks stop alpha across gradient stop list (bound is stop count, typically 2-5)
     for sc_color in colors:
         if color_a(sc_color) < 255:
             any_alpha = true
@@ -1761,6 +1768,7 @@ fn _emu_abs_i64(v: i64) -> i64:
 
 fn _emu_gradient_device_header(lut: [u32], t_max: i64, beyond: u32, div: i64, shift: i64) -> [u32]:
     var words: [u32] = [_emu_word_lo(t_max), beyond, _emu_word_lo(div), _emu_word_lo(shift)]
+    # cpu-lane-loop-ok: copies 1025-entry precomputed stop-ramp LUT into GPU gradient device table
     for c in lut:
         words.push(c)
     words
@@ -1778,8 +1786,10 @@ pub fn radial_gradient_device_tables(x0: i32, y0: i32, w: i32, h: i32, cx_q: i64
         return []
     val lut = _emu_gradient_stop_lut(colors, positions_permille, t_max)
     var words = _emu_gradient_device_header(lut, t_max, colors[n - 1], 0, 0)
+    # cpu-lane-loop-ok: appends O(w) per-column radial axis terms into GPU gradient device table
     for u in _emu_radial_axis_t16(x0, w, cx_q, rx_q):
         words.push(_emu_word_lo(u))
+    # cpu-lane-loop-ok: appends O(h) per-row radial axis terms into GPU gradient device table
     for v in _emu_radial_axis_t16(y0, h, cy_q, ry_q):
         words.push(_emu_word_lo(v))
     words

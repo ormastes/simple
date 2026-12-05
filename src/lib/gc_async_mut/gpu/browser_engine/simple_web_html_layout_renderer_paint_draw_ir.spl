@@ -94,6 +94,7 @@ fn _style_props_cache_ensure():
         return
     val empty_st = renderer_default_style()
     var i: i32 = 0
+    # cpu-lane-loop-ok: one-time lazy init of fixed 128-slot style-props cache (_STYLE_PROPS_CACHE_SLOTS = 128)
     while i < _STYLE_PROPS_CACHE_SLOTS:
         _style_props_cache_set.push(false)
         _style_props_cache_hash.push(0)
@@ -830,6 +831,7 @@ fn _html_draw_ir_resolved_text_command(
     )
     if valid_adv:
         var adv_sum: i64 = 0
+        # cpu-lane-loop-ok: one validation pass over THIS text command's per-codepoint advances; bound is its codepoint count
         for av in cp_advances:
             if av < 0:
                 valid_adv = false
@@ -1074,6 +1076,7 @@ fn _html_draw_ir_gradient_layers_tiled(layers: [BackgroundGradientLayer], px: i3
     val y0 = (py as i64) * 1024
     val x1 = ((px + pw) as i64) * 1024
     val y1 = ((py + ph) as i64) * 1024
+    # cpu-lane-loop-ok: checks one box's own gradient layer list; bound is that layer count
     for layer in layers:
         val t = layer.tile
         if t.len() == 4 and (t[0] > x0 or t[1] > y0 or t[0] + t[2] < x1 or t[1] + t[3] < y1):
@@ -1230,6 +1233,7 @@ fn _html_draw_ir_command(
         val r = background_gradient_box_rects(st, x, y, w, h)
         if r.len() == 8:
             val layers = background_gradient_layers(st.bg_layers_raw, r[0], r[1], r[2], r[3], st.font_size)
+            # cpu-lane-loop-ok: appends the 2-4 gradient-layer metadata props of one box; bound is a small fixed prop count
             for prop in _html_draw_ir_gradient_layer_props(layers, x, y, r[4], r[5], r[6], r[7]):
                 computed_style.push(prop)
             # Rounded clip of the painting area (lengths, device-scaled).
@@ -1252,6 +1256,7 @@ fn _html_draw_ir_command(
             if shape.len() == 8:
                 val geom = linear_gradient_line_q10_at_angle(st.background_gradient_angle_deg, r[0], r[1], r[2], r[3])
                 val layer = BackgroundGradientLayer(radial: false, geom: geom, colors: st.background_gradient_stop_colors, positions: st.background_gradient_stop_positions, tile: [(r[0] as i64) * 1024, (r[1] as i64) * 1024, (r[2] as i64) * 1024, (r[3] as i64) * 1024], repeat_x: true, repeat_y: true)
+                # cpu-lane-loop-ok: appends the 4 gradient-layer metadata props of one box; bound is a small fixed prop count
                 for prop in _html_draw_ir_gradient_layer_props([layer], x, y, r[4], r[5], r[6], r[7]):
                     computed_style.push(prop)
                 val rtl = shape[4]
@@ -1530,7 +1535,7 @@ fn _html_draw_ir_aligned_pen_milli(
     val w64 = (exact_milli * 64 + 961) / 1000
     val ind64 = if line_i == 0: (indent_exact * 64 + 500) / 1000 else: 0
     val ind_px = if line_i == 0: indent_px else: 0
-    val button_frac64 = _html_draw_ir_sized_button_frac64(nodes: nodes, styles: styles, bw: bw, i: i, box_w: box_w)
+    val button_frac64 = _html_draw_ir_sized_button_frac64(nodes: nodes, styles: styles, bw: bw, i: i, box_w: box_w) + _html_draw_ir_sized_block_frac64(nodes, styles, bw, i, box_w)
     val box64 = ((box_w + ind_px) as i64) * 64 - ind64 + button_frac64
     if box64 < w64:
         return 0
@@ -1575,6 +1580,11 @@ fn _html_draw_ir_aligned_pen_milli(
     val owner_i = nodes[i].parent as i32
     if owner_i >= 0 and nodes[owner_i].tag == "button":
         d = d + box_line_start_err_at(owner_i)
+    elif _html_draw_ir_plain_block_owner(nodes, styles, bw, i):
+        # A block centres from its exact content left too: its line-start
+        # error plus its padding-left fraction (Chrome 159: `width:64px;
+        # padding-left:10.25px` pens `Alpha` at 10.25 + 14.953).
+        d = d + box_line_start_err_at(owner_i) + (styles[owner_i].pad_l_milli as i64)
     # A sized button's exact width adds up to half a px to a centred pen.
     val d_max: i64 = if button_frac64 > 0: 1500 else: 1000
     if d <= -1000 or d >= d_max:
@@ -2035,9 +2045,9 @@ fn _html_draw_ir_styled_span_commands(
     if style_name == "dotted":
         val runs = border_dash_runs(if horizontal: w else: h, if horizontal: h else: w, true, layout_device_scale())
         var r = 0
-        # cpu-lane-loop-ok: emits one overlay rect per dash along one border edge; bound is the run count
         val t = if horizontal: h else: w
         val dot = border_dot_row_spans(t)
+        # cpu-lane-loop-ok: emits one overlay rect per dash along one border edge; bound is the run count
         while r + 1 < runs.len():
             val cx = if horizontal: x + runs[r] else: x
             val cy = if horizontal: y else: y + runs[r]
@@ -2167,18 +2177,22 @@ fn _html_draw_ir_styled_border_commands(
             return cmds
     if _html_draw_ir_side_is_custom_style(eff_t) and st.border_t > 0 and st.border_color_t != 0u32:
         val ct =_html_draw_ir_scale_color_opacity(st.border_color_t, st.opacity_pct)
+        # cpu-lane-loop-ok: appends top border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_t", x + tl, y, w - tl - tr, st.border_t, true, eff_t, ct, clip):
             cmds.push(cmd)
     if _html_draw_ir_side_is_custom_style(eff_b) and st.border_b > 0 and st.border_color_b != 0u32:
         val cb = _html_draw_ir_scale_color_opacity(st.border_color_b, st.opacity_pct)
+        # cpu-lane-loop-ok: appends bottom border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_b", x + bl_rad, y + h - st.border_b, w - bl_rad - br_rad, st.border_b, true, eff_b, cb, clip):
             cmds.push(cmd)
     if _html_draw_ir_side_is_custom_style(eff_l) and st.border_l > 0 and st.border_color_l != 0u32:
         val cl = _html_draw_ir_scale_color_opacity(st.border_color_l, st.opacity_pct)
+        # cpu-lane-loop-ok: appends left border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_l", x, y + tl, st.border_l, h - tl - bl_rad, false, eff_l, cl, clip):
             cmds.push(cmd)
     if _html_draw_ir_side_is_custom_style(eff_r) and st.border_r > 0 and st.border_color_r != 0u32:
         val cr = _html_draw_ir_scale_color_opacity(st.border_color_r, st.opacity_pct)
+        # cpu-lane-loop-ok: appends right border edge's styled-span commands; bound is the edge's dash/dot span count
         for cmd in _html_draw_ir_styled_span_commands(base_id + "_r", x + w - st.border_r, y + tr, st.border_r, h - tr - br_rad, false, eff_r, cr, clip):
             cmds.push(cmd)
     cmds
@@ -2639,6 +2653,7 @@ fn _html_draw_ir_svg_shape_commands(
                                 cov_l * cov_b / 1000, cov_r * cov_b / 1000
                             ]
                             var ei = 0
+                            # cpu-lane-loop-ok: emits at most 8 fixed AA edge/corner rects of one SVG rect; bound is literal constant 8
                             while ei < 8:
                                 val ecov = edge_cov[ei]
                                 val alpha = ((ecov * 255 + 500) / 1000) as i32
@@ -2862,6 +2877,40 @@ fn _html_draw_ir_checkable_commands(
     ):
         commands.push(part)
     commands
+
+# True when `#text` run `i` lies across the whole content box of its parent,
+# an in-flow block (not a control): its aligned line starts at that block's
+# exact content left.
+fn _html_draw_ir_plain_block_owner(nodes: [HNode], styles: [Style], bw: [i32], i: i32) -> bool:
+    val owner = nodes[i].parent as i32
+    if owner < 0 or owner >= styles.len() or owner >= bw.len() or i >= bw.len():
+        return false
+    val ost = styles[owner]
+    if nodes[owner].tag == "button" or ost.display != "block" or ost.position_absolute or ost.position_fixed or ost.float_mode != 0:
+        return false
+    # A `width:64.5px` block is laid out 65 px wide; its run keeps 64.
+    bw[i] == bw[owner] - ost.pad_l - ost.pad_r - ost.border_l - ost.border_r or (ost.width_milli > 0 and not ost.border_box and bw[i] == ost.width_px)
+
+# 1/64 px a plain block's exact content width (`width:64.5px`) holds past
+# the whole-px line box `box_w` (0 when none, or not within one px).
+fn _html_draw_ir_sized_block_frac64(nodes: [HNode], styles: [Style], bw: [i32], i: i32, box_w: i32) -> i64:
+    if not _html_draw_ir_plain_block_owner(nodes, styles, bw, i):
+        return 0
+    val owner = nodes[i].parent as i32
+    val ost = styles[owner]
+    # An auto-width block keeps its whole-px right edge: its content is
+    # narrower than the whole-px line box by its left error, so a right
+    # line does not move and a centred one moves half of it.
+    if ost.width_px <= 0 and not ost.width_zero:
+        return 0 - ((box_line_start_err_at(owner) + (ost.pad_l_milli as i64)) * 64 / 1000)
+    if ost.width_milli <= 0:
+        return 0
+    val content = if ost.border_box:
+        (ost.width_px as i64) * 1000 + (ost.width_milli as i64) - ((ost.pad_l + ost.pad_r + ost.border_l + ost.border_r) as i64) * 1000 - (ost.pad_l_milli + ost.pad_r_milli) as i64
+    else:
+        (ost.width_px as i64) * 1000 + (ost.width_milli as i64)
+    val rest = content - (box_w as i64) * 1000
+    if rest <= -1000 or rest >= 1000: 0 else: rest * 64 / 1000
 
 # 1/64 px a sized `<button>` owner's exact (LayoutUnit-floored) border-box
 # content width exceeds the whole-px line box `box_w`, so its label centres on the exact content

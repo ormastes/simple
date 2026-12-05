@@ -902,6 +902,7 @@ fn _html_draw_ir_is_node_visible_local(
     var y1 = boxes.by[i].to_i64() + box_h.to_i64() + effect_y
     if st.box_shadow_raw != "":
         val layers = split_top_level_commas(st.box_shadow_raw)
+        # cpu-lane-loop-ok: parses one box's shadow layers once for local visibility bounds; bound is layer count
         for layer in layers:
             if not layer.contains("inset"):
                 val prefix = shadow_length_prefix(layer)
@@ -933,6 +934,7 @@ fn _html_draw_ir_node_visible_for_sparse(
         return false
     var cur = nodes[i].parent
     var parent_hidden = false
+    # cpu-lane-loop-ok: ancestor visibility walk for a single sparse node lookup; bound is tree depth
     while cur >= 0:
         if (styles[cur].display == "none" or styles[cur].content_visibility_hidden or nodes[cur].tag == "iframe" or styles[cur].opacity_pct <= 0):
             parent_hidden = true
@@ -958,6 +960,7 @@ fn _html_draw_ir_visible_nodes(
         elif p >= i:
             var cur = p
             var found_hidden = false
+            # cpu-lane-loop-ok: fallback ancestor visibility walk only when parent index >= child index; bound is tree depth
             while cur >= 0:
                 if (styles[cur].display == "none" or styles[cur].content_visibility_hidden or nodes[cur].tag == "iframe" or styles[cur].opacity_pct <= 0):
                     found_hidden = true
@@ -1269,6 +1272,7 @@ fn _html_draw_ir_node_paint_order(
                     scope_blocks[parent_scope].push(i)
     if scope_self.len() == 1:
         var fast_out = scope_blocks[0]
+        # cpu-lane-loop-ok: appends root-scope inline nodes after blocks on single-scope fast path; bound is inline node count
         for inl in scope_inlines[0]:
             fast_out.push(inl)
         return fast_out
@@ -1406,6 +1410,7 @@ fn _html_draw_ir_text_clip_keys(nodes: [HNode], styles: [Style], i: i32) -> [tex
         p = nodes[pi].parent
     var keys: [text] = []
     var k = inner_first.len() - 1
+    # cpu-lane-loop-ok: reverses collected background-clip:text ancestor keys into outer-first order; bound is ancestor depth
     while k >= 0:
         keys.push(inner_first[k])
         k = k - 1
@@ -1419,8 +1424,10 @@ fn _html_draw_ir_text_clip_masks(run: DrawIrCommand, keys: [text], parent_id: te
     var out: [DrawIrCommand] = []
     if run.kind != "text":
         return out
+    # cpu-lane-loop-ok: emits one A8 mask command per background-clip:text ancestor key on this text run; bound is ancestor key count
     for key in keys:
         var props: [DrawIrStyleProp] = []
+        # cpu-lane-loop-ok: copies the text run's computed_style props onto each clip mask command; bound is prop count
         for prop in run.computed_style:
             props.push(prop)
         props.push(draw_ir_style_prop("text-clip-key", key))
@@ -1720,6 +1727,7 @@ fn _html_draw_ir_emit_node_commands(
         # The raster paints the select chevron and the checkbox / radio
         # accent control only outside widget mode.
         if not widget_mode and nodes[i].tag == "select":
+            # cpu-lane-loop-ok: emits chevron path/rect commands for one select control; bound is chevron command count
             for arrow_cmd in _html_draw_ir_select_arrow_commands(
                 nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], i, node_clip,
                 layout_device_scale(), control_extra_w, control_extra_h
@@ -2210,6 +2218,7 @@ fn _html_draw_ir_root_canvas_gradient(command: DrawIrCommand, layers: [Backgroun
         elif prop.key != "background-gradient-layer-geometry" and prop.key != "background-gradient-layer-stops" and prop.key != "background-gradient-layer-tiles" and prop.key != "background-gradient-layer-repeat" and prop.key != "background-gradient-layer-clip-radii":
             props.push(prop)
     if layers.len() > 0:
+        # cpu-lane-loop-ok: appends re-resolved canvas gradient layer props for the root html box; bound is layer prop count
         for prop in _html_draw_ir_gradient_layer_props(layers, x, y, 0, 0, width, height):
             props.push(prop)
     out.computed_style = props
@@ -2225,6 +2234,7 @@ fn _html_draw_ir_canvas_gradient_layers(command: DrawIrCommand, st: Style, x: i3
     for prop in command.computed_style:
         if prop.key != "background-gradient-layer-geometry" and prop.key != "background-gradient-layer-stops" and prop.key != "background-gradient-layer-tiles" and prop.key != "background-gradient-layer-repeat":
             props.push(prop)
+    # cpu-lane-loop-ok: appends re-resolved canvas gradient layer props for the body box; bound is layer prop count
     for prop in _html_draw_ir_gradient_layer_props(layers, x, y, 0, 0, width, height):
         props.push(prop)
     out.computed_style = props
@@ -2417,20 +2427,15 @@ fn _web_canvas_bg_authored_alpha_fraction(html: text) -> f64:
         if lp >= 0 and rp > lp:
             # Alpha is the argument after the LAST top-level comma
             # (`rgba(0, 0, 0, 0.5)`; nested functions stay comma-blind).
-            var cut = -1
-            var depth = 0
-            var i = lp + 1
-            while i < rp:
-                val c = value.substring(i, i + 1)
-                if c == "(":
-                    depth = depth + 1
-                elif c == ")":
-                    depth = depth - 1
-                elif c == "," and depth == 0:
-                    cut = i
-                i = i + 1
-            if cut >= 0:
-                val tail = value.substring(cut + 1, rp).trim()
+            val inner = value.substring(lp + 1, rp)
+            val tail_raw = if not inner.contains("("):
+                val comma = inner.last_index_of(",")
+                if comma >= 0: inner.substring(comma + 1, inner.byte_len()) else: ""
+            else:
+                val args = split_top_level_commas(inner)
+                if args.len() > 1: args[args.len() - 1] else: ""
+            val tail = tail_raw.trim()
+            if tail != "":
                 val is_pct = tail.ends_with("%")
                 val number_text = if is_pct: tail.substring(0, tail.byte_len() - 1) else: tail
                 val parsed = number_text.parse_f64()
@@ -2478,6 +2483,7 @@ pub fn web_canvas_background_authored(html: text, nodes: [HNode], styles: [Style
     var html_bg = 0u32
     var body_bg = 0u32
     var i = 0
+    # cpu-lane-loop-ok: single scan for html and body background colors in authored-alpha canvas propagation; bound is node_count, one pass
     while i < n:
         val nd = nodes[i]
         if nd.tag == "html" and html_bg == 0u32:
@@ -2587,6 +2593,7 @@ fn _web_paint_iframes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw:
     val node_count = nodes.len() as i32
     var has_visible_iframe = false
     var scan = 0
+    # cpu-lane-loop-ok: preflight scan for any visible non-empty iframe before allocating/copying framebuffers; bound is node_count, breaks on first hit
     while scan < node_count:
         if nodes[scan].tag == "iframe":
             val st = styles[scan]
@@ -2836,6 +2843,7 @@ fn _html_draw_ir_device_top(commands: [DrawIrCommand], owners: [i32], nodes: [HN
         if dy != 0:
             var style: [DrawIrStyleProp] = []
             var prior = 0
+            # cpu-lane-loop-ok: updates device-y-offset in one command's own computed-style list; bound is prop count
             for prop in command.computed_style:
                 if prop.key == "device-y-offset":
                     prior = (prop.value.to_int() ?? 0) as i32

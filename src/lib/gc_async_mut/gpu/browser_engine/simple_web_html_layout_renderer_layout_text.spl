@@ -638,10 +638,21 @@ val TEXTAREA_CONTENT_INTERCEPT_PX: i32 = 17
 # default `<input>` is 19 x 31 + 98 = 687 device px of content at k = 4
 # (719 with its border and padding, where 4 x 185 is 740) and a default
 # `<textarea>` 643 + 60 (727, 4 x 182 is 728). This engine has no OS/2 / head
-# table reader, so the two faces are keyed by resolved identity.
+# table reader, so the faces are keyed by resolved identity. On Windows Chrome's
+# `Arial` is `C:/Windows/Fonts/arial.ttf` (OS/2 xAvgCharWidth 904/2048 em, but
+# Skia DirectWrite reports `'x'` advance = 1024/2048 em -> 6.67 -> 7 px at
+# 13.3333 px; head bbox xMax - xMin = 4096 - (-1361) = 5457/2048 em ->
+# 35.53 -> 36 px), so `<input>` content is `7N + 29` (169 at N = 20, border
+# box 187 with the catalog's 18 px padding+border); its `monospace` is
+# `C:/Windows/Fonts/consola.ttf` (OS/2 xAvgCharWidth 1126/2048 em -> 7.3306 px
+# at 13.3333 px, rounding down so Chrome keeps fractional), so `<textarea>`
+# content is `ceil(7.3306 N) + 15` (162 at N = 20, border box 180).
 val LIBERATION_SANS_AVG_CHAR_UNITS: i64 = 1187
 val LIBERATION_SANS_MAX_CHAR_UNITS: i64 = 3780
 val DEJAVU_MONO_AVG_CHAR_UNITS: i64 = 1233
+val ARIAL_WIN_AVG_CHAR_UNITS: i64 = 1024
+val ARIAL_WIN_MAX_CHAR_UNITS: i64 = 5457
+val CONSOLA_AVG_CHAR_UNITS: i64 = 1126
 val FORM_CONTROL_FACE_UNITS_PER_EM: i64 = 2048
 val TEXTAREA_SCROLLBAR_PX: i32 = 15
 
@@ -722,12 +733,45 @@ pub fn form_control_intrinsic_content_device_w(node: HNode, st: Style, cols: i32
         font_milli_of(st.font_size, st.font_size_milli), k
     )
 
+fn form_control_face_is_windows_arial(face_identity: text) -> bool:
+    val lower = face_identity.lower()
+    lower.contains("windows/fonts/arial.ttf") or lower.contains("windows\\fonts\\arial.ttf")
+
+fn form_control_face_is_windows_consolas(face_identity: text) -> bool:
+    val lower = face_identity.lower()
+    lower.contains("windows/fonts/consola.ttf") or lower.contains("windows\\fonts\\consola.ttf") or
+        lower.contains("windows/fonts/consolab.ttf") or lower.contains("windows\\fonts\\consolab.ttf") or
+        lower.contains("windows/fonts/consolai.ttf") or lower.contains("windows\\fonts\\consolai.ttf") or
+        lower.contains("windows/fonts/consolaz.ttf") or lower.contains("windows\\fonts\\consolaz.ttf")
+
+fn form_control_textarea_content_w_from_avg_units(cols: i32, units: i64, den: i64, avg_units: i64, k: i32) -> i32:
+    # Columns max(round(a), a) wide: e.g. DejaVu 16 px has a = 9.633 -> 10
+    # a column (215), Consolas 13.3333 px has a = 7.331 -> fractional (162).
+    val mono_exact = units * avg_units
+    val mono_avg = (mono_exact + den / 2) / den
+    if mono_avg * den >= mono_exact:
+        return ((cols as i64) * mono_avg) as i32 + TEXTAREA_SCROLLBAR_PX * k
+    (((cols as i64) * mono_exact + den - 1) / den) as i32 + TEXTAREA_SCROLLBAR_PX * k
+
+fn form_control_input_content_w_from_face_units(cols: i32, units: i64, den: i64, avg_units: i64, max_units: i64) -> i32:
+    # Chrome 159 columns are max(round(a), a) wide, the sum ceiled: e.g.
+    # Liberation Sans 13.3333 px has a = 7.728 -> 8 (`8N + 17`), 16 px has
+    # a = 9.273 -> fractional (19 x 9.273 + 30 = 207); Windows Arial
+    # 13.3333 px has a = 6.667 -> 7 (`7N + 29`).
+    val avg_exact = units * avg_units
+    val avg = (avg_exact + den / 2) / den
+    val widest = (units * max_units + den / 2) / den
+    if avg * den >= avg_exact:
+        return ((cols as i64 - 1) * avg + widest) as i32
+    (((cols as i64 - 1) * avg_exact + widest * den + den - 1) / den) as i32
+
 fn form_control_content_w_for_face(tag: text, face_identity: text, cols: i32, scale: i32, font_milli: i32, k: i32) -> i32:
     """The face-keyed rule behind `form_control_intrinsic_content_w`, split
     out so it can be checked without loading a font. `font_milli` is the
     control's font size in 1/1000 CSS px and `k` the device scale; the result
-    is in device px (CSS px at k = 1). Liberation Sans and DejaVu Sans Mono
-    (Chrome's Linux control faces) take Chrome's rule on their own metrics;
+    is in device px (CSS px at k = 1). Liberation Sans / DejaVu Sans Mono
+    (Chrome's Linux control faces) and Windows `arial.ttf` / `consola.ttf`
+    (Chrome's Windows control faces) take Chrome's rule on their own metrics;
     EVERY other identity -- Helvetica, Menlo, an unresolved face -- keeps the
     original `7N + 5` / `8N + 17` per glyph `scale`, so a macOS host is
     unchanged."""
@@ -735,24 +779,22 @@ fn form_control_content_w_for_face(tag: text, face_identity: text, cols: i32, sc
     val den = FORM_CONTROL_FACE_UNITS_PER_EM * 1000
     if tag == "textarea":
         if face_identity.contains("DejaVuSansMono"):
-            # Columns max(round(a), a) wide, as for `<input>` below: 16 px is
-            # a = 9.633 -> 10 a column (215, not ceil(192.7) = 193).
-            val mono_exact = units * DEJAVU_MONO_AVG_CHAR_UNITS
-            val mono_avg = (mono_exact + den / 2) / den
-            if mono_avg * den >= mono_exact:
-                return ((cols as i64) * mono_avg) as i32 + TEXTAREA_SCROLLBAR_PX * k
-            return (((cols as i64) * mono_exact + den - 1) / den) as i32 + TEXTAREA_SCROLLBAR_PX * k
+            return form_control_textarea_content_w_from_avg_units(
+                cols, units, den, DEJAVU_MONO_AVG_CHAR_UNITS, k
+            )
+        if form_control_face_is_windows_consolas(face_identity):
+            return form_control_textarea_content_w_from_avg_units(
+                cols, units, den, CONSOLA_AVG_CHAR_UNITS, k
+            )
         return (cols * TEXTAREA_COL_ADVANCE_PX * scale + TEXTAREA_CONTENT_INTERCEPT_PX * scale) * k
     if face_identity.contains("LiberationSans"):
-        # Chrome 159 columns are max(round(a), a) wide, the sum ceiled: a =
-        # 7.728 rounds UP to 8 (13.3333 px, `8N + 17`), but a = 9.273 (16 px)
-        # stays fractional, 19 x 9.273 + 30 = 206.2 -> 207 (box 215, not 209).
-        val avg_exact = units * LIBERATION_SANS_AVG_CHAR_UNITS
-        val avg = (avg_exact + den / 2) / den
-        val widest = (units * LIBERATION_SANS_MAX_CHAR_UNITS + den / 2) / den
-        if avg * den >= avg_exact:
-            return ((cols as i64 - 1) * avg + widest) as i32
-        return (((cols as i64 - 1) * avg_exact + widest * den + den - 1) / den) as i32
+        return form_control_input_content_w_from_face_units(
+            cols, units, den, LIBERATION_SANS_AVG_CHAR_UNITS, LIBERATION_SANS_MAX_CHAR_UNITS
+        )
+    if form_control_face_is_windows_arial(face_identity):
+        return form_control_input_content_w_from_face_units(
+            cols, units, den, ARIAL_WIN_AVG_CHAR_UNITS, ARIAL_WIN_MAX_CHAR_UNITS
+        )
     (cols * INPUT_COL_ADVANCE_PX * scale + INPUT_CONTENT_INTERCEPT_PX * scale) * k
 
 fn form_control_cols(node: HNode) -> i32:

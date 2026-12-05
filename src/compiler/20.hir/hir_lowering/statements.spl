@@ -1589,6 +1589,7 @@ impl HirLowering:
                     HirExprKind.For(for_elem_sym, hir_iter, for_hir_body, None)
                 else:
                     var element_type: HirType? = None
+                    var for_iter = hir_iter
                     match bind_cooperative_tile_pipeline(hir_iter, self.symbols):
                         case CooperativeTilePipelineBinding.Bound(domain):
                             element_type = domain.offset_type
@@ -1597,10 +1598,22 @@ impl HirLowering:
                             match iterable_type.kind:
                                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                                     element_type = element
+                                case HirTypeKind.Optional(opt_payload):
+                                    # `for v in opt` (zero or one iteration)
+                                    # binds the payload, as `if val v = opt`
+                                    # does. An untyped call iterable keeps
+                                    # the settled Optional type so MIR
+                                    # selects the one-shot lowering.
+                                    match opt_payload.kind:
+                                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                            element_type = opt_payload
+                                            if not hir_iter.has_type_:
+                                                for_iter = HirExpr(kind: hir_iter.kind, has_type_: true, type_: iterable_type, span: hir_iter.span)
+                                        case _: ()
                                 case _: ()
                     val symbol = self.symbols.define(var_, SymbolKind.Variable, element_type, s.span, Visibility.Private, false, nil)
                     val hir_body = self.lower_hir_block(body)
-                    HirExprKind.For(symbol, hir_iter, hir_body, None)
+                    HirExprKind.For(symbol, for_iter, hir_body, None)
                 self.loop_depth = self.loop_depth - 1
                 self.symbols.pop_scope()
                 # Desugar to loop
