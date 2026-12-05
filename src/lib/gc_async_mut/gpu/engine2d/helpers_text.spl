@@ -288,3 +288,94 @@ pub fn text_render_width(text_val: text, font_size: i32) -> i32:
 pub fn text_render_height(font_size: i32) -> i32:
     """Pixel height of text string — alias kept for callers that prefer explicit naming."""
     text_buf_height(font_size)
+
+# ============================================================================
+# Text Blit Cache
+# ============================================================================
+
+val TEXT_BLIT_CACHE_CAPACITY: i64 = 64
+val TEXT_BLIT_CACHE_BUCKETS: i64 = 128
+
+fn text_blit_cache_key(text_val: text, fg: u32, font_size: i32) -> text:
+    "{fg}:{font_size}:{text_val}"
+
+fn text_blit_cache_bucket(key: text) -> i64:
+    var h: i64 = 7
+    var i: i64 = 0
+    val n = key.len()
+    while i < n:
+        h = (h * 31 + key.char_code_at(i)) % 1000003
+        i = i + 1
+    h % TEXT_BLIT_CACHE_BUCKETS
+
+class TextBlitCache:
+    """Bounded cache of rendered transparent text payloads.
+
+    Lookup order: hot entry (last hit/insert), then a direct-mapped bucket
+    table (counted in `bucket_hits`), then a linear scan of the entries
+    (counted in `lookup_scan_count`) which also picks the slot to fill or
+    replace. A scan hit repairs the bucket entry a collision overwrote.
+    """
+    keys: [text]
+    buffers: [TextBlitBuffer]
+    bucket_slots: [i64]
+    hot_slot: i64
+    next_replace: i64
+    cache_hits: i64
+    cache_misses: i64
+    bucket_hits: i64
+    lookup_scan_count: i64
+
+    static fn new() -> TextBlitCache:
+        TextBlitCache(
+            keys: [],
+            buffers: [],
+            bucket_slots: [-1; TEXT_BLIT_CACHE_BUCKETS],
+            hot_slot: -1,
+            next_replace: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            bucket_hits: 0,
+            lookup_scan_count: 0
+        )
+
+    me transparent_blit_buffer(text_val: text, fg: u32, font_size: i32) -> TextBlitBuffer:
+        val key = text_blit_cache_key(text_val, fg, font_size)
+        if self.hot_slot >= 0 and self.keys[self.hot_slot] == key:
+            self.cache_hits = self.cache_hits + 1
+            return self.buffers[self.hot_slot]
+        val bucket = text_blit_cache_bucket(key)
+        val bucket_slot = self.bucket_slots[bucket]
+        if bucket_slot >= 0 and self.keys[bucket_slot] == key:
+            self.cache_hits = self.cache_hits + 1
+            self.bucket_hits = self.bucket_hits + 1
+            self.hot_slot = bucket_slot
+            return self.buffers[bucket_slot]
+        var found: i64 = -1
+        var i: i64 = 0
+        val count = self.keys.len()
+        while i < count:
+            self.lookup_scan_count = self.lookup_scan_count + 1
+            if self.keys[i] == key:
+                found = i
+                break
+            i = i + 1
+        if found >= 0:
+            self.cache_hits = self.cache_hits + 1
+            self.bucket_slots[bucket] = found
+            self.hot_slot = found
+            return self.buffers[found]
+        self.cache_misses = self.cache_misses + 1
+        val rendered = text_transparent_blit_buffer(text_val, fg, font_size)
+        var slot = count
+        if count < TEXT_BLIT_CACHE_CAPACITY:
+            self.keys.push(key)
+            self.buffers.push(rendered)
+        else:
+            slot = self.next_replace
+            self.keys[slot] = key
+            self.buffers[slot] = rendered
+            self.next_replace = (slot + 1) % TEXT_BLIT_CACHE_CAPACITY
+        self.bucket_slots[bucket] = slot
+        self.hot_slot = slot
+        rendered
