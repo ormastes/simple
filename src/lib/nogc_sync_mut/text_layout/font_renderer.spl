@@ -1782,6 +1782,12 @@ class FontRenderer:
     # LCD glyphs light-hinted (Chrome at device scale 1) or unhinted (Chrome
     # above it: `sfnt_lcd_glyph_outline_unhinted`). Set by `set_lcd_hinting`.
     lcd_hinting: bool = true
+    # LCD-lane glyphs drawn as A8 (gray) coverage: the same outline and pens
+    # (hinted at device scale 1, unhinted above), rastered by
+    # `sfnt_gray_outline_raster` and stored with r = g = b = coverage. A
+    # `background-clip: text` mask run (Blink PaintPhase::kTextClip into a
+    # non-opaque DstIn layer, where Skia drops LCD). Set by `set_lcd_a8`.
+    lcd_a8: bool = false
     # Set by `stage_text_with_advances_configured` around its own staging pass:
     # `get_glyph` may then answer an unrastered phase-0 LCD cell with its
     # metrics alone (`CachedGlyph.lcd_frame_only`). Never set between calls.
@@ -2130,10 +2136,24 @@ class FontRenderer:
         self.atlas_parks = []
         self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
 
+    me set_lcd_a8(enabled: bool):
+        """Draw LCD-lane glyphs as A8 coverage (`lcd_a8`). A change drops
+        every cached glyph and atlas cell, as `set_lcd_hinting` does."""
+        if enabled == self.lcd_a8:
+            return
+        self.lcd_a8 = enabled
+        var cache = self.cache
+        cache.invalidate()
+        self.cache = cache
+        self._retain_staged_runs("", "", -1, true)
+        self.atlas_parks = []
+        self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+
     # Key suffix of an LCD glyph's hinting mode, for every cache shared
     # across renderers (raster keys, phase cells, outlines).
     fn _lcd_hint_tag() -> text:
-        if self.lcd_hinting: "" else: "|u"
+        val hint = if self.lcd_hinting: "" else: "|u"
+        if self.lcd_a8: hint + "|a8" else: hint
 
     fn _lcd_applies(font_size: i32) -> bool:
         self.lcd_text and font_size <= FONT_LCD_MAX_SIZE_PX and self.selected_outline.bytes.len() > 0
@@ -2162,6 +2182,8 @@ class FontRenderer:
     # LCD variant of a selected-outline glyph; `fallback` is returned when the
     # outline cannot be rasterised.
     fn _lcd_glyph(selector_kind: i64, selector_value: i64, codepoint: i32, glyph_index: i32, face_generation: i64, font_size: i32, fallback: CachedGlyph, phase_q: i64 = 0, x_milli: i64 = 0) -> CachedGlyph:
+        if self.lcd_a8:
+            return self._lcd_a8_glyph(selector_kind, selector_value, codepoint, glyph_index, face_generation, font_size, fallback, phase_q, x_milli)
         if val Some(outline) = self._lcd_outline(selector_kind, selector_value, font_size, x_milli):
             if val Some(g) = sfnt_lcd_outline_raster(outline, phase_q):
                 val w = g.slg_width
@@ -2169,6 +2191,32 @@ class FontRenderer:
                 val gray = g.slg_gray
                 val rgb = g.slg_rgb
                 if w > 0 and h > 0 and gray.len() == w * h and rgb.len() == w * h * 3:
+                    return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: face_generation,
+                        glyph_index: glyph_index, font_size: font_size,
+                        width: w.to_i32(), height: h.to_i32(),
+                        advance: fallback.advance, bearing_x: g.slg_bearing_x.to_i32(),
+                        bearing_y: g.slg_bearing_y.to_i32(), pixels: gray, lcd_pixels: rgb)
+        fallback
+
+    # `lcd_a8` variant of `_lcd_glyph`: the LCD outline at `phase_q` rastered
+    # as A8 coverage (Skia's A8 mask; canvas fillText takes the same pair),
+    # its gray bytes repeated as the r, g and b subpixels, so the LCD
+    # composite blends every channel by the one coverage.
+    fn _lcd_a8_glyph(selector_kind: i64, selector_value: i64, codepoint: i32, glyph_index: i32, face_generation: i64, font_size: i32, fallback: CachedGlyph, phase_q: i64, x_milli: i64) -> CachedGlyph:
+        if val Some(outline) = self._lcd_outline(selector_kind, selector_value, font_size, x_milli):
+            if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
+                val w = g.slg_width
+                val h = g.slg_height
+                val gray = g.slg_gray
+                if w > 0 and h > 0 and gray.len() == w * h:
+                    var rgb: [u8] = [0u8; w * h * 3]
+                    var p: i64 = 0
+                    while p < w * h:
+                        val c = gray[p]
+                        rgb[p * 3] = c
+                        rgb[p * 3 + 1] = c
+                        rgb[p * 3 + 2] = c
+                        p = p + 1
                     return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: face_generation,
                         glyph_index: glyph_index, font_size: font_size,
                         width: w.to_i32(), height: h.to_i32(),
@@ -4636,7 +4684,8 @@ class FontRenderer:
         # staging pass rastered for each of them first (about 13 ms per cold
         # glyph on the interpreter lane) was never drawn.
         # A tile plan (`stage_atlas_tile_plan`) defers nothing: it stages no cells.
-        self.lcd_defer_cells = not self.tile_plan_mode and (self._lcd_applies(config.size) or self._gray_applies(config.size))
+        # An A8 run (`lcd_a8`) defers nothing: its cells are not the LCD frame.
+        self.lcd_defer_cells = not self.tile_plan_mode and not self.lcd_a8 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
         self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         if self.lcd_defer_cells:
             self.lcd_defer_cells = false

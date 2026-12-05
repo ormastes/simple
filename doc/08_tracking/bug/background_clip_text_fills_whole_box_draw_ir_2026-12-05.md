@@ -3,7 +3,7 @@
 - **Id:** background_clip_text_fills_whole_box_draw_ir_2026-12-05
 - **Severity:** P3. Gradient text (a common heading style) shows as a solid
   gradient bar at every device scale. The catalog has no instance.
-- **Status:** open.
+- **Status:** fixed 2026-12-05 (work/render-bg-clip-text-20261205): A8 black-text mask in Draw IR, `render_text_clip` in `draw_ir_adv.spl`; spec `background_clip_text_chrome159_spec`.
 - **Observed:** 2026-12-05, Rust seed `4782e31b6ea` (vulkan,cuda), base
   b374ee3bd03, Chrome for Testing 159.0.8154.6.
 
