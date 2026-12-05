@@ -43,29 +43,47 @@ use std.spec.step
 use std.spec
 use std.spec.step
 use app.cli.sbom_command.{run_sbom}
-use std.io_runtime.{file_write, read_file, mkdir_p, file_exists}  # NOTE: never `app.io` — see project memory.
+use app.io.source_discovery.{source_path_identity}
+use std.io_runtime.{file_write, read_file, mkdir_p, file_exists, dir_remove_all, getpid}  # NOTE: never `app.io` — see project memory.
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.common.spec.evidence.untyped_capture.{UntypedCapture, untyped_capture_to_canonical}
 use std.common.spec.evidence.model.{EvidenceStatus, oracle_spec, check_exact}
 use std.common.spec.evidence.evidence_comparator.{compare_evidence}
 
-val TMP_ROOT: text = get_temp_dir().replace("\\", "/") + "/sstack_sbom_cli_test_root"
-val TMP_OUT_DIR: text = get_temp_dir().replace("\\", "/") + "/sstack_sbom_cli_test_out"
+fn _join_temp(sub: text) -> text:
+    var base = get_temp_dir().replace("\\", "/")
+    while base.len() > 1 and base.ends_with("/"):
+        base = base.substring(0, base.len() - 1)
+    if base == "/":
+        return "/{sub}"
+    "{base}/{sub}"
 
-fn setup_fixture():
+val TMP_PID: i64 = getpid()
+val TMP_ROOT: text = _join_temp("sstack_sbom_cli_test_root_{TMP_PID}")
+val TMP_OUT_DIR: text = _join_temp("sstack_sbom_cli_test_out_{TMP_PID}")
+
+fn cleanup_fixture():
+    val _ = dir_remove_all(TMP_ROOT)
+    val _ = dir_remove_all(TMP_OUT_DIR)
+
+fn setup_fixture() -> text:
+    cleanup_fixture()
     mkdir_p(TMP_ROOT)
     mkdir_p(TMP_OUT_DIR)
     file_write("{TMP_ROOT}/a.spl", "fn a():\n    pass\n")
     file_write("{TMP_ROOT}/b.spl", "fn b():\n    pass\n")
     file_write("{TMP_ROOT}/c.spl", "fn c():\n    pass\n")
+    source_path_identity(TMP_ROOT)
 
 describe "sbom CLI handler — generates SBOM JSON":
     # @manual scenario evidence
+    after_each:
+        cleanup_fixture()
 
     it "produces an output file containing the discovered file entries":
         # @req REQ-SSPEC-APP
         step("produces an output file containing the discovered file entries")
-        setup_fixture()
+        val canon_root = setup_fixture()
         val out_path = "{TMP_OUT_DIR}/sbom_entries.spdx.json"
         val code = run_sbom([TMP_ROOT, "--out={out_path}"])
         expect(code).to_equal(0)
@@ -81,14 +99,14 @@ describe "sbom CLI handler — generates SBOM JSON":
         val capture = UntypedCapture(label: "sbom-entries-json", raw_value: json, source_kind: "log_line")
         val evidence = untyped_capture_to_canonical(capture, "sbom_cli_spec/sbom-entries-json")
         val comparison = compare_evidence(evidence, oracle_spec("sbom_cli_spec/sbom-entries-json", [
-            check_exact("value", "{\"spdxVersion\": \"SPDX-2.3\",\"dataLicense\": \"CC0-1.0\",\"SPDXID\": \"SPDXRef-DOCUMENT\",\"name\": \"ormastes.simple\",\"documentNamespace\": \"https://spdx.org/spdxdocs/ormastes.simple-0.1.0\",\"creationInfo\": {\"creators\": [\"Tool: simple-sbom-0.1\"],\"created\": \"\"},\"packages\": [{\"SPDXID\": \"SPDXRef-Package-Root\",\"name\": \"ormastes.simple\",\"versionInfo\": \"0.1.0\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": []},{\"SPDXID\": \"SPDXRef-Package-File-0\",\"name\": \"{TMP_ROOT}/a.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"f7f9a94208f8cef9ff2f49d03db6d1e5d0fd32492bc45aa2792a2a813759114b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-1\",\"name\": \"{TMP_ROOT}/b.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"e9d4ef20cf5564fd8317a400d2bb857b22bf05358cfb7ff1657639979cb6612b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-2\",\"name\": \"{TMP_ROOT}/c.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"cd9364e9502a349881609221d26e6c2b3ff2cec3d51e99eabeac516bf0616bf6\"}]}],\"relationships\": [{\"spdxElementId\": \"SPDXRef-DOCUMENT\",\"relationshipType\": \"DESCRIBES\",\"relatedSpdxElement\": \"SPDXRef-Package-Root\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-0\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-1\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-2\"}]}")
+            check_exact("value", "{\"spdxVersion\": \"SPDX-2.3\",\"dataLicense\": \"CC0-1.0\",\"SPDXID\": \"SPDXRef-DOCUMENT\",\"name\": \"ormastes.simple\",\"documentNamespace\": \"https://spdx.org/spdxdocs/ormastes.simple-0.1.0\",\"creationInfo\": {\"creators\": [\"Tool: simple-sbom-0.1\"],\"created\": \"\"},\"packages\": [{\"SPDXID\": \"SPDXRef-Package-Root\",\"name\": \"ormastes.simple\",\"versionInfo\": \"0.1.0\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": []},{\"SPDXID\": \"SPDXRef-Package-File-0\",\"name\": \"{canon_root}/a.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"f7f9a94208f8cef9ff2f49d03db6d1e5d0fd32492bc45aa2792a2a813759114b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-1\",\"name\": \"{canon_root}/b.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"e9d4ef20cf5564fd8317a400d2bb857b22bf05358cfb7ff1657639979cb6612b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-2\",\"name\": \"{canon_root}/c.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"cd9364e9502a349881609221d26e6c2b3ff2cec3d51e99eabeac516bf0616bf6\"}]}],\"relationships\": [{\"spdxElementId\": \"SPDXRef-DOCUMENT\",\"relationshipType\": \"DESCRIBES\",\"relatedSpdxElement\": \"SPDXRef-Package-Root\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-0\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-1\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-2\"}]}")
         ]))
         expect(comparison.status).to_equal(EvidenceStatus.passed)
 
     it "honors --name= and --version= overrides":
         # @req REQ-SSPEC-APP
         step("honors --name= and --version= overrides")
-        setup_fixture()
+        val canon_root = setup_fixture()
         val out_path = "{TMP_OUT_DIR}/sbom_name.spdx.json"
         val code = run_sbom([TMP_ROOT, "--out={out_path}", "--name=my.pkg", "--version=9.9.9"])
         expect(code).to_equal(0)
@@ -99,16 +117,18 @@ describe "sbom CLI handler — generates SBOM JSON":
         val capture = UntypedCapture(label: "sbom-name-version-json", raw_value: json, source_kind: "log_line")
         val evidence = untyped_capture_to_canonical(capture, "sbom_cli_spec/sbom-name-version-json")
         val comparison = compare_evidence(evidence, oracle_spec("sbom_cli_spec/sbom-name-version-json", [
-            check_exact("value", "{\"spdxVersion\": \"SPDX-2.3\",\"dataLicense\": \"CC0-1.0\",\"SPDXID\": \"SPDXRef-DOCUMENT\",\"name\": \"my.pkg\",\"documentNamespace\": \"https://spdx.org/spdxdocs/my.pkg-9.9.9\",\"creationInfo\": {\"creators\": [\"Tool: simple-sbom-0.1\"],\"created\": \"\"},\"packages\": [{\"SPDXID\": \"SPDXRef-Package-Root\",\"name\": \"my.pkg\",\"versionInfo\": \"9.9.9\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": []},{\"SPDXID\": \"SPDXRef-Package-File-0\",\"name\": \"{TMP_ROOT}/a.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"f7f9a94208f8cef9ff2f49d03db6d1e5d0fd32492bc45aa2792a2a813759114b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-1\",\"name\": \"{TMP_ROOT}/b.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"e9d4ef20cf5564fd8317a400d2bb857b22bf05358cfb7ff1657639979cb6612b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-2\",\"name\": \"{TMP_ROOT}/c.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"cd9364e9502a349881609221d26e6c2b3ff2cec3d51e99eabeac516bf0616bf6\"}]}],\"relationships\": [{\"spdxElementId\": \"SPDXRef-DOCUMENT\",\"relationshipType\": \"DESCRIBES\",\"relatedSpdxElement\": \"SPDXRef-Package-Root\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-0\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-1\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-2\"}]}")
+            check_exact("value", "{\"spdxVersion\": \"SPDX-2.3\",\"dataLicense\": \"CC0-1.0\",\"SPDXID\": \"SPDXRef-DOCUMENT\",\"name\": \"my.pkg\",\"documentNamespace\": \"https://spdx.org/spdxdocs/my.pkg-9.9.9\",\"creationInfo\": {\"creators\": [\"Tool: simple-sbom-0.1\"],\"created\": \"\"},\"packages\": [{\"SPDXID\": \"SPDXRef-Package-Root\",\"name\": \"my.pkg\",\"versionInfo\": \"9.9.9\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": []},{\"SPDXID\": \"SPDXRef-Package-File-0\",\"name\": \"{canon_root}/a.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"f7f9a94208f8cef9ff2f49d03db6d1e5d0fd32492bc45aa2792a2a813759114b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-1\",\"name\": \"{canon_root}/b.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"e9d4ef20cf5564fd8317a400d2bb857b22bf05358cfb7ff1657639979cb6612b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-2\",\"name\": \"{canon_root}/c.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"cd9364e9502a349881609221d26e6c2b3ff2cec3d51e99eabeac516bf0616bf6\"}]}],\"relationships\": [{\"spdxElementId\": \"SPDXRef-DOCUMENT\",\"relationshipType\": \"DESCRIBES\",\"relatedSpdxElement\": \"SPDXRef-Package-Root\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-0\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-1\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-2\"}]}")
         ]))
         expect(comparison.status).to_equal(EvidenceStatus.passed)
 
 describe "sbom CLI handler — determinism (certification requirement)":
+    after_each:
+        cleanup_fixture()
 
     it "generating twice from identical inputs is byte-for-byte identical":
         # @req REQ-SSPEC-APP
         step("generating twice from identical inputs is byte-for-byte identical")
-        setup_fixture()
+        val canon_root = setup_fixture()
         val out_path_1 = "{TMP_OUT_DIR}/sbom_run1.spdx.json"
         val out_path_2 = "{TMP_OUT_DIR}/sbom_run2.spdx.json"
         val code_1 = run_sbom([TMP_ROOT, "--out={out_path_1}"])
@@ -123,6 +143,6 @@ describe "sbom CLI handler — determinism (certification requirement)":
         val capture = UntypedCapture(label: "sbom-determinism-run1-json", raw_value: json_1, source_kind: "log_line")
         val evidence = untyped_capture_to_canonical(capture, "sbom_cli_spec/sbom-determinism-run1-json")
         val comparison = compare_evidence(evidence, oracle_spec("sbom_cli_spec/sbom-determinism-run1-json", [
-            check_exact("value", "{\"spdxVersion\": \"SPDX-2.3\",\"dataLicense\": \"CC0-1.0\",\"SPDXID\": \"SPDXRef-DOCUMENT\",\"name\": \"ormastes.simple\",\"documentNamespace\": \"https://spdx.org/spdxdocs/ormastes.simple-0.1.0\",\"creationInfo\": {\"creators\": [\"Tool: simple-sbom-0.1\"],\"created\": \"\"},\"packages\": [{\"SPDXID\": \"SPDXRef-Package-Root\",\"name\": \"ormastes.simple\",\"versionInfo\": \"0.1.0\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": []},{\"SPDXID\": \"SPDXRef-Package-File-0\",\"name\": \"{TMP_ROOT}/a.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"f7f9a94208f8cef9ff2f49d03db6d1e5d0fd32492bc45aa2792a2a813759114b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-1\",\"name\": \"{TMP_ROOT}/b.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"e9d4ef20cf5564fd8317a400d2bb857b22bf05358cfb7ff1657639979cb6612b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-2\",\"name\": \"{TMP_ROOT}/c.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"cd9364e9502a349881609221d26e6c2b3ff2cec3d51e99eabeac516bf0616bf6\"}]}],\"relationships\": [{\"spdxElementId\": \"SPDXRef-DOCUMENT\",\"relationshipType\": \"DESCRIBES\",\"relatedSpdxElement\": \"SPDXRef-Package-Root\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-0\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-1\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-2\"}]}")
+            check_exact("value", "{\"spdxVersion\": \"SPDX-2.3\",\"dataLicense\": \"CC0-1.0\",\"SPDXID\": \"SPDXRef-DOCUMENT\",\"name\": \"ormastes.simple\",\"documentNamespace\": \"https://spdx.org/spdxdocs/ormastes.simple-0.1.0\",\"creationInfo\": {\"creators\": [\"Tool: simple-sbom-0.1\"],\"created\": \"\"},\"packages\": [{\"SPDXID\": \"SPDXRef-Package-Root\",\"name\": \"ormastes.simple\",\"versionInfo\": \"0.1.0\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": []},{\"SPDXID\": \"SPDXRef-Package-File-0\",\"name\": \"{canon_root}/a.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"f7f9a94208f8cef9ff2f49d03db6d1e5d0fd32492bc45aa2792a2a813759114b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-1\",\"name\": \"{canon_root}/b.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"e9d4ef20cf5564fd8317a400d2bb857b22bf05358cfb7ff1657639979cb6612b\"}]},{\"SPDXID\": \"SPDXRef-Package-File-2\",\"name\": \"{canon_root}/c.spl\",\"versionInfo\": \"NOASSERTION\",\"downloadLocation\": \"NOASSERTION\",\"filesAnalyzed\": true,\"checksums\": [{\"algorithm\": \"SHA256\",\"checksumValue\": \"cd9364e9502a349881609221d26e6c2b3ff2cec3d51e99eabeac516bf0616bf6\"}]}],\"relationships\": [{\"spdxElementId\": \"SPDXRef-DOCUMENT\",\"relationshipType\": \"DESCRIBES\",\"relatedSpdxElement\": \"SPDXRef-Package-Root\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-0\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-1\"},{\"spdxElementId\": \"SPDXRef-Package-Root\",\"relationshipType\": \"CONTAINS\",\"relatedSpdxElement\": \"SPDXRef-Package-File-2\"}]}")
         ]))
         expect(comparison.status).to_equal(EvidenceStatus.passed)
