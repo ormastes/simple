@@ -15738,8 +15738,24 @@ static int rt_core_dict_put(RtCoreDict* d, int64_t key, int64_t value) {
 static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t seq) {
     if (!d || !d->entries) return 0;
     core_dict_read_advance(d);
-    /* Resize at 70% load (live + tombstones). */
+    int64_t ck = rt_core_dict_canon_key(key);
+    uint64_t h = rt_core_dict_hash(d, ck, 1);
+    /* Resize at 70% load (live + tombstones), but probe first so overwriting an
+     * existing key at the 70% boundary updates in place without resizing. */
     if ((d->len + d->tombstones + 1) * 10 > d->cap * 7) {
+        if (d->len > 0) {
+            int64_t pre_mask = d->cap - 1;
+            int64_t pre_idx = (int64_t)(h & (uint64_t)pre_mask);
+            for (int64_t pre_probes = 0; pre_probes < d->cap; pre_probes++) {
+                RtCoreDictEntry* pe = &d->entries[pre_idx];
+                if (pe->occupied == 0) break;
+                if (pe->occupied == 1 && pe->hash == h && rt_core_dict_key_eq(pe->key, ck)) {
+                    pe->value = value;
+                    return 1;
+                }
+                pre_idx = (pre_idx + 1) & pre_mask;
+            }
+        }
         /* A delete-heavy workload (`d[k] = v; d.remove(k)` in a loop) drives
          * the load factor purely with TOMBSTONES while `len` stays tiny.
          * Doubling on that reclaims the tombstones but never gives them back,
@@ -15758,8 +15774,6 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
         }
         rt_core_dict_resize(d, next_cap);
     }
-    int64_t ck = rt_core_dict_canon_key(key);
-    uint64_t h = rt_core_dict_hash(d, ck, 1);
     int64_t mask = d->cap - 1;
     int64_t idx = (int64_t)(h & (uint64_t)mask);
     int64_t first_tomb = -1;

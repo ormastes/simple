@@ -870,66 +870,90 @@ class MustUseSourceScanState:
     me scan_line(line: text):
         # Preserve the scanner's historical leading trim exactly: spaces and
         # tabs are ignored, while every other character (including CR) stays.
-        # Indexing avoids a second growable character array for every line.
+        # Byte-level indexing avoids per-character heap string allocations.
+        val line_blen: i64 = line.byte_len()
         var trim_start: i64 = 0
-        while trim_start < line.len() and (line[trim_start] == " " or line[trim_start] == "\t"):
+        while trim_start < line_blen:
+            val tb: i64 = line.byte_at(trim_start) as i64
+            if tb != 32 and tb != 9:
+                break
             trim_start = trim_start + 1
-        val trimmed = line[trim_start:]
+        val trimmed = if trim_start == 0: line else: line.substring(trim_start, line_blen)
+        val t_blen: i64 = trimmed.byte_len()
         # Annotation lines may add one pending action while preserving another
         # (for example, @must_use followed by @cfg).  Keep annotation
         # consumption separate from the generic intervening-code cancellation
         # below so a non-comment annotation never cancels itself.
         var annotation_consumed: bool = false
-        # Check for @profile(critical)
-        if trimmed.starts_with("# @profile(critical)"):
-            annotation_consumed = true
-            must_use_critical_mode = true
-        # Check for @tailrec annotation — marks function for tail-call optimization
-        if trimmed.starts_with("# @tailrec"):
-            annotation_consumed = true
-            self.pending_init = false  # @tailrec isn't @init
-            self.pending_teardown = false
-            # Simply note the next fn as tailrec-annotated for warning purposes
+        val first_b: i64 = if t_blen > 0: trimmed.byte_at(0) as i64 else: 0
+        if first_b == 35 and t_blen >= 7 and (trimmed.byte_at(1) as i64) == 32 and (trimmed.byte_at(2) as i64) == 64:
+            # Check for @profile(critical)
+            if trimmed.starts_with("# @profile(critical)"):
+                annotation_consumed = true
+                must_use_critical_mode = true
+            # Check for @tailrec annotation — marks function for tail-call optimization
+            if trimmed.starts_with("# @tailrec"):
+                annotation_consumed = true
+                self.pending_init = false  # @tailrec isn't @init
+                self.pending_teardown = false
+                # Simply note the next fn as tailrec-annotated for warning purposes
 
-        # Check for @init annotation
-        if trimmed.starts_with("# @init"):
-            annotation_consumed = true
-            self.pending_init = true
-        # Check for @teardown annotation
-        if trimmed.starts_with("# @teardown"):
-            annotation_consumed = true
-            self.pending_teardown = true
-        # Check for @when(condition) conditional compilation (comment form: backward compat)
-        if trimmed.starts_with("# @when("):
-            annotation_consumed = true
-            # Extract condition: "# @when(condition)"
-            var when_cond_chars: [text] = []
-            var wci: i64 = 8
-            for _wc in trimmed:
-                if wci >= trimmed.len(): break
-                val wch = trimmed[wci]
-                if wch == ")": break
-                when_cond_chars.push(wch)
-                wci = wci + 1
-            val when_cond = when_cond_chars.join("")
-            self.pending_when = when_cond
+            # Check for @init annotation
+            if trimmed.starts_with("# @init"):
+                annotation_consumed = true
+                self.pending_init = true
+            # Check for @teardown annotation
+            if trimmed.starts_with("# @teardown"):
+                annotation_consumed = true
+                self.pending_teardown = true
+            # Check for @when(condition) conditional compilation (comment form: backward compat)
+            if trimmed.starts_with("# @when("):
+                annotation_consumed = true
+                # Extract condition: "# @when(condition)"
+                var wci: i64 = 8
+                while wci < t_blen and (trimmed.byte_at(wci) as i64) != 41:
+                    wci = wci + 1
+                self.pending_when = trimmed.substring(8, wci)
+            # Check for @must_use
+            if trimmed.starts_with("# @must_use"):
+                annotation_consumed = true
+                self.pending_must_use = true
+                # Extract reason from @must_use("reason")
+                self.pending_reason = ""
+                if trimmed.contains("(\""):
+                    # Find text between (" and ")
+                    var in_reason: bool = false
+                    var reason_chars: [text] = []
+                    var ri: i64 = 0
+                    while ri < t_blen:
+                        if in_reason:
+                            val r_start = ri
+                            while ri < t_blen and (trimmed.byte_at(ri) as i64) != 34:
+                                ri = ri + 1
+                            if ri > r_start:
+                                reason_chars.push(trimmed.substring(r_start, ri))
+                            if ri < t_blen:
+                                in_reason = false
+                        elif ri + 1 < t_blen and (trimmed.byte_at(ri) as i64) == 40 and (trimmed.byte_at(ri + 1) as i64) == 34:
+                            in_reason = true
+                            ri = ri + 1
+                        ri = ri + 1
+                    self.pending_reason = reason_chars.join("")
         # Check for @cfg(condition) — new proper syntax (no # prefix)
-        if trimmed.starts_with("@cfg("):
+        if first_b == 64 and t_blen >= 5 and trimmed.starts_with("@cfg("):
             annotation_consumed = true
-            var cfg_chars: [text] = []
             var cci: i64 = 5
             var cfg_depth: i64 = 1
-            for _cc in trimmed:
-                if cci >= trimmed.len(): break
-                val cch = trimmed[cci]
-                if cch == "(":
+            while cci < t_blen:
+                val cb: i64 = trimmed.byte_at(cci) as i64
+                if cb == 40:
                     cfg_depth = cfg_depth + 1
-                if cch == ")":
+                elif cb == 41:
                     cfg_depth = cfg_depth - 1
-                    if cfg_depth == 0: break
-                cfg_chars.push(cch)
+                    if cfg_depth == 0:
+                        break
                 cci = cci + 1
-            var cfg_cond = cfg_chars.join("").trim()
+            var cfg_cond = trimmed.substring(5, cci).trim()
             # Convert @cfg("key", "value") to key=value form
             if cfg_cond.contains(","):
                 val cfg_parts = cfg_cond.split(",")
@@ -937,52 +961,25 @@ class MustUseSourceScanState:
                     var cfg_key = cfg_parts[0].trim()
                     var cfg_val = cfg_parts[1].trim()
                     # Strip quotes
-                    if cfg_key.len() >= 2 and cfg_key.starts_with("\"") and cfg_key.ends_with("\""):
-                        cfg_key = cfg_key[1:cfg_key.len() - 1]
-                    if cfg_val.len() >= 2 and cfg_val.starts_with("\"") and cfg_val.ends_with("\""):
-                        cfg_val = cfg_val[1:cfg_val.len() - 1]
+                    val k_blen = cfg_key.byte_len()
+                    if k_blen >= 2 and (cfg_key.byte_at(0) as i64) == 34 and (cfg_key.byte_at(k_blen - 1) as i64) == 34:
+                        cfg_key = cfg_key.substring(1, k_blen - 1)
+                    val v_blen = cfg_val.byte_len()
+                    if v_blen >= 2 and (cfg_val.byte_at(0) as i64) == 34 and (cfg_val.byte_at(v_blen - 1) as i64) == 34:
+                        cfg_val = cfg_val.substring(1, v_blen - 1)
                     cfg_cond = "{cfg_key}={cfg_val}"
             self.pending_when = cfg_cond
-        # Check for @must_use
-        if trimmed.starts_with("# @must_use"):
-            annotation_consumed = true
-            self.pending_must_use = true
-            # Extract reason from @must_use("reason")
-            self.pending_reason = ""
-            if trimmed.contains("(\""):
-                # Find text between (" and ")
-                var in_reason: bool = false
-                var reason_chars: [text] = []
-                var ri: i64 = 0
-                for _rc in trimmed:
-                    if ri >= trimmed.len(): break
-                    if in_reason:
-                        val rc2 = trimmed[ri]
-                        if rc2 == "\"":
-                            in_reason = false
-                        else:
-                            reason_chars.push(rc2)
-                    elif ri + 1 < trimmed.len():
-                        val rc3 = trimmed[ri]
-                        val rc4 = trimmed[ri + 1]
-                        if rc3 == "(" and rc4 == "\"":
-                            in_reason = true
-                            ri = ri + 1
-                    ri = ri + 1
-                self.pending_reason = reason_chars.join("")
         # Check if line declares a function (and we have a pending annotation)
         if self.pending_must_use:
             if trimmed.starts_with("fn "):
                 # Extract function name
-                var fname_chars: [text] = []
                 var fi: i64 = 3
-                for _fc in trimmed:
-                    if fi >= trimmed.len(): break
-                    val fc2 = trimmed[fi]
-                    if fc2 == "(" or fc2 == " " or fc2 == ":": break
-                    fname_chars.push(fc2)
+                while fi < t_blen:
+                    val fb: i64 = trimmed.byte_at(fi) as i64
+                    if fb == 40 or fb == 32 or fb == 58:
+                        break
                     fi = fi + 1
-                val fname = fname_chars.join("")
+                val fname = trimmed.substring(3, fi)
                 if fname != "":
                     must_use_register(fname, self.pending_reason)
                 self.pending_must_use = false
@@ -995,17 +992,16 @@ class MustUseSourceScanState:
         if self.pending_init or self.pending_teardown or self.pending_when != "":
             if trimmed.starts_with("fn ") or trimmed.starts_with("val ") or trimmed.starts_with("var "):
                 # Extract declaration name
-                var anno_fname_chars: [text] = []
-                var anno_fi: i64 = 3
+                var anno_start: i64 = 3
                 if trimmed.starts_with("val ") or trimmed.starts_with("var "):
-                    anno_fi = 4
-                for _afc in trimmed:
-                    if anno_fi >= trimmed.len(): break
-                    val afc2 = trimmed[anno_fi]
-                    if afc2 == "(" or afc2 == " " or afc2 == ":" or afc2 == "=": break
-                    anno_fname_chars.push(afc2)
+                    anno_start = 4
+                var anno_fi: i64 = anno_start
+                while anno_fi < t_blen:
+                    val ab: i64 = trimmed.byte_at(anno_fi) as i64
+                    if ab == 40 or ab == 32 or ab == 58 or ab == 61:
+                        break
                     anno_fi = anno_fi + 1
-                val anno_fname = anno_fname_chars.join("")
+                val anno_fname = trimmed.substring(anno_start, anno_fi)
                 if anno_fname != "":
                     if self.pending_init:
                         init_functions.push(anno_fname)
@@ -1030,6 +1026,18 @@ fn must_use_scan_source(source: text):
     mu_nexts = []
     must_use_critical_mode = false
 
+    # Fast-skip sources with no `@` or none of the scanned annotation markers.
+    if not source.contains("@"):
+        return
+    val has_marker = source.contains("@must_use") or
+        source.contains("@cfg(") or
+        source.contains("@init") or
+        source.contains("@teardown") or
+        source.contains("@when(") or
+        source.contains("@profile(critical)")
+    if not has_marker:
+        return
+
     var state = MustUseSourceScanState(
         pending_must_use: false,
         pending_reason: "",
@@ -1038,23 +1046,42 @@ fn must_use_scan_source(source: text):
         pending_when: ""
     )
 
-    # Stream one line buffer into the state machine. The old implementation
-    # retained a [text] containing every line until the scan completed, then
-    # allocated another [text] of characters just to remove leading whitespace.
-    # This keeps peak scratch proportional to the longest line instead of the
-    # entire source while preserving blank-line and final-line behavior.
+    # Stream one line slice into the state machine using byte offsets.
+    # Non-annotation lines with no pending state are skipped in-place with
+    # zero heap allocations, preserving blank-line, CRLF, and EOF behavior.
+    val src_blen: i64 = source.byte_len()
     var line_chars: [text] = []
-    var ci: i64 = 0
-    while ci < source.len():
-        val ch = source[ci]
-        if ch == "\n":
+    var pos: i64 = 0
+    while pos < src_blen:
+        val line_start = pos
+        var line_end = pos
+        while line_end < src_blen and (source.byte_at(line_end) as i64) != 10:
+            line_end = line_end + 1
+        pos = line_end + 1
+
+        var ltrim = line_start
+        while ltrim < line_end:
+            val lb: i64 = source.byte_at(ltrim) as i64
+            if lb != 32 and lb != 9:
+                break
+            ltrim = ltrim + 1
+        if ltrim >= line_end:
+            continue
+
+        val has_pending = state.pending_must_use or state.pending_init or state.pending_teardown or state.pending_when != ""
+        var relevant = has_pending
+        if not relevant:
+            val b0: i64 = source.byte_at(ltrim) as i64
+            if b0 == 35:
+                if ltrim + 2 < line_end and (source.byte_at(ltrim + 1) as i64) == 32 and (source.byte_at(ltrim + 2) as i64) == 64:
+                    relevant = true
+            elif b0 == 64:
+                if ltrim + 4 < line_end and (source.byte_at(ltrim + 1) as i64) == 99 and (source.byte_at(ltrim + 2) as i64) == 102 and (source.byte_at(ltrim + 3) as i64) == 103 and (source.byte_at(ltrim + 4) as i64) == 40:
+                    relevant = true
+        if relevant:
+            line_chars.push(source.substring(ltrim, line_end))
             state.scan_line(line_chars.join(""))
             line_chars = []
-        else:
-            line_chars.push(ch)
-        ci = ci + 1
-    if line_chars.len() > 0:
-        state.scan_line(line_chars.join(""))
 
 # ===== Struct Definition Table (Hash Map) =====
 # Maps struct name -> decl_id for constructor resolution

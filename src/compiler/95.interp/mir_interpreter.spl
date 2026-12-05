@@ -263,12 +263,12 @@ impl MirInterpreter:
         """
         if self.error_frames.len() == 0:
             return ""
-        var out = "Call stack:"
+        var parts: [text] = ["Call stack:"]
         var i = 0
         while i < self.error_frames.len():
-            out = out + "\n  #{i} {self.error_frames[i]}"
+            parts.push("\n  #{i} {self.error_frames[i]}")
             i = i + 1
-        out
+        parts.join("")
 
     me format_error(err: InterpError) -> text:
         """Format a runtime error together with its call stack section."""
@@ -302,12 +302,12 @@ impl MirInterpreter:
             self.locals[lid] = value
         elif self.array_slots.contains(lid):
             val slot = self.array_slots[lid]
-            var elements = self.runtime_arrays[slot[0]]
-            if slot[1] < 0 or slot[1] >= elements.len():
+            val arr_handle = slot[0]
+            val arr_idx = slot[1]
+            if arr_idx < 0 or arr_idx >= self.runtime_arrays[arr_handle].len():
                 self.last_error = Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: invalid element address"))
                 return
-            elements[slot[1]] = value
-            self.runtime_arrays[slot[0]] = elements
+            self.runtime_arrays[arr_handle][arr_idx] = value
         elif self.heap_cells.contains(lid):
             self.heap_cells[lid] = value
         else:
@@ -638,11 +638,10 @@ impl MirInterpreter:
                 val base_val = self.get_operand(base)
                 val val_to_set = self.get_operand(value)
                 if self.runtime_arrays.contains(base_val):
-                    val elements = self.runtime_arrays[base_val]
-                    if field < 0 or field >= elements.len():
+                    if field < 0 or field >= self.runtime_arrays[base_val].len():
                         return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: field {field}"))
-                    val result = self._dispatch_runtime_call("rt_array_set", [base_val, field, val_to_set])
-                    return result[1]
+                    self.runtime_arrays[base_val][field] = val_to_set
+                    return None
                 val field_addr = base_val + (field * 8)
                 val slot = LocalId(id: field_addr)
                 self.set_local(slot, val_to_set)
@@ -1266,18 +1265,16 @@ impl MirInterpreter:
                 # These are the known ABI's failure values, not an unresolved
                 # call fallback: get returns tagged nil, length/status return 0.
                 return (Some(if name == "rt_array_get": 3 else: 0), None)
-            var elements = self.runtime_arrays[handle]
-            if name == "rt_array_len": return (Some(elements.len()), None)
             if name == "rt_array_push":
-                elements.push(args[1])
-                self.runtime_arrays[handle] = elements
+                self.runtime_arrays[handle].push(args[1])
                 return (Some(1), None)
-            val index = if args[1] < 0: elements.len() + args[1] else: args[1]
-            if index < 0 or index >= elements.len():
+            val arr_len = self.runtime_arrays[handle].len()
+            if name == "rt_array_len": return (Some(arr_len), None)
+            val index = if args[1] < 0: arr_len + args[1] else: args[1]
+            if index < 0 or index >= arr_len:
                 return (Some(if name == "rt_array_get": 3 else: 0), None)
-            if name == "rt_array_get": return (Some(elements[index]), None)
-            elements[index] = args[2]
-            self.runtime_arrays[handle] = elements
+            if name == "rt_array_get": return (Some(self.runtime_arrays[handle][index]), None)
+            self.runtime_arrays[handle][index] = args[2]
             return (Some(1), None)
         # Only the exact supported async names reach this helper: dispatch
         # validates authority and arity before invoking the runtime bridge.
@@ -1309,8 +1306,10 @@ impl MirInterpreter:
         val n = self.frame_dense_locals_pool.len()
         if n == 0:
             return []
-        val arr = self.frame_dense_locals_pool[n - 1]
+        var arr = self.frame_dense_locals_pool[n - 1]
         self.frame_dense_locals_pool.pop()
+        if arr.len() > 0:
+            arr.clear()
         arr
 
     me _take_frame_dense_locals_set() -> [bool]:
@@ -1319,10 +1318,8 @@ impl MirInterpreter:
             return []
         var arr = self.frame_dense_locals_set_pool[n - 1]
         self.frame_dense_locals_set_pool.pop()
-        var i = 0
-        while i < arr.len():
-            arr[i] = false
-            i = i + 1
+        if arr.len() > 0:
+            arr.clear()
         arr
 
     me _take_frame_dense_block_slots() -> [i64]:
@@ -1331,10 +1328,8 @@ impl MirInterpreter:
             return []
         var arr = self.frame_dense_block_slots_pool[n - 1]
         self.frame_dense_block_slots_pool.pop()
-        var i = 0
-        while i < arr.len():
-            arr[i] = -1
-            i = i + 1
+        if arr.len() > 0:
+            arr.clear()
         arr
 
     me _take_frame_dense_blocks_list() -> [MirBlock]:
@@ -1343,28 +1338,50 @@ impl MirInterpreter:
             return []
         var arr = self.frame_dense_blocks_list_pool[n - 1]
         self.frame_dense_blocks_list_pool.pop()
-        while arr.len() > 0:
-            arr.pop()
+        if arr.len() > 0:
+            arr.clear()
         arr
 
     me _release_frame_dicts(locals_dict: {i64: i64}, blocks_dict: {i64: MirBlock}):
         """Return a finished inner frame's dicts to the bounded pool (max 128 each).
-        Pool exhaustion is safe: over-limit dicts are simply dropped."""
-        if self.frame_locals_pool.len() < 128:
-            self.frame_locals_pool.push(locals_dict)
-        if self.frame_blocks_pool.len() < 128:
-            self.frame_blocks_pool.push(blocks_dict)
+        Clears non-empty dicts on release so dead MirBlock graphs are never retained,
+        and drops oversized dicts so huge frames do not bloat the pool."""
+        if self.frame_locals_pool.len() < 128 and locals_dict.len() <= 256:
+            var ld = locals_dict
+            if ld.len() > 0:
+                ld.clear()
+            self.frame_locals_pool.push(ld)
+        if self.frame_blocks_pool.len() < 128 and blocks_dict.len() <= 128:
+            var bd = blocks_dict
+            if bd.len() > 0:
+                bd.clear()
+            self.frame_blocks_pool.push(bd)
 
     me _release_frame_dense(dl: [i64], dls: [bool], dbs: [i64], dbl: [MirBlock]):
-        """Return finished inner dense-frame arrays to the bounded pool (max 128 each)."""
-        if self.frame_dense_locals_pool.len() < 128:
-            self.frame_dense_locals_pool.push(dl)
-        if self.frame_dense_locals_set_pool.len() < 128:
-            self.frame_dense_locals_set_pool.push(dls)
-        if self.frame_dense_block_slots_pool.len() < 128:
-            self.frame_dense_block_slots_pool.push(dbs)
-        if self.frame_dense_blocks_list_pool.len() < 128:
-            self.frame_dense_blocks_list_pool.push(dbl)
+        """Return finished inner dense-frame arrays to the bounded pool (max 128 each).
+        Clears in O(1) on release to drop dead MirBlock references immediately and
+        avoid O(high_water_mark) per-call zeroing on small callees after large frames."""
+        if dl.len() <= 512 and dls.len() <= 512:
+            if self.frame_dense_locals_pool.len() < 128:
+                var dl_buf = dl
+                if dl_buf.len() > 0:
+                    dl_buf.clear()
+                self.frame_dense_locals_pool.push(dl_buf)
+            if self.frame_dense_locals_set_pool.len() < 128:
+                var dls_buf = dls
+                if dls_buf.len() > 0:
+                    dls_buf.clear()
+                self.frame_dense_locals_set_pool.push(dls_buf)
+        if self.frame_dense_block_slots_pool.len() < 128 and dbs.len() <= 256:
+            var dbs_buf = dbs
+            if dbs_buf.len() > 0:
+                dbs_buf.clear()
+            self.frame_dense_block_slots_pool.push(dbs_buf)
+        if self.frame_dense_blocks_list_pool.len() < 128 and dbl.len() <= 256:
+            var dbl_buf = dbl
+            if dbl_buf.len() > 0:
+                dbl_buf.clear()
+            self.frame_dense_blocks_list_pool.push(dbl_buf)
 
     me _call_function(callee: MirFunction, args: [MirOperand]) -> (i64?, InterpError?):
         """Call a function by saving state, executing, and restoring."""

@@ -17,7 +17,7 @@
 #   BIP-0058, BIP-0032
 #
 use std.crypto.sha256.{sha256_bytes}
-use std.common.encoding.utf8.{char_from_code}
+use std.common.text_bytes.{bytes_to_text}
 
 # ============================================================================
 # Public types
@@ -37,9 +37,8 @@ fn _b58_alphabet_ord(pos: i64) -> i64:
     """Return the ASCII ordinal of alphabet[pos] (0..57).
     reason: positional base58 alphabet lookup"""
     # Alphabet: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
-    # Stored as a table of ordinals to avoid text indexing complexity.
     val a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    a[pos].ord()
+    a.byte_at(pos)
 
 fn _b58_alpha_index_ord(char_ord: i64) -> i64:
     """Return base58 alphabet index of character with ASCII value char_ord,
@@ -108,75 +107,52 @@ pub fn base58_encode(input: [u8]) -> text:
 
     # Count leading zero bytes
     var lzb = 0
-    var i = 0
-    var counting = true
-    while counting and i < n:
-        if (input[i].to_i64() & 0xFF) == 0:
-            lzb = lzb + 1
-            i = i + 1
-        else:
-            counting = false
+    while lzb < n and (input[lzb].to_i64() & 0xFF) == 0:
+        lzb = lzb + 1
 
-    # Copy input to an [i64] array for in-place indexed assignment (was an
-    # untyped `list` -- retyped to match `_b58_list_all_zero`'s now-`[i64]`
-    # parameter; see that function's docstring for why).
-    var work: [i64] = []
+    if lzb == n:
+        var zeros: [u8] = [49u8; lzb]
+        return bytes_to_text(zeros)
+
+    # Copy only the non-zero suffix into a pre-sized [i64] work buffer.
+    val rem_len = n - lzb
+    var work: [i64] = [0; rem_len]
     var j = 0
-    while j < n:
-        work.push(input[j].to_i64() & 0xFF)
+    while j < rem_len:
+        work[j] = input[lzb + j].to_i64() & 0xFF
         j = j + 1
 
-    # Collect base58 digits (LSB first) by repeated divmod-58 on byte array.
-    # One pass: walk MSB→LSB with carry = (carry*256 + byte[k]) divmod 58;
-    # quotient replaces byte[k], remainder is the next carry.
-    var digits = []
-    var all_done = false
-    while not all_done:
-        if _b58_list_all_zero(work):
-            all_done = true
-        else:
-            var carry: i64 = 0
-            var k = 0
-            while k < work.len():
-                val x = carry * 256 + (work[k] & 0xFF)
-                work[k] = x / 58
-                carry = x % 58
-                k = k + 1
-            digits.push(carry)
+    # Collect base58 digits (LSB first) by repeated divmod-58 on work[first_nonzero..rem_len].
+    # log(256)/log(58) ~= 1.3657, so rem_len * 138 / 100 + 2 strictly bounds output digits.
+    val max_digits = rem_len * 138 / 100 + 2
+    var digits: [i64] = [0; max_digits]
+    var num_digits = 0
+    var first_nonzero = 0
+    while first_nonzero < rem_len:
+        var carry: i64 = 0
+        var k = first_nonzero
+        while k < rem_len:
+            val x = carry * 256 + work[k]
+            work[k] = x / 58
+            carry = x % 58
+            k = k + 1
+        digits[num_digits] = carry
+        num_digits = num_digits + 1
+        while first_nonzero < rem_len and work[first_nonzero] == 0:
+            first_nonzero = first_nonzero + 1
 
-    # Build result: leading '1's for zero bytes, then digits MSB-first
-    var result = ""
-    var z = 0
-    while z < lzb:
-        result = result + "1"
-        z = z + 1
-
-    # Append digits in reverse (they were collected LSB-first)
-    var d = digits.len() - 1
+    # Single-pass ASCII [u8] output: pre-filled with '1' (49) for leading zero bytes.
+    val alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    val total_len = lzb + num_digits
+    var out_bytes: [u8] = [49u8; total_len]
+    var d = num_digits - 1
+    var out_pos = lzb
     while d >= 0:
-        val alpha_ord = _b58_alphabet_ord(digits[d])
-        # char_from_code, not `.chr()` -- `.chr()` is implemented only in
-        # the tree-walking interpreter's method dispatch
-        # (interpreter_method/primitives.rs), not in the JIT/native
-        # codegen path, so it crashes ("Function 'i64.chr' not found")
-        # under this engine's DEFAULT execution mode and only works when
-        # SIMPLE_EXECUTION_MODE=interpret is forced (verified directly:
-        # identical `65.chr()` fails under the default engine, succeeds
-        # under forced interpret). Not a receiver-typing/erased-receiver
-        # issue -- confirmed by testing an i64 literal, a typed local, a
-        # function-result local, and a direct call-site receiver, all four
-        # shapes fail identically under the default engine and all four
-        # succeed identically under forced interpret. char_from_code is
-        # documented as "byte value (0-255) to a single-byte text
-        # character" (not a general Unicode codepoint converter -- it
-        # returns U+FFFD for 128-255), but base58's alphabet is entirely
-        # ASCII 49-122 (digits/letters), well within char_from_code's
-        # correct range -- verified directly for the alphabet's own
-        # endpoints (49='1', 122='z').
-        result = result + char_from_code(alpha_ord)
+        out_bytes[out_pos] = alphabet.byte_at(digits[d]).to_u8()
+        out_pos = out_pos + 1
         d = d - 1
 
-    result
+    bytes_to_text(out_bytes)
 
 # ============================================================================
 # Base58 decode
@@ -186,112 +162,53 @@ fn base58_decode(input: text) -> Result<[u8], Base58Error>:
     """Decode a base58-encoded string to a byte array.
     Returns Err(InvalidChar) if any character is not in the alphabet.
     reason: positional base58 decode"""
-    val n = input.len()
+    val n = input.byte_len()
 
     if n == 0:
         return Ok([])
 
-    # Count leading '1' characters (ordinal 49)
+    # Count leading '1' characters (ASCII 49)
     var lz1: i64 = 0
-    var i: i64 = 0
-    var counting_ones = true
-    while counting_ones and i < n:
-        if input[i].ord() == 49:
-            lz1 = lz1 + 1
-            i = i + 1
-        else:
-            counting_ones = false
+    while lz1 < n and input.byte_at(lz1) == 49:
+        lz1 = lz1 + 1
 
-    # Validate remaining chars and build index array
-    var indices = []
+    if lz1 == n:
+        var zeros: [u8] = [0u8; lz1]
+        return Ok(zeros)
+
+    # Pre-sized LSB-first [i64] work buffer (never pushed to or reassigned inside the loop).
+    # log(58)/log(256) ~= 0.73225, so rem * 733 / 1000 + 2 strictly bounds output bytes.
+    val rem = n - lz1
+    val max_bytes = rem * 733 / 1000 + 2
+    var work: [i64] = [0; max_bytes]
+    var used_len: i64 = 0
+
     var k: i64 = lz1
     while k < n:
-        val char_ord = input[k].ord()
-        val idx = _b58_alpha_index_ord(char_ord)
+        val idx = _b58_alpha_index_ord(input.byte_at(k))
         if idx == -1:
             return Err(Base58Error.InvalidChar)
-        indices.push(idx)
-        k = k + 1
-
-    # Build big-endian byte buffer from base58 digits.
-    # For each digit: multiply entire work buffer by 58 and add digit.
-    # work is an untyped list; each element is 0..255.
-    #
-    # Stored LSB-first (work[0] = least-significant byte). Two distinct
-    # default-engine (JIT/native codegen) miscompiles were root-caused here
-    # (both dodged by this rewrite; interpreter is unaffected by either --
-    # see doc/08_tracking/bug/base58_decode_reversed_polarity_rootcause_2026-07-29.md
-    # for the full 20-variant shrink):
-    #
-    # 1. A `var` first assigned an EMPTY list literal (`var work = []`) gets
-    #    a representation locked in at that first assignment; if the SAME
-    #    variable is later reassigned wholesale to a different, non-empty
-    #    list object (the original MSB-first version of this code did
-    #    exactly that to prepend a new leading byte: `work = new_work`),
-    #    every subsequent bracket-index read through `work` silently
-    #    applies a spurious `<<3` shift (digit 5 reads back as 40; 57 as
-    #    (57<<3) mod 256 = 200). Avoided: `work` is never reassigned to a
-    #    different list object anywhere below, only appended/index-written.
-    #
-    # 2. Independently, growing a list via `.push()` (triggering a backing-
-    #    store reallocation) in one iteration of an enclosing `while` loop,
-    #    then index-reading/writing that SAME list in a LATER iteration of
-    #    that loop, reads back garbage (not simply mis-shifted -- a stale
-    #    base-pointer/spill-slot artifact; e.g. two digit=57 passes through
-    #    the per-digit loop gave [137,103] instead of [35,13]). This is the
-    #    coordinator-named "loop-carried variable spill/clobber" / native
-    #    tuple-spill family. Avoided below by pre-sizing `work` to a safe
-    #    upper bound BEFORE the per-digit loop starts (via a separate, non-
-    #    loop-carried pure-push pre-loop -- proven safe in isolation), so
-    #    the per-digit loop performs ONLY in-place index reads/writes and
-    #    never calls `.push()` -- no reallocation ever happens while the
-    #    per-digit loop is live.
-    #
-    # Upper bound: n base58 digits represent a value < 58^n, needing at most
-    # ceil(n * log2(58)/8) ~= ceil(n*0.733) bytes in base 256 -- `n + 1`
-    # bytes is always comfortably sufficient. Unused high-order (most
-    # significant) slots stay 0 and are trimmed when emitting the result.
-    var work = []
-    var pre = 0
-    val max_bytes = indices.len() + 1
-    while pre < max_bytes:
-        work.push(0)
-        pre = pre + 1
-
-    var di = 0
-    while di < indices.len():
-        val digit = indices[di]
-        # Multiply by 58 and add digit (carry propagates LSB->MSB, i.e.
-        # increasing index, since work is stored LSB-first here). `work` is
-        # already fully pre-sized to max_bytes, so this loop only ever
-        # index-reads/writes -- it never calls `.push()`.
-        var carry: i64 = digit
+        var carry: i64 = idx
         var wi: i64 = 0
-        while wi < work.len():
+        while wi < used_len:
             val x = work[wi] * 58 + carry
             work[wi] = x & 0xFF
-            carry = x / 256
+            carry = x >> 8
             wi = wi + 1
-        di = di + 1
+        while carry > 0:
+            work[used_len] = carry & 0xFF
+            carry = carry >> 8
+            used_len = used_len + 1
+        k = k + 1
 
-    # Find the highest used (nonzero, or within the pre-sized range) byte:
-    # trim unused high-order pre-allocated zero slots that real carry
-    # propagation never reached.
-    var used_len = work.len()
-    while used_len > 0 and (work[used_len - 1] & 0xFF) == 0:
-        used_len = used_len - 1
-
-    # Build result: lz1 zero bytes + work bytes emitted MSB-first (work is
-    # stored LSB-first, so walk it backwards down to used_len).
-    var result: [u8] = []
-    var z = 0
-    while z < lz1:
-        result.push(0)
-        z = z + 1
+    # Build result: lz1 leading zero bytes + work bytes emitted MSB-first.
+    val total_out = lz1 + used_len
+    var result: [u8] = [0u8; total_out]
+    var out_i = lz1
     var wi2 = used_len - 1
     while wi2 >= 0:
-        val wv: i64 = work[wi2]
-        result.push(wv.to_u8())
+        result[out_i] = work[wi2].to_u8()
+        out_i = out_i + 1
         wi2 = wi2 - 1
 
     Ok(result)
@@ -305,12 +222,7 @@ fn _b58_double_sha256_first4(data: [u8]) -> [u8]:
     reason: positional base58check checksum"""
     val h1: [u8] = sha256_bytes(data)
     val h2: [u8] = sha256_bytes(h1)
-    var result: [u8] = []
-    result.push(h2[0])
-    result.push(h2[1])
-    result.push(h2[2])
-    result.push(h2[3])
-    result
+    [h2[0], h2[1], h2[2], h2[3]]
 
 # ============================================================================
 # Base58Check encode/decode
@@ -320,27 +232,28 @@ fn base58check_encode(payload: [u8], version: i64) -> text:
     """Encode payload with version byte using Base58Check.
     prefix = [version] || payload; appends 4-byte double-SHA256 checksum.
     reason: positional base58check encode"""
+    val plen = payload.len()
     # Build prefix = [version_byte] || payload
-    var prefix: [u8] = []
-    prefix.push(version & 0xFF)
+    var prefix: [u8] = [0u8; plen + 1]
+    prefix[0] = (version & 0xFF).to_u8()
     var i = 0
-    while i < payload.len():
-        prefix.push(payload[i])
+    while i < plen:
+        prefix[i + 1] = payload[i]
         i = i + 1
 
     # Compute checksum: first 4 bytes of SHA256(SHA256(prefix))
     val checksum = _b58_double_sha256_first4(prefix)
 
     # Build full = prefix || checksum
-    var full: [u8] = []
+    var full: [u8] = [0u8; plen + 5]
     var j = 0
-    while j < prefix.len():
-        full.push(prefix[j])
+    while j < plen + 1:
+        full[j] = prefix[j]
         j = j + 1
-    var kk = 0
-    while kk < checksum.len():
-        full.push(checksum[kk])
-        kk = kk + 1
+    full[plen + 1] = checksum[0]
+    full[plen + 2] = checksum[1]
+    full[plen + 3] = checksum[2]
+    full[plen + 4] = checksum[3]
 
     base58_encode(full)
 
@@ -355,43 +268,37 @@ fn base58check_decode(input: text) -> Result<(i64, [u8]), Base58Error>:
     if not r.is_ok():
         return Err(r.unwrap_err())
     val bytes = r.unwrap()
-    if bytes.len() < 5:
+    val total = bytes.len()
+    if total < 5:
         return Err(Base58Error.TooShort)
 
-    val total = bytes.len()
     val prefix_len = total - 4
 
-    # Extract prefix and expected checksum
-    var prefix: [u8] = []
+    # Extract prefix
+    var prefix: [u8] = [0u8; prefix_len]
     var pi = 0
     while pi < prefix_len:
-        prefix.push(bytes[pi])
+        prefix[pi] = bytes[pi]
         pi = pi + 1
-
-    var expected_cs: [u8] = []
-    var ci = prefix_len
-    while ci < total:
-        expected_cs.push(bytes[ci])
-        ci = ci + 1
 
     # Compute actual checksum
     val actual_cs = _b58_double_sha256_first4(prefix)
 
-    # Compare all 4 checksum bytes
-    if (expected_cs[0].to_i64() & 0xFF) != (actual_cs[0].to_i64() & 0xFF):
+    # Compare all 4 checksum bytes directly against bytes[prefix_len..total]
+    if (bytes[prefix_len].to_i64() & 0xFF) != (actual_cs[0].to_i64() & 0xFF):
         return Err(Base58Error.InvalidChecksum)
-    if (expected_cs[1].to_i64() & 0xFF) != (actual_cs[1].to_i64() & 0xFF):
+    if (bytes[prefix_len + 1].to_i64() & 0xFF) != (actual_cs[1].to_i64() & 0xFF):
         return Err(Base58Error.InvalidChecksum)
-    if (expected_cs[2].to_i64() & 0xFF) != (actual_cs[2].to_i64() & 0xFF):
+    if (bytes[prefix_len + 2].to_i64() & 0xFF) != (actual_cs[2].to_i64() & 0xFF):
         return Err(Base58Error.InvalidChecksum)
-    if (expected_cs[3].to_i64() & 0xFF) != (actual_cs[3].to_i64() & 0xFF):
+    if (bytes[prefix_len + 3].to_i64() & 0xFF) != (actual_cs[3].to_i64() & 0xFF):
         return Err(Base58Error.InvalidChecksum)
 
     val version = prefix[0].to_i64() & 0xFF
-    var payload_out: [u8] = []
+    var payload_out: [u8] = [0u8; prefix_len - 1]
     var xi = 1
-    while xi < prefix.len():
-        payload_out.push(prefix[xi])
+    while xi < prefix_len:
+        payload_out[xi - 1] = prefix[xi]
         xi = xi + 1
 
     Ok((version, payload_out))

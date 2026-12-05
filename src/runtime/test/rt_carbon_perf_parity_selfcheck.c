@@ -39,6 +39,12 @@ extern int64_t   rt_dict_get(int64_t dict, int64_t key);
 extern int64_t   rt_dict_get_i64_raw(int64_t dict, int64_t key);
 extern int64_t   rt_dict_keys(int64_t dict);
 extern int64_t   rt_dict_values(int64_t dict);
+extern int64_t   rt_dict_len(int64_t dict);
+extern int8_t    rt_dict_remove(int64_t dict, int64_t key);
+extern int64_t   rt_dict_scope_read_bound_v1(void);
+extern int64_t   rt_dict_scope_read_owner_v1(int64_t dict, int64_t fuel);
+extern int64_t   rt_dict_scope_read_epoch_v1(int64_t dict, int64_t owner, int64_t fuel);
+extern int64_t   rt_dict_scope_read_meta_v1(int64_t dict, int64_t owner, int64_t epoch, int64_t field, int64_t fuel);
 extern int64_t   rt_dict_free_deep(int64_t dict);
 extern int64_t   rt_string_new(const uint8_t* bytes, uint64_t len);
 extern int64_t   rt_string_len(int64_t s);
@@ -166,6 +172,83 @@ int main(void) {
         assert(memcmp(rt_string_data(out), "carbon_dod", 10) == 0);
     }
 
-    puts("PASS rt_carbon_perf_parity_selfcheck (6/6 groups)");
+    /* 7. RT-05: overwrites at 70% load boundary update in-place without resizing */
+    {
+        int64_t fuel = rt_dict_scope_read_bound_v1();
+        if (fuel < 64) fuel = 64;
+        fuel *= 4;
+
+        /* Case A: cap = 8, 5 live keys (50 <= 56, next new key crosses 70%) */
+        int64_t d = rt_dict_new(0);
+        int64_t owner = rt_dict_scope_read_owner_v1(d, fuel);
+        assert(owner > 0);
+        for (int i = 0; i < 5; i++) {
+            assert(rt_dict_set_i64_raw(d, i, ((int64_t)(i + 1)) << 3) == 1);
+        }
+        int64_t ep0 = rt_dict_scope_read_epoch_v1(d, owner, fuel);
+        int64_t cap0 = rt_dict_scope_read_meta_v1(d, owner, ep0, 2, fuel);
+        int64_t backing0 = rt_dict_scope_read_meta_v1(d, owner, ep0, 4, fuel);
+        assert(cap0 == 8 && backing0 == 1);
+
+        /* Overwrite all 5 existing keys repeatedly: cap and backing must NOT change */
+        for (int round = 1; round <= 10; round++) {
+            for (int i = 0; i < 5; i++) {
+                assert(rt_dict_set_i64_raw(d, i, ((int64_t)(round * 100 + i)) << 3) == 1);
+            }
+        }
+        int64_t ep1 = rt_dict_scope_read_epoch_v1(d, owner, fuel);
+        int64_t cap1 = rt_dict_scope_read_meta_v1(d, owner, ep1, 2, fuel);
+        int64_t backing1 = rt_dict_scope_read_meta_v1(d, owner, ep1, 4, fuel);
+        assert(cap1 == cap0 && backing1 == backing0);
+        assert(rt_dict_len(d) == 5);
+        for (int i = 0; i < 5; i++) {
+            assert((rt_dict_get_i64_raw(d, i) >> 3) == 1000 + i);
+        }
+        /* Insertion order must also be preserved */
+        SplArray* ks = (SplArray*)(uintptr_t)rt_dict_keys(d);
+        assert(rt_array_len(ks) == 5);
+        for (int i = 0; i < 5; i++) assert((rt_array_get(ks, i) >> 3) == i);
+        rt_array_free(ks);
+
+        /* Inserting a 6th distinct key DOES resize from 8 -> 16 */
+        assert(rt_dict_set_i64_raw(d, 5, 555LL << 3) == 1);
+        int64_t ep2 = rt_dict_scope_read_epoch_v1(d, owner, fuel);
+        int64_t cap2 = rt_dict_scope_read_meta_v1(d, owner, ep2, 2, fuel);
+        int64_t backing2 = rt_dict_scope_read_meta_v1(d, owner, ep2, 4, fuel);
+        assert(cap2 == 16 && backing2 == backing1 + 1);
+        assert(rt_dict_len(d) == 6);
+
+        /* Case B: cap = 16 with tombstones right at 70% (11 slots occupied: 6 live + 5 tombstones) */
+        for (int i = 6; i < 11; i++) assert(rt_dict_set_i64_raw(d, i, ((int64_t)i) << 3) == 1);
+        for (int i = 6; i < 11; i++) assert(rt_dict_remove(d, ((int64_t)i) << 3) == 1);
+        int64_t ep3 = rt_dict_scope_read_epoch_v1(d, owner, fuel);
+        int64_t cap3 = rt_dict_scope_read_meta_v1(d, owner, ep3, 2, fuel);
+        int64_t backing3 = rt_dict_scope_read_meta_v1(d, owner, ep3, 4, fuel);
+        assert(cap3 == 16 && rt_dict_len(d) == 6);
+
+        /* Overwriting existing live keys must not rehash/resize despite tombstones */
+        for (int i = 0; i < 6; i++) {
+            assert(rt_dict_set_i64_raw(d, i, ((int64_t)(2000 + i)) << 3) == 1);
+        }
+        int64_t ep4 = rt_dict_scope_read_epoch_v1(d, owner, fuel);
+        assert(rt_dict_scope_read_meta_v1(d, owner, ep4, 2, fuel) == cap3);
+        assert(rt_dict_scope_read_meta_v1(d, owner, ep4, 4, fuel) == backing3);
+        for (int i = 0; i < 6; i++) {
+            assert((rt_dict_get_i64_raw(d, i) >> 3) == 2000 + i);
+        }
+
+        /* Inserting a new key now crosses 70% and triggers resize, preserving all live entries */
+        assert(rt_dict_set_i64_raw(d, 99, 9999LL << 3) == 1);
+        int64_t ep5 = rt_dict_scope_read_epoch_v1(d, owner, fuel);
+        assert(rt_dict_scope_read_meta_v1(d, owner, ep5, 4, fuel) == backing3 + 1);
+        assert(rt_dict_len(d) == 7);
+        for (int i = 0; i < 6; i++) {
+            assert((rt_dict_get_i64_raw(d, i) >> 3) == 2000 + i);
+        }
+        assert((rt_dict_get_i64_raw(d, 99) >> 3) == 9999);
+        rt_dict_free_deep(d);
+    }
+
+    puts("PASS rt_carbon_perf_parity_selfcheck (7/7 groups)");
     return 0;
 }

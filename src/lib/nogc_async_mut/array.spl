@@ -140,56 +140,92 @@ fn array_drop_while<T>(arr: [T], predicate: fn(T) -> bool) -> [T]:
 fn array_sort_by<T>(arr: [T], comparator: fn(T, T) -> i64) -> [T]:
     """Sort array with custom comparator function.
     comparator(a, b) should return negative if a < b, 0 if equal, positive if a > b.
-    Uses quicksort (O(n log n) average case)."""
-    if arr.len() <= 1:
+    Uses stable bottom-up merge sort (O(n log n) worst-case)."""
+    val n = arr.len()
+    if n <= 1:
         return arr
 
-    # Use insertion sort for small arrays (faster due to low overhead)
-    if arr.len() < 10:
-        var sorted = []
-        for item in arr:
-            var inserted = false
-            var i = 0
-            while i < sorted.len() and not inserted:
-                if comparator(item, sorted[i]) < 0:
-                    val before = sorted[0:i]
-                    val after = sorted[i:]
-                    var combined = before
-                    combined.push(item)
-                    for a in after:
-                        combined.push(a)
-                    sorted = combined
-                    inserted = true
-                i = i + 1
-            if not inserted:
-                sorted.push(item)
-        return sorted
+    var work: [T] = []
+    var init_i = 0
+    while init_i < n:
+        work.push(arr[init_i])
+        init_i = init_i + 1
 
-    # Quicksort for larger arrays
-    val pivot = arr[arr.len() / 2]
-    var less = []
-    var equal = []
-    var greater = []
+    # Stable in-place insertion sort on runs of up to 8 elements
+    val run_size = 8
+    var start = 0
+    while start < n:
+        var end_idx = start + run_size
+        if end_idx > n:
+            end_idx = n
+        var i = start + 1
+        while i < end_idx:
+            val key = work[i]
+            var j = i
+            while j > start:
+                if comparator(key, work[j - 1]) < 0:
+                    work[j] = work[j - 1]
+                    j = j - 1
+                else:
+                    break
+            work[j] = key
+            i = i + 1
+        start = start + run_size
 
-    for item in arr:
-        val cmp = comparator(item, pivot)
-        if cmp < 0:
-            less.push(item)
-        elif cmp == 0:
-            equal.push(item)
-        else:
-            greater.push(item)
+    if n <= run_size:
+        return work
 
-    # Recursively sort and combine
-    val sorted_less = array_sort_by(less, comparator)
-    val sorted_greater = array_sort_by(greater, comparator)
+    # Bottom-up stable merge sort using a single reusable scratch buffer
+    var buf: [T] = []
+    var buf_i = 0
+    while buf_i < n:
+        buf.push(work[buf_i])
+        buf_i = buf_i + 1
 
-    var result = sorted_less
-    for e in equal:
-        result.push(e)
-    for g in sorted_greater:
-        result.push(g)
-    result
+    var src: [T] = work
+    var dst: [T] = buf
+    var width = run_size
+    while width < n:
+        var left = 0
+        while left < n:
+            var mid = left + width
+            if mid > n:
+                mid = n
+            var right = left + width * 2
+            if right > n:
+                right = n
+            if mid >= right or comparator(src[mid - 1], src[mid]) <= 0:
+                var ci = left
+                while ci < right:
+                    dst[ci] = src[ci]
+                    ci = ci + 1
+            else:
+                var li = left
+                var ri = mid
+                var out = left
+                while li < mid and ri < right:
+                    if comparator(src[li], src[ri]) <= 0:
+                        dst[out] = src[li]
+                        li = li + 1
+                    else:
+                        dst[out] = src[ri]
+                        ri = ri + 1
+                    out = out + 1
+                while li < mid:
+                    dst[out] = src[li]
+                    li = li + 1
+                    out = out + 1
+                while ri < right:
+                    dst[out] = src[ri]
+                    ri = ri + 1
+                    out = out + 1
+            left = right
+        val tmp: [T] = src
+        src = dst
+        dst = tmp
+        width = width * 2
+
+    src
 
 # ============================================================================
 # Grouping
@@ -373,13 +409,11 @@ fn array_take<T>(arr: [T], n: i64):
     Example:
         array_take([1, 2, 3, 4, 5], 3)  # [1, 2, 3]
     """
-    var result = []
-    val count = if n < arr.len(): n else: arr.len()
-    var i = 0
-    while i < count:
-        result.push(arr[i])
-        i = i + 1
-    result
+    val len = arr.len()
+    if n <= 0 or len == 0:
+        return []
+    val count = if n < len: n else: len
+    arr[0:count]
 
 fn array_drop<T>(arr: [T], n: i64) -> [T]:
     """Drop first n elements from array.
@@ -391,12 +425,7 @@ fn array_drop<T>(arr: [T], n: i64) -> [T]:
         return arr
     if n >= arr.len():
         return []
-    var result = []
-    var i = n
-    while i < arr.len():
-        result.push(arr[i])
-        i = i + 1
-    result
+    arr[n:]
 
 fn array_windows<T>(arr: [T], size: i64) -> [[T]]:
     """Create sliding windows of given size over the array.
@@ -404,17 +433,14 @@ fn array_windows<T>(arr: [T], size: i64) -> [[T]]:
     Example:
         array_windows([1, 2, 3, 4], 2)  # [[1, 2], [2, 3], [3, 4]]
     """
-    if size > arr.len() or size <= 0:
+    val len = arr.len()
+    if size > len or size <= 0:
         return []
     var result = []
+    val limit = len - size
     var i = 0
-    while i <= arr.len() - size:
-        var window = []
-        var j = 0
-        while j < size:
-            window.push(arr[i + j])
-            j = j + 1
-        result.push(window)
+    while i <= limit:
+        result.push(arr[i:i + size])
         i = i + 1
     result
 
@@ -457,12 +483,22 @@ fn array_rotate_left<T>(arr: [T], n: i64) -> [T]:
     Example:
         array_rotate_left([1, 2, 3, 4, 5], 2)  # [3, 4, 5, 1, 2]
     """
-    if arr.len() == 0:
+    val len = arr.len()
+    if len == 0:
         return []
-    val shift = n % arr.len()
-    val dropped = array_drop(arr, shift)
-    val taken = array_take(arr, shift)
-    array_append_all(dropped, taken)
+    val shift = n % len
+    if shift <= 0:
+        return arr[0:]
+    var result: [T] = []
+    var i = shift
+    while i < len:
+        result.push(arr[i])
+        i = i + 1
+    var j = 0
+    while j < shift:
+        result.push(arr[j])
+        j = j + 1
+    result
 
 fn array_rotate_right<T>(arr: [T], n: i64) -> [T]:
     """Rotate array right by n positions.
