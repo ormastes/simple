@@ -349,22 +349,25 @@ fn jit_lazy_scan_fast_defers_plain_module_and_skips_field_defaults() {
     write(
         dir.path(),
         "fdef.spl",
-        &format!("fn side() -> i64:\n    print \"RAN\"\n    1\n\nstruct A:\n    x: i64 = side()\nG = A()\n{um}"),
+        &format!("fn side() -> i64:\n    print \"RAN\"\n    1\n\nstruct A:\n    x: i64 = side()\nstruct H:\n    a: A\nG = H(a: A())\n{um}"),
     );
     let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
     let plain = write(dir.path(), "plain_lazy.spl", &format!("use lazy plain.{{um}}{main}"));
     let fdef = write(dir.path(), "fdef_lazy.spl", &format!("use lazy fdef.{{um}}{main}"));
+    let fdef_eager = write(dir.path(), "fdef_eager.spl", &format!("use fdef.{{um}}{main}"));
     let deferred = |trace: &str| trace.contains("(use lazy deferred)") && trace.contains("complete=true");
 
     let (out, trace) = jit_run(&plain, Some("fast"));
     assert!(trace.contains("use lazy scan mode=fast"), "fast mode is traced: {trace}");
     assert!(deferred(&trace) && out.contains("main"), "fast defers the plain module: {trace}");
 
+    let (want, _) = jit_run(&fdef_eager, None);
+    assert!(want.contains("RAN"), "the eager closure runs the field default: {want:?}");
     let (out, trace) = jit_run(&fdef, Some("fast"));
     assert!(deferred(&trace) && !out.contains("RAN"), "fast does not read field defaults: {out:?} {trace}");
     for mode in [Some("full"), None, Some("bogus")] {
         let (out, trace) = jit_run(&fdef, mode);
-        assert!(trace.contains("use lazy scan eager:") && out.contains("RAN"), "{mode:?} reads field defaults: {out:?} {trace}");
+        assert!(trace.contains("use lazy scan eager:") && out == want, "{mode:?} reads field defaults: {out:?} {trace}");
     }
     let (_, trace) = jit_run(&fdef, Some("bogus"));
     assert!(trace.contains("SIMPLE_LAZY_SCAN=\"bogus\" is not `full` or `fast`"), "unknown value warns: {trace}");

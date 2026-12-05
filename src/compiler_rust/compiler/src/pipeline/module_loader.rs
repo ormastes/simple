@@ -2638,7 +2638,14 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
         if trimmed.is_empty() {
             continue;
         }
-        let continuing = depth > 0;
+        let mut continuing = depth > 0;
+        if continuing && !raw_line.starts_with([' ', '\t']) && starts_top_level_item(trimmed) {
+            // A declaration under a bracket still open: the text above was not
+            // read as written, but this item's names still count.
+            eager = true;
+            continuing = false;
+            depth = 0;
+        }
         depth = (depth + bracket_delta(trimmed)).max(0);
         if in_use {
             in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
@@ -2869,8 +2876,6 @@ fn scan_lazy_tree_file(path: &Path, full: bool) -> Option<ScannedFile> {
             _ => eager = true,
         }
     }
-    // A bracket still open at the end: the text was not read as written.
-    eager |= depth > 0;
     if eager && eager_line.is_none() {
         eager_line = Some(last_line);
     }
@@ -3020,6 +3025,20 @@ fn lazy_use_target_files(use_stmt: &UseStmt, dir: &Path) -> Option<Vec<PathBuf>>
     }
     files.push(resolved);
     Some(files)
+}
+
+/// Whether a column-0 line starts a declaration, a decorator or a bare
+/// `NAME = value` global rather than continuing a bracketed value.
+fn starts_top_level_item(line: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "fn", "struct", "class", "enum", "trait", "impl", "extend", "val", "var", "let", "const", "static", "pub",
+        "export", "use", "mod", "type", "extern", "literal", "async",
+    ];
+    line.starts_with('@')
+        || next_word(line).is_some_and(|(word, after)| {
+            KEYWORDS.contains(&word)
+                || after.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('='))
+        })
 }
 
 /// Net `(`/`[`/`{` nesting a line opens, outside `"..."` / `'...'` quotes.
@@ -5099,7 +5118,7 @@ mod tests {
             ("calling global continued at column 0", "fn side() -> i64:\n    1\nG = [\nside(),\n]\n"),
             ("calling field default continued at member indent", "struct H:\n    x: [i64] = [\n    side(),\n    ]\nG = H()\n"),
             ("calling field default continued at column 0", "struct H:\n    x: [i64] = [\nside(),\n]\nG = H()\n"),
-            ("bracket still open at the end", "G = [\n1,\n"),
+            ("declaration under a bracket still open", "G = [\n1,\nfn f() -> i64:\n    1\n"),
             (
                 "field default constructing a hooked type",
                 "struct A:\n    x: i64 = side()\nstruct H:\n    a: A = A()\nG = H()\n",
