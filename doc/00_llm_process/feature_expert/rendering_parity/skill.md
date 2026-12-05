@@ -741,9 +741,16 @@ separators or `..` and equal comparisons are rejected without publishing.
     second at 18.25). `col_flex_target_heights` leaves the exact targets
     in `g_col_target_milli` (read right after the call); each item's
     height is its snapped bottom minus top.
+  - The GPU layout adapter now fences a `min-height` grid too (the CPU lane
+    stretches its rows).
   Probe (inlfrac/av, 10 rows), base 181030facd3 -> fix: 17760 / 281080 ->
-  200 / 1800 at 1x / 4x. Residual: a grid with `height:50%` of a 61 px
-  parent (30.5 px) - percent heights resolve to whole px before layout.
+  200 / 1800 at 1x / 4x; ac (centred buttons / text): 1597 / 16806 -> 551 /
+  9528. Residuals: a grid with `height:50%` of a 61 px parent (30.5 px) -
+  percent heights resolve to whole px before layout; an AUTO-height flex
+  item is centred from an estimated height (a flex `<button>` 2 px low, so
+  the half-px rule is applied to definite heights only); flex-wrap line
+  centring (`al_free / 2`, `sl_free / 2`) stays whole px; the row share is
+  truncated on CSS 1/64, not device 1/(64k) (4x cells pass).
   Catalog 1x + 4x byte-identical to base.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
