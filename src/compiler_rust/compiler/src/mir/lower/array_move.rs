@@ -546,6 +546,16 @@ struct Analysis<'a> {
     /// S2: which free-function parameters only borrow their array argument.
     /// `None` (every lane but the JIT) disqualifies any call argument.
     borrow: Option<&'a BorrowSummary>,
+    /// Todo 878: `BorrowSummary::span_source_lend` of the unit; `false` on
+    /// every lane but the JIT.
+    span_lend: bool,
+}
+
+/// A co-compiled function that an array receiver's `.write_span(..)` could
+/// bind in place of the builtin: a free function (UFCS) or a method declared
+/// on the array type itself.
+fn user_array_write_span(name: &str) -> bool {
+    matches!(name, "write_span" | "Array.write_span" | "array.write_span")
 }
 
 /// S2 callee summary: free functions whose array parameters are only
@@ -595,9 +605,20 @@ pub(crate) struct BorrowSummary {
     /// Todo 611: the fields a fresh-object factory fills with fresh values
     /// nothing else holds (`object_borrow::compute_fresh_owned`).
     fresh_owned: HashMap<String, Vec<super::object_borrow::OwnedField>>,
+    /// Todo 878: `dst.write_span(src, ..)` on an array receiver reaches the
+    /// builtin (`rt_array_write_span`), which copies out of `src` and keeps
+    /// no reference to it: no co-compiled function is one
+    /// `user_array_write_span` names.
+    span_source_lend: bool,
 }
 
 impl BorrowSummary {
+    /// Todo 878: see the field. Lowering confirms each admitted call
+    /// (`MirLowerer::check_array_method_lend`).
+    pub(crate) fn span_source_lend(&self) -> bool {
+        self.span_source_lend
+    }
+
     /// A name whose definitions were analysed: lowering must not redirect a
     /// call to it to any other body.
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -740,6 +761,8 @@ pub(crate) fn compute_borrow_summary(
         Some(HirType::Array { element, .. }) if is_release_scalar(*element) => Some(*element),
         _ => None,
     };
+    let span_lend = !functions.iter().any(|f| user_array_write_span(&f.name));
+    summary.span_source_lend = span_lend;
     let mut order: Vec<&str> = Vec::new();
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -811,6 +834,7 @@ pub(crate) fn compute_borrow_summary(
                 release_bad: HashSet::new(),
                 poisoned: false,
                 borrow: None,
+                span_lend,
             };
             // `poisoned`: defer, generator, future, actor, yield, await.
             a.scan_stmts(&def.body);
@@ -1006,6 +1030,7 @@ fn compute_fresh_returns(
                 release_bad: HashSet::new(),
                 poisoned: false,
                 borrow: Some(borrow),
+                span_lend: borrow.span_source_lend,
             };
             a.scan_stmts(&def.body);
             if a.poisoned {
@@ -1116,6 +1141,7 @@ pub(crate) fn compute_array_move_sites(
             release_bad: HashSet::new(),
             poisoned: false,
             borrow,
+            span_lend: borrow.is_some_and(|b| b.span_source_lend),
         };
         // The body's trailing expression statement is the implicit return value.
         match func.body.split_last() {
@@ -2371,6 +2397,24 @@ impl ReleaseScan<'_, '_> {
             .is_some_and(|key| self.a.borrow.is_some_and(|b| b.method_param_borrows(&key, pos + 1, nargs + 1, elem)))
     }
 
+    /// Todo 878: a scalar-array local or parameter of its declared type as
+    /// the source of `dst.write_span(src, dst_off, src_off, count)` on an
+    /// array-typed receiver. The builtin copies elements out of the source
+    /// and keeps no reference to it, so this is a lend in a summarized body
+    /// as well as in a caller. Lowering confirms a caller's released local
+    /// (`MirLowerer::check_array_method_lend`).
+    fn span_source_lend(&self, receiver: &HirExpr, method: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.a.span_lend
+            && pos == 0
+            && nargs == 4
+            && method == "write_span"
+            && !self.is_object_local(idx)
+            && arg.ty == ty
+            && self.scalar_array_elem(ty).is_some()
+            && self.a.is_array(receiver.ty)
+    }
+
     /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or
     /// class. Lowering stores a private `rt_array_copy` there (and refuses to
     /// lower the store any other way for a released local), so the field is
@@ -2722,6 +2766,7 @@ impl ReleaseScan<'_, '_> {
                     if let HirExprKind::Local(idx) = &arg.kind {
                         if self.lent_method_arg(receiver, method, pos, args.len(), arg, *idx)
                             || self.borrowed_method_array_arg(receiver, method, pos, args.len(), arg, *idx)
+                            || self.span_source_lend(receiver, method, pos, args.len(), arg, *idx)
                         {
                             continue;
                         }
