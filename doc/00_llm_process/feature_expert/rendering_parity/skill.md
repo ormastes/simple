@@ -659,6 +659,15 @@ separators or `..` and equal comparisons are rejected without publishing.
   Probes (inlfrac), base 181030facd3 -> fix, px at 1x / 4x: centred div fd
   690 / 2608 -> 0 / 0; float line fr 46 / 1153 -> 0 / 0; buttons mf 566 /
   4319 -> 0 / 0; inline-block ib 80 / 320 -> 0 / 0.
+  Review follow-ups (spec AC-9/10, red 8/10 on the first PR head):
+  `float_line_start_err` uses the float's own fraction only when it was
+  measured (`g_float_frac_known`); a whole-px float in a
+  `margin-left:99.5px` block keeps the block's 500 (pen 149.5). The
+  aligned-pen block rule skips flex / grid items: their right edge is
+  fractional too (three `flex:1` items). A `<button>` moved by
+  `atomic_dx` snaps its right edge from the moved box (`padding-left:
+  99.5px` + `width:80px` paints 100..180). An inline input / select /
+  textarea moves by its margin-left fraction as well (`ctrl_origin`).
   Residuals: an auto-width block with a fractional left at 4x still
   centres / right-aligns in its whole-px box (base too); text inside an
   inline-block with `margin-left:10.5px` after `ll ` is 242 px off at 1x

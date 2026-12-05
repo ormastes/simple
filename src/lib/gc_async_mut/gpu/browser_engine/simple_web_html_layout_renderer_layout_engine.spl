@@ -99,6 +99,9 @@ var g_inline_exit_nowrap_collapsed: bool = false
 # ponytail: one float remembered, left floats only; float_ctx keeps whole px.
 var g_float_frac_i: i32 = -1
 var g_float_frac_err: i32 = 0
+# True when `g_float_frac_err` was measured for that float (it carries its
+# own fraction); otherwise its edge keeps the block's line-start error.
+var g_float_frac_known: bool = false
 
 # Milli-px past the whole-px left edge `edge` that a left float placed there
 # really starts at.
@@ -109,14 +112,16 @@ fn float_ctx_left_edge_err(edge: i32) -> i32:
 # The line-start error of a line opening at `start_x` (whole px): a line
 # shortened by the last-placed left float opens at that float's exact
 # right edge (Chrome 159: after a float `<button>` 50.09375 wide the line
-# starts at 50.09375, not 50); any other line keeps the block's `err`.
+# starts at 50.09375, not 50); any other line, or a float with no fraction
+# of its own (a `width:50px` float in a `margin-left:99.5px` block: the line
+# starts at 149.5), keeps the block's `err`.
 # reason: whole-px line edges and a milli-px error are layout scalars.
 # @allow(primitive_api)
 fn float_line_start_err(start_x: i32, base_x: i32, err: i64) -> i64:
     if start_x == base_x:
         return err
     val i = g_float_frac_i
-    if i >= g_float_base and i < float_ctx_count() and g_float_side[i] == 1 and g_float_x1[i] == start_x: g_float_frac_err as i64 else: err
+    if i >= g_float_base and i < float_ctx_count() and g_float_side[i] == 1 and g_float_x1[i] == start_x and g_float_frac_known: g_float_frac_err as i64 else: err
 
 fn float_ctx_reset():
     g_float_side = []
@@ -6126,6 +6131,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # And a button's exact label width: what follows `Alpha`
                     # starts at 50.09375, not at the 51 px layout edge.
                     g_float_frac_err = if float_frac or float_w_frac != 0 or float_btn_w_delta != 0: float_edge * 1000 + float_edge_err + fml * 1000 + fml_err + lay_bw_at(c) * 1000 + float_w_frac + float_btn_w_delta + fmr * 1000 + fmr_err - float_ctx_x1 * 1000 else: 0
+                    g_float_frac_known = float_frac or float_w_frac != 0 or float_btn_w_delta != 0
                 if in_inline_run:
                     # The open line is shortened by the new float; what it
                     # already holds moves right of a left float.
@@ -6905,7 +6911,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val atomic_moved = offset_layout_subtree(child_index, c, atomic_dx, 0, [], [])
                 val ctrl_k = layout_device_scale()
                 val ctrl_origin = run_pen_origin + (atomic_ml_err as i32)
-                if ctrl_k == 1 and (nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea") and ctrl_origin != 0:
+                if ctrl_k == 1 and (nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea") and (ctrl_origin != 0 or run_pen_origin != 0):
                     # A form control's box starts at the line's exact pen, and
                     # so does its text (`Name <input value=Simple>`: Chrome
                     # paints `Simple` 9 px past a box at 57.12, not 57).
@@ -6913,10 +6919,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # draws an `<input>` after `padding-left:99.5px` at 100,
                     # its value still from 99.5 + frame. (Button-type inputs
                     # snap through `inline_control_k1_snap_px`.)
-                    val ctrl_dx = if nodes[c].tag == "input" and input_button_label_text(nodes[c]) != "": 0 else: inline_pen_err_carry_px(run_pen_origin as i64)
+                    val ctrl_dx = if nodes[c].tag == "input" and input_button_label_text(nodes[c]) != "": 0 else: inline_pen_err_carry_px(ctrl_origin as i64)
                     if ctrl_dx != 0:
                         val ctrl_moved = offset_layout_subtree(child_index, c, ctrl_dx, 0, [], [])
-                    text_pen_origin_record(nodes.len() as i32, c, run_pen_origin - ctrl_dx * 1000)
+                    text_pen_origin_record(nodes.len() as i32, c, ctrl_origin - ctrl_dx * 1000)
                 elif ctrl_k > 1 and (nodes[c].tag == "select" or nodes[c].tag == "textarea" or (nodes[c].tag == "input" and input_type_is_column_sized(attr_value(nodes[c].attrs_raw, "type")))) and run_pen_origin != 0:
                     # At k > 1, the box snapped by whole `box_dx` device px;
                     # forward the sub-device-px residual `(k * origin - box_dx)`
@@ -7123,7 +7129,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # button or a sized button may also paint 1 px wider
                     # (`inline_control_k1_snap_px`).
                     val k1_snap = if item_err != INLINE_PEN_ERR_UNKNOWN and item_delta != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st):
-                        inline_control_k1_snap_px(nodes[c], styles[c], inline_x, item_err, lay_bw_at(c), item_delta)
+                        # A button this loop moved by `atomic_dx` snaps its right
+                        # edge from the moved box (`padding-left:99.5px` +
+                        # `width:80px` paints 100..180, not 100..181).
+                        (if atomic_moves and nodes[c].tag == "button" and atomic_dx != 0: inline_control_k1_snap_px(nodes[c], styles[c], inline_x + atomic_dx, item_err + atomic_ml_err - (atomic_dx as i64) * 1000, lay_bw_at(c), item_delta) else: inline_control_k1_snap_px(nodes[c], styles[c], inline_x, item_err, lay_bw_at(c), item_delta))
                     else:
                         0
                     box_device_extra_w_record(nodes.len() as i32, c, k1_snap)
