@@ -43,7 +43,6 @@ Rows left (all re-checked, symbol exists nowhere, spec is the only caller):
 ```
 1	GpuCasStore	std.nogc_async_mut.gpu.store.{...}	undefined: only CasStore exists, create/open API differs; spec stale
 1	NVFS_STREAM_INGEST_PROVIDER_V1	std.fs_driver.nvfs_driver.{...}	whole streaming-ingest adapter (stream_ingest_begin/append/finish/abort_v1, evidence) missing; 3 specs name it
-1	PropertyTrees	std.cc.entity.property_tree.{...}	cc module has no PropertyTrees/property_trees_new/ScrollNode; only an unrelated render_opt.PropertyTrees class exists
 1	TextBlitCache	std.gpu.engine2d.helpers_text.{...}	whole cache (hits/misses/bucket/lookup_scan_count) missing
 1	build_gcm_explicit_nonce_hex	std.http_server.worker.{...}	TLS 1.2 explicit-nonce AES-GCM records not implemented; worker_wire uses an implicit nonce, and the spec's 9 source-text contract strings are absent
 1	generate_k26_soc_top_vexriscv	lib.hardware.fpga_k26.k26_soc_top.{...}	whole VexRiscv K26 top generator missing
@@ -61,6 +60,6 @@ Re-checked at `origin/release/1.0.0` (`32285585673`); no strict-use fix landed s
 - `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class; the old spec's entity-handle, read_byte, metadata-size, no-pending-miss and eviction_count claims went with the class, since the fn API has no such surface (it stays unparseable for a pre-existing unterminated docstring and other stale names, e.g. `GpuCasStore`).
 - `GpuCasStore`: `gpu_mmu_store_recovery_spec` (11 uses) and `gpu_mmu_spec` target an API that differs from `CasStore`; needs the spec rewritten against `CasStore` (owner decision on the intended surface).
 - `NVFS_STREAM_INGEST_PROVIDER_V1`: three specs (`nvfs_streaming_ingest_adapter_{source_,}spec`, `nvfs_staged_tree_materializer_v1_contract_spec`) need the whole streaming-ingest adapter.
-- `PropertyTrees`: `std.cc.entity.property_tree` provides only the Transform/Clip/Effect trees; `PropertyTrees`, `property_trees_new` and `ScrollNode` are missing. Sole importer is `test/01_unit/lib/cc/property_tree_spec.spl`; see `doc/08_tracking/todo/cc_compositor_backend_incomplete_2026-08-09.md`.
+- `PropertyTrees` (FIXED 2026-12-05): `std.cc.entity.property_tree` now provides `ScrollNode`/`ScrollTree`, the `PropertyTrees` aggregate over transform/clip/effect/scroll nodes, and `property_trees_new`; `property_tree_spec` passes 8/8 normally and under `SIMPLE_STRICT_USE=1`.
 - `TextBlitCache`, `build_gcm_explicit_nonce_hex`, `generate_k26_soc_top_vexriscv`: each a whole missing feature with a single spec caller.
 The default stays non-strict; the census is not empty, so it was not re-run.
