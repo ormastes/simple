@@ -1,0 +1,69 @@
+#!/bin/sh
+# Shared/copy-on-write pages must not be counted once per process before the
+# RSS cap kills a tree (R9 run3: peak_kib=45326808 summed RSS vs a 34.5 GB
+# cgroup peak). A parent touches a large private mapping and forks readers:
+# summed RSS is ~(1+children)x the real charge. The cap sits between the two,
+# so a cap kill here is the overcount. The negative cases must still kill:
+# unique per-child memory really exceeds the cap under every charge source,
+# and with no accurate source the guard fails closed to summed RSS.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+[ "$(uname -s)" = Linux ] || { echo 'SKIP: Linux charge sources (cgroup v2, smaps_rollup)'; exit 0; }
+guard=${RSS_GUARD_UNDER_TEST:-$root/scripts/resource/process-tree-rss-watchdog.pl}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# perl cow.pl <MiB> <children> <shared|unique> <seconds>
+cat >"$tmp/cow.pl" <<'PERL'
+my ($mb, $n, $mode, $secs) = @ARGV;
+my $x = 'a' x ($mb << 20);
+my @kids;
+for (1 .. $n) {
+    my $pid = fork;
+    defined $pid or die "fork: $!";
+    if (!$pid) {
+        my $y = $mode eq 'unique' ? ('b' x ($mb << 20)) : '';
+        sleep $secs;
+        exit 0;
+    }
+    push @kids, $pid;
+}
+sleep $secs;
+waitpid($_, 0) for @kids;
+exit 0;
+PERL
+
+# 256 MiB touched once, 3 COW readers: real charge ~270 MiB, summed RSS ~1 GiB.
+cap=614400
+run_case() {
+    name=$1; expected=$2; source=$3; mode=$4; shift 4
+    status=0
+    "$@" perl "$guard" --max-rss-kib="$cap" --receipt="$tmp/$name.env" -- \
+        perl "$tmp/cow.pl" 256 3 "$mode" 3 >"$tmp/$name.log" 2>&1 || status=$?
+    [ "$status" -eq "$expected" ] || { cat "$tmp/$name.log" >&2; fail "$name: expected exit $expected, got $status"; }
+    grep -Fxq "charge_source=$source" "$tmp/$name.env" ||
+        { grep '^charge_' "$tmp/$name.env" >&2 || :; fail "$name: expected charge_source=$source"; }
+    if [ "$expected" -eq 88 ]; then
+        grep -Eq "^rss-guard: rss-cap-exceeded cap_kib=$cap peak_kib=[0-9]+ charge_source=$source charge_kib=[0-9]+ " "$tmp/$name.log" ||
+            { cat "$tmp/$name.log" >&2; fail "$name: verdict line does not name source $source"; }
+    else
+        grep -Eq '^charge_vetoes=[1-9]' "$tmp/$name.env" || fail "$name: summed RSS never crossed the cap (fixture too small)"
+    fi
+    echo "PASS: $name ($(grep -E '^(peak_rss_kib|peak_charge_kib)=' "$tmp/$name.env" | tr '\n' ' '))"
+}
+
+pss_only() { env SIMPLE_RSS_WATCHDOG_TEST_MODE=1 SIMPLE_RSS_WATCHDOG_TEST_CHARGE_SOURCES=pss "$@"; }
+no_source() { env SIMPLE_RSS_WATCHDOG_TEST_MODE=1 SIMPLE_RSS_WATCHDOG_TEST_CHARGE_SOURCES=none "$@"; }
+in_scope() { systemd-run --user --scope -q -p MemoryMax=4G "$@"; }
+
+run_case shared-pss 0 pss shared pss_only
+run_case unique-pss 88 pss unique pss_only
+run_case shared-unreadable 88 summed-rss shared no_source
+if systemd-run --user --scope -q true >/dev/null 2>&1; then
+    run_case shared-cgroup 0 cgroup shared in_scope
+    run_case unique-cgroup 88 cgroup unique in_scope
+else
+    echo 'SKIP: dedicated cgroup cases (no systemd --user scope on this host)'
+fi
+echo 'PASS: process tree RSS cap charges shared pages once and still kills a real excess'
