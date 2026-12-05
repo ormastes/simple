@@ -1,0 +1,34 @@
+# Integration: signed loader path enforces receipt-to-handle binding (E-SFFI-021)
+# through the shared lifetime owner, and off-Linux stays fail-closed.
+use std.spec.{describe, it, expect}
+use std.sffi.admission.{
+    SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1
+}
+use std.nogc_sync_mut.sffi.dynamic.{SignatureVerifiedExactArtifactDynLib}
+use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
+    dynlib_lifetime_register_v1, dynlib_lifetime_bind_admission_v1,
+    dynlib_lifetime_admission_matches_v1, dynlib_lifetime_live_v1
+}
+
+val DIGEST_A = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+describe "SFFI signed loader receipt binding":
+    it "rejects an unsigned receipt before any handle is opened":
+        val roots: [SffiAdmissionTrustRootV1] = []
+        val expected = SffiExpectedNativeImageV1(
+            provider_identity: "test.provider", target_identity: "test.target",
+            artifact_sha256: DIGEST_A, abi_registry_sha256: DIGEST_A,
+            signed_evidence_sha256: DIGEST_A, verification_report_sha256: DIGEST_A)
+        val deployment = SffiSignedNativeDeploymentV1(
+            path: "/nonexistent/provider.so", evidence: "not a receipt",
+            signature: [], expected: expected)
+        val result = unsafe(capabilities: [ffi]):
+            SignatureVerifiedExactArtifactDynLib.load_expected_signed_linux(deployment, roots)
+        expect(result.is_err()).to_equal(true)
+
+    it "binding state survives alongside liveness of the same handle":
+        val id = dynlib_lifetime_register_v1(7101)
+        expect(dynlib_lifetime_live_v1(id)).to_equal(true)
+        expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_A)).to_equal(true)
+        expect(dynlib_lifetime_live_v1(id)).to_equal(true)
+        expect(dynlib_lifetime_admission_matches_v1(id, DIGEST_A)).to_equal(true)

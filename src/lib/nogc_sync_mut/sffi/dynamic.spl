@@ -224,7 +224,8 @@ use std.io_runtime.{env_get, file_exists, host_os}
 use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
     dynlib_lifetime_register_v1, dynlib_lifetime_begin_v1,
     dynlib_lifetime_end_v1, dynlib_lifetime_retire_v1,
-    dynlib_lifetime_live_v1
+    dynlib_lifetime_live_v1, dynlib_lifetime_bind_admission_v1,
+    dynlib_lifetime_admission_matches_v1
 }
 use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
     dynlib_snapshot_pin_process_v1
@@ -325,7 +326,20 @@ impl SignatureVerifiedExactArtifactDynLib:
 
     @unsafe(reason: "returns a cached integer-only slot after signed exact-artifact admission", capabilities: [ffi, raw_ptr])
     pub fn resolve_i64_checked(name: text, arg_count: i64) -> Result<DynI64FnSlot, text>:
+        match _signed_binding_check_v1(self.sealed, self.admission):
+            case Err(error): return Err(error)
+            case Ok(_): pass
         self.sealed.resolve_i64_checked(name, arg_count)
+
+# Receipt-to-handle binding check, enforced by the lifetime owner rather than
+# by the carrier pair: the open handle's registry entry must carry exactly the
+# receipt digest, and the sealed snapshot must hash to that same digest.
+fn _signed_binding_check_v1(sealed: ExactArtifactDynLib, admission: SignatureVerifiedSffiAdmissionV1) -> Result<bool, text>:
+    val digest = admission.artifact_digest()
+    if sealed.artifact_digest() != digest or
+       not dynlib_lifetime_admission_matches_v1(sealed.lib.lifetime_identity, digest):
+        return Err("E-SFFI-021: provider handle is not bound to its admission receipt: {sealed.lib.path}")
+    Ok(true)
 
 @unsafe(reason: "maps the sealed bytes after signature and caller policy checks", capabilities: [ffi])
 fn _map_signature_verified_image_v1(path: text, admission: SignatureVerifiedSffiAdmissionV1) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
@@ -333,6 +347,10 @@ fn _map_signature_verified_image_v1(path: text, admission: SignatureVerifiedSffi
         path, admission.artifact_digest()):
         case Ok(value): value
         case Err(error): return Err(error)
+    if not dynlib_lifetime_bind_admission_v1(
+        sealed.lib.lifetime_identity, admission.artifact_digest()):
+        _ = dynlib_lifetime_retire_v1(sealed.lib.lifetime_identity)
+        return Err("E-SFFI-021: provider handle could not be bound to its admission receipt: {path}")
     Ok(SignatureVerifiedExactArtifactDynLib(sealed: sealed, admission: admission))
 
 impl ExactArtifactDynLib:
