@@ -1,0 +1,68 @@
+# @req REQ-TRC-SCV-001
+# @cover src/app/scv/trace_enforce_adapter_v1.spl
+"""
+# SCV Record/Freeze Traceability Adapter
+
+Verifies:
+- SCV evaluates changed-path deltas using the shared Carbon DOD kernel without `.git`.
+- Unrelated `.spl` changes skip documentation scans completely (`fast_path_skipped == true`).
+- Violations block `freeze_allowed`; missing registry index sets `preview_incomplete == true` and exit code `2`.
+"""
+
+use std.spec.*
+use std.common.traceability.model_v2.{TraceArtifactKindV2, TraceLifecycleStageV2, TraceArtifactRecordV2}
+use std.common.traceability.enforce_types_v1.{TraceEnforceDeltaV1}
+use std.common.traceability.enforce.registry_index_v1.{
+    trace_registry_index_empty_v1, trace_registry_index_build_v1
+}
+use app.scv.trace_enforce_adapter_v1.{scv_trace_enforce_eval_v1}
+
+describe "SCV traceability enforcement adapter":
+    it "allows fast-path unrelated changes and blocks governed violations on freeze":
+        val owner = TraceArtifactRecordV2(
+            stable_id: "ART-QUEUE-0001",
+            human_id: "REQ-QUEUE-0042",
+            kind: TraceArtifactKindV2.DesignDoc,
+            owner: "queue-ctrl-team",
+            stage: TraceLifecycleStageV2.DesignReady,
+            feature_keys: ["queue_ctrl"],
+            snapshot_id: "scv:1",
+            content_digest: "sha256:111",
+            path: "doc/05_design/queue_ctrl.md",
+            anchor: "#reset-idle",
+            aliases: [],
+            tombstone: false
+        )
+        val idx = trace_registry_index_build_v1([owner], [])
+
+        val clean_delta = TraceEnforceDeltaV1(
+            snapshot_id: "scv:2", base_snapshot_id: "scv:1",
+            added_paths: [], modified_paths: ["src/app/cli/main.spl"],
+            deleted_paths: [], renamed_pairs: [], policy_or_schema_changed: false
+        )
+        val clean_res = scv_trace_enforce_eval_v1(idx, [], clean_delta, true)
+        expect(clean_res.freeze_allowed).to_be(true)
+        expect(clean_res.verdict.fast_path_skipped).to_be(true)
+        expect(clean_res.verdict.docs_opened).to_equal(0)
+
+        val bad_delta = TraceEnforceDeltaV1(
+            snapshot_id: "scv:2", base_snapshot_id: "scv:1",
+            added_paths: ["doc/05_design/second_reset.md"], modified_paths: [],
+            deleted_paths: [], renamed_pairs: [], policy_or_schema_changed: false
+        )
+        val bad_res = scv_trace_enforce_eval_v1(idx, [], bad_delta, true)
+        expect(bad_res.freeze_allowed).to_be(false)
+        expect(bad_res.verdict.exit_code).to_equal(1)
+        expect(bad_res.sdn_report).to_contain("TRACE-PATH")
+
+    it "marks private preview incomplete when trace index is absent":
+        val missing = trace_registry_index_empty_v1(false)
+        val delta = TraceEnforceDeltaV1(
+            snapshot_id: "scv:2", base_snapshot_id: "scv:1",
+            added_paths: [], modified_paths: [], deleted_paths: [],
+            renamed_pairs: [], policy_or_schema_changed: false
+        )
+        val preview = scv_trace_enforce_eval_v1(missing, [], delta, false)
+        expect(preview.freeze_allowed).to_be(false)
+        expect(preview.preview_incomplete).to_be(true)
+        expect(preview.verdict.exit_code).to_equal(2)

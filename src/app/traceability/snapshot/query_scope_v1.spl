@@ -2,7 +2,8 @@
 use std.common.traceability.model.*
 use std.common.traceability.sdn_codec.{decode_trace_declarations}
 use std.common.traceability.schema.{trace_path_parse_v1}
-use std.common.traceability.trace_ids_v1.{TraceOriginIdV1, TraceEntityIdV1, TracePathV1, TraceOverridePermissionV1}
+use std.common.traceability.trace_ids_v1.{TraceOriginIdV1, TraceEntityIdV1, TracePathV1, TraceOverridePermissionV1, TracePageCompletenessV1}
+use std.common.traceability.enforce_types_v1.{TraceNamespaceEntryV1}
 
 pub fn trace_query_default_declarations_v1() -> [text]:
     # Existing canonical registered scope, not all legacy feature/bug DB rows.
@@ -49,3 +50,38 @@ pub fn trace_query_closure_paths_v1(snapshot: SnapshotInput, declarations: [text
     if paths.len() == 0 or paths.len() > 256:
         return Err("TRACE-QUERY-BUDGET: selected closure must contain 1..256 files")
     Ok(trace_sorted_ids(paths.keys()))
+
+@allow(primitive_api) # Paged closure exposes offset, limit, and total record counts
+pub struct TracePagedClosureV2:
+    paths: [text]
+    total_available: i64
+    completeness: TracePageCompletenessV1
+    next_cursor: text
+
+pub fn trace_query_registered_declarations_v2(namespaces: [TraceNamespaceEntryV1]) -> [text]:
+    var out: [text] = trace_query_default_declarations_v1()
+    for ns in namespaces:
+        if ns.declaration_path != "" and not out.contains(ns.declaration_path):
+            out.push(ns.declaration_path)
+    trace_sorted_ids(out)
+
+@allow(primitive_api) # Paged closure exposes offset, limit, and total record counts
+pub fn trace_query_paged_closure_v2(
+    all_paths: [text],
+    page_limit: i64,
+    cursor_offset: i64
+) -> Result<TracePagedClosureV2, text>:
+    if page_limit <= 0 or cursor_offset < 0:
+        return Err("TRACE-QUERY-SCOPE: invalid page limit or cursor")
+    val sorted = trace_sorted_ids(all_paths)
+    val total = sorted.len()
+    if total == 0:
+        return Err("TRACE-QUERY-BUDGET: paged closure is empty")
+    var page: [text] = []
+    var i = cursor_offset
+    while i < total and page.len() < page_limit:
+        page.push(sorted[i])
+        i = i + 1
+    val completeness = if i < total: TracePageCompletenessV1.Partial else: TracePageCompletenessV1.Complete
+    val next_cursor = if i < total: "offset:" + i.to_text() else: ""
+    Ok(TracePagedClosureV2(paths: page, total_available: total, completeness: completeness, next_cursor: next_cursor))

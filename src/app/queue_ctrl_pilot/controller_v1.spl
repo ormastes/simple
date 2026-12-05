@@ -1,0 +1,90 @@
+#![allow(primitive_api)] # Queue controller pilot tracks bounded queue depth counts and invariant booleans
+"""Pilot Queue Controller FSM (3 states, 2-bit public command, checked reset + uncovered writer)."""
+# @req REQ-QUEUE-0042 REQ-QUEUE-0043
+
+pub enum QueueCtrlStateV1:
+    Idle
+    Busy
+    Draining
+
+pub enum QueueCtrlCmdV1:
+    Nop
+    Enqueue
+    Complete
+    Reset
+
+pub struct QueueCtrlV1:
+    state: QueueCtrlStateV1
+    pending_count: i64
+    completed_count: i64
+    rejected_count: i64
+    invariant_checked_reset: bool
+
+pub fn queue_ctrl_init_v1() -> QueueCtrlV1:
+    QueueCtrlV1(
+        state: QueueCtrlStateV1.Idle,
+        pending_count: 0,
+        completed_count: 0,
+        rejected_count: 0,
+        invariant_checked_reset: true
+    )
+
+pub fn queue_ctrl_invariant_ok_v1(q: QueueCtrlV1) -> bool:
+    if q.state == QueueCtrlStateV1.Idle:
+        return q.pending_count == 0
+    q.pending_count >= 0
+
+pub fn queue_ctrl_apply_cmd_v1(q: QueueCtrlV1, cmd: QueueCtrlCmdV1) -> Result<QueueCtrlV1, text>:
+    match cmd:
+        case QueueCtrlCmdV1.Nop:
+            Ok(q)
+        case QueueCtrlCmdV1.Enqueue:
+            if q.state == QueueCtrlStateV1.Draining:
+                return Err("QUEUE-ERR-DRAINING: cannot enqueue while draining")
+            val next = QueueCtrlV1(
+                state: QueueCtrlStateV1.Busy,
+                pending_count: q.pending_count + 1,
+                completed_count: q.completed_count,
+                rejected_count: q.rejected_count,
+                invariant_checked_reset: q.invariant_checked_reset
+            )
+            Ok(next)
+        case QueueCtrlCmdV1.Complete:
+            if q.pending_count <= 0:
+                return Ok(QueueCtrlV1(..q, state: QueueCtrlStateV1.Idle, pending_count: 0))
+            val rem = q.pending_count - 1
+            val next_state = if rem == 0: QueueCtrlStateV1.Idle else: QueueCtrlStateV1.Busy
+            Ok(QueueCtrlV1(
+                state: next_state,
+                pending_count: rem,
+                completed_count: q.completed_count + 1,
+                rejected_count: q.rejected_count,
+                invariant_checked_reset: q.invariant_checked_reset
+            ))
+        case QueueCtrlCmdV1.Reset:
+            Ok(queue_ctrl_reset_v1(q))
+
+pub fn queue_ctrl_reset_v1(q: QueueCtrlV1) -> QueueCtrlV1:
+    """Checked reset writer: settles accepted pending commands to completed/idle and verifies invariant."""
+    val next = QueueCtrlV1(
+        state: QueueCtrlStateV1.Idle,
+        pending_count: 0,
+        completed_count: q.completed_count + q.pending_count,
+        rejected_count: q.rejected_count,
+        invariant_checked_reset: true
+    )
+    next
+
+pub fn queue_ctrl_force_abort_reset_v1(q: QueueCtrlV1) -> QueueCtrlV1:
+    """Intentionally uncovered state writer (drops pending_count check) for pilot formal-gate demo."""
+    QueueCtrlV1(
+        state: QueueCtrlStateV1.Idle,
+        pending_count: q.pending_count,
+        completed_count: q.completed_count,
+        rejected_count: q.rejected_count + q.pending_count,
+        invariant_checked_reset: false
+    )
+
+export QueueCtrlStateV1, QueueCtrlCmdV1, QueueCtrlV1
+export queue_ctrl_init_v1, queue_ctrl_invariant_ok_v1, queue_ctrl_apply_cmd_v1
+export queue_ctrl_reset_v1, queue_ctrl_force_abort_reset_v1

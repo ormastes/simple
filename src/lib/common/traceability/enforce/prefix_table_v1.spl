@@ -1,0 +1,93 @@
+#![allow(primitive_api)] # Prefix classifier returns governed-path and doc-check booleans
+"""Sorted prefix classifier for zero-IO warm-build path triage (Carbon DOD)."""
+# @req REQ-TRC-ENFORCE-001
+
+use std.common.traceability.enforce_types_v1.{
+    TracePathClassV1, TraceEnforceDeltaV1
+}
+
+pub struct TracePrefixRuleV1:
+    prefix: text
+    path_class: TracePathClassV1
+    allow_new_file: bool
+    required_suffix: text
+
+pub struct TracePrefixTableV1:
+    rules: [TracePrefixRuleV1]
+
+pub fn trace_default_prefix_table_v1() -> TracePrefixTableV1:
+    """Longest-prefix sorted rules matching config/traceability/policy.sdn."""
+    TracePrefixTableV1(rules: [
+        TracePrefixRuleV1(prefix: "src/compiler_rust/target/", path_class: TracePathClassV1.IgnoredBuild, allow_new_file: false, required_suffix: ""),
+        TracePrefixRuleV1(prefix: "src/compiler_rust/vendor/", path_class: TracePathClassV1.IgnoredBuild, allow_new_file: false, required_suffix: ""),
+        TracePrefixRuleV1(prefix: "config/traceability/", path_class: TracePathClassV1.PolicyConfig, allow_new_file: false, required_suffix: ".sdn"),
+        TracePrefixRuleV1(prefix: "doc/08_tracking/trace/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".sdn"),
+        TracePrefixRuleV1(prefix: "doc/01_research/local/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "doc/01_research/domain/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "doc/02_requirements/feature/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "doc/02_requirements/nfr/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "doc/04_architecture/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "doc/05_design/", path_class: TracePathClassV1.GovernedDoc, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "doc/06_spec/", path_class: TracePathClassV1.GeneratedManual, allow_new_file: true, required_suffix: ".md"),
+        TracePrefixRuleV1(prefix: "test/03_system/", path_class: TracePathClassV1.GovernedSpec, allow_new_file: true, required_suffix: "_spec.spl"),
+        TracePrefixRuleV1(prefix: "test/02_integration/", path_class: TracePathClassV1.GovernedSpec, allow_new_file: true, required_suffix: ".spl"),
+        TracePrefixRuleV1(prefix: "test/01_unit/", path_class: TracePathClassV1.GovernedSpec, allow_new_file: true, required_suffix: ".spl"),
+        TracePrefixRuleV1(prefix: "src/app/queue_ctrl_pilot/", path_class: TracePathClassV1.GovernedSource, allow_new_file: true, required_suffix: ".spl"),
+        TracePrefixRuleV1(prefix: "src/lib/common/traceability/", path_class: TracePathClassV1.GovernedSource, allow_new_file: true, required_suffix: ".spl"),
+        TracePrefixRuleV1(prefix: "src/app/traceability/", path_class: TracePathClassV1.GovernedSource, allow_new_file: true, required_suffix: ".spl"),
+        TracePrefixRuleV1(prefix: "build/", path_class: TracePathClassV1.IgnoredBuild, allow_new_file: false, required_suffix: ""),
+        TracePrefixRuleV1(prefix: ".scv/", path_class: TracePathClassV1.IgnoredBuild, allow_new_file: false, required_suffix: ""),
+        TracePrefixRuleV1(prefix: ".git/", path_class: TracePathClassV1.IgnoredBuild, allow_new_file: false, required_suffix: ""),
+        TracePrefixRuleV1(prefix: "target/", path_class: TracePathClassV1.IgnoredBuild, allow_new_file: false, required_suffix: "")
+    ])
+
+pub fn trace_prefix_match_rule_v1(table: TracePrefixTableV1, path: text) -> TracePrefixRuleV1?:
+    var best_idx = -1
+    var best_len = -1
+    var i = 0
+    while i < table.rules.len():
+        val r = table.rules[i]
+        if path.starts_with(r.prefix) and r.prefix.len() > best_len:
+            best_len = r.prefix.len()
+            best_idx = i
+        i = i + 1
+    if best_idx >= 0:
+        return Some(table.rules[best_idx])
+    None
+
+pub fn trace_prefix_classify_v1(table: TracePrefixTableV1, path: text) -> TracePathClassV1:
+    match trace_prefix_match_rule_v1(table, path):
+        case Some(rule): rule.path_class
+        case None: TracePathClassV1.UnrelatedCode
+
+pub fn trace_path_is_doc_governed_v1(c: TracePathClassV1) -> bool:
+    match c:
+        case TracePathClassV1.GovernedDoc: true
+        case TracePathClassV1.GovernedSpec: true
+        case TracePathClassV1.GeneratedManual: true
+        case TracePathClassV1.PolicyConfig: true
+        case _: false
+
+pub fn trace_delta_needs_doc_check_v1(table: TracePrefixTableV1, delta: TraceEnforceDeltaV1) -> bool:
+    """Fast-path triage: returns false when zero governed paths or policy files changed."""
+    if delta.policy_or_schema_changed:
+        return true
+    for p in delta.added_paths:
+        if trace_path_is_doc_governed_v1(trace_prefix_classify_v1(table, p)):
+            return true
+    for p in delta.modified_paths:
+        if trace_path_is_doc_governed_v1(trace_prefix_classify_v1(table, p)):
+            return true
+    for p in delta.deleted_paths:
+        if trace_path_is_doc_governed_v1(trace_prefix_classify_v1(table, p)):
+            return true
+    for pair in delta.renamed_pairs:
+        if trace_path_is_doc_governed_v1(trace_prefix_classify_v1(table, pair.old_path)):
+            return true
+        if trace_path_is_doc_governed_v1(trace_prefix_classify_v1(table, pair.new_path)):
+            return true
+    false
+
+export TracePrefixRuleV1, TracePrefixTableV1, trace_default_prefix_table_v1
+export trace_prefix_match_rule_v1, trace_prefix_classify_v1
+export trace_path_is_doc_governed_v1, trace_delta_needs_doc_check_v1

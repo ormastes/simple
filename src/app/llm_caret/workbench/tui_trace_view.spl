@@ -1,0 +1,98 @@
+#![allow(primitive_api)] # TUI trace renderer accepts terminal width/height and row index scalars
+"""Caret TUI Traceability Explorer & Evidence Drawer renderer (wide & compact)."""
+# @req REQ-CARET-TRC-V2-001 REQ-CARET-TRC-V2-002
+
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.selection_v1.{TraceRevisionPinModeV1}
+use std.common.traceability.coverage_v1.{trace_coverage_format_v1}
+use app.editor.trace_view_host.{TraceEvidenceBundleV2, view_host_render_evidence_lines_v2}
+use app.llm_caret.workbench.tui_layout.{WorkbenchLayout, WorkbenchLeftTab, WorkbenchRightTab}
+use app.traceability.query_scenario_matrix_v1.{cell_hit_status_name}
+
+pub struct TuiTraceInputV2:
+    left_tab: WorkbenchLeftTab
+    right_tab: WorkbenchRightTab
+    bundle: TraceEvidenceBundleV2
+    tree_rows: [text]
+    selected_row_idx: i64
+
+fn _pad_line(s: text, width: i64) -> text:
+    if width <= 0:
+        return ""
+    var out = s
+    if out.byte_len() > width:
+        out = out.substring(0, width)
+    while out.byte_len() < width:
+        out = out + " "
+    out
+
+fn _overlay_badges(declared: bool, changed: bool, executed: bool, failed: bool, arch_viol: bool) -> text:
+    var out = ""
+    if declared:
+        out = out + "[D]"
+    if changed:
+        out = out + "[Δ]"
+    if executed:
+        out = out + "[●]"
+    if failed:
+        out = out + "[✗]"
+    if arch_viol:
+        out = out + "[!]"
+    if out == "":
+        return "[—]"
+    out
+
+pub fn render_tui_trace_left_lines_v2(input: TuiTraceInputV2, width: i64, height: i64) -> [text]:
+    val pin_label = if input.bundle.selection.pin_mode == TraceRevisionPinModeV1.PinnedSnapshot: "PIN:" else: "FOLLOW:"
+    val page_label = if input.bundle.page_complete == TracePageCompletenessV1.Partial: "PARTIAL" else: "COMPLETE"
+    var lines: [text] = [
+        _pad_line("[Agents | *Trace*] " + pin_label + input.bundle.selection.snapshot_id, width),
+        _pad_line("Scope: " + input.bundle.selection.entity_id + " [" + page_label + "]", width)
+    ]
+    var i = 0
+    while i < input.tree_rows.len() and lines.len() < height:
+        val prefix = if i == input.selected_row_idx: "> " else: "  "
+        lines.push(_pad_line(prefix + input.tree_rows[i], width))
+        i = i + 1
+    while lines.len() < height:
+        lines.push(_pad_line("", width))
+    lines
+
+pub fn render_tui_trace_right_lines_v2(input: TuiTraceInputV2, width: i64, height: i64) -> [text]:
+    var lines: [text] = []
+    lines.push(_pad_line("[Session | *Evidence*] Back:" + input.bundle.selection.back_stack.len().to_text() + " Gen:" + input.bundle.graph.generation_id, width))
+    val base_lines = view_host_render_evidence_lines_v2(input.bundle)
+    for bl in base_lines:
+        if lines.len() < height:
+            lines.push(_pad_line(bl, width))
+    for mat in input.bundle.matrices:
+        if lines.len() < height:
+            lines.push(_pad_line("Matrix: " + mat.scenario_id + " att=" + mat.attempt_id + " unique=" + mat.unique_executed_ids.len().to_text(), width))
+        for cell in mat.cells:
+            if lines.len() >= height:
+                break
+            var cell_flags = ""
+            for m in cell.modules:
+                cell_flags = cell_flags + m.canonical_id + _overlay_badges(m.declared, m.changed, m.executed, m.failed_check, m.arch_violation) + " "
+            lines.push(_pad_line("  " + cell.feature_id + "/" + cell.layer_id + " (" + cell_hit_status_name(cell.hit_status) + "): " + cell_flags, width))
+    while lines.len() < height:
+        lines.push(_pad_line("", width))
+    lines
+
+pub fn render_tui_trace_workbench_v2(layout: WorkbenchLayout, input: TuiTraceInputV2) -> [text]:
+    if not layout.is_full:
+        return render_tui_trace_right_lines_v2(input, layout.width, layout.height)
+    val left = render_tui_trace_left_lines_v2(input, layout.roster.w, layout.height - 1)
+    val right = render_tui_trace_right_lines_v2(input, layout.active.w, layout.height - 1)
+    var out: [text] = []
+    var row = 0
+    while row < layout.height - 1:
+        val l = if row < left.len(): left[row] else: _pad_line("", layout.roster.w)
+        val r = if row < right.len(): right[row] else: _pad_line("", layout.active.w)
+        out.push(l + r)
+        row = row + 1
+    val status = _pad_line("[F2:Agents/Trace] [F3:Session/Evidence] [Alt+B:Back] [p:Pin] | " + input.bundle.graph.generation_id, layout.width)
+    out.push(status)
+    out
+
+export TuiTraceInputV2, render_tui_trace_left_lines_v2, render_tui_trace_right_lines_v2, render_tui_trace_workbench_v2
