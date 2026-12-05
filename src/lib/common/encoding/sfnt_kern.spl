@@ -310,6 +310,65 @@ pub fn sfnt_blob_line_metric_units(blob: [u8]) -> [i64]:
         return [ascent, descent, gap, upem]
     []
 
+# Windows Blink/DirectWrite line metrics in font units: [ascent, descent, line_gap, upem],
+# matching `sfnt_blob_line_metric_units` on OS/2 v4+ when `fsSelection` bit 7
+# (`USE_TYPO_METRICS`) is set and `sTypoAscender > 0`, otherwise using
+# `usWinAscent` / `usWinDescent` when bit 7 is unset and `usWinAscent > 0`,
+# with DirectWrite's `lineGap = max(0, (hhea_asc + hhea_desc + hhea_gap) - (usWinAscent + usWinDescent))`
+# (0 for Consolas/Calibri where `usWin` already absorbs `hhea.lineGap`; preserves
+# `hhea.lineGap` for Times/Arial where `usWin == hhea.asc/desc`), and falling
+# back to `sfnt_blob_line_metric_units` otherwise.
+pub fn sfnt_blob_win_line_metric_units(blob: [u8]) -> [i64]:
+    val font_opt = parse_offset_table(blob)
+    if val Some(font) = font_opt:
+        var upem: i64 = 0
+        val head_opt = find_table(font, SFNT_KERN_HEAD_TAG)
+        if val Some(head) = head_opt:
+            val head_at = (head.offset as i64) + 18
+            if (head.length as i64) >= 20 and head_at + 2 <= blob.len():
+                upem = read_u16_be(blob, head_at) as i64
+        if upem < 16 or upem > 16384:
+            return []
+        var hhea_total: i64 = 0
+        val hhea_opt = find_table(font, SFNT_HHEA_TAG)
+        if val Some(hhea) = hhea_opt:
+            val hhea_at = hhea.offset as i64
+            if (hhea.length as i64) >= 10 and hhea_at + 10 <= blob.len():
+                val h_asc = read_i16_be(blob, hhea_at + 4) as i64
+                var h_desc = 0 - (read_i16_be(blob, hhea_at + 6) as i64)
+                var h_gap = read_i16_be(blob, hhea_at + 8) as i64
+                if h_desc < 0:
+                    h_desc = 0 - h_desc
+                if h_gap < 0:
+                    h_gap = 0
+                if h_asc > 0:
+                    hhea_total = h_asc + h_desc + h_gap
+        val os2_opt = find_table(font, SFNT_OS2_TAG)
+        if val Some(os2) = os2_opt:
+            val os2_at = os2.offset as i64
+            if (os2.length as i64) >= 78 and os2_at + 78 <= blob.len():
+                val os2_version = read_u16_be(blob, os2_at) as i64
+                val fs_selection = read_u16_be(blob, os2_at + 62) as i64
+                val use_typo_bit = (fs_selection / 128) % 2
+                val typo_ascent = read_i16_be(blob, os2_at + 68) as i64
+                if use_typo_bit == 1 and os2_version >= 4 and typo_ascent > 0:
+                    var descent = 0 - (read_i16_be(blob, os2_at + 70) as i64)
+                    var gap = read_i16_be(blob, os2_at + 72) as i64
+                    if descent < 0:
+                        descent = 0 - descent
+                    if gap < 0:
+                        gap = 0
+                    return [typo_ascent, descent, gap, upem]
+                if use_typo_bit == 0:
+                    val win_ascent = read_u16_be(blob, os2_at + 74) as i64
+                    val win_descent = read_u16_be(blob, os2_at + 76) as i64
+                    if win_ascent > 0:
+                        var win_gap = hhea_total - (win_ascent + win_descent)
+                        if win_gap < 0:
+                            win_gap = 0
+                        return [win_ascent, win_descent, win_gap, upem]
+    sfnt_blob_line_metric_units(blob)
+
 # The face's x-height in font units: [sxHeight, upem], or [] when the blob has
 # no `OS/2` table of version 2 or later with a positive sxHeight. Skia over
 # FreeType reports exactly this value as the font's x-height, which Blink

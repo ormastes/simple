@@ -1,0 +1,288 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# String interpolation of an Optional: `{x}` bare, `{x:?}` Option form
+
+Owner decision 2026-12-05: `"{x}"` prints EVERY Optional bare, the payload
+when present and `nil` when absent (Ruby-like). That covers `d.get(k)`,
+`.ok()` / `.err()` and typed `T?`. The debug form `"{x:?}"` prints
+`Option::Some(<payload>)` / `Option::None`, the text of the owner rule of
+2026-11-06 (`rt_opt_value_to_string`). A non-Optional lowers identically
+under both forms.
+
+`"{x}"` with `x: i64?` used to render the raw word natively. For a `d.get(k)`
+presence word that is the decoded payload, so an absent key printed `3` (the
+nil word). A typed `i64?` lowered as a `(bool, i64)` tuple render over a
+one-word handle.
+
+An integer payload branches on presence (the `d.get` bit, else rt_is_none)
+and renders the payload as an integer: a scalar handle stores its payload
+RAW, so the present word 3 must never be classified as nil. A boxed text
+handle branches on rt_is_none FIRST and renders the rt_unwrap_or_self
+payload; it never asks rt_opt_value_to_string, which decided absence by the
+payload word. Other payload types (bool, float, structs) keep their old
+lowering and are recorded as open in the bug doc.
+The pure-Simple interpreter renders interpolation through
+`interp_value_to_string`; `value_to_string` keeps the Option form for its
+other callers. A payload-typed `if val` binder, `x ?? 0` and non-Optional
+operands keep their previous lowering exactly.
+
+See doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+struct InterpShape:
+    callees: [text]
+    labels: [text]
+    strings: [text]
+    errors: i64
+
+fn shape_of(src: text) -> InterpShape:
+    val file = "testdata/optional_interpolation_render_spec.spl"
+    val parsed = parse_full_frontend(src, file, "optional_interpolation_render_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    var strings: [text] = []
+    for function in mir.functions.values():
+        if not (function.name == "f" or function.name.ends_with(".f")):
+            continue
+        for block in function.blocks:
+            if val label = block.label:
+                labels = labels.push(label)
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees = callees.push(name)
+                            case _: pass
+                    case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                        strings = strings.push(lit)
+                    case _: pass
+    InterpShape(callees: callees, labels: labels, strings: strings, errors: lowering.errors.len())
+
+fn count_of(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+val DICT = "    var tags: Dict<text, i64> = {}\n    tags[\"three\"] = 3\n    tags[\"four\"] = 4\n"
+val NAMES = "    var names: Dict<text, text> = {}\n    names[\"a\"] = \"hi\"\n"
+val I64_PLAIN = "rt_string_new rt_raw_i64_to_string rt_strcat_tagged rt_string_free rt_string_free rt_string_new rt_strcat_tagged rt_string_free rt_string_free"
+val TEXT_PLAIN = "rt_string_new rt_strcat_tagged rt_string_free rt_string_new rt_strcat_tagged rt_string_free rt_string_free"
+val MK = "fn mk(b: bool) -> i64?:\n    if b:\n        return Some(4)\n    None\n"
+
+fn renders_int_option(src: text, by_bit: bool, bare: bool) -> bool:
+    """Branch on presence, render the payload as an integer in the Some arm.
+    A presence word (`d.get(k)`) reads its bit; a handle asks rt_is_none and
+    unwraps. `{x}` renders BARE (the number, or `nil`); `{x:?}` renders
+    `Option::Some(..)` / `Option::None` (owner decision 2026-12-05). Never the
+    raw-word or tuple render alone, and never rt_opt_value_to_string (the
+    handle payload is RAW: a present 3 would print `Option::None`)."""
+    val s = shape_of(src)
+    if s.errors != 0:
+        return false
+    if count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_raw_i64_to_string") != 1 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
+        return false
+    if count_of(s.callees, "rt_opt_value_to_string") != 0:
+        return false
+    val form_ok = if bare: renders_bare(s) else: renders_option_form(s)
+    if by_bit:
+        return count_of(s.callees, "rt_is_none") == 0 and count_of(s.callees, "rt_unwrap_or_self") == 0 and form_ok
+    count_of(s.callees, "rt_is_none") == 1 and count_of(s.callees, "rt_unwrap_or_self") == 1 and form_ok
+
+fn renders_bare(s: InterpShape) -> bool:
+    """`{x}`: the payload alone, `nil` when absent; no Option wrapper."""
+    count_of(s.strings, "nil") == 1 and count_of(s.strings, "Option::Some(") == 0 and count_of(s.strings, "Option::None") == 0
+
+fn renders_option_form(s: InterpShape) -> bool:
+    """`{x:?}`: `Option::Some(<payload>)` / `Option::None`."""
+    count_of(s.strings, "Option::Some(") == 1 and count_of(s.strings, "Option::None") == 1 and count_of(s.strings, "nil") == 0
+
+fn renders_boxed_text_option(src: text, bare: bool) -> bool:
+    """A boxed `text?` handle branches on rt_is_none FIRST, then renders the
+    unwrapped payload text; never rt_opt_value_to_string (which decided
+    absence by the payload word)."""
+    val s = shape_of(src)
+    if s.errors != 0:
+        return false
+    if count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1 or count_of(s.callees, "rt_unwrap_or_self") != 1:
+        return false
+    if count_of(s.callees, "rt_opt_value_to_string") != 0 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+fn renders_text_by_presence(src: text, bare: bool) -> bool:
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_unwrap_or_self") != 0 or count_of(s.callees, "rt_raw_i64_to_string") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+fn renders_by_presence(src: text, bare: bool) -> bool:
+    """Any Optional render: a Some/None branch and the requested form."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+val RES = "fn f(r: Result<i64, text>) -> text:\n"
+
+describe "native {{x}} renders every Optional bare":
+    it "renders a val d.get(k) int word bare: the number, or nil":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit}}\"\n", true, true)).to_equal(true)
+
+    it "renders a var d.get(k) int word bare: the number, or nil":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    var hit = tags.get(a)\n    \"x={{hit}}\"\n", true, true)).to_equal(true)
+
+    it "renders an inline d.get(k) bare":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    \"x={{tags.get(a)}}\"\n", true, true)).to_equal(true)
+
+    it "renders an i64? parameter bare, not a tuple":
+        expect(renders_int_option("fn f(p: i64?) -> text:\n    \"x={{p}}\"\n", false, true)).to_equal(true)
+
+    it "renders a boxed i64? call result bare":
+        expect(renders_int_option(MK + "fn f(a: text) -> text:\n    val p = mk(a == \"x\")\n    \"x={{p}}\"\n", false, true)).to_equal(true)
+
+    it "renders a Some(3) literal bare":
+        expect(renders_int_option("fn f(a: text) -> text:\n    val p: i64? = Some(3)\n    \"x={{p}}\"\n", false, true)).to_equal(true)
+
+    it "renders a boxed text? bare, deciding absence by rt_is_none":
+        expect(renders_boxed_text_option("fn f(a: text) -> text:\n    val s: text? = Some(a)\n    \"x={{s}}\"\n", true)).to_equal(true)
+
+    it "renders a decoded text d.get(k) bare: the text, or nil":
+        expect(renders_text_by_presence("fn f(a: text) -> text:\n" + NAMES + "    val s = names.get(a)\n    \"x={{s}}\"\n", true)).to_equal(true)
+
+    it "renders r.ok() bare":
+        expect(renders_by_presence(RES + "    val o = r.ok()\n    \"x={{o}}\"\n", true)).to_equal(true)
+
+    it "renders r.err() bare":
+        expect(renders_by_presence(RES + "    val e = r.err()\n    \"x={{e}}\"\n", true)).to_equal(true)
+
+describe "native {{x:?}} renders every Optional as Option::Some / Option::None":
+    it "renders a d.get(k) int word in the Option form, by its bit":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit:?}}\"\n", true, false)).to_equal(true)
+
+    it "renders an inline d.get(k) in the Option form":
+        expect(renders_int_option("fn f(a: text) -> text:\n" + DICT + "    \"x={{tags.get(a):?}}\"\n", true, false)).to_equal(true)
+
+    it "renders an i64? parameter in the Option form":
+        expect(renders_int_option("fn f(p: i64?) -> text:\n    \"x={{p:?}}\"\n", false, false)).to_equal(true)
+
+    it "renders a Some(3) literal in the Option form":
+        expect(renders_int_option("fn f(a: text) -> text:\n    val p: i64? = Some(3)\n    \"x={{p:?}}\"\n", false, false)).to_equal(true)
+
+    it "renders a boxed text? in the Option form, deciding absence by rt_is_none":
+        expect(renders_boxed_text_option("fn f(a: text) -> text:\n    val s: text? = Some(a)\n    \"x={{s:?}}\"\n", false)).to_equal(true)
+
+    it "renders a decoded text d.get(k) in the Option form":
+        expect(renders_text_by_presence("fn f(a: text) -> text:\n" + NAMES + "    val s = names.get(a)\n    \"x={{s:?}}\"\n", false)).to_equal(true)
+
+    it "renders r.ok() in the Option form":
+        expect(renders_by_presence(RES + "    val o = r.ok()\n    \"x={{o:?}}\"\n", false)).to_equal(true)
+
+describe "non-Optional interpolation keeps its lowering":
+    it "an if-val binder renders as the plain int":
+        val s = shape_of("fn f(a: text) -> text:\n" + DICT + "    if val v = tags.get(a):\n        return \"x={{v}}\"\n    \"\"\n")
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+        expect(count_of(s.callees, "rt_opt_value_to_string")).to_equal(0)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "an if-val text binder renders as the plain text":
+        val s = shape_of("fn f(a: text) -> text:\n" + NAMES + "    if val v = names.get(a):\n        return \"x={{v}}\"\n    \"\"\n")
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+        expect(count_of(s.callees, "rt_opt_value_to_string")).to_equal(0)
+
+    it "a coalesced value renders as the plain int":
+        val s = shape_of("fn f(a: text) -> text:\n" + DICT + "    val hit = tags.get(a)\n    \"x={{hit ?? 0}}\"\n")
+        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "an i64 operand is unchanged":
+        expect(shape_of("fn f(n: i64) -> text:\n    \"x={{n}}\"\n").callees.join(" ")).to_equal(I64_PLAIN)
+
+    it "an i64 operand under :? lowers exactly like the plain form":
+        val s = shape_of("fn f(n: i64) -> text:\n    \"x={{n:?}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.callees.join(" ")).to_equal(I64_PLAIN)
+
+    it "a text operand is unchanged":
+        expect(shape_of("fn f(a: text) -> text:\n    \"x={{a}}\"\n").callees.join(" ")).to_equal(TEXT_PLAIN)
+
+    it "a text operand under :? lowers exactly like the plain form":
+        expect(shape_of("fn f(a: text) -> text:\n    \"x={{a:?}}\"\n").callees.join(" ")).to_equal(TEXT_PLAIN)
+
+describe "interpreter value_to_string of an Option":
+    it "renders a present 3":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.Int(3))))).to_equal("Option::Some(3)")
+
+    it "renders a present 4":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.Int(4))))).to_equal("Option::Some(4)")
+
+    it "renders an absent value":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(None))).to_equal("Option::None")
+
+    it "renders a text payload bare":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.String("hi"))))).to_equal("Option::Some(hi)")
+
+fn interp_run(body: text) -> text:
+    """Run `fn main() -> text` on the pure-Simple HIR interpreter."""
+    val file = "testdata/optional_interpolation_interp_spec.spl"
+    val parsed = parse_full_frontend("fn main() -> text:\n" + body, file, "optional_interpolation_interp_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+val I_DICT = "    var tags: Dict<text, i64> = {}\n    tags[\"three\"] = 3\n    var names: Dict<text, text> = {}\n    names[\"a\"] = \"hi\"\n"
+
+describe "interpreter interpolation of an Optional":
+    it "prints typed i64? bare under {{x}} and as Option under {{x:?}}":
+        expect(interp_run("    val p: i64? = Some(3)\n    val q: i64? = None\n    \"{{p}} {{q}} {{p:?}} {{q:?}}\"\n")).to_equal("3 nil Option::Some(3) Option::None")
+
+    it "prints typed text? bare under {{x}} and as Option under {{x:?}}":
+        expect(interp_run("    val p: text? = Some(\"hi\")\n    val q: text? = None\n    \"{{p}} {{q}} {{p:?}} {{q:?}}\"\n")).to_equal("hi nil Option::Some(hi) Option::None")
+
+    it "prints d.get int and text bare and in the Option form":
+        expect(interp_run(I_DICT + "    val k = \"three\"\n    val m = \"x\"\n    \"{{tags.get(k)}} {{tags.get(m)}} {{tags.get(k):?}} {{tags.get(m):?}}\"\n")).to_equal("3 nil Option::Some(3) Option::None")
+        expect(interp_run(I_DICT + "    val a = names.get(\"a\")\n    val z = names.get(\"z\")\n    \"{{a}} {{z}} {{a:?}} {{z:?}}\"\n")).to_equal("hi nil Option::Some(hi) Option::None")
+
+    it "prints .ok() and .err() bare and in the Option form":
+        expect(interp_run("    val r: Result<i64, text> = Ok(5)\n    \"{{r.ok()}} {{r.err()}} {{r.ok():?}} {{r.err():?}}\"\n")).to_equal("5 nil Option::Some(5) Option::None")
+
+    it "prints a non-Optional the same under {{x}} and {{x:?}}":
+        expect(interp_run("    val n = 7\n    val t = \"s\"\n    \"{{n}} {{n:?}} {{t}} {{t:?}}\"\n")).to_equal("7 7 s s")
+
+    it "leaves value_to_string callers on the Option form":
+        val backend = InterpreterBackendImpl.new()
+        expect(backend.value_to_string(Value.Option(Some(Value.Int(3))))).to_equal("Option::Some(3)")

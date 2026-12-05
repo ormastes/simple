@@ -151,6 +151,87 @@ fn parse_interpolation_fragment_at(inner: text, base_start: i64, base_line: i64,
         flat_span_rebase_from(mark, base_start + lead, base_line, base_col + lead)
     idx
 
+fn interpolation_debug_format_operand(inner: text) -> text:
+    """`{x:?}` debug form (owner decision 2026-12-05): `inner` without its
+    trailing `:?` (leading text kept, so span rebasing is unchanged), or ""
+    when `inner` is not the debug form. The operand must be non-empty and must
+    not itself end in `:` (`{x::?}` is not the debug form). Only `?` is a
+    recognized format; `{x:.2}` and other specs stay literal text."""
+    var end = inner.len()
+    while end > 0 and (inner[end - 1:end] == " " or inner[end - 1:end] == "\t"):
+        end = end - 1
+    if end < 3 or inner[end - 2:end] != ":?":
+        return ""
+    val operand = inner[0:end - 2]
+    if operand.trim() == "" or operand.trim().ends_with(":"):
+        return ""
+    operand
+
+@allow(primitive_api)  # reason: raw region text and flat span offsets, mirrors parse_interpolation_fragment_at
+pub fn parse_interpolation_fragment_formatted_at(inner: text, base_start: i64, base_line: i64, base_col: i64) -> (i64, bool):
+    """parse_interpolation_fragment_at plus the `{x:?}` debug form: returns
+    `(expr_idx, is_debug)`. The region is parsed AS WRITTEN first, so every
+    region that parsed before (`if` expressions, `::` paths, slices, `??`)
+    parses identically and costs nothing extra; only a region that fails and
+    ends in `:?` is reparsed without the suffix."""
+    val idx = parse_interpolation_fragment_at(inner, base_start, base_line, base_col)
+    if idx >= 0:
+        return (idx, false)
+    val operand = interpolation_debug_format_operand(inner)
+    if operand == "":
+        return (idx, false)
+    val operand_idx = parse_interpolation_fragment_at(operand, base_start, base_line, base_col)
+    (operand_idx, operand_idx >= 0)
+
+@allow(primitive_api)  # reason: raw string-literal value scanned per flat AST region
+pub fn interpolation_region_debug_flags(value: text) -> [bool]:
+    """One flag per top-level interpolation region of a promoted
+    EXPR_INTERPOLATED_STRING value: true for a `{x:?}` debug region. The
+    promoted value keeps every interpolating region VERBATIM (literalized
+    regions are brace-doubled and skipped here), so the flags line up with
+    the part list. Same scan as parse_string_interpolation_regions: doubled
+    braces are escapes and quotes inside a region hide braces. A region that
+    parses as written is never stripped there, and no expression ends in
+    `:?`, so the suffix alone identifies the debug form."""
+    var flags: [bool] = []
+    if not value.contains(":?"):
+        return flags
+    var depth = 0
+    var inner_start = -1
+    var quote = ""
+    var escaped = false
+    var i = 0
+    val n = value.len()
+    while i < n:
+        val ch = value[i:i + 1]
+        val next = if i + 1 < n: value[i + 1:i + 2] else: ""
+        if depth == 0 and ch == "{{" and next == "{{":
+            i = i + 1
+        elif depth == 0 and ch == "}}" and next == "}}":
+            i = i + 1
+        elif depth == 0 and ch == "{{":
+            depth = 1
+            inner_start = i + 1
+            quote = ""
+            escaped = false
+        elif depth > 0 and quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == quote:
+                quote = ""
+        elif depth > 0 and (ch == "\"" or ch == "'"):
+            quote = ch
+        elif depth > 0 and ch == "{{":
+            depth = depth + 1
+        elif depth > 0 and ch == "}}":
+            depth = depth - 1
+            if depth == 0:
+                flags.push(interpolation_debug_format_operand(value[inner_start:i]) != "")
+        i = i + 1
+    flags
+
 fn decode_interpolation_brace_escapes(value: text) -> text:
     # Fast path (perf, exact): this function only ever rewrites `{{` -> `{` and
     # `}}` -> `}`. A value carrying neither doubled brace decodes to itself, so
@@ -296,10 +377,14 @@ pub fn parse_string_interpolation_regions(value: text, literal_span: i64 = -1) -
                 if literal_span >= 0 and span_is_valid(literal_span):
                     # Region base: literal CHAR start + quote + code-point index
                     # into the value; pool spans record CHAR offsets.
-                    part = parse_interpolation_fragment_at(inner, span_start(literal_span) + 1 + inner_start,
+                    # `{x:?}` parses its operand; the bridge re-derives the
+                    # flag from the verbatim region (interpolation_region_debug_flags).
+                    val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, span_start(literal_span) + 1 + inner_start,
                         span_line(literal_span), span_col(literal_span) + 1 + inner_start)
+                    part = formatted_part
                 else:
-                    part = parse_interpolation_fragment(inner)
+                    val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, 0, 0, 0)
+                    part = formatted_part
                 if part < 0:
                     interpolation_note_malformed_region(value[inner_start - 1:i + 1])
                     chunks.push(value[copied_until:inner_start - 1])

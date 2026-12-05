@@ -257,6 +257,25 @@ decision of 2026-11-29; fixed, see
      control. Tests: `compiler/tests/closure_call_copy_free.rs` (MIR free counts,
      positives and six negatives) and `jit_error_paths_parity.rs`
      `closure_snapshot_free_keeps_value_semantics`.
+     **Widened (2026-12-05, `work/seed-closure-leak2-20261205`):** (c) is dropped:
+     a parameter read only through scalar chains cannot be held by any result,
+     so a non-scalar result frees the snapshot too. `val f = \x: x` hands the
+     snapshot to the result (`closure_result_calls`): a `val c = f(b)` that never
+     escapes and is read only through scalars, or a discarded call, frees it
+     (deep inner included) through the bind-copy release, confirmed in lowering
+     only when the snapshot was really made (`closure_owned_results`, the slot
+     may be `ANY`, so the snapshot's type is recorded). The argument of such a
+     call no longer escapes (`closure_arg_exempt`), so a struct literal / fresh
+     local or a by-value parameter's entry copy passed to it is released too.
+     Fixed with it: `emit_param_copy_frees` patched EVERY `Return` block,
+     including lambda / generator / future / actor bodies lowered inline and
+     outlined later, so the outlined body freed through the parent's registers
+     (seen as `rejected invalid array handle` from `rt_array_get`); those blocks
+     are now skipped. x100k (`live.so`, `native-build`, `MALLOC_CHECK_=3
+     MALLOC_PERTURB_=165`, 0 bad frees, values correct): local `\x: x` 300,133 ->
+     100,133; param `\x: x` 300,141 -> 100,141; mixed probe 1,100,141 -> 500,141.
+     Still open: the closure object of `val f = \..` (1 block per creation, never
+     freed), and the struct a closure builds and returns (`\x: Memo(..)`).
   3. **`any` param** (`fn set_len(x: any)`) in SAFE code: a call that passes a
      value struct to an `any`-declared slot is a compile error
      `E-ANY-VALUE-STRUCT` (HIR `lower_call`, next to the None-to-non-optional
@@ -342,6 +361,30 @@ decision of 2026-11-29; fixed, see
   twin of seed #14391 `is_fresh_spec_call`), so a call that stayed erased (aliases its argument) is never freed.
   The call result local is typed with the clone's `[S]` / `S`. Spec: `generic_struct_specialization_spec.spl`
   (caller release + negatives: erased i64/class, global store, return, single-mention `[x]`).
+- **Pure-Simple twin: closure snapshot chain (seed 3762700853e closure arm, ede9552dc66, #14460) NOT ported --
+  no site, design note 2026-12-05 (revised after MIR probes).** The twin never emits an indirect call for a
+  Let-bound lambda: `lower_call` beta-reduces `f(b)` through `try_inline_lambda_call`
+  (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:8322`, called unconditionally at `:11052-11056`
+  for every `val`/`var f = \..` recorded in `lambda_bindings`, `mir_lowering_stmts.spl:1613`), binding the
+  parameter symbol to the argument's own local. The lifted `__lambda_lift_<n>` body is emitted but not called
+  there. The only `CallIndirect`s left are declared `fn(Memo) -> ..` slots (parameters, fields), which the seed's
+  closure arm skips too (`signature_declared` and the slot is not `ANY`); an `Any`/unresolved callable is a fatal
+  error (`:11274`, `:11296`). So: (1) 3762700853e closure arm: no admissible site; (2) ede9552dc66: nothing to
+  free -- `val f = \x: x.length; f(b)` lowers to one `GetField` on `b`, 0 copies, 0 allocations; (3) #14460:
+  `val c = f(b)` with `\x: x` makes exactly one copy, at the `Let` (the existing place-read copy,
+  `maybe_copy_struct_value`), and `var c = f(b); c.length = 9` leaves `b` alone; the lambda-body param-free skip
+  is not reachable (lambdas are lifted into their own MirFunction, `emit_param_copy_frees_v1`,
+  `_MirLowering/function_lowering.spl:1767`). Probed MIR (twin, `parse_full_frontend` -> `lower_module`):
+  `probe_read` 0 Aggregate, `probe_identity`/`probe_ret_val` 1 guarded Aggregate at the Let, `probe_mut`
+  (`\x:` block writing `x.length = 9`) a `SetField` on `b`'s block, `probe_arr` (`\x: [x]`) an array holding
+  `b`'s block. Seed oracle on the same source (`SIMPLE_EXECUTION_MODE`, JIT strict): `probe_mut` prints 909 in
+  BOTH interpreter and JIT (the lambda writes through to `b` everywhere, so the twin matches); `probe_arr`
+  interpreter 1, seed JIT 7, twin 7 (a seed JIT-vs-interpreter gap the twin shares; `[x]` of a single-mention
+  place aliases by the 2026-12-05 owner rule). Possible twin analogue of #14460's identity free, unverified: the
+  `Let` copy of `val c = f(b)` is not released when `c` is only scalar-read (`rsf_body_has_lambda_v1`,
+  `returned_struct_free_v1.spl:365`, keeps bind-related releases off in any frame holding a lambda). A copy
+  inside `try_inline_lambda_call` would be a new rule, not a port (cf. #14249's added copies breaking Stage 2);
+  it needs an owner decision first.
 
 ## Not the fix
 

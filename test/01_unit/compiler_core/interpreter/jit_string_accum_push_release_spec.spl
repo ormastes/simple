@@ -1,0 +1,299 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878, item 4)
+#
+# `t = t + piece` in a loop is rewritten to a string builder
+# (`mir/string_accum.rs`). Cranelift boxes the pushed text into a fresh
+# runtime string before `rt_string_builder_push` (`box_text_args`), and that
+# copy was never freed: one live string per push for every piece of two or
+# more bytes (shorter strings are shared cache entries). The push copies the
+# bytes into the builder, so the boxed copy is now freed right after the call.
+#
+# Positive examples: the live-string count of 200 calls does not grow with
+# the number of pushes per call, and the built strings keep their bytes after
+# churn. Negative examples are value pins: the accumulator's old value is
+# aliased, stored, returned, captured by a closure or a defer, doubled
+# (`t = t + t`), or borrowed from the caller, and every holder still reads its
+# own bytes after churn.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+val WIDE: text = "éàüöß"
+
+var g_rows: [text] = []
+var g_last: text = ""
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+# Reuses freed blocks with other strings, so a read of a wrongly freed
+# string shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+fn repeat_e(n: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < n:
+        out = out + "é"
+        i = i + 1
+    out
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_literal(n: i64) -> i64:
+    var t = ""
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    t.len()
+
+fn p_chars(s: text) -> i64:
+    var t = ""
+    for ch in s.chars():
+        t = t + ch
+    t.len()
+
+fn p_fresh_piece(n: i64) -> i64:
+    var t = ""
+    var i = 0
+    while i < n:
+        t = t + (i.to_text() + "é")
+        i = i + 1
+    t.len()
+
+fn p_returned(n: i64) -> text:
+    var t = ""
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    t
+
+# The pushed piece is a heap string the caller keeps: freeing it instead of
+# the boxed copy would show up as wrong bytes after churn.
+fn p_kept_piece(n: i64) -> text:
+    var t = ""
+    var i = 0
+    while i < n:
+        val piece = i.to_text() + "é"
+        g_rows.push(piece)
+        t = t + piece
+        i = i + 1
+    t
+
+# Live strings left by `calls` calls of `which` with `n` pushes each.
+fn leak_of(which: i64, n: i64, calls: i64) -> i64:
+    val before = live_strings()
+    var acc = 0
+    var i = 0
+    while i < calls:
+        if which == 0:
+            acc = acc + p_literal(n)
+        if which == 1:
+            acc = acc + p_fresh_piece(n)
+        i = i + 1
+    live_strings() - before
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_alias_before(n: i64) -> text:
+    var t = "ab" + n.to_text()
+    val u = t
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    g_rows.push(u)
+    t
+
+fn n_stored_in_loop(n: i64) -> i64:
+    var t = "st" + n.to_text()
+    var i = 0
+    while i < n:
+        t = t + "é"
+        g_rows.push(t)
+        i = i + 1
+    t.len()
+
+fn n_closure(n: i64) -> i64:
+    var t = "cl" + n.to_text()
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    val f = \k: k + t.len()
+    f(0)
+
+fn n_defer(n: i64) -> i64:
+    var t = "df" + n.to_text()
+    defer:
+        g_last = t
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    t.len()
+
+fn n_doubled(n: i64) -> text:
+    var t = "éa"
+    var i = 0
+    while i < n:
+        t = t + t
+        i = i + 1
+    t
+
+fn n_caller_string(s: text, n: i64) -> i64:
+    var t = s
+    var i = 0
+    while i < n:
+        t = t + "é"
+        i = i + 1
+    t.len()
+
+describe "seed JIT frees the boxed piece of a string-builder push":
+    it "literal pieces: live strings do not grow with the push count":
+        step("Verify: 200 calls of 40 pushes leave no more strings than 200 calls of 10")
+        val short = leak_of(0, 10, 200)
+        val long = leak_of(0, 40, 200)
+        expect(long - short <= 20).to_equal(true)
+        expect(p_literal(40)).to_equal(40)
+
+    it "fresh pieces: live strings do not grow with the push count":
+        step("Verify: no string per push is left behind for a fresh piece")
+        val short = leak_of(1, 10, 200)
+        val long = leak_of(1, 40, 200)
+        expect(long - short <= 20).to_equal(true)
+
+    it "text-loop characters pushed into the builder":
+        step("Verify: 200 calls over 5 wide characters leave at most one string per call")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 200:
+            acc = acc + p_chars(WIDE)
+            i = i + 1
+        expect(acc).to_equal(1000)
+        expect(live_strings() - before <= 210).to_equal(true)
+
+    it "built strings keep their bytes after churn":
+        step("Verify: every returned accumulator equals the expected text")
+        var built: [text] = []
+        var i = 0
+        while i < 100:
+            built.push(p_returned(i % 7 + 2))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 100:
+            if built[j] != repeat_e(j % 7 + 2):
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: a pushed heap piece the caller keeps is not freed":
+        step("Verify: every kept piece and the built text keep their bytes")
+        g_rows = []
+        var built: [text] = []
+        var i = 0
+        while i < 50:
+            built.push(p_kept_piece(12))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 600:
+            if g_rows[j] != (j % 12).to_text() + "é":
+                bad = bad + 1
+            j = j + 1
+        var k = 0
+        while k < 50:
+            if built[k] != "0é1é2é3é4é5é6é7é8é9é10é11é":
+                bad = bad + 1
+            k = k + 1
+        expect(bad).to_equal(0)
+
+    it "negative: the old value is aliased before the loop":
+        step("Verify: the alias keeps the entry value")
+        g_rows = []
+        var outs: [text] = []
+        var i = 0
+        while i < 100:
+            outs.push(n_alias_before(3))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 100:
+            if g_rows[j] != "ab3" or outs[j] != "ab3ééé":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: every intermediate value is stored into an array":
+        step("Verify: each stored prefix keeps its bytes")
+        g_rows = []
+        var i = 0
+        while i < 50:
+            n_stored_in_loop(3)
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 150:
+            if g_rows[j] != "st3" + repeat_e(j % 3 + 1):
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: the final value is captured by a closure or a defer":
+        step("Verify: the closure and the deferred store read the final bytes")
+        var acc = 0
+        var i = 0
+        while i < 100:
+            acc = acc + n_closure(4) + n_defer(4)
+            i = i + 1
+        churn()
+        expect(acc).to_equal(100 * (7 + 7))
+        expect(g_last).to_equal("df4éééé")
+
+    it "negative: self-referencing right-hand side t = t + t":
+        step("Verify: doubling keeps every copy of the text")
+        var rows: [text] = []
+        var i = 0
+        while i < 100:
+            rows.push(n_doubled(4))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 100:
+            if rows[j].len() != 32 or rows[j] != "éaéaéaéaéaéaéaéaéaéaéaéaéaéaéaéa":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: the accumulator starts from the caller's string":
+        step("Verify: the caller's string is not freed by the seed push")
+        val s = "caller" + 7.to_text()
+        var acc = 0
+        var i = 0
+        while i < 100:
+            acc = acc + n_caller_string(s, 3)
+            i = i + 1
+        churn()
+        expect(acc).to_equal(1000)
+        expect(s).to_equal("caller7")

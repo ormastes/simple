@@ -347,6 +347,126 @@ Record: `doc/10_metrics/ui/gpu_offload/web_4k_small_page_2026-12-03.md` ("In-ban
 end of the band was measured in the same lane and stays at 1920x1080
 (`test/05_perf/gui/offload_4k/gpu_offload_web_4k_perf_spec.spl`).
 
+## 871
+
+Metal GPU offload for Simple 2D / Web / GUI. Host-blocked: this box is Linux
+aarch64 + NVIDIA and no Mac is configured. Nothing below has run on Metal.
+
+### What exists (inventory 2026-12-05, tree `cbae78de1f4`)
+
+- MSL: `src/lib/gc_async_mut/gpu/engine2d/backend_metal_msl.spl` has 18
+  compute kernels, a superset of the Vulkan GLSL set (clear, rect fill and
+  outline, line, circle fill and outline, rounded rect, triangle, gradient,
+  blit): adds rect blend, rounded-rect outline, horizontal gradient,
+  composite (image blend), indexed fill, glass snapshot and material, and
+  glyph-atlas blit (text quads; `backend_metal_font.spl` carries the packed
+  font path). The `gc_sync_mut` copy is a re-export facade, so there is no
+  twin to drift.
+- Kernel and binding contract: `test/02_integration/rendering/metal_msl_pipeline_spec.spl`
+  checks each mandatory kernel against its single
+  `metal_sffi_create_compute_pipeline` site in `metal_session.spl`, and checks
+  the `[[buffer(0|1|4)]]` plus `[[thread_position_in_grid]]` signature (`src` at
+  `buffer(2)` for blit and composite). This part is host-neutral and passes on
+  Linux.
+- Fail-closed selection, measured on Linux (seed `1d9d1ae141b9cf55`):
+  - `Engine2D.create_requested_backend(.., "metal")` returns
+    `Err("backend unavailable: metal: Metal requires macOS or iOS")`.
+  - The probe is `Unavailable` and gives the same reason.
+  - Web resolves to `software` with reason `Metal requires macOS or iOS`.
+  - `GuiContentEngineCache.render_selected` returns
+    `gpu_fallback_reason = "metal: backend-unavailable: ..."` with a
+    `cpu_mirror` source.
+  - `ide_render_gui_frame` returns `resolved_backend = cpu`. The reason is
+    printed only on the `[engine2d]` stderr line: `IdeGuiFrame.cpu_fallback_*`
+    stays false and empty for a creation-time swap on every lane (vulkan and
+    cuda too), so it is not Metal-specific. The perf specs judge
+    `resolved_backend`, so they still never count it as a Metal frame.
+- CPU-oracle parity: `scripts/check/check-engine2d-cpu-metal-parity-evidence.shs`
+  over `test/02_integration/rendering/engine2d_cpu_metal_parity_run.spl`. It
+  covers clear, rects, translucent rects, gradient, lines, circles, rounded
+  rect and its outline, triangle, and image blit, and requires an exact bitmap
+  (no tolerance). Off macOS it reports `skip`, which exits non-zero and never
+  passes. It has no text-quad or composite-blend scene; text is covered by
+  `test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_font_packed_parity_spec.spl`.
+- 2026-12-05 (this row): every GPU-offload perf spec now carries a `metal`
+  lane: `graphics_2d/gpu_offload_2d_perf_spec`, `browser/gpu_offload_web_perf_spec`,
+  `gui/gpu_offload_gui_perf_spec`, `gui/gpu_offload_ide_perf_spec`,
+  `gui/offload_4k/gpu_offload_4k_cells_perf_spec` and
+  `gui/offload_4k/gpu_offload_web_4k_perf_spec`. A missing `metal` row prints
+  `provisional (no ratchet row yet: budget-missing:<row>)`, the same bring-up
+  rule `directx` uses. The rule lives in one helper,
+  `gpu_perf_provisional_lane` (`test/helpers/gpu_offload_perf_ratchet.spl`).
+  Over-budget and every other verdict still fail. Spec:
+  `test/05_perf/gui/offload_4k/gpu_offload_metal_lane_spec.spl` (0/3 before,
+  3/3 after). On Linux each metal cell prints `not exercised` with the probe
+  reason.
+
+### Mac-side runbook
+
+Prerequisites, Apple Silicon or AMD Mac with Metal:
+
+1. Check out the branch to measure, then build the Metal provider:
+   `sh scripts/build/build_spl_metal.shs`. Expect
+   `build/sffi/libspl_metal.dylib`.
+2. Get a `bin/simple` that runs on this Mac and record its identity:
+   `shasum -a 256 "$(readlink bin/simple)"`. Skip `systemd-run` and `flock`;
+   they do not exist on macOS. Close other GPU users. Record `uptime` load,
+   the GPU model (`system_profiler SPDisplaysDataType`) and the macOS version.
+3. The parity gate refuses the Rust seed by design. Step 6 needs a
+   self-hosted macOS `simple`; get one from
+   `scripts/bootstrap/bootstrap-from-scratch.sh` on the Mac, or pass it as
+   `SIMPLE_BIN`. Without one, step 6 is blocked; say so and do not substitute
+   the seed.
+
+Steps and pass criteria:
+
+4. `bin/simple test test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_unavailable_reason_spec.spl`
+   Expect 3 passed, and the first scenario takes the `Ok` branch
+   (`backend_name() == "metal"`). If it takes the `Err` branch on a Mac, the
+   reason names the failure: fix that first.
+5. `bin/simple test test/02_integration/rendering/metal_msl_pipeline_spec.spl`
+   Expect "MSL compiles: all compute pipelines created" to pass through the
+   device branch, not the OS-gate branch: every `pipe_*` handle is non-zero.
+   This is the first time the MSL source is compiled.
+6. `SIMPLE_BIN=<self-hosted simple> sh scripts/check/check-engine2d-cpu-metal-parity-evidence.shs`
+   Expect `engine2d-cpu-metal-parity: pass (cpu-metal-bitexact)` and every
+   scene `MATCH` in `build/engine2d-cpu-metal-parity-evidence/parity.env`.
+   Threshold: 0 differing pixels. Any `DIVERGE` is a defect. Never add a
+   tolerance.
+7. Perf rows. Run each spec 3 times per engine, alternating with nothing else
+   on the GPU.
+   - Interpreter: `bin/simple test --no-session-daemon <spec>`. Rows are
+     `<cell>_metal_permille`.
+   - JIT: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run <spec>`. Rows are
+     `<cell>_metal_jit_permille`.
+
+   | Spec | Cells | Engines |
+   |---|---|---|
+   | `graphics_2d/gpu_offload_2d_perf_spec` | `engine2d` | both |
+   | `browser/gpu_offload_web_perf_spec` | `web` | both |
+   | `gui/gpu_offload_gui_perf_spec` | `gui` | both |
+   | `gui/gpu_offload_ide_perf_spec` | `ide` | both |
+   | `gui/offload_4k/gpu_offload_4k_cells_perf_spec` | `ide4k`, `gui4k_form2` | JIT only |
+   | `gui/offload_4k/gpu_offload_web_4k_perf_spec` | `web4k_sparse`, `web4k_text`, `web4k_list`, `web1440_list` | JIT only; run with `SIMPLE_GPU_REQUIRED=1` |
+
+   Every metal cell must print `exercised` with `mismatches=0` and
+   `device_readback` on every timed frame. A `not exercised` line on a Mac is
+   a defect, not a skip. Each metal cell then prints
+   `provisional (no ratchet row yet: ...)` with its permille.
+8. Commit the rows to `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+   - Budget = 2.0 x the 3-run median, rounded up. For web4k and web1440, use
+     the median of the 9 rounds, as for the vulkan rows; the row bounds the
+     worst round.
+   - Add a dated comment carrying the binary sha256 prefix and size, the GPU,
+     the macOS version, the load and the three measured values.
+   - If a run is over 2x its median, the row is noisy: re-measure, do not
+     commit it.
+   - Rows only go down afterwards. Once a row exists, the provisional branch
+     no longer applies to it.
+9. Re-run the specs once with the rows committed. Every metal cell must pass
+   its row. Then close 871. Device readback evidence stays with todos 316
+   and 325.
+
 ## Further evidence
 
 - 511: replan doc § 4K steady state (+300-500 MB RSS per frame at 3840x2160);

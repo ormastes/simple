@@ -1115,3 +1115,44 @@ fn trait_impl_method_lend_follows_its_dispatch() {
     let dynamic = "fn f(sw: Sw, rd: Reader) -> i64:\n    val memo = sw.memo\n    rd.peek(memo)\n";
     assert_eq!(jit_method_frees(dynamic, "f"), 0);
 }
+
+// ---- todo 878: the source of an array receiver's `write_span` is a lend ----
+
+#[test]
+fn releases_span_lent_through_write_span() {
+    // A method that writes its parameter with `write_span` only borrows it.
+    let src = "impl Sw:\n    me put(span: [u32], n: i64):\n        self.buf.write_span(span, 0, 0, n)\n\n    me fill(c: u32, n: i64):\n        val span = [c; n]\n        self.put(span, n)\n";
+    assert_eq!(jit_method_frees(src, "fill"), 1);
+    // A free function with a local receiver.
+    let src = "fn put(dst: [u32], span: [u32], n: i64) -> i64:\n    var into = dst\n    into.write_span(span, 0, 0, n)\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    put(sw.buf, span, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 1);
+    // A caller's own local passed straight to the builtin.
+    let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 1);
+}
+
+#[test]
+fn keeps_span_that_write_span_does_not_only_borrow() {
+    // Also stored: the global is a second holder.
+    let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    g_keep = span\n    sw.buf.write_span(span, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+    // Not the source position.
+    let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    span.write_span(sw.buf, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+    // A class with its own `write_span` that keeps the source.
+    let src = "class Kp:\n    kept: [u32]\n\n    me write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        self.kept = src\n        n\n\nfn f(kp: Kp, c: u32) -> i64:\n    val span = [c; 4]\n    kp.write_span(span, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+    // A free `write_span` in the unit turns the rule off (defensive guard).
+    let src = "fn write_span(dst: [u32], src: [u32], a: i64, b: i64, n: i64) -> i64:\n    g_keep = src\n    n\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+}
+
+#[test]
+fn keeps_span_outside_the_write_span_source_shape() {
+    // Receiver and source are the same local: the receiver use keeps it.
+    let src = "fn f(c: u32) -> i64:\n    var span = [c; 8]\n    span.write_span(span, 4, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+    // A method declared on the array type turns the rule off.
+    let src = "impl Array:\n    fn write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        n\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
+    assert_eq!(jit_method_frees(src, "f"), 0);
+}

@@ -45,6 +45,9 @@ use compiler.driver.driver_build.build_outcome.{
     build_outcome_abnormal_exit_label_v1,
     build_outcome_diagnostics_dir_v1,
     build_outcome_write_diag_artifact_v1}
+use std.common.task_runner.fiber_scheduler.{
+    CarbonProcessPoolConfigV1, CarbonProcessPoolV1,
+    carbon_pool_config_default, carbon_pool_new}
 
 pub const NATIVE_FILE_WORKERS_ENV_V1: text = "SIMPLE_FILE_WORKERS"
 # SINGLE SOURCE OF TRUTH for the per-file pipeline default. It is the value
@@ -65,6 +68,8 @@ pub const NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1: text = "SIMPLE_FILE_WORKER_HIR_QU
 pub const NATIVE_FILE_WORKER_OWNER_ENV_V1: text = "SIMPLE_FILE_WORKER_OWNER"
 pub const NATIVE_FILE_WORKER_BATCH_ENV_V1: text = "SIMPLE_FILE_WORKER_BATCH"
 pub const NATIVE_FILE_WORKER_SINGLE_LOW_MEMORY_ENV_V1: text = "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY"
+pub const NATIVE_BUILD_POOL_FIBERS_ENV_V1: text = "SIMPLE_BUILD_POOL_FIBERS"
+pub const NATIVE_BUILD_CRASH_DEDICATED_FAILOVER_ENV_V1: text = "SIMPLE_BUILD_CRASH_DEDICATED_FAILOVER"
 
 pub struct NativeFileWorkerReceiptV1:
     module: text
@@ -881,3 +886,41 @@ pub fn native_file_worker_env_failure_receipt_publish_v1(args: [text], code: i64
     val hir_ok = _native_file_worker_publish_one_failure_v1(hir_queue, hir_owner, "hir-shard", code, reason)
     val mir_ok = _native_file_worker_publish_one_failure_v1(mir_queue, mir_owner, "mir-shard", code, reason)
     hir_ok or mir_ok
+
+# Classify abnormal child exit codes that require Carbon dedicated-process crash
+# failover (POSIX signal exits >= 128, negative crash codes, or Windows NTSTATUS).
+# reason: raw process exit code scalar matches native_file_worker_exit_receipt_reason_v1
+@allow(primitive_api)
+pub fn native_build_exit_is_crash_v1(exit_code: i64) -> bool:
+    if exit_code == 0: return false
+    if exit_code < 0: return true
+    if exit_code >= 128: return true
+    false
+
+# Resolve Carbon multi-process + multi-fiber pool configuration for the build runner.
+# Each pooled process schedules up to `fibers_per_process` concurrent fibers; when a
+# pooled process crashes, uncompleted fibers automatically fail over to dedicated
+# single-item isolated processes while the pool slot restarts.
+# reason: worker pool sizing scalars matching native_file_worker_pool_request_v1
+@allow(primitive_api)
+pub fn native_build_carbon_pool_config_v1(pool_size: i64,
+        requested_fibers: i64) -> CarbonProcessPoolConfigV1:
+    val env_fibers = (env_get_nullable(NATIVE_BUILD_POOL_FIBERS_ENV_V1) ?? "").to_i64() ?? 0
+    val fibers = if requested_fibers > 0:
+        requested_fibers
+    elif env_fibers > 0:
+        env_fibers
+    else:
+        4
+    var cfg = carbon_pool_config_default(pool_size, fibers)
+    if (env_get_nullable(NATIVE_BUILD_CRASH_DEDICATED_FAILOVER_ENV_V1) ?? "1") == "0":
+        cfg.max_item_retries = 0
+    cfg
+
+# Create a Carbon multi-process + multi-fiber build pool with LPT heavy-first
+# item ordering and crash-isolated dedicated-process failover.
+# reason: dense item weight array and pool sizing scalars matching Carbon DOD API
+@allow(primitive_api)
+pub fn native_build_carbon_pool_begin_v1(item_weights: [i64], pool_size: i64,
+        requested_fibers: i64) -> CarbonProcessPoolV1:
+    carbon_pool_new(native_build_carbon_pool_config_v1(pool_size, requested_fibers), item_weights)

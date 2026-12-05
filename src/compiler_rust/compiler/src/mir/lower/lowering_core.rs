@@ -414,6 +414,9 @@ pub struct MirLowerer<'a> {
     /// Functions whose every result is a fresh `Result`/`Option` around a
     /// fresh struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
+    /// Functions whose every result is a fresh `Option<[S]>` / `Result<[S], E>`
+    /// around a fresh array literal (`compute_fresh_wrapped_array_returns`).
+    pub(super) fresh_wrapped_array_returns: HashMap<String, TypeId>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
@@ -449,6 +452,9 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Results of `closure_result_calls` whose argument snapshot was made:
+    /// the register IS that private copy, owned by the caller.
+    pub(super) closure_owned_results: HashMap<VReg, TypeId>,
     /// Reference to trait infos for vtable slot resolution (static polymorphism)
     pub(super) trait_infos: Option<&'a std::collections::HashMap<String, crate::hir::HirTraitInfo>>,
     /// Project-wide trait implementations for cross-module vtable dispatch.
@@ -637,6 +643,7 @@ impl<'a> MirLowerer<'a> {
             fresh_struct_returns: HashMap::new(),
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_wrapped_array_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
@@ -648,6 +655,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -731,6 +739,7 @@ impl<'a> MirLowerer<'a> {
             fresh_struct_returns: HashMap::new(),
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_wrapped_array_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
@@ -742,6 +751,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -1471,6 +1481,50 @@ impl<'a> MirLowerer<'a> {
             })
     }
 
+    /// `ty` is the builtin `Result<[S], E>` / `Option<[S]>` whose `Ok` / `Some`
+    /// payload is a releasable array ([`Self::release_array_elem`]). The
+    /// returned shape's `payload` is that ARRAY type.
+    pub(super) fn wrapped_release_array(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
+        let registry = self.type_registry?;
+        // `[S]?` is registered as an optional pointer type, not by the name
+        // `Option`; its `Some(x)` is the same builtin Option box.
+        if let Some(payload) = registry.optional_inner(ty) {
+            return self
+                .release_array_elem(payload)
+                .map(|_| super::returned_struct_free::WrappedStruct {
+                    payload,
+                    is_option: true,
+                    err_gated: false,
+                });
+        }
+        let is_option = match registry.get_type_name(ty)? {
+            "Result" => false,
+            "Option" => true,
+            _ => return None,
+        };
+        let Some(crate::hir::HirType::Enum { variants, .. }) = registry.get(ty) else {
+            return None;
+        };
+        let wanted = if is_option { "Some" } else { "Ok" };
+        let payload = variants
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .and_then(|(_, payload)| payload.as_ref())
+            .filter(|fields| fields.len() == 1)
+            .map(|fields| fields[0])?;
+        let err_scalar = variants
+            .iter()
+            .find(|(name, _)| name == "Err")
+            .and_then(|(_, payload)| payload.as_ref())
+            .is_some_and(|fields| fields.len() == 1 && super::returned_struct_free::scalar_payload(fields[0]));
+        self.release_array_elem(payload)
+            .map(|_| super::returned_struct_free::WrappedStruct {
+                payload,
+                is_option,
+                err_gated: !is_option && !err_scalar,
+            })
+    }
+
     /// Build the recursive deep-copy descriptor for a struct's fields. A field
     /// participates only under the SAME fail-closed gate as the outer copy:
     /// resolvable name, `type_value_kinds == Some(true)` (declared `struct`),
@@ -1658,10 +1712,20 @@ impl<'a> MirLowerer<'a> {
         if copies.is_empty() {
             return Ok(());
         }
+        // A lambda / generator / future / actor body is lowered inline and
+        // outlined into its own function later: its `Return`s are not exits
+        // of this frame, and the copy registers are not live there.
         let returning: Vec<BlockId> = self.with_func(|func, _| {
+            let outlined: HashSet<BlockId> = func
+                .blocks
+                .iter()
+                .flat_map(|b| b.instructions.iter())
+                .filter_map(|i| crate::codegen::shared::get_body_kind(i).map(|k| k.0))
+                .flat_map(|bb| crate::mir::state_machine_utils::reachable_from(func, bb))
+                .collect();
             func.blocks
                 .iter()
-                .filter(|b| matches!(b.terminator, Terminator::Return(_)))
+                .filter(|b| matches!(b.terminator, Terminator::Return(_)) && !outlined.contains(&b.id))
                 .map(|b| b.id)
                 .collect()
         })?;
@@ -3232,7 +3296,7 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
-        (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
+        (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.fresh_wrapped_array_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
             // private definitions (`$dupN` dispatch).
@@ -3259,6 +3323,13 @@ impl<'a> MirLowerer<'a> {
                 &fresh_structs,
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
             );
+            let fresh_wrapped_arrays = super::returned_struct_free::compute_fresh_wrapped_array_returns(
+                &hir.functions,
+                &excluded,
+                &|ty| this.wrapped_release_array(ty),
+                &|ty| this.release_array_elem(ty),
+                &fresh_structs,
+            );
             (
                 fresh_structs,
                 fresh_arrays,
@@ -3268,6 +3339,7 @@ impl<'a> MirLowerer<'a> {
                     &|ty| this.wrapped_value_struct(ty),
                     &|def, i| this.site_j_keeps_entry_copy(def, i),
                 ),
+                fresh_wrapped_arrays,
                 super::returned_struct_free::compute_entry_copy_params(
                     &hir.functions,
                     &excluded,
@@ -3282,7 +3354,7 @@ impl<'a> MirLowerer<'a> {
                 ),
             )
         } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
         self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
@@ -3633,6 +3705,7 @@ impl<'a> MirLowerer<'a> {
                 self.block_array_release.then_some(&self.borrow_summary),
             );
         self.struct_release_ready.clear();
+        self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(
                 func,
@@ -3644,6 +3717,7 @@ impl<'a> MirLowerer<'a> {
                 &self.literal_lend_params,
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
+                &self.fresh_wrapped_array_returns,
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();
@@ -3744,7 +3818,12 @@ impl<'a> MirLowerer<'a> {
                     if !self.struct_releases {
                         continue;
                     }
-                    let Some(plan) = super::returned_struct_free::param_copy_exit_plan(func, i, &self.entry_copy_params)
+                    let Some(plan) = super::returned_struct_free::param_copy_exit_plan(
+                        func,
+                        i,
+                        &self.entry_copy_params,
+                        &self.struct_return_releases.closure_arg_exempt,
+                    )
                     else {
                         continue;
                     };

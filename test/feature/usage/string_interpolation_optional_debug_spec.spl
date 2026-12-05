@@ -1,0 +1,126 @@
+"""
+## Purpose and audience
+
+# Interpolating an Optional: `{x}` bare, `{x:?}` debug
+
+**Feature IDs:** #INTERP-021, #INTERP-022
+**Category:** Language | Syntax
+**Status:** Implemented (pure-Simple compiler: parser, interpreter, native MIR)
+
+As a Simple programmer, when I put an Optional value in a string I want to
+see the value itself, and `nil` when there is none, the way Ruby prints it.
+When I am debugging and need to see that the value IS an Optional, I write
+`{x:?}` and get `Option::Some(v)` / `Option::None`, the way Rust's `{:?}`
+prints it (owner decision 2026-12-05).
+
+```simple
+val v: i64? = Some(3)
+val n: i64? = None
+print "{v} {n}"          # 3 nil
+print "{v:?} {n:?}"      # Option::Some(3) Option::None
+
+var d: Dict<text, i64> = {}
+d["a"] = 1
+print "{d.get(k)}"       # 1, or nil when k is missing
+print "{d.get(k):?}"     # Option::Some(1), or Option::None
+
+val r: Result<i64, text> = Ok(5)
+print "{r.ok()} {r.err()}"         # 5 nil
+print "{r.ok():?} {r.err():?}"     # Option::Some(5) Option::None
+
+val count = 7
+print "{count:?}"        # 7 -- a non-Optional prints the same in both forms
+```
+
+`:?` is the only format spec. Any other (`{x:.2}`) is not an interpolation
+and stays literal text with warning W-STR-BRACE-001. Existing expressions
+(`{a ?? b}`, `{Color::Red}`, `{xs[1:]}`) are unchanged.
+
+This specification is for language users and for compiler engineers
+reviewing FEATURE-USAGE behavior.
+
+## Operator workflow
+
+Run `bin/simple test --no-session-daemon test/feature/usage/string_interpolation_optional_debug_spec.spl`
+and confirm the Results line reports 0 failed.
+
+## Compatibility and limitations
+
+The scenarios compile each program with the pure-Simple frontend and run it
+on the pure-Simple HIR interpreter, so they test the self-hosted compiler
+rather than the Rust bootstrap seed. The seed does not accept `:?` (it keeps
+the region as literal text) and still prints a typed `T?` in the Option
+form; native lowering is pinned separately by
+`test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`.
+Optionals over bool, float and struct payloads keep their previous native
+lowering (open in the bug doc below).
+
+## Recovery and troubleshooting
+
+If a scenario fails, rerun this file and read the first failing step. The
+expected text is written next to each program.
+doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md
+"""
+use std.spec.{step}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+# @manual: primary
+# REQ-FEATURE-USAGE-001
+
+fn run_program(body: text) -> text:
+    """Compile `fn main() -> text:` + body with the pure-Simple compiler and
+    return what main returns."""
+    val file = "string_interpolation_optional_debug_program.spl"
+    val parsed = parse_full_frontend("fn main() -> text:\n" + body, file, "string_interpolation_optional_debug_program", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "Interpolating an Optional":
+    # @manual scenario evidence
+    # ## `{x}` prints the value or nil; `{x:?}` prints the Option
+
+    it "shows a typed i64? as its value or nil, and as an Option under :?":
+        step("Interpolate Some(3) and None with {{x}} and {{x:?}}")
+        val out = run_program("    val v: i64? = Some(3)\n    val n: i64? = None\n    \"{{v}} {{n}} | {{v:?}} {{n:?}}\"\n")
+        step("Verify the bare and the debug forms")
+        expect(out).to_equal("3 nil | Option::Some(3) Option::None")
+
+    it "shows a typed text? as its text or nil, and as an Option under :?":
+        step("Interpolate Some(\"hi\") and None")
+        val out = run_program("    val v: text? = Some(\"hi\")\n    val n: text? = None\n    \"{{v}} {{n}} | {{v:?}} {{n:?}}\"\n")
+        step("Verify the bare and the debug forms")
+        expect(out).to_equal("hi nil | Option::Some(hi) Option::None")
+
+    it "shows d.get(k) as the stored value or nil, and as an Option under :?":
+        step("Look up a present and a missing key")
+        val out = run_program("    var d: Dict<text, i64> = {{}}\n    d[\"a\"] = 1\n    val k = \"a\"\n    val m = \"z\"\n    \"{{d.get(k)}} {{d.get(m)}} | {{d.get(k):?}} {{d.get(m):?}}\"\n")
+        step("Verify the bare and the debug forms")
+        expect(out).to_equal("1 nil | Option::Some(1) Option::None")
+
+    it "shows .ok() and .err() as the payload or nil, and as an Option under :?":
+        step("Project Ok(5) through .ok() and .err()")
+        val out = run_program("    val r: Result<i64, text> = Ok(5)\n    \"{{r.ok()}} {{r.err()}} | {{r.ok():?}} {{r.err():?}}\"\n")
+        step("Verify the bare and the debug forms")
+        expect(out).to_equal("5 nil | Option::Some(5) Option::None")
+
+    it "shows a non-Optional the same under {{x}} and {{x:?}}":
+        step("Interpolate an int and a text both ways")
+        val out = run_program("    val count = 7\n    val word = \"w\"\n    \"{{count}} {{count:?}} {{word}} {{word:?}}\"\n")
+        step("Verify both forms print the value")
+        expect(out).to_equal("7 7 w w")
+
+    it "keeps existing interpolation expressions unchanged":
+        step("Interpolate a coalesce and a slice")
+        val out = run_program("    val n: i64? = None\n    val xs = [1, 2, 3]\n    \"{{n ?? 0}} {{xs[1:]}}\"\n")
+        step("Verify the plain expression results")
+        expect(out).to_equal("0 [2, 3]")

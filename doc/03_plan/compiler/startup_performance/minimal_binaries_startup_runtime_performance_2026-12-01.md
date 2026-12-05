@@ -1013,6 +1013,43 @@ qualification is implied. Raw evidence:
 `C:/dev/wt-perf/a15-latest-p1-20261205/` (summary, raw observations,
 checks, provenance and disassembly).
 
+### 8.14 Recorded A05 search and A09 Adler-32 diagnostics (2026-12-05)
+
+**Historical diagnostic only, not current release qualification.** Both experiments used the same retained Linux x86-64 P1 producer 0420ce10fabb92ca4660f73a8b7b8132feb39ee1 (SHA-256 765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b), LLVM prod/standard object-only build, and the genuine three-unit C runtime composition from §8.8. The Simple array layout is runtime word-backed, while peers use dense i32/u8 storage; these are matched algorithm/semantic diagnostics, not identical physical layout, production or whole-process startup measurements. C and Rust reference controls use their corresponding loop algorithms, O3, with no accelerated checksum. Every row uses runtime inputs and an independent result oracle. Rust uses safe slice indexing after the validated diagnostic C ABI boundary.
+
+**A05 search.** The exact source from fad4366d6466e96c95944727162c3e72cb2fe5c4 has SHA-256 bf4077bf9162f8a52ab9c7c73742466999696abb6f6e7c58a4d0e8d2c580772d; kernel object SHA-256 7706ca3bd332be837eb8e182547bf24dc9ae5c00c90e85d807689273126b4fc4. The initial disk preflight stopped before compilation; after resource recovery the actual object build exited 0 at the 3459-ms internal cache-save landmark. WSL CPU 44; three independent processes × nine interleaved measured calls per language, phase and size (27 per cell). Across the entire control there are 972 timed calls, 1116 validated task returns, 530,466 individually verified query indices and 20,019,216 verified prepared input elements. The sorted keys are 2*i; the query schedule alternates present and absent values with the pinned slot recurrence. Empty/single/small arrays and negative/out-of-range targets are checked. Prepared search times input generation outside the timer; complete task includes fresh input creation and the query/digest task. All tasks verify exact hit/count digest; each process also tests every individual index against the independent known-key oracle. Deallocation and verification are outside the timing boundary; the Simple task returns an allocated tuple while C/Rust write the stack result. No per-access bounds check was removed.
+
+| Keys / queries | Search | Boundary | Simple p50 ms | C p50 ms | Rust p50 ms | Simple/C |
+|---|---|---|---:|---:|---:|---:|
+| 128 / 256 | Linear | Prepared | 0.3025 | 0.0138 | 0.0134 | 21.92 |
+| 128 / 256 | Linear | Complete | 0.3536 | 0.0140 | 0.0136 | 25.26 |
+| 1,024 / 4,096 | Linear | Prepared | 41.1301 | 1.2722 | 1.2974 | 32.33 |
+| 1,024 / 4,096 | Linear | Complete | 44.1426 | 1.2412 | 1.3050 | 35.56 |
+| 10,000 / 1,000 | Linear | Prepared | 95.7860 | 2.7812 | 2.7923 | 34.44 |
+| 10,000 / 1,000 | Linear | Complete | 102.8997 | 2.8499 | 2.7593 | 36.11 |
+| 1,024 / 4,096 | Binary | Prepared | 0.6795 | 0.2666 | 0.2498 | 2.55 |
+| 1,024 / 4,096 | Binary | Complete | 0.7141 | 0.2878 | 0.2578 | 2.48 |
+| 100,000 / 10,000 | Binary | Prepared | 3.1320 | 1.2481 | 1.1874 | 2.51 |
+| 100,000 / 10,000 | Binary | Complete | 4.5319 | 1.3676 | 1.2451 | 3.31 |
+| 1,000,000 / 10,000 | Binary | Prepared | 5.2273 | 2.2645 | 2.2768 | 2.31 |
+| 1,000,000 / 10,000 | Binary | Complete | 16.7488 | 2.5109 | 2.2355 | 6.67 |
+
+The emitted object retains rt_array_len, rt_array_get, a conditional slow bounds-check call and tagged-word handling in both search paths; input construction uses generic rt_array_repeat, rt_value_int_wide and rt_array_set. Linear search magnifies per-element runtime dispatch; binary search has far fewer visited entries. Fresh input cost remains visible rather than being implicitly excluded. This supports existing dense typed-storage and proven invariant-lowering work, not an unsafe global elimination of array bounds or generic runtime checks.
+
+**A09 Adler-32.** The retained A09 source SHA-256 761e90d842aaab6fd38d9555d02ddb427a32218225fea4cfc3081e57e8ea1715 and bench SHA-256 ba3e2a9d7175bb2d8a54d8dab867ebb6e868de455c3126dc9cd7b48fb649dd90 were independently matched to release source 4eddfc50ac8dc12daabab4545ee1b2f868bb2c9e. Aggregate emitted object SHA-256 5cca3479a375857901d4f307fb006f25315ed08df6957afc6d0d64c097c2ccaf; actual object-build exit 0. WSL CPU 45; one process per input/boundary, nine interleaved timed observations per language per size, 162 timed total and 210 digest-validated calls including warmups and boundary controls. The scalar Adler-32 formula is identical, with bytes (seed + i*17) mod 256. The independent oracle uses zlib.adler32 only to compute expected output outside timing; timed peers do not call it. Seed123 is used for timed rows; empty/one-byte/255/256-byte controls use seed0 and seed255 as recorded. Prepared checksum excludes construction; complete task includes allocation/fill and checksum. The harness validates all input bytes before timing prepared rows and validates newly constructed task bytes outside the interval before releasing them. Verification and release are excluded from timing. One-process samples are descriptive, not independent process-level tail qualification.
+
+| Bytes | Boundary | Simple p50 ms | C p50 ms | Rust p50 ms | Simple/C |
+|---|---|---:|---:|---:|---:|
+| 4,096 | Prepared | 0.0449 | 0.0158 | 0.0158 | 2.84 |
+| 4,096 | Complete | 0.0995 | 0.0165 | 0.0177 | 6.03 |
+| 262,144 | Prepared | 3.1082 | 1.0475 | 1.0467 | 2.97 |
+| 262,144 | Complete | 6.7041 | 1.1465 | 1.1558 | 5.85 |
+| 8,388,608 | Prepared | 87.5572 | 30.6944 | 30.7888 | 2.85 |
+| 8,388,608 | Complete | 265.5362 | 36.3435 | 37.1352 | 7.31 |
+
+Checksums at these timed sizes are 2904684650, 2909609443 and 1526250606 respectively. The emitted checksum loop retains rt_array_len and rt_bytes_u8_at; construction retains rt_array_set, length and bounds dispatch. The task/prepare separation isolates additional fill/storage costs without interpreting their difference as a precise causal fraction, because allocation, cache state and representation interact. This is the same packed-byte and verified-access problem observed in §8.9 and §8.11, not evidence for a different unchecked specialization or a claim that language semantics require the observed overhead.
+
+Raw evidence retained host-local: C:/dev/wt-perf/a05-latest-p1-20261205/{provenance.txt,provenance.json,build.log,summary.txt,raw.tsv,checks.json,kernel.disasm.txt,measure.py} and C:/dev/wt-perf/a09-latest-p1-20261205/{timing.c,timing-tmpfs.sh,tmpfs-evidence/provenance.txt,tmpfs-evidence/result.sdn,tmpfs-evidence/results.tsv,tmpfs-evidence/oracle.tsv,tmpfs-evidence/kernel.disasm}. No rerun of the successful controls or product admission claim is required for this report.
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property

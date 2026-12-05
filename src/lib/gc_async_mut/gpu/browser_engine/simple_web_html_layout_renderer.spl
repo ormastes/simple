@@ -114,6 +114,7 @@ fn _simple_web_record_layout_hit_snapshot(
     var has_bounds = false
     var raw_bottom: i32 = 0
     var i: i32 = 0
+    # cpu-lane-loop-ok: records hit-test bounding boxes once per DOM node after layout; bound is node_count
     while i < node_count as i32:
         val bw = boxes.bw[i]
         val bh = boxes.bh[i]
@@ -2185,6 +2186,7 @@ fn _simple_web_sparse_init_cache(
     var scrollbar_lowering = false
     var has_percent_padding = false
     var i: i32 = 0
+    # cpu-lane-loop-ok: one-time sparse cache index scan over DOM nodes; bound is node count
     while i < n:
         val nd = nodes[i]
         val st = styles[i]
@@ -2213,6 +2215,7 @@ fn _simple_web_sparse_init_cache(
         owner_head = [-1; n]
         cmd_next = [-1; cmd_n]
         var ci = cmd_n - 1
+        # cpu-lane-loop-ok: one-time intrusive linked-list build over DrawIR commands for sparse lookup; bound is command count
         while ci >= 1:
             val own = prev.command_owner_nodes[ci - 1]
             if own >= 0 and own < n:
@@ -2386,6 +2389,7 @@ fn simple_web_layout_apply_sparse_updates(
     var dirty_slot: Dict<i32, i32> = {}
     var mut_fallback = false
     var ui = 0
+    # cpu-lane-loop-ok: applies caller-supplied sparse DOM update batch; bound is updates.len()
     while ui < updates.len():
         val up = updates[ui]
         ui = ui + 1
@@ -2490,6 +2494,7 @@ fn simple_web_layout_apply_sparse_updates(
         )
     var seen_paint: Dict<i32, bool> = {}
     var paint_dirty: [i32] = []
+    # cpu-lane-loop-ok: validates and deduplicates sparse paint-dirty node indices; bound is sp.paint_dirty.len()
     for p_idx in sp.paint_dirty:
         val old_st = prev.hit_index.styles[p_idx]
         val st = styles[p_idx]
@@ -2507,6 +2512,7 @@ fn simple_web_layout_apply_sparse_updates(
     var layout_updated = false
     if sp.layout_dirty.len() > 0:
         var any_vmargin_changed = false
+        # cpu-lane-loop-ok: validates sparse layout-dirty node indices before incremental relayout; bound is sp.layout_dirty.len()
         for l_idx in sp.layout_dirty:
             val old_lst = prev.hit_index.styles[l_idx]
             val lst = styles[l_idx]
@@ -2520,9 +2526,11 @@ fn simple_web_layout_apply_sparse_updates(
         var seen_blk: Dict<i32, bool> = {}
         var blocks: [i32] = []
         var li = 0
+        # cpu-lane-loop-ok: maps each layout-dirty node to its enclosing block container; bound is sp.layout_dirty.len()
         while li < sp.layout_dirty.len():
             var cur = sp.layout_dirty[li]
             li = li + 1
+            # cpu-lane-loop-ok: climbs parent chain to enclosing block container; bound is DOM tree depth
             while cur > 0 and (nodes[cur].tag == "#text" or (styles[cur].display != "block" and styles[cur].display != "list-item")):
                 val cst = styles[cur]
                 if (cst.position_absolute or cst.position_fixed or cst.float_mode != 0 or
@@ -2552,9 +2560,11 @@ fn simple_web_layout_apply_sparse_updates(
             )
         next_boxes = lay_res.layout
         layout_updated = true
+        # cpu-lane-loop-ok: inspects relaid-out block roots for geometry changes; bound is blocks.len()
         for blk in blocks:
             var bfs: [i32] = [blk]
             var bi = 0
+            # cpu-lane-loop-ok: bounded BFS (capped at 128 nodes) collecting geometry-changed nodes in sparse relayout
             while bi < bfs.len():
                 if bi >= 128:
                     return _simple_web_sparse_full_fallback(
@@ -2585,6 +2595,7 @@ fn simple_web_layout_apply_sparse_updates(
                     seen_paint[sub_i] = true
                     paint_dirty.push(sub_i)
                 var ch = child_index.first_child[sub_i]
+                # cpu-lane-loop-ok: enqueues direct children of one sparse-relayout node via sibling links; bound is node child count
                 while ch >= 0:
                     bfs.push(ch)
                     ch = child_index.next_sibling[ch]
@@ -2594,6 +2605,7 @@ fn simple_web_layout_apply_sparse_updates(
     var damage_rects: [i64] = []
     var rebuilt_cmds: [DrawIrCommand] = []
     val image_index_by_uri = _html_draw_ir_image_index_by_uri(images)
+    # cpu-lane-loop-ok: rebuilds DrawIR commands only for sparse paint-dirty nodes; bound is paint_dirty.len()
     for u in paint_dirty:
         val new_cmds = _html_draw_ir_rebuild_node_commands(
             nodes, styles, next_boxes, width, height, prev.vector_fonts,
@@ -2602,6 +2614,7 @@ fn simple_web_layout_apply_sparse_updates(
         )
         var old_slots: [i32] = []
         var sl = cache.owner_head[u]
+        # cpu-lane-loop-ok: walks intrusive command-slot list for one dirty node; bound is that node's emitted command count
         while sl >= 0:
             old_slots.push(sl)
             sl = cache.cmd_next[sl]
@@ -2610,6 +2623,7 @@ fn simple_web_layout_apply_sparse_updates(
                 prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
             )
         var ki = 0
+        # cpu-lane-loop-ok: patches rebuilt DrawIR commands into existing command slots for one dirty node; bound is old_slots.len()
         while ki < old_slots.len():
             val slot = old_slots[ki]
             val old_cmd = next_cmds[slot]

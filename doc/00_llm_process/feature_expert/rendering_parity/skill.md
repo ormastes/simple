@@ -659,6 +659,15 @@ separators or `..` and equal comparisons are rejected without publishing.
   Probes (inlfrac), base 181030facd3 -> fix, px at 1x / 4x: centred div fd
   690 / 2608 -> 0 / 0; float line fr 46 / 1153 -> 0 / 0; buttons mf 566 /
   4319 -> 0 / 0; inline-block ib 80 / 320 -> 0 / 0.
+  Review follow-ups (spec AC-9/10, red 8/10 on the first PR head):
+  `float_line_start_err` uses the float's own fraction only when it was
+  measured (`g_float_frac_known`); a whole-px float in a
+  `margin-left:99.5px` block keeps the block's 500 (pen 149.5). The
+  aligned-pen block rule skips flex / grid items: their right edge is
+  fractional too (three `flex:1` items). A `<button>` moved by
+  `atomic_dx` snaps its right edge from the moved box (`padding-left:
+  99.5px` + `width:80px` paints 100..180). An inline input / select /
+  textarea moves by its margin-left fraction as well (`ctrl_origin`).
   Residuals: an auto-width block with a fractional left at 4x still
   centres / right-aligns in its whole-px box (base too); text inside an
   inline-block with `margin-left:10.5px` after `ll ` is 242 px off at 1x
@@ -793,6 +802,37 @@ separators or `..` and equal comparisons are rejected without publishing.
   `col_targets` is set); `row-reverse` + `padding-right`; `align-content:
   stretch` rows of a fixed-height grid; a generic inline-block after a
   fractional line start at 1x (only form controls snap).
+- Grid stretch / min-height / centring / flex:1 column gap (2026-12-05,
+  grid_flex_stretch_centre_layout_unit_chrome159_spec, red 0/2 -> 2/2).
+  Same LayoutUnit rule on the block axis:
+  - Stretched auto rows (CSS Grid 12.8, `align-content: normal|stretch`)
+    each take free / n truncated onto 1/64 (`grid_row_extra` holds the
+    milli rest); rows and items snap from exact edges, so a 51 px grid's
+    two rows paint 0..26 and 26..51 (the engine shared 25 + 26). The
+    second pass re-lays an item whose origin fraction moved and records
+    `box_device_top`/`box_device_extra_h` for it.
+  - With no `height`, a definite `min-height` sizes that free space (was
+    ignored: 10200 / 163200 px on one row); `min-height > height` clamps.
+  - A content-box grid `height` ends past its `padding-top/bottom` milli.
+  - Centring in an odd free space (grid `align-items:center`, flex row
+    `align-items:center`) puts the item at half the free space in
+    LayoutUnits: a 21 px item in 50 px starts at 14.5, painted from 15.
+  - `flex:1` column items with a fractional `row-gap`: Chrome grows into
+    the free space minus the gap fraction (36 px, gap 0.5: 17.75 each,
+    second at 18.25). `col_flex_target_heights` leaves the exact targets
+    in `g_col_target_milli` (read right after the call); each item's
+    height is its snapped bottom minus top.
+  - The GPU layout adapter now fences a `min-height` grid too (the CPU lane
+    stretches its rows).
+  Probe (inlfrac/av, 10 rows), base 181030facd3 -> fix: 17760 / 281080 ->
+  200 / 1800 at 1x / 4x; ac (centred buttons / text): 1597 / 16806 -> 551 /
+  9528. Residuals: a grid with `height:50%` of a 61 px parent (30.5 px) -
+  percent heights resolve to whole px before layout; an AUTO-height flex
+  item is centred from an estimated height (a flex `<button>` 2 px low, so
+  the half-px rule is applied to definite heights only); flex-wrap line
+  centring (`al_free / 2`, `sl_free / 2`) stays whole px; the row share is
+  truncated on CSS 1/64, not device 1/(64k) (4x cells pass).
+  Catalog 1x + 4x byte-identical to base.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2

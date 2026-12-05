@@ -1175,6 +1175,80 @@ fn main():
     );
 }
 
+/// `Option<[S]>` / `Result<[S], E>` of a fresh array literal, dropped after
+/// variant tests or as a discarded call: the JIT frees the box (Rust runtime,
+/// no interning) and, only for `Some` / `Ok`, the array. `None` / `Err` paths,
+/// early returns and bound (kept) payloads read the interpreter's values.
+/// Bug: doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+#[test]
+fn wrapped_fresh_array_drop_matches_interpreter() {
+    assert_success_parity(
+        "wrapped_array_drop.spl",
+        r#"
+struct Memo:
+    length: i64
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+
+fn find(n: i64) -> [Memo]?:
+    if n > 0:
+        return Some([Memo(length: n), make(n)])
+    nil
+
+fn load(n: i64) -> Result<[Memo], text>:
+    if n < 0:
+        return Err("neg")
+    Ok([Memo(length: n), Memo(length: n + 1)])
+
+fn ints(n: i64) -> [i64]?:
+    if n > 0:
+        return Some([n, n + 1])
+    nil
+
+fn t_find(n: i64) -> i64:
+    val r = find(n)
+    if n > 40:
+        return 9
+    if r.is_some():
+        return 1
+    0
+
+fn t_load(n: i64) -> bool:
+    val r = load(n)
+    if n == 3:
+        return r.is_ok()
+    r.is_ok()
+
+fn t_ints(n: i64) -> bool:
+    val r = ints(n)
+    r.is_none()
+
+fn bound(n: i64) -> i64:
+    val r = find(n)
+    if val Some(a) = r:
+        return a[1].length + a.len()
+    0
+
+fn main():
+    var acc = 0
+    var t = 0
+    var i = -25
+    while i < 50:
+        acc = acc + t_find(i) + bound(i)
+        if t_load(i):
+            t = t + 1
+        if t_ints(i):
+            t = t + 100
+        find(i)
+        load(i)
+        i = i + 1
+    print "acc={acc} t={t}"
+"#,
+        "acc=1444 t=2650\n",
+    );
+}
+
 /// A generic `pair<T>` called with a value struct is monomorphized per struct
 /// `T`: the two elements are independent values on JIT/native, as in the
 /// interpreter. `ident<T>` hands back an independent value, and a generic
@@ -1317,6 +1391,57 @@ fn closure_snapshot_free_keeps_value_semantics() {
             "closure_free_passed.spl",
             "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x.length\n    val g = f\n    print \"r={f(b)} g={g(b)} b={b.length}\"\n",
             "r=3 g=3 b=3\n",
+        ),
+    ];
+    for (name, main, expected) in cases {
+        assert_success_parity(name, &format!("{prelude}{main}"), expected);
+    }
+}
+
+/// A closure that returns its parameter hands the call-site snapshot to the
+/// result, which the caller releases (`val` read through scalar chains, or a
+/// discarded call); a non-scalar result built only from scalar reads frees the
+/// snapshot after the call. Neither may alias the caller's value, and a result
+/// that escapes (returned, stored, closure passed on) keeps the snapshot.
+/// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+#[test]
+fn closure_snapshot_free_result_and_nonscalar_keep_value_semantics() {
+    let prelude = "struct Memo:\n    length: i64\n\nvar STASH: [Memo] = []\n\nfn take(f) -> i64:\n    0\n\n";
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "closure_result_bound.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x\n    var acc = 0\n    var i = 0\n    while i < 5:\n        val c = f(b)\n        acc = acc + c.length\n        b.length = b.length + 1\n        i = i + 1\n    print \"acc={acc} b={b.length}\"\n",
+            "acc=25 b=8\n",
+        ),
+        (
+            "closure_result_discarded.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x\n    var i = 0\n    while i < 5:\n        f(b)\n        i = i + 1\n    b.length = 4\n    print \"b={b.length}\"\n",
+            "b=4\n",
+        ),
+        (
+            "closure_result_stored.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x\n    val c = f(b)\n    STASH.push(c)\n    b.length = 8\n    print \"s={STASH[0].length} b={b.length}\"\n",
+            "s=3 b=8\n",
+        ),
+        (
+            "closure_result_passed_callee.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x\n    take(f)\n    val c = f(b)\n    b.length = 6\n    print \"c={c.length} b={b.length}\"\n",
+            "c=3 b=6\n",
+        ),
+        (
+            "closure_nonscalar_result.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: Memo(length: x.length + 1)\n    val c = f(b)\n    b.length = 10\n    print \"c={c.length} b={b.length}\"\n",
+            "c=4 b=10\n",
+        ),
+        (
+            "closure_literal_arg_used_after.spl",
+            "fn main():\n    var b = Memo(length: 3)\n    val f = \\x: x.length\n    var acc = 0\n    var i = 0\n    while i < 3:\n        acc = acc + f(b)\n        b.length = b.length + 1\n        i = i + 1\n    print \"acc={acc} b={b.length}\"\n",
+            "acc=12 b=6\n",
+        ),
+        (
+            "closure_param_entry_copy.spl",
+            "fn use_ro(b: Memo) -> i64:\n    val f = \\x: x.length\n    f(b)\n\nfn use_id(b: Memo) -> i64:\n    val f = \\x: x\n    val c = f(b)\n    c.length\n\nfn main():\n    var b = Memo(length: 3)\n    var s = 0\n    var i = 0\n    while i < 3:\n        s = s + use_ro(b) + use_id(b)\n        b.length = b.length + 1\n        i = i + 1\n    print \"s={s} b={b.length}\"\n",
+            "s=24 b=6\n",
         ),
     ];
     for (name, main, expected) in cases {

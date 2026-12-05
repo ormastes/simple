@@ -101,14 +101,34 @@ fn emu_draw_image_blend(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32,
     # below. A whole-frame snapshot at 3840x2160 was 506 MB per blended glyph
     # quad. Other backends keep the whole-frame read: their region seam is the
     # trait default built on `read_pixels_with_source`, not `read_pixels`.
-    var use_region = false
-    var region: [u32] = []
-    var fb: [u32] = []
+    # Each route reads into its own local: an empty `[]` placeholder declared
+    # ahead of the route choice kept its 128 B default buffer per call under
+    # the seed JIT (todo 878).
     if core.name() == "software":
-        region = core.read_pixels_region_raw(x, y, w, h)
-        use_region = region.len().to_i64() == w.to_i64() * h.to_i64()
-    if not use_region:
-        fb = core.read_pixels()
+        val region = core.read_pixels_region_raw(x, y, w, h)
+        if region.len().to_i64() == w.to_i64() * h.to_i64():
+            val blended = _emu_image_blend_result(pixels, region, w, 0, x, y, w, h, fb_w, fb_h)
+            core.draw_image(x, y, w, h, blended)
+            # Sole holders, software core only: `read_pixels_region_raw`
+            # builds a fresh `region`, `blended` is this call's own array,
+            # and SoftwareBackend.draw_image only reads it. Without this the
+            # seed JIT kept both per blended text run (2 x run bitmap; ~40 MB
+            # per 1920x1080 IDE frame).
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(blended)
+                heap_release_sole_u32_array(region)
+            return
+    val fb = core.read_pixels()
+    val result = _emu_image_blend_result(pixels, fb, fb_w, y * fb_w + x, x, y, w, h, fb_w, fb_h)
+    core.draw_image(x, y, w, h, result)
+
+# `pixels` (w x h, drawn at x, y) blended over the destination pixels in
+# `dst`, where the pixel under image position (px, py) is
+# `dst[dst_base + py * dst_stride + px]`: a region read has stride `w` and
+# base 0, a whole-frame read has stride `fb_w` and base `y * fb_w + x`.
+# Positions off the fb_w x fb_h surface stay 0 and never read `dst`.
+fn _emu_image_blend_result(pixels: [u32], dst: [u32], dst_stride: i32, dst_base: i32,
+                           x: i32, y: i32, w: i32, h: i32, fb_w: i32, fb_h: i32) -> [u32]:
     var result: [u32] = [0u32; w * h]
     var py: i32 = 0
     # cpu-lane-loop-ok: image blend scanline walk: one iteration per destination row
@@ -124,23 +144,14 @@ fn emu_draw_image_blend(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32,
                 if sa == 255:
                     result[py * w + px] = src
                 else:
-                    val dst = if use_region: region[py * w + px] else: fb[fy * fb_w + fx]
+                    val under = dst[dst_base + py * dst_stride + px]
                     if sa == 0:
-                        result[py * w + px] = dst
+                        result[py * w + px] = under
                     else:
-                        result[py * w + px] = _emu_blend_over(color_r(src), color_g(src), color_b(src), sa, dst, false)
+                        result[py * w + px] = _emu_blend_over(color_r(src), color_g(src), color_b(src), sa, under, false)
             px = px + 1
         py = py + 1
-    core.draw_image(x, y, w, h, result)
-    if use_region:
-        # Sole holders, software core only (`use_region` is set on no other
-        # route): `read_pixels_region_raw` builds a fresh `region`, `result`
-        # is this call's own array, and SoftwareBackend.draw_image only reads
-        # it. Without this the seed JIT kept both per blended text run
-        # (2 x run bitmap; ~40 MB per 1920x1080 IDE frame).
-        unsafe(capabilities: [ffi]):
-            heap_release_sole_u32_array(result)
-            heap_release_sole_u32_array(region)
+    result
 
 # ============================================================================
 # Box Blur — SEPARABLE sliding-window box blur over a framebuffer region.

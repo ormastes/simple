@@ -4116,6 +4116,139 @@ impl MirLowering:
         self.error_fatal("unable to emit tagged interpolation concat", None)
         left
 
+    me render_optional_interp_operand(local: LocalId, debug: bool) -> MirOperand?:
+        """`"{x}"` with `x` typed Optional renders BARE: the payload, or `nil`
+        when absent (owner decision 2026-12-05, Ruby-like; matches the seed's
+        `d.get(k)` and jit_parity/primitive_method_parity_spec). `"{x:?}"`
+        (`debug`) renders `Option::Some(<payload>)` / `Option::None`, the text
+        of rt_opt_value_to_string (owner rule 2026-11-06). None for any other
+        operand, so non-Optional interpolation keeps its lowering.
+
+        - an INT payload (a `d.get(k)` presence word, an `i64?` handle):
+          presence comes from the bit or rt_is_none and the payload is
+          rendered as an integer. A scalar handle stores its payload RAW (a
+          present 3 is the word 3), so rt_opt_value_to_string on the
+          unwrapped word would print a present 3 as `Option::None`;
+        - a decoded text word (`d.get(k)` over text): branch on presence;
+        - a boxed text handle: branch on rt_is_none FIRST, then render the
+          rt_unwrap_or_self payload (absence is never inferred from the
+          payload word);
+        - any other payload type keeps the old lowering (recorded as open).
+        A payload-typed `if val` binder is not Optional-typed and is skipped.
+        doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
+        var inner_kind = 0
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    match found.kind:
+                        case HirTypeKind.Optional(inner):
+                            match inner.kind:
+                                case HirTypeKind.Int(_, signed):
+                                    inner_kind = if signed: 1 else: 2
+                                case HirTypeKind.Str: inner_kind = 3
+                                case _: ()
+                        case _: ()
+            case None: ()
+        if inner_kind == 0:
+            return None
+        val bare = not debug
+        if inner_kind == 3:
+            if self.is_decoded_text_option_local(local.id):
+                var present = LocalId(id: self.presence_word_bit(local.id))
+                if present.id < 0:
+                    var b_cmp = self.builder
+                    val nil_word = b_cmp.emit_const_int(3)
+                    present = b_cmp.emit_binop(MirBinOp.Ne, mir_operand_copy(local), mir_operand_copy(nil_word), MirType.bool())
+                    self.builder = b_cmp
+                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare)))
+            if self.presence_word_bit(local.id) >= 0:
+                return None
+            return Some(mir_operand_copy(self.render_boxed_option_text(local, bare)))
+        # Integer payload.
+        if self.presence_word_bit(local.id) >= 0 and self.presence_scalar_word_bit(local) < 0:
+            return None
+        val absent = self.scalar_optional_is_none_v1(local)
+        var b_not = self.builder
+        val present = b_not.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
+        self.builder = b_not
+        val payload = self.option_scalar_payload_of(local)
+        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare)))
+
+    me render_boxed_option_text(local: LocalId, bare: bool) -> LocalId:
+        """A boxed `text?` handle: presence from rt_is_none (decided FIRST,
+        never from the payload word), payload text from rt_unwrap_or_self."""
+        val absent = self.scalar_optional_is_none_v1(local)
+        val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val present = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
+        val payload_res = b.emit_call(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
+        self.builder = b
+        val payload = payload_res ?? local
+        self.render_option_by_presence(present, payload, 0, bare)
+
+    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool) -> LocalId:
+        """Fresh tagged `Option::Some(<payload>)` when `present`, else
+        `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
+        signed integer, 2 = an unsigned integer (rendered in the Some arm).
+        `bare` (plain `{x}`, owner decision 2026-12-05): the payload alone
+        when present, `nil` when absent; `{x:?}` passes bare=false. The payload is still copied
+        into a fresh string, so freeing the result never frees the stored
+        dict value."""
+        var b = self.builder
+        val some_block = b.new_block(Some("interp_opt_some"))
+        val none_block = b.new_block(Some("interp_opt_none"))
+        val merge_block = b.new_block(Some("interp_opt_merge"))
+        val result = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(present), some_block, none_block)
+        b.switch_to_block(some_block)
+        self.builder = b
+        var payload_text = mir_operand_copy(payload)
+        var payload_text_id = -1
+        if payload_kind != 0:
+            val render_name = if payload_kind == 2: "rt_raw_u64_to_string" else: "rt_raw_i64_to_string"
+            val render_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str(render_name),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_num = self.builder
+            val num_res = b_num.emit_call(render_fn, [mir_operand_copy(payload)], MirType.i64())
+            self.builder = b_num
+            if val num_local = num_res:
+                self.mark_tagged_text_local(num_local.id)
+                self.fresh_text_temps[num_local.id] = true
+                payload_text = mir_operand_copy(num_local)
+                payload_text_id = num_local.id
+        val open = self.emit_interpolation_segment(if bare: "" else: "Option::Some(")
+        val with_payload = self.emit_interpolation_concat(open, payload_text)
+        self.emit_text_temp_free(open.id)
+        if payload_text_id >= 0:
+            self.emit_text_temp_free(payload_text_id)
+        var wrapped = with_payload
+        if not bare:
+            val close = self.emit_interpolation_segment(")")
+            wrapped = self.emit_interpolation_concat(with_payload, mir_operand_copy(close))
+            self.emit_text_temp_free(with_payload.id)
+            self.emit_text_temp_free(close.id)
+        self.fresh_text_temps[wrapped.id] = false
+        var b_some = self.builder
+        b_some.emit_copy(result, wrapped)
+        b_some.terminate_goto(merge_block)
+        b_some.switch_to_block(none_block)
+        self.builder = b_some
+        val none_text = self.emit_interpolation_segment(if bare: "nil" else: "Option::None")
+        self.fresh_text_temps[none_text.id] = false
+        var b_none = self.builder
+        b_none.emit_copy(result, none_text)
+        b_none.terminate_goto(merge_block)
+        b_none.switch_to_block(merge_block)
+        self.builder = b_none
+        self.mark_tagged_text_local(result.id)
+        self.fresh_text_temps[result.id] = true
+        result
+
     me lower_string_interpolation(value: text, interps: [HirInterpolation]) -> LocalId:
         """Produce owned tagged text, preserving counted segment/operand bytes.
 
@@ -4137,7 +4270,11 @@ impl MirLowering:
             # Counted NUL literals may have an I64 MIR ABI despite being text.
             # Do not send those proven tagged handles through numeric rendering.
             var rendered = mir_operand_copy(interp_local)
-            if not self.is_tagged_text_local(interp_local.id):
+            # `{x:?}` (has_format, format "?") selects the Option debug form.
+            val debug = interp_item.has_format and interp_item.format == "?"
+            if val option_text = self.render_optional_interp_operand(interp_local, debug):
+                rendered = option_text
+            elif not self.is_tagged_text_local(interp_local.id):
                 rendered = self.coerce_concat_operand(interp_local)
             # The chain's own pieces (previous intermediate, segments, scalar
             # renders) are freed once consumed; the final result is not.

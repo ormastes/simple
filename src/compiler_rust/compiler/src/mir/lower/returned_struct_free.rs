@@ -127,11 +127,31 @@ pub(crate) struct StructReturnReleases {
     /// (a) for arrays: `HirStmt::Expr` statements (by address) that are a
     /// direct call to a fresh-array function whose value nothing reads.
     pub discarded_array_calls: HashSet<usize>,
+    /// `release_locals` bound to a `compute_fresh_wrapped_array_returns` call
+    /// (`Option<[S]>` / `Result<[S], E>` around a fresh array literal) whose
+    /// every other mention is the argument of a variant test.
+    pub wrapped_array_locals: HashSet<usize>,
+    /// (a) for wrapped arrays: discarded direct calls to such a callee.
+    pub discarded_wrapped_array_calls: HashSet<usize>,
     /// Closure-call snapshots that die with the call: callee expression
     /// (by address, a `Local` bound once to a lambda) -> argument positions
     /// whose call-site copy (`copy_if_value_type`, indirect-call arm) may be
     /// freed right after the call. See [`plan_closure_snapshot_frees`].
     pub closure_snapshot_frees: HashMap<usize, Vec<usize>>,
+    /// Calls of a closure that returns its parameter (`val f = \x: x`):
+    /// callee expression (by address) -> the parameter position. The call's
+    /// result IS that position's call-site snapshot, so the caller owns it.
+    /// Lowering confirms a snapshot was made (`closure_owned_results`).
+    pub closure_result_calls: HashMap<usize, usize>,
+    /// `HirStmt::Expr` statements (by address) that discard such a call.
+    pub closure_result_stmts: HashSet<usize>,
+    /// `release_locals` members bound to such a call -> the snapshot's value-struct
+    /// type (the slot itself may be `ANY`).
+    pub closure_result_types: HashMap<usize, TypeId>,
+    /// Bare-local arguments (by address) of those closure calls that do not
+    /// escape through the call (read-only position, or an owned `\x: x`
+    /// result). Also exempts a by-value parameter's entry copy.
+    pub closure_arg_exempt: HashSet<usize>,
 }
 
 /// What `compute_struct_return_releases` needs to know about a type: the
@@ -687,6 +707,126 @@ fn def_returns_fresh_wrapped(
         .all(|p| fresh_struct_leaf(def, p, shape.payload, param_copied, &payload_ptrs))
 }
 
+/// Functions returning `Option<[S]>` / `Result<[S], E>` whose every result
+/// leaf is `Some(x)` / `nil` or `Ok(x)` / `Err(..)` (same `Err` rule as
+/// [`compute_fresh_wrapped_returns`]) where every payload `x` is a non-empty
+/// array literal of exactly the payload element type, of primitives or of
+/// elements the array alone holds (the [`compute_fresh_array_returns`] literal
+/// leaf rule). `wrapped(ty)` names the wrapper and its payload ARRAY type.
+/// The caller frees the payload only inside a variant-test branch
+/// (`emit_wrapped_array_release`), so a `None`/`Err` payload is never read.
+pub(crate) fn compute_fresh_wrapped_array_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    wrapped: &dyn Fn(TypeId) -> Option<WrappedStruct>,
+    array_elem: ArrayElemInfo<'_>,
+    fresh_structs: &HashMap<String, TypeId>,
+) -> HashMap<String, TypeId> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        let Some(shape) = wrapped(ret) else {
+            continue;
+        };
+        let Some((elem_ty, value)) = array_elem(shape.payload) else {
+            continue;
+        };
+        let prim = release_primitive_elem(elem_ty);
+        if !value && !prim {
+            continue;
+        }
+        for def in defs {
+            if def.return_type != ret
+                || !borrow_summary_def_ok_with(def, &|a| a == "representation_boundary")
+                || def.params.iter().any(|p| p.name == "self")
+            {
+                continue 'names;
+            }
+            let Some(leaves) = return_leaves(&def.body) else {
+                continue 'names;
+            };
+            for leaf in &leaves {
+                let payload = match wrapper_ctor(leaf) {
+                    Some(("Ok", [x])) if !shape.is_option => x,
+                    Some(("Some", [x])) if shape.is_option => x,
+                    Some(("Err", [x])) if !shape.is_option && (shape.err_gated || scalar_payload(x.ty)) => continue,
+                    None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => continue,
+                    _ => continue 'names,
+                };
+                let HirExprKind::Array(elems) = &payload.kind else {
+                    continue 'names;
+                };
+                let owned = !elems.is_empty()
+                    && array_elem(payload.ty).map(|(e, _)| e) == Some(elem_ty)
+                    && (prim
+                        || (0..elems.len())
+                            .all(|i| array_element_owned(elems, i, elem_ty, fresh_structs, &HashSet::new())));
+                if !owned {
+                    continue 'names;
+                }
+            }
+        }
+        fresh.insert((*name).to_string(), ret);
+    }
+    fresh
+}
+
+/// The mentions of the wrapped-array local `l` that are the argument of a
+/// variant test (`is_some` / `is_none` / `is_ok` / `is_err`): they read the
+/// box, never the payload. Everything else (`unwrap`, a pattern bind, `?`, a
+/// bare mention) stays an escape for `local_escapes_except`.
+fn variant_test_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
+    fn walk(e: &HirExpr, l: usize, out: &mut HashSet<*const HirExpr>) {
+        match &e.kind {
+            HirExprKind::BuiltinCall { name, args }
+                if VARIANT_TESTS.contains(&name.as_str())
+                    && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
+            {
+                out.insert(&args[0] as *const HirExpr);
+            }
+            // `r.is_some()` stays a `MethodCall` in HIR; on the builtin
+            // `Option`/`Result` (the only wrapper types admitted) lowering
+            // turns it into `rt_is_some` / `rt_is_none` /
+            // `rt_enum_check_variant`, which read the box only.
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if args.is_empty()
+                && matches!(method.as_str(), "is_some" | "is_none" | "is_ok" | "is_err")
+                && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
+            {
+                out.insert(&**receiver as *const HirExpr);
+            }
+            // A deferred body may outlive the frame: its mentions stay escapes.
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => return,
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            walk(c, l, out);
+        }
+    }
+    let mut out = HashSet::new();
+    visit_lists(body, &mut |list| {
+        for stmt in list {
+            for e in stmt_direct_exprs(stmt) {
+                walk(e, l, &mut out);
+            }
+        }
+    });
+    out
+}
+
 /// By-value struct parameters whose incoming block the callee provably never
 /// keeps: `name -> [Some(param type) | None]` per parameter position.
 ///
@@ -857,6 +997,7 @@ pub(super) fn param_copy_exit_plan(
     def: &HirFunction,
     i: usize,
     entry_copy: &HashMap<String, Vec<Option<TypeId>>>,
+    closure_args: &HashSet<usize>,
 ) -> Option<ParamCopyExitPlan> {
     let ty = def.params.get(i)?.ty;
     let mut exempt: HashSet<*const HirExpr> = HashSet::new();
@@ -901,6 +1042,15 @@ pub(super) fn param_copy_exit_plan(
             }
         }
     });
+    // A bare argument of a closure call that never keeps it
+    // (`StructReturnReleases::closure_arg_exempt`).
+    let mut closure_lend = false;
+    visit_exprs(&def.body, &mut |e| {
+        if matches!(e.kind, HirExprKind::Local(idx) if idx == i) && closure_args.contains(&(e as *const HirExpr as usize)) {
+            exempt.insert(e as *const HirExpr);
+            closure_lend = true;
+        }
+    });
     let escapes = local_escapes_except(
         &def.body,
         i,
@@ -912,11 +1062,11 @@ pub(super) fn param_copy_exit_plan(
     if escapes {
         return None;
     }
-    // The newer shapes (a lend, a bind, an inner free) stay off where a
-    // deferred or suspended body, or a transient scope ended in this body,
-    // could still own or read the copy after the exit free.
+    // The newer shapes (a lend, a bind, a closure argument, an inner free)
+    // stay off where a deferred or suspended body, or a transient scope ended
+    // in this body, could still own or read the copy after the exit free.
     let plain_frame = !def.has_suspension && !has_defer(&def.body) && !has_transient_scope_control(&def.body);
-    if (!lends.is_empty() || !binds.is_empty()) && !plain_frame {
+    if (!lends.is_empty() || !binds.is_empty() || closure_lend) && !plain_frame {
         return None;
     }
     Some(ParamCopyExitPlan {
@@ -1149,6 +1299,7 @@ pub(crate) fn compute_struct_return_releases(
     lend_params: &HashMap<String, Vec<Option<TypeId>>>,
     fresh_arrays: &HashMap<String, TypeId>,
     array_elem: ArrayElemInfo<'_>,
+    wrapped_arrays: &HashMap<String, TypeId>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     let nparams = func.params.len();
@@ -1171,6 +1322,14 @@ pub(crate) fn compute_struct_return_releases(
             func.return_type == TypeId::VOID,
             &|e| fresh_call_name(e, fresh_arrays).is_some(),
             &mut plan.discarded_array_calls,
+        );
+    }
+    if releases_ok && !wrapped_arrays.is_empty() {
+        collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|e| fresh_call_name(e, wrapped_arrays).is_some(),
+            &mut plan.discarded_wrapped_array_calls,
         );
     }
     // Fresh call-argument temporaries: `f(g(x))` with `g` fresh and `f`'s
@@ -1200,9 +1359,94 @@ pub(crate) fn compute_struct_return_releases(
             }
         });
     }
-    if !func.has_suspension && !has_transient_scope_control(&func.body) {
-        plan_closure_snapshot_frees(func, &mut plan.closure_snapshot_frees);
+    let identity = if !func.has_suspension && !has_transient_scope_control(&func.body) {
+        plan_closure_snapshot_frees(func, &mut plan.closure_snapshot_frees)
+    } else {
+        HashMap::new()
+    };
+    // `f(b)` with `f` bound once to `\x: x`: the result is the snapshot of
+    // the argument at the returned position: (position, its value-struct
+    // type). An unannotated lambda types the call `ANY`.
+    let identity_call = |e: &HirExpr| -> Option<(usize, TypeId)> {
+        let HirExprKind::Call { func: callee, args } = &e.kind else {
+            return None;
+        };
+        let HirExprKind::Local(f) = &callee.kind else {
+            return None;
+        };
+        let k = *identity.get(f)?;
+        let a = args.get(k)?;
+        ((e.ty == a.ty || e.ty == TypeId::ANY) && literal_value_struct(a.ty)).then_some((k, a.ty))
+    };
+    if !identity.is_empty() {
+        visit_exprs(&func.body, &mut |e| {
+            if let (Some((k, _)), HirExprKind::Call { func: callee, .. }) = (identity_call(e), &e.kind) {
+                plan.closure_result_calls.insert(&**callee as *const HirExpr as usize, k);
+            }
+        });
+        collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|e| identity_call(e).is_some(),
+            &mut plan.closure_result_stmts,
+        );
     }
+    // A bare local handed to such a closure does not escape through that
+    // argument: at a read-only position the closure never keeps it, and an
+    // owned `\x: x` result (discarded, or a `val` that never escapes and is
+    // read only through scalars) dies inside the local's own scope.
+    let mut closure_args: HashSet<*const HirExpr> = HashSet::new();
+    if !plan.closure_snapshot_frees.is_empty() || !identity.is_empty() {
+        let mut owned_identity: HashSet<*const HirExpr> = HashSet::new();
+        visit_lists(&func.body, &mut |list| {
+            for (i, stmt) in list.iter().enumerate() {
+                match stmt {
+                    HirStmt::Let {
+                        local_index,
+                        value: Some(v),
+                        ..
+                    } if identity_call(v).is_some() => {
+                        let l = *local_index;
+                        let ex = EscapeExempt {
+                            exprs: HashSet::new(),
+                            let_stmt: Some(stmt as *const HirStmt),
+                        };
+                        let total: usize = func.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        let later: usize = list[i + 1..].iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        if !local_escapes_except(&func.body, l, &ex)
+                            && mentions_are_scalar_field_reads(&func.body, l)
+                            && total == later + 1
+                        {
+                            owned_identity.insert(v as *const HirExpr);
+                        }
+                    }
+                    HirStmt::Expr(e) if plan.closure_result_stmts.contains(&(stmt as *const HirStmt as usize)) => {
+                        owned_identity.insert(e as *const HirExpr);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        visit_exprs(&func.body, &mut |e| {
+            let HirExprKind::Call { func: callee, args } = &e.kind else {
+                return;
+            };
+            let mut positions = plan
+                .closure_snapshot_frees
+                .get(&(&**callee as *const HirExpr as usize))
+                .cloned()
+                .unwrap_or_default();
+            if owned_identity.contains(&(e as *const HirExpr)) {
+                positions.extend(identity_call(e).map(|(k, _)| k));
+            }
+            for p in positions {
+                if let Some(a) = args.get(p).filter(|a| matches!(a.kind, HirExprKind::Local(_))) {
+                    closure_args.insert(a as *const HirExpr);
+                }
+            }
+        });
+    }
+    plan.closure_arg_exempt = closure_args.iter().map(|e| *e as usize).collect();
     visit_lists(&func.body, &mut |list| {
         // An inlined sspec example in this list: its `return` jumps forward to
         // `rt_bdd_it_end` past `Let`s, so a list-end or exit release here
@@ -1276,6 +1520,37 @@ pub(crate) fn compute_struct_return_releases(
                         }
                         continue;
                     }
+                    // `Option<[S]>` / `Result<[S], E>` from a fresh wrapped-array
+                    // callee, read only by variant tests. A bound payload
+                    // (`if val`, `match`, `unwrap`, `?`) is an escape.
+                    if fresh_call_name(v, wrapped_arrays).is_some() {
+                        if local.ty != v.ty {
+                            continue;
+                        }
+                        let tests = variant_test_exempt(&func.body, l);
+                        let n_tests = tests.len();
+                        let ex = EscapeExempt {
+                            exprs: tests,
+                            let_stmt: Some(stmt as *const HirStmt),
+                        };
+                        let total: usize = func.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        let later: usize = list[i + 1..].iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        // Every mention but the `Let` is a variant test: not
+                        // even a field chain (`local_escapes_except` admits
+                        // those) may read the box's payload word.
+                        if local_escapes_except(&func.body, l, &ex) || total != later + 1 || total != n_tests + 1 {
+                            continue;
+                        }
+                        plan.release_locals.insert(l);
+                        plan.wrapped_array_locals.insert(l);
+                        let mut rets = Vec::new();
+                        collect_returns(&list[i + 1..], &mut rets);
+                        collect_loop_exits(&list[i + 1..], &mut rets);
+                        for r in rets {
+                            plan.exit_releases.entry(r).or_default().push(l);
+                        }
+                        continue;
+                    }
                     // `val x = m` of a by-value parameter of the local's own
                     // value-struct type: a copying binding (lowering confirms).
                     let bind_param = matches!(v.kind, HirExprKind::Local(idx)
@@ -1291,9 +1566,21 @@ pub(crate) fn compute_struct_return_releases(
                         HirExprKind::StructInit { ty, fields } if *ty == v.ty && literal_value_struct(v.ty) => Some(fields),
                         _ => None,
                     };
-                    if (fresh_call_name(v, fresh).is_none() && !is_wrapped && literal_fields.is_none() && !bind_param)
+                    // `val c = f(b)` with `f = \x: x`: `c` holds the call-site
+                    // snapshot, freed like a bound parameter copy (deep inner
+                    // blocks included) when `c` is only read through scalars.
+                    let closure_ty = identity_call(v).map(|(_, t)| t);
+                    let closure_result = closure_ty.is_some();
+                    if (fresh_call_name(v, fresh).is_none()
+                        && !is_wrapped
+                        && literal_fields.is_none()
+                        && !bind_param
+                        && !closure_result)
                         || local.ty != v.ty
                     {
+                        continue;
+                    }
+                    if closure_result && !mentions_are_scalar_field_reads(&func.body, l) {
                         continue;
                     }
                     let mut lends = Vec::new();
@@ -1301,9 +1588,11 @@ pub(crate) fn compute_struct_return_releases(
                         exprs: if is_wrapped {
                             wrapped_read_exempt(&func.body, l)
                         } else if literal_fields.is_some() || bind_param {
-                            literal_lend_exempt(&func.body, l, v.ty, lend_params, &mut lends)
+                            let mut ex = literal_lend_exempt(&func.body, l, v.ty, lend_params, &mut lends);
+                            ex.extend(closure_args.iter().copied());
+                            ex
                         } else {
-                            HashSet::new()
+                            closure_args.clone()
                         },
                         let_stmt: Some(stmt as *const HirStmt),
                     };
@@ -1334,6 +1623,10 @@ pub(crate) fn compute_struct_return_releases(
                         plan.literal_locals.insert(l, inner);
                         plan.literal_lends
                             .extend(lends.into_iter().map(|(call, callee, pos)| (call, l, callee, pos)));
+                    } else if closure_result {
+                        plan.literal_locals.insert(l, Vec::new());
+                        plan.bind_locals.insert(l, true);
+                        plan.closure_result_types.extend(closure_ty.map(|t| (l, t)));
                     } else if bind_param {
                         plan.literal_locals.insert(l, Vec::new());
                         plan.bind_locals.insert(l, mentions_scalar_except(&func.body, l, &ex.exprs));
@@ -1880,25 +2173,15 @@ pub(super) fn array_literal_param_moves(
 /// `Let` to a lambda and every other mention of it is the callee of a call
 /// (never reassigned, passed, stored or captured, so the lambda is the only
 /// code `f(..)` can run); the lambda's parameter at the position is only read
-/// through scalar field chains and never escapes; and the call yields a raw
-/// scalar. Anything else keeps the snapshot (the documented +1 block per call).
-fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<usize>>) {
-    fn scalar(ty: TypeId) -> bool {
-        matches!(
-            ty,
-            TypeId::BOOL
-                | TypeId::I8
-                | TypeId::I16
-                | TypeId::I32
-                | TypeId::I64
-                | TypeId::U8
-                | TypeId::U16
-                | TypeId::U32
-                | TypeId::U64
-                | TypeId::F32
-                | TypeId::F64
-        )
-    }
+/// through scalar field chains and never escapes, so whatever the call yields
+/// (a scalar or a fresh struct) cannot hold it. Anything else keeps the
+/// snapshot (the documented +1 block per call).
+///
+/// Returns the closures of that shape whose body is exactly one parameter
+/// (`\x: x`): local -> parameter position. Their result IS the snapshot, which
+/// the caller then owns (`closure_result_calls`).
+fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<usize>>) -> HashMap<usize, usize> {
+    let mut identity = HashMap::new();
     let mut lambdas: HashMap<usize, &HirExpr> = HashMap::new();
     visit_lists(&func.body, &mut |list| {
         for stmt in list {
@@ -1915,7 +2198,7 @@ fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<
         }
     });
     if lambdas.is_empty() {
-        return;
+        return identity;
     }
     let mut sites: HashMap<usize, Vec<&HirExpr>> = HashMap::new();
     visit_exprs(&func.body, &mut |e| {
@@ -1949,11 +2232,16 @@ fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<
                     && mentions_are_scalar_field_reads(&lambda_body, *p)
             })
             .collect();
+        if let HirExprKind::Local(p) = &body.kind {
+            if let Some(k) = param_local_indices.iter().position(|q| q == p) {
+                identity.insert(f, k);
+            }
+        }
         for call in calls {
             let HirExprKind::Call { func: callee, args } = &call.kind else {
                 continue;
             };
-            if !scalar(call.ty) || args.len() != readonly.len() {
+            if args.len() != readonly.len() {
                 continue;
             }
             let positions: Vec<usize> = (0..args.len()).filter(|i| readonly[*i]).collect();
@@ -1962,4 +2250,5 @@ fn plan_closure_snapshot_frees(func: &HirFunction, out: &mut HashMap<usize, Vec<
             }
         }
     }
+    identity
 }

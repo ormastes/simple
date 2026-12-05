@@ -122,21 +122,15 @@ Already correct, now guarded by spec cases:
 
 Not fixed, recorded:
 
-- String interpolation (`"{x}"`) renders the raw word, so an absent value
-  prints as `3`. There is no defined native rendering of an Optional:
-  - an `i64?` param renders as a bool/int pair;
-  - boxing the word would print a handle address;
-  - the seed interpreter prints `Option::Some(<enum@..>)` even for an
-    absent key.
-
-  This needs a rendering decision first.
-- `for v in x` over an optional does not lower, even for an `i64?` param.
+- String interpolation (`"{x}"`) rendered the raw word, so an absent value
+  printed as `3`. Fixed 2026-12-05; see the follow-up below.
+- `for v in x` over an optional: FIXED 2026-12-05 (see below).
 - A float payload whose bits equal 3 is not covered. Only integer words take
   these paths.
-- An argument to a generic-class method (`Bx<i64?>.put(hit)`) is still the raw
-  word, while an `i64?` local passes its handle. These arguments do not go
-  through `lower_method_call_arg`'s typed paths; `b.put(5)` is passed unboxed
-  too. Not traced further.
+- An argument to a generic-class method (`Bx<i64?>.put(hit)`): FIXED
+  2026-12-05 (see below). `b.put(5)` (a plain literal into a `T = i64?` slot)
+  is still passed raw; that is the class-erased raw-slot ABI, not a
+  presence word, and is not changed here.
 
 Spec: `test/01_unit/compiler/50.mir/presence_word_consumers_spec.spl` has 18
 cases. Most check both a `val` and a `var` binding.
@@ -145,3 +139,208 @@ cases. Most check both a `val` and a `var` binding.
 - This fix: 18/18. All checks are
 MIR-shape checks on the seed (diagnostic). There is no native execution of a
 stored-3 case yet.
+
+## Follow-up (2026-12-05): string interpolation of an Optional
+
+Symptom: `"{x}"` with `x = d.get(k)` over `Dict<text, i64>` printed the
+decoded word, so an absent key printed `3`, the same as a stored 3. A typed
+`i64?` (a parameter, a call result or a `Some(3)` literal) used the `(bool, T)`
+tuple render, which reads a one-word handle as two fields.
+
+Format. This follows existing convention; it is not new:
+- `src/runtime/runtime_native.c` `rt_opt_value_to_string` and its Rust twin
+  `io_print.rs` cite an owner rule of 2026-11-06: `Option::Some(v)` /
+  `Option::None`.
+- The seed interpreter prints `p=Option::Some(3) q=Option::None` and, for a
+  text payload, `t=Option::Some(hi)`.
+- `doc/07_guide/compiler/seed_jit_f64_option_some_print_sink_reverification.md`
+  shows interpolated `Option::Some(0.1)` for an `f64?`.
+- `test/01_unit/compiler/jit_erased_option_text_form_spec.spl` expects the same
+  form. It is tagged in-development, so it states intent and is not a
+  passing pin.
+
+Where the sources disagreed:
+- The pure-Simple interpreter's `value_to_string` had no `Value.Option` arm
+  and printed `<option>`. It now prints the form above.
+- For `d.get(k)`, the seed interpreter prints the bare value (`x=3`, absent
+  `nil`). `jit_parity/primitive_method_parity_spec.spl` records that
+  divergence. This change renders `Option::Some(3)` / `Option::None` there
+  too, which is an OWNER DECISION to confirm.
+
+Fix (`render_optional_interp_operand`, `expr_dispatch.spl`). It applies only
+when the operand's HIR type is `Optional`:
+- Integer payload (a `d.get` presence word, a `var` holding one, or an
+  `i64?` handle):
+  - Presence comes from the bit. If there is no bit, it comes from
+    `rt_is_none`.
+  - The payload comes from `option_scalar_payload_of`: the word itself, or
+    the handle after `rt_unwrap_or_self`.
+  - The `interp_opt_some` arm renders `Option::Some(` + `rt_raw_i64_to_string`
+    (or `_u64_`) + `)`. The `interp_opt_none` arm renders `Option::None`.
+  - A scalar handle stores its payload RAW, so `rt_opt_value_to_string` on the
+    unwrapped word would print a present 3 as `Option::None`. That function
+    is therefore not used for integer payloads.
+- Decoded text word: the same presence branch, wrapping the word itself.
+- Boxed text handle: `rt_unwrap_or_self` then `rt_opt_value_to_string`. A
+  text payload is never the nil word.
+- `if val` binders (payload-typed), `x ?? 0` and non-Optional operands keep
+  their old lowering.
+
+Still open:
+- `bool?`, `f64?`, `char?` and struct or enum payloads keep the old lowering:
+  the tuple render, or the raw word. The f64 form needs
+  `rt_opt_f64_value_to_string`.
+- The self-hosted Cranelift k1 JIT lane and the baremetal runtime list bind
+  neither `rt_unwrap_or_self` nor `rt_enum_new`, so Optionals do not run there
+  yet. The k1 probe failed with E-JIT-RUNTIME-EXTERN-UNBOUND (`rt_enum_new`).
+  `rt_opt_value_to_string` is defined in both the C and the Rust runtime.
+
+Spec: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`,
+16 cases: 5/16 pass on base (the unchanged-path guards and the
+already-correct text binder), 16/16 with this fix. Two older specs assumed the old lowering and were updated:
+- `if_val_payload_interp_type_spec.spl`: a plain `T?` local now tests
+  presence with `rt_is_none` and has no tuple render.
+- `string_temp_drop_spec.spl`: `rt_opt_value_to_string` returns a fresh
+  string, so it is a temporary producer.
+
+`numeric_interpolation_abi_spec.spl` fails 3/6 on base and with this change
+alike. Evidence is MIR-shape checks on the seed (diagnostic). Nothing
+executes natively.
+
+## Follow-up (2026-12-05): owner decision, `d.get(k)` renders bare
+
+Owner decision on PR #14444: in string interpolation, a `d.get(k)` result
+prints its bare value. `"x={d.get(k)}"` prints `x=3`, or `x=nil` when the key
+is missing. This matches the seed and
+`jit_parity/primitive_method_parity_spec.spl:87`. Every other Optional keeps
+`Option::Some(v)` / `Option::None`.
+
+- Native: `render_option_by_presence` gains a `bare` mode for every
+  presence word, meaning an int `d.get` word or a decoded text `d.get` word,
+  whether held in a `val`, a `var` or written inline.
+  - When the key is present it prints the payload alone. The payload is still
+    copied into a fresh string, so freeing the result never frees the stored
+    dict value.
+  - When the key is absent it prints `nil`.
+  - Typed `i64?` / `text?` handles keep the Option form.
+- An inline `.ok` / `.err` also carries a presence bit, so it renders bare
+  too. The owner decision does not cover that case. Confirm it if it matters.
+- Pure-Simple interpreter: it cannot match. Its `Dict.get` returns the same
+  `Value.Option` as `Some(..)`, so `value_to_string` cannot tell a `d.get`
+  result apart once the value is bound. It keeps the Option form, and its
+  `d.get` interpolation therefore differs from the native lane and the seed.
+  Matching would require `Dict.get` in the interpreter to return the flat
+  value, which changes every `d.get` consumer there.
+
+Spec: `optional_interpolation_render_spec.spl` has 17 cases, including a new
+inline `d.get(k)` case. On the previous head 13/17 pass: the four `d.get` bare
+cases fail. With this change 17/17 pass. `if_val_payload_interp_type_spec`
+is 4/4 and `string_temp_drop_spec` is 12/12. These are seed MIR-shape checks
+and are diagnostic only.
+
+## Follow-up (2026-12-05): owner decision, every Optional bare; `{x:?}` debug form
+
+Second owner ruling, which supersedes the `d.get`-only rule above:
+`"{x}"` prints EVERY Optional bare. That covers `d.get(k)`, `.ok()` /
+`.err()` and typed `T?` such as `val v: i64? = Some(3)`. A present value
+prints its payload and an absent one prints `nil`. The new debug form
+`"{x:?}"` prints `Option::Some(v)` / `Option::None`. A non-Optional prints
+the same under both forms.
+
+- Parser: `parse_interpolation_fragment_formatted_at`
+  (`10.frontend/core/string_interpolation_expand.spl`) first parses a region
+  as written. Only when that fails, and the trimmed region ends in `:?` with
+  a non-empty operand not ending in `:`, does it reparse the operand.
+  `flat_bridge_build_string_regions` sets `Interpolation.has_format = true,
+  format = "?"`. The core `expand_string_interpolations` path promotes to
+  `EXPR_INTERPOLATED_STRING`, and its bridge arm re-derives the flags from
+  the verbatim region text (`interpolation_region_debug_flags`). Other
+  format specs (`{x:.2}`) stay literal text with W-STR-BRACE-001. The
+  bootstrap HIR path (`module_declarations_bootstrap.spl`) still hard-codes
+  `has_format: false`.
+- Native: `lower_string_interpolation` passes `debug` into
+  `render_optional_interp_operand`, and every int/text arm uses
+  `bare = not debug`. The boxed `text?` handle now decides presence with
+  `rt_is_none` FIRST and renders the `rt_unwrap_or_self` payload. It no
+  longer calls `rt_opt_value_to_string`, which inferred absence from the
+  payload word.
+- Pure-Simple interpreter: `eval_interpolated_string` uses
+  `interp_value_to_string(value, debug)`. `value_to_string` and its other
+  callers are unchanged. `Result.ok()` / `.err()` were unresolved methods
+  there; they now return `Value.Option`.
+- Open: native `bool?`, `f64?` and struct payloads keep the old lowering
+  under both forms. The Rust seed literalizes `{x:?}` (W-STR-BRACE-001) and
+  still prints a typed `T?` in the Option form. The seed-lane specs
+  (`jit_erased_option_text_form_spec`, `f64_option_some_print_sink_spec`,
+  the `t_parse_int` row of `primitive_method_parity_spec`) pin that seed
+  output and are unchanged.
+
+Specs: `optional_interpolation_render_spec.spl`,
+`frontend/interp_debug_format_spec.spl` and
+`test/feature/usage/string_interpolation_optional_debug_spec.spl`.
+Before the change, with the new specs: the parser spec passed 0/3 and the
+MIR/interpreter spec passed 15/34. After it they pass 3/3 and 34/34, and the
+feature spec passes 6/6. `if_val_payload_interp_type_spec` is 4/4.
+`interp_brace_literal_fragment` is 3/3, `interp_fragment_span` 3/3 and
+`placeholder_lambda_interpolated_arg` 13/13. `flat_bridge_string_scan_spec`
+is 7/8, and the same with the base `convert_nodes.spl`, so that failure
+predates this change. The runs used the Rust seed, so the evidence is
+diagnostic only.
+
+## 2026-12-05 — `for v in opt` and generic-class `T` arguments
+
+Causes:
+- `for v in opt` had no Optional arm. `lower_for` sent every non-range
+  iterable to `lower_for_iterator`, which emits the #143 error for anything
+  that is not an array/text. An `i64?` param arrived as MIR `Tuple`, a
+  `d.get(k)` word as `I64`; both errored.
+- A generic-class method's bare `T` slot is masked to `Error` by
+  `mask_class_erased_raw_param_types_v1`, so `lower_method_call_arg` keeps
+  the argument raw, and `adapt_class_erased_raw_operands_v1` only boxed nil
+  and text. A presence word went through as its decoded payload.
+
+Fixes:
+- `lower_for` now detects a scalar Optional iterable
+  (`for_optional_scalar_payload_v1`: a local's own HIR type, the expression
+  type, or an inline `d.get(k)` on a declared `Dict<K, V>`). It lowers the
+  iterable as the parser's `if val` desugar (`val v = opt.?` + `v != nil`)
+  and branches into a one-shot loop frame (`for_opt_body` / `for_opt_exit`),
+  so `break` / `continue` leave it. The body is lowered directly, not through
+  `lower_if`. `lower_if` returns the unit join slot, so freeing its result
+  would target the wrong local. Lowering the body directly lets the
+  discarded body tail go through `maybe_free_discarded_block_value_v1`, as
+  in `lower_while`. A float/bool binder is decoded on the present edge, the
+  same rule `lower_if` uses. HIR `for` now types the binder by the payload
+  and stamps an untyped call iterable with its settled `T?` type.
+- `adapt_class_erased_raw_operands_v1` builds the Option handle
+  (`presence_optional_value_handle`) only when the receiver instantiates
+  that `T` as Optional (`class_erased_slot_is_optional_v1`).
+  - Review fix: an ungated first version handed `Bx<i64>.put(hit)`, after a
+    nil check, an Option handle in a raw i64 slot.
+  - The receiver's DECLARED symbol type is read first. For
+    `var b: Bx<i64?> = Bx(v: nil)`, the local carries the constructor's
+    inferred `Bx` with no type arguments, and only the annotation names
+    `i64?`.
+  - Unknown type arguments and static calls keep the raw word, as on base.
+  - `if val` binders and `i64?` params are unchanged.
+
+Spec: `test/01_unit/compiler/50.mir/optional_for_and_generic_class_arg_spec.spl`
+(12 cases).
+- The for-loop cases cover `i64?`, `f64?` and `bool?` params, a call, a
+  `val`/`var` presence word, and an inline `d.get(k)`. Each checks that
+  `for v in X` makes exactly the calls `if val v = X` makes, with the same
+  presence test blocks and one `for_opt_body` / `for_opt_exit`.
+- The generic-arg cases cover `Bx<i64?>` (local and param receiver) and the
+  `Bx<i64>` negatives (local and param, after `if hit != nil`).
+
+Results:
+- Base: 7 of 9 original cases failed.
+- Ungated version: 10/11. The new `Bx<i64>` negative was red.
+- Final: 12/12.
+- 21 related 50.mir specs give identical verdicts before and after. The 3
+  pre-existing failures (`dotq_bool_slot_presence`,
+  `for_in_runtime_tuple_decode`, `try_struct_payload_field_for_in`) fail on
+  the same cases.
+
+All checks are MIR shapes on the seed (DIAGNOSTIC). There is no native run of
+a stored-3 loop yet.

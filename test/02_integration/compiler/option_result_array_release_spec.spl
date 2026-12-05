@@ -1,0 +1,636 @@
+"""
+## Purpose and audience
+Value-semantics regression net for the release of `Option<[S]>` /
+`Result<[S], E>` call results whose `Some`/`Ok` payload is a fresh array
+literal (bug `doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md`).
+The compiler may free such a payload when the caller only tests the wrapper
+(`is_some` / `is_none` / `is_ok` / `is_err`) or discards the call. Every
+other use — a bound payload (`if val Some(a) = r`, `match`, `unwrap`, `?`),
+a payload stored in a global, returned, captured, pushed elsewhere, or a
+callee whose payload may alias a global, a parameter, a class or a text —
+must keep the payload alive and read back exactly the values written.
+Audience: compiler and runtime maintainers changing the drop/release passes.
+Category: Runtime.
+## Operator workflow
+bin/simple test test/02_integration/compiler/option_result_array_release_spec.spl
+## Compatibility and limitations
+This spec checks observable values only; it does not count allocations. The
+live-block evidence for the native lane comes from the `LD_PRELOAD` malloc
+shim probes described in the bug record. Each scenario runs 1,000 calls so a
+use-after-free on a recycled block has allocator churn to surface through.
+## Verification guidance and troubleshooting
+A wrong sum, a wrong text, or a crash here means a release freed a payload
+(or an interned / shared box) that a later read still reaches. Re-run the
+failing shape as a standalone `fn main` under
+`MALLOC_CHECK_=3 MALLOC_PERTURB_=165` to make the stale read deterministic.
+"""
+# Lifecycle: doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+# @manual_section: Option and Result array payload release
+
+use std.spec
+
+struct RelPoint:
+    x: i64
+    y: i64
+
+class RelBox:
+    v: i64
+
+var REL_GLOBAL_ARR: [RelPoint] = [RelPoint(x: 70, y: 71)]
+var REL_KEEP_ARRAYS: [[RelPoint]] = []
+var REL_KEEP_OPTIONS: [Option<[RelPoint]>] = []
+
+val REL_CALLS = 1000
+
+# Allocate and drop same-sized arrays so a freed payload block gets reused.
+fn churn_the_allocator(k: i64) -> i64:
+    var t = 0
+    var j = 0
+    while j < 8:
+        val q = [RelPoint(x: k + j, y: j), RelPoint(x: j, y: k)]
+        t = t + q[0].x + q[1].y
+        j = j + 1
+    t
+
+# ---------------------------------------------------------------- callees
+
+fn some_point_pair(i: i64) -> Option<[RelPoint]>:
+    Some([RelPoint(x: i, y: 1), RelPoint(x: 2, y: 3)])
+
+fn some_int_triple(i: i64) -> Option<[i64]>:
+    Some([i, i + 1, 3])
+
+fn ok_point_unless_negative(i: i64) -> Result<[RelPoint], text>:
+    if i < 0:
+        return Err("neg")
+    Ok([RelPoint(x: i, y: 1)])
+
+fn ok_int_pair(i: i64) -> Result<[i64], text>:
+    Ok([i, 2])
+
+fn none_on_even(i: i64) -> Option<[RelPoint]>:
+    if i % 2 == 0:
+        return None
+    Some([RelPoint(x: i, y: 1)])
+
+fn err_on_multiple_of_three(i: i64) -> Result<[RelPoint], text>:
+    if i % 3 == 0:
+        return Err("bad")
+    Ok([RelPoint(x: i, y: 1)])
+
+fn none_on_multiple_of_five(i: i64) -> Option<[RelPoint]>:
+    if i % 5 == 0:
+        return None
+    Some([RelPoint(x: i, y: 1), RelPoint(x: 2, y: 3)])
+
+fn err_on_multiple_of_seven(i: i64) -> Result<[RelPoint], text>:
+    if i % 7 == 0:
+        return Err("seven")
+    Ok([RelPoint(x: i, y: 4)])
+
+fn sum_first_point_or_propagate(i: i64) -> Result<i64, text>:
+    val a = err_on_multiple_of_seven(i)?
+    Ok(a[0].x + a[0].y)
+
+fn relay_some_result(i: i64) -> Option<[RelPoint]>:
+    val r = some_point_pair(i)
+    if r.is_some():
+        return r
+    None
+
+fn some_point_with_key(k: i64) -> Option<[RelPoint]>:
+    Some([RelPoint(x: k, y: 9)])
+
+fn fresh_or_global(i: i64) -> Option<[RelPoint]>:
+    if i % 2 == 0:
+        return Some([RelPoint(x: i, y: 1)])
+    Some(REL_GLOBAL_ARR)
+
+fn param_or_fresh(a: [RelPoint], i: i64) -> Option<[RelPoint]>:
+    if i % 2 == 0:
+        return Some(a)
+    Some([RelPoint(x: i, y: 2)])
+
+fn some_class_pair(c: RelBox) -> Option<[RelBox]>:
+    Some([c, c])
+
+fn some_text_triple(t: text, i: i64) -> Option<[text]>:
+    Some(["abc", t, "n{i}"])
+
+fn some_nested(inner: [i64]) -> Option<[[i64]]>:
+    Some([inner, [1, 2]])
+
+fn some_param_point(p: RelPoint) -> Option<[RelPoint]>:
+    Some([p])
+
+fn wrap_one<T>(x: T) -> Option<[T]>:
+    Some([x])
+
+fn always_err_same(i: i64) -> Result<[RelPoint], text>:
+    if i >= 0:
+        return Err("same")
+    Ok([RelPoint(x: i, y: 0)])
+
+fn always_none(i: i64) -> Option<[RelPoint]>:
+    if i >= 0:
+        return None
+    Some([RelPoint(x: i, y: 0)])
+
+fn err_array_on_even(i: i64) -> Result<[RelPoint], [RelPoint]>:
+    if i % 2 == 0:
+        return Err([RelPoint(x: i, y: 5)])
+    Ok([RelPoint(x: i, y: 6)])
+
+fn err_global_on_even(i: i64) -> Result<[RelPoint], [RelPoint]>:
+    if i % 2 == 0:
+        return Err(REL_GLOBAL_ARR)
+    Ok([RelPoint(x: i, y: 6)])
+
+fn index_of_first_some_at_three(n: i64) -> i64:
+    var i = 0
+    while i < n:
+        val r = some_point_pair(i)
+        if r.is_some():
+            if i == 3:
+                return i
+        i = i + 1
+    -1
+
+# ---------------------------------------------------------------- shapes
+
+fn count_some_struct_results(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = some_point_pair(i)
+        if r.is_some():
+            s = s + 1
+        if r.is_none():
+            s = s + 100
+        i = i + 1
+    s
+
+fn count_some_primitive_results(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = some_int_triple(i)
+        if r.is_some():
+            s = s + 2
+        i = i + 1
+    s
+
+fn count_ok_results(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = ok_point_unless_negative(i)
+        if r.is_ok():
+            s = s + 1
+        if r.is_err():
+            s = s + 1000
+        i = i + 1
+    s
+
+fn discard_calls_then_read_global(n: i64) -> text:
+    var i = 0
+    while i < n:
+        some_point_pair(i)
+        ok_int_pair(i)
+        i = i + 1
+    val c = churn_the_allocator(n)
+    "calls={i} global={REL_GLOBAL_ARR[0].x},{REL_GLOBAL_ARR[0].y}"
+
+fn none_and_err_paths(n: i64) -> text:
+    var s = 0
+    var e = 0
+    var i = 0
+    while i < n:
+        val r = none_on_even(i)
+        if r.is_none():
+            s = s + 1
+        val q = err_on_multiple_of_three(i)
+        if q.is_err():
+            e = e + 1
+        i = i + 1
+    val held = none_on_even(0)
+    val held_e = err_on_multiple_of_three(0)
+    var tail = "?"
+    match held_e:
+        case Err(m): tail = m
+        case Ok(_): tail = "ok"
+    "none={s} err={e} held_none={held.is_none()} held_err={tail}"
+
+fn sum_if_val_bound(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = some_point_pair(i)
+        if val Some(a) = r:
+            s = s + a[0].x + a[1].y
+        i = i + 1
+    s
+
+fn sum_match_bound(n: i64) -> text:
+    var s = 0
+    var z = 0
+    var i = 0
+    while i < n:
+        val r = none_on_multiple_of_five(i)
+        match r:
+            case Some(a): s = s + a.len() + a[1].x
+            case None: z = z + 1
+        i = i + 1
+    "some={s} none={z}"
+
+fn sum_unwrapped(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        s = s + some_point_pair(i).unwrap().len()
+        val r = some_point_pair(i)
+        s = s + r.unwrap()[0].x
+        i = i + 1
+    s
+
+fn sum_through_question_mark(n: i64) -> text:
+    var s = 0
+    var e = 0
+    var i = 0
+    while i < n:
+        val r = sum_first_point_or_propagate(i)
+        match r:
+            case Ok(v): s = s + v
+            case Err(m): e = e + m.len()
+        i = i + 1
+    "ok_sum={s} err_chars={e}"
+
+fn sum_payloads_kept_in_globals(n: i64) -> i64:
+    var i = 0
+    while i < n:
+        val r = some_point_pair(i)
+        if val Some(a) = r:
+            REL_KEEP_ARRAYS.push(a)
+        val q = some_point_pair(i + 1)
+        REL_KEEP_OPTIONS.push(q)
+        i = i + 1
+    val c = churn_the_allocator(n)
+    var s = 0
+    for a in REL_KEEP_ARRAYS:
+        s = s + a[0].x + a[1].y
+    for q in REL_KEEP_OPTIONS:
+        if val Some(b) = q:
+            s = s + b[0].x
+    s
+
+fn sum_relayed_results(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = relay_some_result(i)
+        val c = churn_the_allocator(i)
+        if val Some(a) = r:
+            s = s + a[0].x + a[1].y
+        i = i + 1
+    s
+
+fn equal_payload_calls_interleaved(n: i64) -> i64:
+    var held: [Option<[RelPoint]>] = []
+    var s = 0
+    var i = 0
+    while i < n:
+        val r1 = some_point_with_key(5)
+        held.push(r1)
+        val r2 = some_point_with_key(5)
+        if r2.is_some():
+            s = s + 1
+        some_point_with_key(5)
+        val r3 = some_point_with_key(5)
+        if val Some(a) = r3:
+            s = s + a[0].x
+        i = i + 1
+    val c = churn_the_allocator(n)
+    for h in held:
+        if val Some(a) = h:
+            s = s + a[0].x + a[0].y
+    s
+
+fn aliasing_callees_keep_their_sources(n: i64) -> text:
+    var s = 0
+    val mine = [RelPoint(x: 33, y: 34)]
+    var i = 0
+    while i < n:
+        val r = fresh_or_global(i)
+        if r.is_some():
+            s = s + 1
+        fresh_or_global(i)
+        val q = param_or_fresh(mine, i)
+        if q.is_some():
+            s = s + 1
+        i = i + 1
+    val c = churn_the_allocator(n)
+    "tests={s} global={REL_GLOBAL_ARR[0].x},{REL_GLOBAL_ARR[0].y},{REL_GLOBAL_ARR.len()} param={mine[0].x},{mine[0].y},{mine.len()}"
+
+fn class_text_nested_elements_survive(n: i64) -> text:
+    val obj = RelBox(v: 41)
+    val keep = "keep" + "me"
+    val inner = [7, 8, 9]
+    val pp = RelPoint(x: 5, y: 6)
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = some_class_pair(obj)
+        if r.is_some():
+            s = s + 1
+        some_class_pair(obj)
+        val t = some_text_triple(keep, i)
+        if t.is_some():
+            s = s + 1
+        some_text_triple(keep, i)
+        val u = some_nested(inner)
+        if u.is_some():
+            s = s + 1
+        val w = some_param_point(pp)
+        if w.is_some():
+            s = s + 1
+        i = i + 1
+    val c = churn_the_allocator(n)
+    obj.v = obj.v + 1
+    "tests={s} obj={obj.v} text={keep},{keep.len()} inner={inner[0]},{inner[2]},{inner.len()} point={pp.x},{pp.y}"
+
+fn generic_and_lambda_callees(n: i64) -> text:
+    val pp = RelPoint(x: 3, y: 4)
+    val g = \k: Some([RelPoint(x: k, y: 0)])
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = wrap_one(pp)
+        if r.is_some():
+            s = s + 1
+        val q = wrap_one(i)
+        if q.is_some():
+            s = s + 1
+        val l = g(i)
+        if l.is_some():
+            s = s + 1
+        i = i + 1
+    val c = churn_the_allocator(n)
+    "tests={s} point={pp.x},{pp.y}"
+
+fn shared_err_and_none_boxes_survive(n: i64) -> text:
+    val held = always_err_same(1)
+    val held_none = always_none(1)
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = always_err_same(i)
+        if r.is_err():
+            s = s + 1
+        always_err_same(i)
+        val q = always_none(i)
+        if q.is_none():
+            s = s + 1
+        always_none(i)
+        i = i + 1
+    val c = churn_the_allocator(n)
+    var msg = "?"
+    match held:
+        case Err(m): msg = m
+        case Ok(_): msg = "ok"
+    "tests={s} held_err={msg} held_none={held_none.is_none()}"
+
+fn err_payload_arrays(n: i64) -> text:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = err_array_on_even(i)
+        if r.is_err():
+            s = s + 1
+        val q = err_global_on_even(i)
+        if q.is_ok():
+            s = s + 1
+        err_global_on_even(i)
+        i = i + 1
+    val c = churn_the_allocator(n)
+    "tests={s} global={REL_GLOBAL_ARR[0].x},{REL_GLOBAL_ARR.len()}"
+
+fn early_return_and_break(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        s = s + index_of_first_some_at_three(10)
+        var j = 0
+        while j < 10:
+            val r = some_point_pair(j)
+            if r.is_some():
+                if j == 4:
+                    break
+            j = j + 1
+        s = s + j
+        i = i + 1
+    s
+
+fn tested_then_escaped(n: i64) -> i64:
+    var kept: [Option<[RelPoint]>] = []
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = some_point_pair(i)
+        if r.is_some():
+            s = s + 1
+        kept.push(r)
+        i = i + 1
+    val c = churn_the_allocator(n)
+    for q in kept:
+        if val Some(a) = q:
+            s = s + a[0].x
+    s
+
+fn tested_then_captured(n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        val r = some_point_pair(i)
+        if r.is_some():
+            s = s + 1
+        val get = \: r.unwrap()[0].x
+        val c = churn_the_allocator(i)
+        s = s + get()
+        i = i + 1
+    s
+
+# ---------------------------------------------------------------- scenarios
+
+describe "Option and Result array payloads that are only tested or discarded":
+
+    it "reports Some for every fresh struct-array result tested with is_some":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-001
+        step("Call a function returning Some of a fresh struct array 1,000 times and test it")
+        # @capture(exec): count of Some results
+        val got = count_some_struct_results(REL_CALLS)
+        step("Verify every result reported Some and none reported None")
+        expect(got).to_equal(1000)  # oracle: 1,000 calls x 1, never None
+
+    it "reports Some for every fresh primitive-array result":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-002
+        step("Call a function returning Some of a fresh i64 array 1,000 times")
+        # @capture(exec): weighted count of Some results
+        val got = count_some_primitive_results(REL_CALLS)
+        step("Verify every result was Some")
+        expect(got).to_equal(2000)  # oracle: 1,000 calls x weight 2
+
+    it "reports Ok for every fresh array Result tested with is_ok and is_err":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-003
+        step("Call a Result-returning function 1,000 times and test both arms")
+        # @capture(exec): count of Ok results (Err would add 1,000 each)
+        val got = count_ok_results(REL_CALLS)
+        step("Verify only the Ok arm was taken")
+        expect(got).to_equal(1000)  # oracle: i >= 0 always, so Ok every call
+
+    it "discards array results without touching unrelated arrays":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-004
+        step("Discard 1,000 Option and Result array call results")
+        # @capture(exec): loop count and the global array afterwards
+        val got = discard_calls_then_read_global(REL_CALLS)
+        step("Verify the loop ran and the global array kept its values")
+        expect(got).to_equal("calls=1000 global=70,71")
+
+    it "keeps the shared None and Err boxes valid on the None and Err paths":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-005
+        step("Test None and Err results 1,000 times, then read a held None and a held Err")
+        # @capture(exec): counts and held values
+        val got = none_and_err_paths(REL_CALLS)
+        step("Verify the counts and that the held results still read back")
+        # oracle: 500 even i in 0..999; 334 multiples of 3 in 0..999
+        expect(got).to_equal("none=500 err=334 held_none=true held_err=bad")
+
+describe "Option and Result array payloads that the caller binds":
+
+    it "reads a payload bound with if val Some":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-010
+        step("Bind the payload with if val Some and read its fields 1,000 times")
+        # @capture(exec): sum of a[0].x + a[1].y
+        val got = sum_if_val_bound(REL_CALLS)
+        step("Verify the field sum")
+        expect(got).to_equal(502500)  # oracle: sum(i, 0..999) + 3 x 1,000
+
+    it "reads a payload bound by match":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-011
+        step("Match Some and None results 1,000 times")
+        # @capture(exec): Some sum and None count
+        val got = sum_match_bound(REL_CALLS)
+        step("Verify both arms")
+        # oracle: 200 multiples of 5 are None; 800 Some x (len 2 + x 2)
+        expect(got).to_equal("some=3200 none=200")
+
+    it "reads a payload through unwrap":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-012
+        step("Unwrap a direct call and a bound result 1,000 times")
+        # @capture(exec): sum of len and a[0].x
+        val got = sum_unwrapped(REL_CALLS)
+        step("Verify the sum")
+        expect(got).to_equal(501500)  # oracle: 2 x 1,000 + sum(i, 0..999)
+
+    it "reads a payload unpacked with the question-mark operator":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-013
+        step("Propagate Err with ? and read Ok payloads 1,000 times")
+        # @capture(exec): Ok sum and Err message length total
+        val got = sum_through_question_mark(REL_CALLS)
+        step("Verify both totals")
+        # oracle: 143 multiples of 7 in 0..999 -> 143 x len("seven") = 715;
+        # Ok sum = (499500 - 71071) + 4 x 857 = 431857
+        expect(got).to_equal("ok_sum=431857 err_chars=715")
+
+describe "Option and Result array payloads that escape the caller":
+
+    it "keeps payloads pushed into globals readable after allocator churn":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-020
+        step("Push bound payloads and whole Option results into global lists")
+        # @capture(exec): sum over both global lists
+        val got = sum_payloads_kept_in_globals(REL_CALLS)
+        step("Verify every stored payload still reads back")
+        # oracle: sum(i+3) = 502500 plus sum(i+1) = 500500
+        expect(got).to_equal(1003000)
+
+    it "keeps a tested result that is then returned to the caller":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-021
+        step("Return a result after testing it with is_some, churn, then read it")
+        # @capture(exec): field sum through the relayed result
+        val got = sum_relayed_results(REL_CALLS)
+        step("Verify the relayed payloads")
+        expect(got).to_equal(502500)  # oracle: sum(i, 0..999) + 3 x 1,000
+
+    it "keeps a tested result that is then pushed elsewhere":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-022
+        step("Test a result with is_some, then push it to a list")
+        # @capture(exec): count plus sum of the kept payloads
+        val got = tested_then_escaped(REL_CALLS)
+        step("Verify the kept payloads")
+        expect(got).to_equal(500500)  # oracle: 1,000 + sum(i, 0..999)
+
+    it "keeps a tested result that a closure captures":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-023
+        step("Test a result, capture it in a closure, churn, then call the closure")
+        # @capture(exec): count plus captured payload reads
+        val got = tested_then_captured(REL_CALLS)
+        step("Verify the captured payloads")
+        expect(got).to_equal(500500)  # oracle: 1,000 + sum(i, 0..999)
+
+describe "Releases that must not corrupt shared or aliased values":
+
+    it "keeps held results valid when equal payload values are released around them":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-030
+        step("Hold one result per iteration while releasing equal-valued ones")
+        # @capture(exec): tested count, bound reads, and held reads
+        val got = equal_payload_calls_interleaved(REL_CALLS)
+        step("Verify every held result still reads (5, 9)")
+        # oracle: per call 1 + 5 = 6 -> 6000, held 1,000 x (5 + 9) = 14000
+        expect(got).to_equal(20000)
+
+    it "rejects freeing a payload that may be a global or a parameter":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-031
+        step("Test results whose payload is fresh on one path and an alias on the other")
+        # @capture(exec): count and the aliased arrays afterwards
+        val got = aliasing_callees_keep_their_sources(REL_CALLS)
+        step("Verify the global and the parameter array are intact")
+        expect(got).to_equal("tests=2000 global=70,71,1 param=33,34,1")  # oracle: two is_some tests x 1,000 calls
+
+    it "keeps class, text, nested-array and struct-parameter elements alive":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-032
+        step("Test results whose array elements are caller-held values")
+        # @capture(exec): counts and the caller-held values afterwards
+        val got = class_text_nested_elements_survive(REL_CALLS)
+        step("Verify every caller-held value is intact")
+        expect(got).to_equal("tests=4000 obj=42 text=keepme,6 inner=7,9,3 point=5,6")
+
+    it "handles generic and lambda callees":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-033
+        step("Test results from a generic function and a lambda")
+        # @capture(exec): counts and the caller-held struct
+        val got = generic_and_lambda_callees(REL_CALLS)
+        step("Verify the counts and the struct argument")
+        expect(got).to_equal("tests=3000 point=3,4")
+
+    it "keeps a held Err with an equal message and a held None valid":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-034
+        step("Hold an Err and a None, then release 1,000 equal Err and None results")
+        # @capture(exec): count and the held values afterwards
+        val got = shared_err_and_none_boxes_survive(REL_CALLS)
+        step("Verify the held Err message and the held None")
+        expect(got).to_equal("tests=2000 held_err=same held_none=true")
+
+    it "rejects freeing an Err payload array or a global Err payload":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-035
+        step("Test Result values whose Err arm carries a fresh or a global array")
+        # @capture(exec): count and the global array afterwards
+        val got = err_payload_arrays(REL_CALLS)
+        step("Verify the global array is intact")
+        expect(got).to_equal("tests=1000 global=70,1")
+
+    it "survives early return and break after a tested result":
+        # @req BUG-NATIVE-ARRAY-DROP-OPTWRAP-036
+        step("Return and break out of loops right after testing a result")
+        # @capture(exec): sum of return index and break index
+        val got = early_return_and_break(REL_CALLS)
+        step("Verify the control flow sum")
+        expect(got).to_equal(7000)  # oracle: (return at 3 + break at 4) x 1,000
