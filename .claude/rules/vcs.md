@@ -344,22 +344,27 @@ the admission its scan passed too, because it judged a merge against its first
 parent only (an empty diff). Both are fixed:
 
 - the admission takes the range base and requires the first parent to be
-  anchored on it: the first parent contains the base; or (the line advanced
+  anchored on it: the first parent **is** the base; or (the line advanced
   after the merge was cut) the first parent is an older commit of the base's
   history, the clone is not shallow, and no other parent carries base history
-  the first parent lacks. No base, or an unanchored first parent: refused;
-- the rewind scan judges a merge against its first parent **and** against
-  every parent that carries base history the first parent lacks
-  (`base_side_parents` in the shared library; the log line is `merge also
-  judged against base-side parent <p>`). A stale topic that `-s ours`-merged
-  the release tip is caught the same way. A real merge of the base into a
-  topic is judged against the base-side parent too: it stays clean unless the
-  merge result drops lines that landed on the base. For that judgement the
-  declared escapes (`This reverts commit`, `Rewind-Allowed:`) of every commit
-  the merge brings count, so a `git revert` topic that later merged its base
-  stays excused. In a shallow clone a parent with no visible common ancestor
-  with the base is an `ERROR` (the cut may hide the ancestry), never "no
-  base-side parent".
+  the first parent lacks. No base, an unanchored first parent, or a first
+  parent *ahead* of the base (the commits between them, published on another
+  line, do change the line the range lands on): refused, the scan runs;
+- the rewind scan judges a merge against its first parent **and**, for every
+  parent that carries base history the first parent lacks (`base_side_parents`
+  in the shared library; log line `merge also judged against base-side parent
+  <p>`), against the **auto-merge** of that parent with the first parent
+  (`git merge-tree --write-tree`, conflict markers included; contributor
+  window from the base-side parent). Only what the merge itself dropped
+  counts: swapped parents auto-merge to the base-side tree, so the whole
+  rewind shows, and so does a stale topic that `-s ours`-merged the release
+  tip or a conflict resolved by keeping the stale side. What the brought-in
+  commits changed was judged on those commits and is not counted again (a
+  `git revert` topic, or six commits each under the threshold, stay clean
+  after an update-branch merge). Without a usable auto-merge the parent
+  itself is the comparison (stricter). In a shallow clone a parent with no
+  visible common ancestor with the base is an `ERROR` (the cut may hide the
+  ancestry), never "no base-side parent".
 
 ## Pre-push guards
 

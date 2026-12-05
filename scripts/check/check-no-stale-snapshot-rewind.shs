@@ -379,10 +379,22 @@ scan() {
         fi
         _ncommits=$((_ncommits + 1))
     done < "$_work/commits"
+    # The content a merge is compared with on its base side is the AUTO-MERGE
+    # of that parent with the first parent (git merge-tree, conflict markers
+    # included), so only what the merge itself dropped counts: what the
+    # brought-in commits changed was judged on those commits. Swapped parents
+    # auto-merge to the base-side tree, so the whole rewind shows. Without a
+    # usable auto-merge (git < 2.38, or it errors) the parent itself is the
+    # comparison, which is stricter.
     while read -r C _bp; do
         [ -n "$C" ] || continue
+        _am=$(git -C "$_repo" merge-tree --write-tree --no-messages "$_bp" "$C^1" 2>/dev/null); _am_rc=$?
+        _am=$(printf '%s\n' "$_am" | sed -n 1p)
+        if [ "$_am_rc" -gt 1 ] || [ "$(git -C "$_repo" cat-file -t "$_am" 2>/dev/null)" != tree ]; then
+            _am=$_bp
+        fi
         printf '  %s: merge also judged against base-side parent %s\n' "$(short "$_repo" "$C")" "$(short "$_repo" "$_bp")"
-        if ! scan_commit "$_repo" "$C" "$_work" "$_bp"; then
+        if ! scan_commit "$_repo" "$C" "$_work" "$_bp" "$_am"; then
             echo "SCANERROR" > "$TMPROOT/result"
             return 0
         fi
@@ -436,8 +448,11 @@ exact_crlf_to_lf_only() {
     return 1
 }
 
-# scan_commit REPO C WORK [PARENT]: judge C against PARENT (default: C's first
-# parent; scan() also passes each base-side parent of a merge).
+# scan_commit REPO C WORK [PARENT [TREE]]: judge C against PARENT (default: C's
+# first parent). PARENT supplies the contributor window; the content C is
+# compared with is TREE when given (scan() passes a base-side parent of a merge
+# together with the auto-merge of that parent and C's first parent), else
+# PARENT itself.
 scan_commit() {
     _repo=$1; C=$2; _work=$3
     _c=$_work/c
@@ -449,6 +464,7 @@ scan_commit() {
         printf '  %s: root commit, nothing to rewind\n' "$(short "$_repo" "$C")"
         return 0
     fi
+    T=${5:-$P}
     _nparents=$( cd "$_repo" && git rev-list --parents -n1 "$C" 2>/dev/null | wc -w )
     _nparents=$((_nparents - 1))
 
@@ -456,7 +472,7 @@ scan_commit() {
     # `-M` so a moved file is compared against its destination content, not
     # against an absent path (which would score 100% lost for every file of a
     # legitimate 20-file move).
-    ( cd "$_repo" && git diff --raw -M "$P" "$C" 2>/dev/null ) > "$_c/raw" || true
+    ( cd "$_repo" && git diff --raw -M "$T" "$C" 2>/dev/null ) > "$_c/raw" || true
     awk -F'\t' '
         {
             split($1, a, " ")
@@ -474,14 +490,7 @@ scan_commit() {
     fi
 
     # --- declared-revert excuse -------------------------------------------
-    # Against a base-side parent the diff is the merge result of every commit
-    # the merge brings that the parent lacks, so their declared escapes count
-    # too (a `git revert` topic that later merged its base stays excused).
-    if [ -n "${4:-}" ]; then
-        ( cd "$_repo" && git log --format=%B "$C" --not "$P" 2>/dev/null ) > "$_c/msg" || true
-    else
-        ( cd "$_repo" && git log -1 --format=%B "$C" 2>/dev/null ) > "$_c/msg" || true
-    fi
+    ( cd "$_repo" && git log -1 --format=%B "$C" 2>/dev/null ) > "$_c/msg" || true
     : > "$_c/excused"
     # `This reverts commit <sha>` excuses EXACTLY the files that sha touched.
     sed -n 's/.*[Tt]his reverts commit \([0-9a-f]\{7,40\}\).*/\1/p' "$_c/msg" 2>/dev/null \
@@ -492,11 +501,7 @@ scan_commit() {
     done < "$_c/reverted_shas"
     sort -u "$_c/excused" -o "$_c/excused" 2>/dev/null || true
 
-    if [ -n "${4:-}" ]; then
-        _allowed=$(sed -n 's/^[Rr]ewind-[Aa]llowed:[ ]*\([0-9][0-9]*\).*/\1/p' "$_c/msg" | awk '{ s += $1 } END { print s + 0 }')
-    else
-        _allowed=$(sed -n 's/^[Rr]ewind-[Aa]llowed:[ ]*\([0-9][0-9]*\).*/\1/p' "$_c/msg" | head -1)
-    fi
+    _allowed=$(sed -n 's/^[Rr]ewind-[Aa]llowed:[ ]*\([0-9][0-9]*\).*/\1/p' "$_c/msg" | head -1)
     [ -n "$_allowed" ] || _allowed=0
 
     # --- the window of recent contributors --------------------------------
@@ -573,9 +578,9 @@ scan_commit() {
             DST=$(awk -F'\t' -v f="$F" '$1 == f { print $2; exit }' "$_c/scoped")
             [ -n "$DST" ] || DST=$F
 
-            exact_crlf_to_lf_only "$_repo" "$P" "$F" "$C" "$DST" "$_work" && continue
+            exact_crlf_to_lf_only "$_repo" "$T" "$F" "$C" "$DST" "$_work" && continue
 
-            PL=$(blob_lines "$_repo" "$P" "$F" "$_work")
+            PL=$(blob_lines "$_repo" "$T" "$F" "$_work")
             CL=$(blob_lines "$_repo" "$C" "$DST" "$_work")
 
             comm -12 "$_c/add" "$PL" > "$_c/live" 2>/dev/null || true
@@ -1057,8 +1062,8 @@ This reverts commit $_parent_sha."
         if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
             echo "  [selftest FAIL] a sync merge of main into the release line was flagged by the scan ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
         fi
-        # A `git revert` topic that later merged its base: the base-side
-        # judgement must honour the escapes of the commits the merge brings.
+        # A `git revert` topic that later merged its base: the merge drops
+        # nothing beyond what the (excused) revert commit already did.
         ( cd "$FB" && git checkout -q -b revtopic t1 && git revert --no-edit t1 && git merge -q --no-edit t2 ) >/dev/null 2>&1
         if ! ( cd "$FB" && git rev-parse -q --verify 'revtopic^2' ) >/dev/null 2>&1; then
             echo "  [selftest FAIL] revert-topic fixture was not built"; _fail=$((_fail + 1))
@@ -1067,6 +1072,28 @@ This reverts commit $_parent_sha."
             if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
                 echo "  [selftest FAIL] a declared revert was flagged after its topic merged the base ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
             fi
+        fi
+        # Six topic commits each drop ONE file's landed lines (each under the
+        # threshold on its own), then the topic merges its base: the merge
+        # itself drops nothing, so the base-side judgement must stay clean.
+        ( cd "$FB" && git checkout -q -b sixtopic t1 \
+          && for _fb in a b c d e g; do git show "old:src/$_fb.spl" > "src/$_fb.spl" && git commit -qam "drop $_fb" || exit 1; done \
+          && git merge -q --no-edit t2 ) >/dev/null 2>&1
+        if ! ( cd "$FB" && git rev-parse -q --verify 'sixtopic^2' ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] six-commit topic fixture was not built"; _fail=$((_fail + 1))
+        else
+            scan "$FB" "t2..sixtopic"
+            if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] a topic's own judged commits were re-counted on its merge of the base ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+        fi
+        # First parent AHEAD of the base (t2 is published, the range base is
+        # t1): the commits between them change the line, so no admission.
+        ( cd "$FB" && git branch ahead "$(git commit-tree 't2^{tree}' -p t2 -p mainb -m ahead)" ) >/dev/null 2>&1
+        if ! ( cd "$FB" && git rev-parse -q --verify ahead ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] ahead-of-base fixture was not built"; _fail=$((_fail + 1))
+        elif _fm_adm "$FB" "t1..ahead" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] a merge whose first parent is ahead of the range base was admitted"; _fail=$((_fail + 1))
         fi
         # Octopus: the base-side parent is the THIRD parent.
         ( cd "$FB" && git branch octo "$(git commit-tree 'old^{tree}' -p old -p mainb -p t1 -m octopus)" ) >/dev/null 2>&1
