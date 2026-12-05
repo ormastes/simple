@@ -19,7 +19,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{S
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, summary_marker_inline_milli_k1, textarea_value_device_lines_record}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, authored_min_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, box_right_edge_err_at, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
@@ -728,6 +728,10 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
     var grow: [i32] = []
     var shrink: [i32] = []
     var floor: [i32] = []
+    # Per item, for the exact shrink: the frame (padding + border, milli px)
+    # its inner base excludes, and the LayoutUnit rest of a min-height floor.
+    var frame_milli: [i32] = []
+    var floor_frac: [i32] = []
     var fixed = 0
     var items = 0
     var base_frac_sum: i64 = 0
@@ -743,6 +747,8 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             grow = grow.push(0)
             shrink = shrink.push(0)
             floor = floor.push(-1)
+            frame_milli = frame_milli.push(0)
+            floor_frac = floor_frac.push(0)
         else:
             val kh = resolve_percent_height_px(kst.height_px, content_height_limit)
             val rst = if kh > 0 and kh != kst.height_px: style_with_percent_height(kst, kh, content_height_limit) else: kst
@@ -789,6 +795,8 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             grow = grow.push(rst.flex_grow)
             shrink = shrink.push(rst.flex_shrink)
             floor = floor.push(col_flex_shrink_floor_h(nodes, child_index, c, rst))
+            frame_milli = frame_milli.push((rst.pad_t + rst.pad_b + rst.border_t + rst.border_b) * 1000)
+            floor_frac = floor_frac.push(if rst.min_height_px > 0: authored_min_height_frac_milli(rst, layout_root_font_px(nodes, styles)) else: 0)
             if not rst.margin_t_auto:
                 fixed = fixed + rst.margin_t
             if not rst.margin_b_auto:
@@ -857,27 +865,55 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             var exact: [i32] = [-1; n]
             var used_m: i64 = 0
             var assigned_m: i64 = 0
-            # When the base fractions push the bases past the main size the
-            # items SHRINK by flex-shrink x base (Chrome 159: two
-            # `height:10.75px;flex-grow:1` items in 21 px are 10.5 each).
-            var shrink_w_total: i64 = 0
-            if free_exact < 0:
-                k = 0
-                while k < n:
-                    if base[k] >= 0 and grow[k] > 0:
-                        shrink_w_total = shrink_w_total + (shrink[k] as i64) * ((base[k] * 1000 + base_frac[k]) as i64)
-                    k = k + 1
             k = 0
             while k < n:
                 if base[k] >= 0 and grow[k] > 0:
                     val after_m = free_milli * (used_m + (grow[k] as i64)) / (grow_total as i64)
                     exact[k] = base[k] * 1000 + base_frac[k] + (after_m - assigned_m) as i32
-                    if shrink_w_total > 0:
-                        val shrunk = ((base[k] * 1000 + base_frac[k]) as i64) + free_exact * (shrink[k] as i64) * ((base[k] * 1000 + base_frac[k]) as i64) / shrink_w_total
-                        exact[k] = if shrunk > 0: shrunk as i32 else: 0
                     used_m = used_m + (grow[k] as i64)
                     assigned_m = after_m
                 k = k + 1
+            # When the base fractions push the bases past the main size the
+            # line SHRINKS (Flexbox 9.7): every item with a flex-shrink gives
+            # up flex-shrink x INNER base of the deficit, growers or not, and
+            # freezes at its floor (Chrome 159 in 21 px: `height:10.75px;
+            # flex-grow:1` beside a plain `height:10.75px` are 10.5 each; two
+            # with `min-height:10.75px` stay 10.75).
+            if free_exact < 0:
+                var s_frozen: [bool] = [false; n]
+                var s_changed = true
+                k = 0
+                while k < n:
+                    if base[k] >= 0:
+                        exact[k] = base[k] * 1000 + base_frac[k]
+                    k = k + 1
+                while s_changed:
+                    s_changed = false
+                    var s_deficit: i64 = 0 - free_exact
+                    var s_scaled: i64 = 0
+                    k = 0
+                    while k < n:
+                        if base[k] >= 0:
+                            val s_be = (base[k] * 1000 + base_frac[k]) as i64
+                            if s_frozen[k]:
+                                s_deficit = s_deficit - (s_be - (exact[k] as i64))
+                            elif shrink[k] > 0 and floor[k] >= 0 and s_be > (frame_milli[k] as i64):
+                                s_scaled = s_scaled + (shrink[k] as i64) * (s_be - (frame_milli[k] as i64))
+                        k = k + 1
+                    if s_scaled > 0 and s_deficit > 0:
+                        k = 0
+                        while k < n:
+                            val s_be2 = (base[k] * 1000 + base_frac[k]) as i64
+                            if base[k] >= 0 and not s_frozen[k] and shrink[k] > 0 and floor[k] >= 0 and s_be2 > (frame_milli[k] as i64):
+                                val s_t = s_be2 - s_deficit * (shrink[k] as i64) * (s_be2 - (frame_milli[k] as i64)) / s_scaled
+                                val s_floor = (floor[k] * 1000 + floor_frac[k]) as i64
+                                if s_t < s_floor:
+                                    exact[k] = (if s_floor < s_be2: s_floor else: s_be2) as i32
+                                    s_frozen[k] = true
+                                    s_changed = true
+                                else:
+                                    exact[k] = s_t as i32
+                            k = k + 1
             g_col_target_milli = exact
         return target
     var frozen: [bool] = [false; n]
@@ -2674,7 +2710,7 @@ fn shrink_box_device_extra_w(nodes: [HNode], styles: [Style], child_index: HtmlC
     if d != 0:
         box_device_extra_w_record(nodes.len() as i32, c, box_device_top_px(d * k))
 
-fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, cst: Style, ax: i32, ay: i32, absolute_w: i32, parent: Style, containing_w: i32, parent_x_err: i32, parent_y_frac: i32, static_y: bool) -> [i32]:
+fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, cst: Style, ax: i32, ay: i32, absolute_w: i32, parent: Style, containing_w: i32, parent_x_err: i32, parent_y_frac: i32, static_y: bool, h_frac: i32) -> [i32]:
     val n = nodes.len() as i32
     val auto_w_frac = if cst.width_px == 0 and not cst.width_zero: flex_item_text_frac_delta_milli_px(nodes, styles, child_index, c, cst, absolute_w) else: 0
     val k = layout_device_scale()
@@ -2696,7 +2732,12 @@ fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
         box_device_extra_w_record(n, c, snap_milli_px(fx + w_frac) - sx)
     if static_y:
         return [ax + sx, ay]
-    val fy = absolute_child_y_frac_milli(nodes, styles, c, cst, parent_y_frac)
+    # A bottom-anchored box with a fractional height starts that fraction
+    # higher (Chrome 159: `bottom:0;height:50%` in 61 px spans 30.5..61).
+    # `h_frac` is the resolved style's own height fraction (`cst` still holds
+    # a percent as its sentinel).
+    val fy_h_frac = if cst.bottom_inset_set() and cst.top_auto: h_frac else: 0
+    val fy = absolute_child_y_frac_milli(nodes, styles, c, cst, parent_y_frac) - fy_h_frac
     val sy = snap_milli_px(fy)
     g_origin_frac_milli = fy - sy * 1000
     box_device_top_record(n, c, g_origin_frac_milli)
@@ -4701,7 +4742,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val ay = absolute_child_y(nodes, styles, fc_wrap, y, st, nodes[fc_wrap], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
                     val absolute_w = absolute_outer_width(nodes, styles, child_index, fc_wrap, st, nodes[fc_wrap], cst, absolute_containing_w)
                     val resolved_cst = absolute_child_style(st, cst, absolute_containing_w, absolute_containing_h, nodes[fc_wrap].tag)
-                    val abs_xy = absolute_box_snap(nodes, styles, child_index, fc_wrap, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), false)
+                    val abs_xy = absolute_box_snap(nodes, styles, child_index, fc_wrap, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), false, item_outer_frac_milli(nodes, styles, resolved_cst, resolved_cst.border_box))
                     val child = layout_with_style(nodes, styles, child_index, fc_wrap, abs_xy[0], abs_xy[1], absolute_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_cst)
                     abs_parent_cb_right_anchor_device_dx(nodes, fc_wrap, cst, st)
                     val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, fc_wrap, cst, st, iw, viewport_h, absolute_containing_h, false, [], [], [])
@@ -5331,7 +5372,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val ay = absolute_child_y(nodes, styles, fc, y, st, nodes[fc], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
                 val absolute_w = absolute_outer_width(nodes, styles, child_index, fc, st, nodes[fc], cst, absolute_containing_w)
                 val resolved_cst = absolute_child_style(st, cst, absolute_containing_w, absolute_containing_h, nodes[fc].tag)
-                val abs_xy = absolute_box_snap(nodes, styles, child_index, fc, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), false)
+                val abs_xy = absolute_box_snap(nodes, styles, child_index, fc, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), false, item_outer_frac_milli(nodes, styles, resolved_cst, resolved_cst.border_box))
                 val child = layout_with_style(nodes, styles, child_index, fc, abs_xy[0], abs_xy[1], absolute_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_cst)
                 abs_parent_cb_right_anchor_device_dx(nodes, fc, cst, st)
                 val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, fc, cst, st, iw, viewport_h, absolute_containing_h, false, [], [], [])
@@ -5887,7 +5928,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val ay = absolute_child_y(nodes, styles, flex_c, y, st, nodes[flex_c], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
                 val absolute_w = absolute_outer_width(nodes, styles, child_index, flex_c, st, nodes[flex_c], cst, absolute_containing_w)
                 val resolved_cst = absolute_child_style(st, cst, absolute_containing_w, absolute_containing_h, nodes[flex_c].tag)
-                val abs_xy = absolute_box_snap(nodes, styles, child_index, flex_c, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), false)
+                val abs_xy = absolute_box_snap(nodes, styles, child_index, flex_c, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), false, item_outer_frac_milli(nodes, styles, resolved_cst, resolved_cst.border_box))
                 val child = layout_with_style(nodes, styles, child_index, flex_c, abs_xy[0], abs_xy[1], absolute_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_cst)
                 abs_parent_cb_right_anchor_device_dx(nodes, flex_c, cst, st)
                 val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, flex_c, cst, st, iw, viewport_h, absolute_containing_h, false, [], [], [])
@@ -5993,8 +6034,26 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # An item that is not flexed is its flex base size high: a
                 # definite `flex-basis` wins over `height` (Chrome 159:
                 # `flex:0 0 20px;height:30px` is 20 px).
+                # It is never under its automatic minimum, though (Flexbox
+                # 4.5): with visible overflow that is the smaller of its
+                # `height` and its content (the same item around a 54 px
+                # child is 30 px; clipped, or around a 10 px child, 20 px).
                 if col_t < 0 and resolved_cst.flex_basis_px > 0 and resolved_cst.height_px > 0 and resolved_cst.flex_basis_px != resolved_cst.height_px and not flex_item_zero_basis(resolved_cst):
-                    item_cst = style_with_height(resolved_cst, resolved_cst.flex_basis_px)
+                    var basis_h = resolved_cst.flex_basis_px
+                    val basis_clips = resolved_cst.overflow_hidden or resolved_cst.overflow_auto_y or resolved_cst.overflow_scroll_y
+                    if not basis_clips and child_index.first_child[flex_c] >= 0 and resolved_cst.height_px > basis_h and resolved_cst.min_height_px == 0:
+                        val basis_float_n = float_ctx_count()
+                        val basis_float_max = g_float_max_y1
+                        g_origin_frac_milli = col_item_frac
+                        val basis_trial = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], style_with_height(resolved_cst, 0))
+                        float_ctx_truncate(basis_float_n)
+                        g_float_max_y1 = basis_float_max
+                        val basis_frame = if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: 0 else: resolved_cst.pad_t + resolved_cst.pad_b + resolved_cst.border_t + resolved_cst.border_b
+                        val basis_content = basis_trial.height - basis_frame
+                        val basis_auto_min = if basis_content < resolved_cst.height_px: basis_content else: resolved_cst.height_px
+                        if basis_auto_min > basis_h:
+                            basis_h = basis_auto_min
+                    item_cst = style_with_height(resolved_cst, basis_h)
                 val col_float_n = float_ctx_count()
                 val col_float_max = g_float_max_y1
                 g_origin_frac_milli = col_item_frac
@@ -6266,7 +6325,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 )
                 if cst.left_auto and cst.right_inset_set():
                     ax = abs_cb_x + abs_cb_w - cst.right_px - absolute_w
-            val abs_xy = absolute_box_snap(nodes, styles, child_index, c, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), static_y)
+            val abs_xy = absolute_box_snap(nodes, styles, child_index, c, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), static_y, item_outer_frac_milli(nodes, styles, resolved_cst, resolved_cst.border_box))
             val child = layout_with_style(nodes, styles, child_index, c, abs_xy[0], abs_xy[1], absolute_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_cst)
             abs_parent_cb_right_anchor_device_dx(nodes, c, cst, st)
             val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, c, cst, st, iw, viewport_h, absolute_containing_h, static_y, [], [], [])

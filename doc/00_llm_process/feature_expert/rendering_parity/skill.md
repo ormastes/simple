@@ -1015,6 +1015,33 @@ separators or `..` and equal comparisons are rejected without publishing.
     AUTO-height item taller than its estimated line shares the free space
     from the estimate (line 2 at 29.75, Chrome 31.25): 180 / 3600; it
     needs the items measured before the share.
+  - Round 3 review (gridres/gx, 3300 / 50800 -> 0 / 0, ACs 21-22):
+    - `flex-basis` over `height` never goes under the item's automatic
+      minimum (Flexbox 4.5): with visible overflow and no min-height the
+      used size is max(basis, min(height, content)). The content height
+      comes from one trial layout at `height:auto` (floats rolled back).
+      `flex:0 0 20px;height:30px` around a 54 px child is 30 px; clipped,
+      or around a 10 px child, 20 px.
+    - The exact shrink is the Flexbox 9.7 loop over EVERY item with a
+      flex-shrink (not only growers): weight = flex-shrink x inner base
+      (outer base minus padding and border), frozen at the floor
+      (`col_flex_shrink_floor_h` plus `authored_min_height_frac_milli`).
+      In 21 px: `height:10.75px;flex-grow:1` beside a plain
+      `height:10.75px` are 10.5 each; two with `min-height:10.75px` stay
+      10.75. It runs only when the WHOLE-px bases fit and the fractions do
+      not; a whole-px deficit still takes the older whole-px loop.
+    - A bottom-anchored absolute box with a fractional height starts that
+      fraction higher (`bottom:0;height:50%` in 61 px spans 30.5..61):
+      `absolute_box_snap` takes the RESOLVED style's height fraction
+      (`h_frac`; `cst` there still holds the percent sentinel).
+    - The GPU adapter fences `align-self` centre / end on grid items too
+      (the CPU grid honours it, the CUDA grid port does not read it).
+    Found while probing, NOT fixed: Chrome paints a flex item like an
+    inline-block (atomic, after the block backgrounds of its stacking
+    context), so an item overflowing its container shows OVER a later
+    block sibling's background; the engine paints in tree order (100 px on
+    one probe row at 1x). Probes of overflowing flex items must not put a
+    block sibling under the overflow.
   Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
   1x / 4x:
 
