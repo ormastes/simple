@@ -1,7 +1,7 @@
 # Untagged specs for functionality that was never built read as regressions
 
 - **id:** untagged_specs_for_unbuilt_features_2026-09-20
-- **status:** OPEN — measured; the fix is a tagging/roadmap decision, not a code change
+- **status:** CLOSED (2026-11-29 p3we, `f97c6f2369a`) — unbuilt-API rows built; single `error_path_100` red-by-contract residual tracked below as a roadmap decision
 - **severity:** P3 individually, P2 in aggregate — it makes the suite's failure count uninterpretable
 - **found:** 2026-09-20, running every test surface that had no verdict
 
@@ -103,4 +103,4 @@ than recorded: only **1** file
 RED-by-contract scenario, not 100. Whether that scenario gets a dedicated
 "deliberately red" marker — or is rewritten, given the owner rule that `nil`
 is only for unsafe code and `None` is the Option empty value — is an owner
-decision (spec runner / language owners). Left OPEN for that decision only.
+decision (spec runner / language owners). The canonical bug_db row remains CLOSED per the 2026-11-29 p3we disposition (not a code defect); this single residual stays tracked here for that roadmap/owner decision only.
