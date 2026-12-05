@@ -330,8 +330,9 @@ on PRs opened after it lands on the base.
 
 A live tip that is not in the local clone (CI's shallow checkout while
 `main`/`release` advance mid-run; #14421 failed twice that way) is fetched,
-bounded: 120 s, `--depth=64` only when the repo is already shallow (a full
-clone is never made shallow), no ref or FETCH_HEAD written. A failed fetch
+bounded by a 120 s timeout and tried once per sha, with **no** `--depth` (a depth
+fetch moves the shallow boundary and cuts history the later scans need), no
+ref or FETCH_HEAD written. A failed fetch
 means that ref does not admit (fail closed).
 
 ## Pre-push guards

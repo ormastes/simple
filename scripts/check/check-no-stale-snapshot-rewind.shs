@@ -869,6 +869,8 @@ This reverts commit $_parent_sha."
     # branch shrinks a.spl, so the admitted range does contain a would-be rewind.
     FM=$_st/identical-merge; mkfixture "$FM"; FMR=$FM/.git/zremote.git
     mkdir -p "$FM/src"; gen_lines 60 base > "$FM/src/a.spl"; fx_commit "$FM" base
+    # 80 commits of depth so the shallow case below is deeper than 64.
+    ( cd "$FM" && _e=0 && while [ "$_e" -lt 80 ]; do git commit -q --allow-empty -m "e$_e" || exit 1; _e=$((_e + 1)); done ) >/dev/null 2>&1
     ( cd "$FM" && git init -q --bare "$FMR" && git remote add origin "$FMR" \
       && git checkout -q -b rel && git checkout -q -b side \
       && gen_lines 20 base > src/a.spl && git commit -qam shrink \
@@ -913,6 +915,26 @@ This reverts commit $_parent_sha."
         fi
         if _fm_adm "$FM" "rel2~1..rel2" >/dev/null 2>&1; then
             echo "  [selftest FAIL] an unpublished side parent was admitted after fetching the live tip"; _fail=$((_fail + 1))
+        fi
+        # Same in a SHALLOW clone (CI): admitted, and the fetch must not move
+        # the shallow boundary or drop history the clone already held.
+        FMS=$_st/identical-merge-shallow
+        git -C "$FM" push -q origin rel:refs/heads/work/sync >/dev/null 2>&1
+        git clone -q --depth=75 --branch work/sync "file://$FMR" "$FMS" >/dev/null 2>&1
+        ( cd "$FMO" && printf 'w\n' > src/d.spl && git add src/d.spl && git commit -qm advance2 \
+          && git push -q origin adv:refs/heads/release/9.9 ) >/dev/null 2>&1
+        _fm_tip=$(git -C "$FMR" rev-parse refs/heads/release/9.9 2>/dev/null)
+        if [ "$(git -C "$FMS" rev-parse --is-shallow-repository 2>/dev/null)" != true ] \
+           || git -C "$FMS" cat-file -e "$_fm_tip^{commit}" 2>/dev/null; then
+            echo "  [selftest FAIL] shallow advanced-tip fixture was not built"; _fail=$((_fail + 1))
+        else
+            _fm_sh_before=$(cat "$FMS/.git/shallow"; git -C "$FMS" rev-list --count HEAD)
+            if ! _fm_out=$(_fm_adm "$FMS" "HEAD~1..HEAD" 2>&1); then
+                echo "  [selftest FAIL] a shallow clone refused the sync merge after the live tip advanced ($_fm_out)"; _fail=$((_fail + 1))
+            fi
+            if [ "$(cat "$FMS/.git/shallow"; git -C "$FMS" rev-list --count HEAD)" != "$_fm_sh_before" ]; then
+                echo "  [selftest FAIL] fetching the live tip moved the shallow boundary / dropped history"; _fail=$((_fail + 1))
+            fi
         fi
     fi
     ( cd "$FM" && git commit -q --allow-empty -m empty ) >/dev/null 2>&1
