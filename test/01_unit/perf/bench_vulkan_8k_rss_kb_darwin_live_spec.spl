@@ -13,7 +13,8 @@ Unit spec; runs live on macOS Darwin and Linux without requiring Vulkan hardware
 """
 
 use std.spipe.*
-use std.io_runtime.{file_exists, file_read, process_run, getpid}
+use std.io_runtime.{file_exists, file_read, process_run, getpid, host_os}
+use std.nogc_sync_mut.io.sysinfo_ops.{process_rss_kb}
 
 fn digit_value(ch: text) -> i64:
     if ch == "0": return 0
@@ -26,7 +27,7 @@ fn digit_value(ch: text) -> i64:
     if ch == "7": return 7
     if ch == "8": return 8
     if ch == "9": return 9
-    -1
+    return -1
 
 fn _is_rss_ws(ch: text, skip_newlines: bool) -> bool:
     if ch == " " or ch == "\t":
@@ -68,6 +69,9 @@ fn live_rss_kb() -> i64:
         val kb = parse_proc_status_vmrss_kb(status)
         if kb > 0:
             return kb
+    if host_os() == "windows":
+        # No /proc and no /bin/ps on Windows: ask the runtime for the working set.
+        return process_rss_kb()
     val pid = getpid()
     val (out, _err, code) = process_run("/bin/ps", ["-o", "rss=", "-p", "{pid}"])
     if code == 0:
@@ -80,6 +84,11 @@ describe "bench_vulkan_8k live POSIX/Darwin rss_kb fallback":
         step("Query current process ID via std.io_runtime.getpid")
         val pid = getpid()
         expect(pid).to_be_greater_than(0)
+
+        if host_os() == "windows":
+            step("Windows has no /bin/ps: query the runtime working set via sysinfo_ops.process_rss_kb")
+            expect(process_rss_kb()).to_be_greater_than(0)
+            return
 
         step("Invoke /bin/ps -o rss= -p <pid> directly via std.io_runtime.process_run")
         val (out, _err, code) = process_run("/bin/ps", ["-o", "rss=", "-p", "{pid}"])
