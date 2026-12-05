@@ -285,6 +285,22 @@ separators or `..` and equal comparisons are rejected without publishing.
   An authored `13.333px` really is 39.999 in Chrome, though (303 px
   different from the UA label). So only an exact UA size can fix this, never
   a remainder snap (`ua_control_font_size_milli_3x_2026-12-05.md`).
+  Fixed 2026-12-05: the UA font carries `Style.font_size_thirds` = 40
+  (40/3 px) beside milli 13333. Text commands emit Draw IR
+  `font-size-thirds`, and `_dir_scale_style` sets device milli to
+  floor(40000k/3): 13333, 26666, 40000, 53333. 4x moves 53332 -> 53333,
+  which keeps the 26.6 size, so only 3x changes in pixels. An authored `font-size` or a sized
+  `font` clears it (`_authored_font_size_thirds`), and a size that no
+  longer matches drops it (`font_size_thirds_of`). 3x on the page went
+  from 109 to 0 px (`ua_control_font_exact_third_dsf3_chrome159_spec`).
+  Still open: an authored `13.333333px` (Chrome 40.0, ours 39.999,
+  51 px, `authored_font_size_sub_milli_3x_2026-12-05.md`). The `em`
+  children of a control (unmeasured) are also open.
+  Trap found on the way: the `_lcd_phase_glyphs` key (26.6 size, phase)
+  lacked the atlas cell index (`-5 - phase - 4*size_milli`). Two sizes with
+  one 26.6 size on a page (53332 and 53333 at 4x) shared an entry, and the
+  second never placed its cell, so its glyphs fell back to whole px. The
+  key now carries the cell.
   Trap: a 26.6 size key mismatch shows as ONE missing partial top row on
   some glyphs (`p` stem top), not as a shift.
   Not covered yet:
