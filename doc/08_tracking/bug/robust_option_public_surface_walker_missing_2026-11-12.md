@@ -1,6 +1,6 @@
 # No lint flags `Option<T>` on the public surface (S-12)
 
-**Status:** FIXED 2026-11-12 (P1) — `src/compiler/90.tools/lint/rules/robust_option_surface_rule.spl` registered in `static_rules.spl`; acceptance, reproducing and generalization specs green on the seed. P2+ residue (cross-file export closure, explicit accessor methods, `ROB-OPT-003`) stays listed under "Unblock condition".
+**Status:** VERIFICATION-PENDING (2026-12-05) — P1 (2026-11-12) plus one-hop cross-file `__init__.spl` export closure (`export use pkg.mod.{A}` / `.A` / `.*`, `ros_closure_names`) and public-return `ROB-OPT-003`. Remaining (locals, non-public returns, accessor methods, enum payloads, multi-hop chains, ROB-OPT-004) NOT yet in todo_db.sdn (no usable reseal tool on this Windows host: reseal-sdn-crc32.shs needs the pure-Simple hasher; add the row where it can be resealed).
 **Severity:** Warning-tier policy gap (no runtime defect).
 **Affected file:** `src/compiler/90.tools/lint/static_rules.spl:30-52` (rule table has no `robust_option_surface` row); `src/compiler/35.semantics/lint/semantic_api/checker.spl:51-52` (primitive walker is standalone, not an optional walker).
 **Spec files:** `test/01_unit/compiler/semantics/robust_option_surface_spec.spl` (acceptance S-12); P1 adds `test/01_unit/compiler/lint/robust_option_surface_rule_spec.spl` (reproducing) and `test/01_unit/compiler/lint/robust_option_surface_generalization_spec.spl` (generalization).
