@@ -230,6 +230,7 @@ pub(crate) fn compute_fresh_array_returns(
     array_elem: ArrayElemInfo<'_>,
     fresh_structs: &HashMap<String, TypeId>,
     keeps_entry_copy: &dyn Fn(&HirFunction, usize) -> bool,
+    push_chains: bool,
 ) -> HashMap<String, TypeId> {
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -262,7 +263,7 @@ pub(crate) fn compute_fresh_array_returns(
                         && array_elem(leaf.ty).map(|(e, _)| e) == Some(elem_ty)
                         && (prim || (0..elems.len()).all(|i| array_element_owned(elems, i, elem_ty, fresh_structs, &moved_params)))
                 }
-                HirExprKind::Local(l) => pushed_leaf_local(def, *l, &leaves, elem_ty, fresh_structs, array_elem),
+                HirExprKind::Local(l) => pushed_leaf_local(def, *l, &leaves, elem_ty, fresh_structs, array_elem, push_chains),
                 _ => false,
             });
             if !all_owned_literals {
@@ -316,12 +317,19 @@ fn array_literal_inner(
 /// `l.push(x)` evaluates to `l` itself (lowering returns the receiver), so a
 /// push that is returned, bound, stored, passed or a tail value hands the
 /// array out and its receiver stays an escaping mention.
+///
+/// `push_chains`: also accept a discarded chain `l.push(a).push(b)`. Pass
+/// `!array_push_returns_header`: under the FAM push ABI only the innermost push
+/// result is stored back into `l` (`store_array_push_receiver_back` does not
+/// walk a chain), so `l` may name a header the outer push's realloc freed and a
+/// chain must stay an escaping mention there.
 fn push_receivers(
     body: &[HirStmt],
     void: bool,
     l: usize,
     elem_ty: TypeId,
     fresh_structs: &HashMap<String, TypeId>,
+    push_chains: bool,
 ) -> (HashSet<*const HirExpr>, bool) {
     let discarded = discarded_pushes(body, void);
     let mut receivers = HashSet::new();
@@ -348,7 +356,7 @@ fn push_receivers(
             ..
         } = &recv.kind
         {
-            if m != "push" || a.len() != 1 {
+            if !push_chains || m != "push" || a.len() != 1 {
                 return;
             }
             pushed.push(&a[0]);
@@ -407,6 +415,7 @@ fn pushed_leaf_local(
     elem_ty: TypeId,
     fresh_structs: &HashMap<String, TypeId>,
     array_elem: ArrayElemInfo<'_>,
+    push_chains: bool,
 ) -> bool {
     let nparams = def.params.len();
     let Some(local) = def.locals.get(l.wrapping_sub(nparams)).filter(|_| l >= nparams) else {
@@ -429,7 +438,7 @@ fn pushed_leaf_local(
     if !matches!(&v.kind, HirExprKind::Array(e) if e.is_empty()) {
         return false;
     }
-    let (mut exprs, owned) = push_receivers(&def.body, def.return_type == TypeId::VOID, l, elem_ty, fresh_structs);
+    let (mut exprs, owned) = push_receivers(&def.body, def.return_type == TypeId::VOID, l, elem_ty, fresh_structs, push_chains);
     let prim = release_primitive_elem(elem_ty);
     if !owned && !prim {
         return false;
@@ -1394,6 +1403,7 @@ pub(crate) fn compute_struct_return_releases(
     fresh_arrays: &HashMap<String, TypeId>,
     array_elem: ArrayElemInfo<'_>,
     wrapped_arrays: &HashMap<String, TypeId>,
+    push_chains: bool,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     let nparams = func.params.len();
@@ -1575,7 +1585,7 @@ pub(crate) fn compute_struct_return_releases(
                         // `var r: [S] = []` filled by `push`: owned only when every
                         // push is a fresh block; otherwise the buffer alone.
                         (HirExprKind::Array(elems), Some((le, value))) if elems.is_empty() => {
-                            let (recv, all_fresh) = push_receivers(&func.body, func.return_type == TypeId::VOID, l, le, fresh);
+                            let (recv, all_fresh) = push_receivers(&func.body, func.return_type == TypeId::VOID, l, le, fresh, push_chains);
                             push_exempt = recv;
                             Some(value && all_fresh)
                         }

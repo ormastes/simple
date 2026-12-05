@@ -469,6 +469,27 @@ Separate divergence, not fixed here: three probes (capturing lambda, `r.push(a).
 `self.items.push`) show the JIT/native push value aliasing `r` while the interpreter copies it
 (lambda native `1:1` / interpreter `0:1`, chain `2:2:5` / `1:2:5`, self field `9` / `8`).
 
+Fixed (2026-12-05, review of #14525, `work/seed-deadpush-leak-20261205`): under the FAM push ABI
+(`array_push_returns_header = true`; baremetal aarch64 / arm / x86-32) a discarded chain
+`r.push(a).push(b)` was freed through a stale header. Only the inner push result is stored back into
+`r`: `store_array_push_receiver_back` (`lowering_core.rs`) handles `Local`/`Global`/`FieldAccess`
+receivers and is a no-op for the outer push's `MethodCall` receiver, so when the outer push grows,
+`r` names the block realloc freed and the new `rt_array_free` freed it (MIR: `v14 = rt_array_push(v7,
+..)` never stored; `rt_array_free(load local 1)`). `push_receivers` now takes `push_chains =
+!array_push_returns_header` (threaded through `compute_fresh_array_returns`, `pushed_leaf_local`,
+`compute_struct_return_releases`): on the FAM ABI a chain stays an escaping mention and the array is
+kept (a leak, not a free); single pushes and the hosted ABI are unchanged. Pin:
+`push_chain_is_kept_under_fam_push_abi` (`lower_to_mir_with_global_trait_impls`, `rv_chain` FAM 1 -> 0
+`rt_array_free`, hosted 1, `lk_tail_match` FAM 1).
+
+Still open (leak only, the array is kept): a chain into a `[u8]` array, and a mixed chain whose pushed
+values mix places and fresh structs (per the #14525 review; not re-measured here).
+
+Open bug (predates #14525): under the FAM push ABI a read of `r` after a chain (`r.push(a).push(b);
+r.len()`) reads the stale inner header, because `store_array_push_receiver_back` does not walk a push
+chain to its innermost `Local`/`Global`/`FieldAccess` receiver. Fix: walk the chain and store the
+outer push result there; pin with a FAM-ABI MIR test in `mir/lower/tests/array_push_header_abi.rs`.
+
 ## Twin: fresh `Option<[S]>` / `Result<[S], E>` (2026-12-05, `work/twin-optwrap2-20261205`, rebased on release/1.0.0)
 
 Pure-Simple twin of the seed's wrapped-array release

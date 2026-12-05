@@ -135,6 +135,7 @@ impl<'a> MirLowerer<'a> {
                     &|ty| self.struct_array_elem(ty),
                     &self.fresh_struct_returns,
                     &|def, i| self.site_j_keeps_entry_copy(def, i),
+                    !self.array_push_returns_header,
                 );
                 if fresh.get(name.as_str()) != Some(&array) {
                     continue;
