@@ -1607,6 +1607,27 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Specs: `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`
   and `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`.
 
+## 2026-12-05 — pure-Simple twin: array local overwrite + dead-value push (seed #14446 / #14463)
+
+- Builds on the primitive / push-built array release of #14481 (`scan_array_release_let_v1`, modes 3-5).
+- Push value: `x.push(v)` evaluates to the array (`lower_unresolved_array_push` returns the receiver).
+  `rsf_push_scan_v1` counts every push wherever it stands, so `fn f() -> [i64]: var x: [i64] = []; x.push(n)`
+  and `val y = x.push(n); y` released the array the caller then received. The scan now also requires
+  `push_count == rsf_array_stmt_events_v1(..).0`: only a push whose value is dropped counts (an expression
+  statement that is not its block's last evaluation, or the last evaluation of an `if` arm / loop body in
+  statement position whose own value is dead). A function body's last evaluation is its result.
+- Overwrite: a primitive-layout local with a literal initializer may be overwritten by a plain `x = [..]`
+  statement (empty, or primitive elements; a declared `[prim]` type vouches for the elements). The scan calls
+  `rsf_escape_scan_ex_v1(.., allow_overwrite)` and adds the overwrite count to the exempt sum;
+  `array_overwrite_syms` marks the sym and `maybe_free_overwritten_array_v1` (from `lower_assign_var`)
+  frees the old buffer just before the store, the new value being already evaluated.
+- Not admitted: an array a `for e in x` iterates (the loop reads the buffer across its body), a struct /
+  class element array, a non-literal value, an overwrite inside a `match` arm or any value expression.
+- Narrower than the seed: `[v; n]` literals and lends to borrowing callees. The tail of a function body
+  always counts as its result, also in a function that returns nothing: that local is kept (a leak).
+- An overwrite value that is not its literal's own aggregate (`array_lit_owned` miss) revokes the release.
+- Spec `array_local_overwrite_push_release_spec.spl` (MIR level only).
+
 ## 2026-12-05 — pure-Simple twin: array literal place copy + fresh array release (seed #14249 / #14275)
 
 - `lower_array_lit` (`method_calls_literals.spl`) snapshots a value struct read from a named place
@@ -1631,6 +1652,31 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   twin has none of this yet.
 - Traps: flat HIR has no `type_` on literals/fields (`has_type_` false), so modes come from elements and
   params; a `Let` carries a present-but-uninformative declared type, so compare only a resolved one.
+
+## 2026-12-05 — pure-Simple twin: text-loop character release (seed #14468)
+
+- `for ch in s:` / `for ch in s.chars():` lowers to `chars = rt_string_chars(s)` plus the counted array
+  loop (`lower_for_array_indexed`); the loop variable is `Copy(rt_interp_cstr(rt_array_get(chars, i)))`, an
+  interior pointer into the element string. Nothing freed the element strings.
+- `text_loop_char_release_v1` (same file as `text_accum_release_v1`, run right after it at the end of
+  function lowering, under `free_returned_structs` like the other twin releases) inserts `rt_string_free(element)` at the top of the block that steps the
+  counter. It is a proof on the finished MIR, not on HIR: twin HIR is mostly untyped, so "only read" is
+  decided from what lowering emitted.
+- Rules: the array is single-def `rt_string_chars`, read only by `rt_array_len` and one `rt_array_get`;
+  aliases are the element, `rt_interp_cstr` of an alias and single-def `Copy`/`Move` of an alias; every
+  other alias read is a `TAR_BORROWING_CALLS` argument; each read is dominated by its alias's definition
+  (reachability with the defining block removed); the counter has two defs (start = `Copy` of a constant 0
+  in the `chars` block, `i = Copy(i + 1)` in one block); that block is reached only through the body and no alias is read
+  after it.
+- Kept (never miscompiled): pushed (`rt_interp_cstr` again, then `rt_string_new`), stored, returned,
+  passed to a user function, captured, copied into a reassigned variable, a named `val cs = s.chars()`.
+  `break` / `return` skip that iteration's free.
+- A `defer` in a loop body, the seed's last negative, cannot be written in the twin (top-level `defer` is
+  replayed as statements, any other placement is a build error).
+- Runtime contract read in `src/runtime/runtime_native.c` only: `rt_string_free` refuses shared cache
+  strings and unregistered pointers, `rt_array_free` is shallow. Not yet run natively.
+- Spec `text_loop_char_release_spec.spl` (MIR level); its last group runs the pass on hand-edited MIR for
+  the rules source cannot break.
 
 ## 2026-12-05 — string interpolation of an Optional
 
