@@ -1,0 +1,120 @@
+#!/bin/sh
+# Build the spl_directx SFFI sibling cdylib (build/sffi/spl_directx.dll)
+# for Windows D3D11.1 compute + DXGI swapchain presentation, plus build and
+# run spl_directx_selftest.exe against the staged DLL.
+#
+# Usage:
+#   sh scripts/build/build_spl_directx.shs [--msvc] [--no-selftest]
+#
+# Links ONLY kernel32; d3d11.dll, dxgi.dll, and d3dcompiler_47.dll are loaded
+# dynamically at runtime from System32.
+set -eu
+
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+if [ "$(host_os)" != windows ]; then
+  echo "[build_spl_directx] skipping: spl_directx requires Windows (D3D11/DXGI)"
+  exit 1
+fi
+
+USE_MSVC=0
+RUN_SELFTEST=1
+for arg in "$@"; do
+  case "$arg" in
+    --msvc) USE_MSVC=1 ;;
+    --no-selftest) RUN_SELFTEST=0 ;;
+    *)
+      echo "[build_spl_directx] unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+REPO_ROOT="$_hs_root"
+SRC_DIR="$REPO_ROOT/src/runtime/spl_directx"
+SRC="$SRC_DIR/spl_directx.c"
+SELFTEST_SRC="$SRC_DIR/spl_directx_selftest.c"
+OUT_DIR="$REPO_ROOT/build/sffi"
+DST="$OUT_DIR/spl_directx.dll"
+IMPLIB="$OUT_DIR/spl_directx.lib"
+SELFTEST_EXE="$OUT_DIR/spl_directx_selftest.exe"
+
+STAGE_DIR="$OUT_DIR/.stage"
+mkdir -p "$OUT_DIR" "$STAGE_DIR"
+
+if [ "$USE_MSVC" = 1 ]; then
+  if command -v clang-cl >/dev/null 2>&1; then
+    MSVC_CC="clang-cl"
+  elif command -v cl >/dev/null 2>&1; then
+    MSVC_CC="cl"
+  else
+    echo "[build_spl_directx] ERROR: --msvc requested but neither clang-cl nor cl found on PATH" >&2
+    exit 1
+  fi
+
+  WIN_SRC_DIR="$SRC_DIR"
+  WIN_SRC="$SRC"
+  WIN_SELFTEST_SRC="$SELFTEST_SRC"
+  WIN_STAGE_DLL="$STAGE_DIR/spl_directx.dll"
+  WIN_IMPLIB="$IMPLIB"
+  WIN_SELFTEST_EXE="$SELFTEST_EXE"
+  if command -v cygpath >/dev/null 2>&1; then
+    WIN_SRC_DIR=$(cygpath -w "$SRC_DIR")
+    WIN_SRC=$(cygpath -w "$SRC")
+    WIN_SELFTEST_SRC=$(cygpath -w "$SELFTEST_SRC")
+    WIN_STAGE_DLL=$(cygpath -w "$STAGE_DIR/spl_directx.dll")
+    WIN_IMPLIB=$(cygpath -w "$IMPLIB")
+    WIN_SELFTEST_EXE=$(cygpath -w "$SELFTEST_EXE")
+  fi
+
+  echo "[build_spl_directx] compiling ($MSVC_CC) $WIN_SRC -> $DST"
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+  "$MSVC_CC" /nologo /std:c11 /O2 /LD /W4 /WX \
+    /I"$WIN_SRC_DIR" "$WIN_SRC" \
+    "/Fe:$WIN_STAGE_DLL" /link "/IMPLIB:$WIN_IMPLIB" kernel32.lib
+  mv -f "$STAGE_DIR/spl_directx.dll" "$DST"
+  rm -f "$OUT_DIR/spl_directx.exp" "$STAGE_DIR/spl_directx.exp" ./*.obj
+
+  if [ "$RUN_SELFTEST" = 1 ]; then
+    echo "[build_spl_directx] compiling selftest ($MSVC_CC) -> $SELFTEST_EXE"
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+    "$MSVC_CC" /nologo /std:c11 /O2 /W4 /WX \
+      /I"$WIN_SRC_DIR" "$WIN_SELFTEST_SRC" \
+      "/Fe:$WIN_SELFTEST_EXE" /link "$WIN_IMPLIB" kernel32.lib
+    rm -f ./*.obj
+  fi
+else
+  DEFAULT_LLVM_MINGW="/c/dev/tool/llvm-mingw-20260908-ucrt-x86_64/bin/clang.exe"
+  if [ -n "${CC:-}" ]; then
+    CC_BIN="$CC"
+  elif [ -x "$DEFAULT_LLVM_MINGW" ]; then
+    CC_BIN="$DEFAULT_LLVM_MINGW"
+  else
+    CC_BIN="clang"
+  fi
+
+  echo "[build_spl_directx] compiling ($CC_BIN) $SRC -> $DST"
+  "$CC_BIN" -std=c11 -O2 -shared -Wall -Wextra -Werror \
+    -I"$SRC_DIR" "$SRC" \
+    -Wl,--out-implib,"$IMPLIB" -lkernel32 \
+    -o "$STAGE_DIR/spl_directx.dll"
+  mv -f "$STAGE_DIR/spl_directx.dll" "$DST"
+
+  if [ "$RUN_SELFTEST" = 1 ]; then
+    echo "[build_spl_directx] compiling selftest ($CC_BIN) -> $SELFTEST_EXE"
+    "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror \
+      -I"$SRC_DIR" "$SELFTEST_SRC" \
+      "$IMPLIB" -lkernel32 \
+      -o "$SELFTEST_EXE"
+  fi
+fi
+
+rmdir "$STAGE_DIR" 2>/dev/null || true
+
+echo "[build_spl_directx] staged: $DST"
+
+if [ "$RUN_SELFTEST" = 1 ]; then
+  echo "[build_spl_directx] running selftest: $SELFTEST_EXE"
+  "$SELFTEST_EXE"
+fi

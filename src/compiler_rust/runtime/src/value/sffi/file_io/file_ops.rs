@@ -11,10 +11,10 @@
 //! - Rename/Move: Move or rename files
 
 use crate::value::collections::{
-    alloc_runtime_string, rt_array_get, rt_array_len, rt_array_new, rt_array_push, rt_byte_array_new, rt_string_data,
-    rt_string_len, rt_string_new, rt_string_new_with_len_hash, RuntimeArray,
+    alloc_runtime_string, rt_array_get, rt_array_len, rt_array_new, rt_array_new_uninit, rt_array_push,
+    rt_byte_array_new, rt_string_data, rt_string_len, rt_string_new, rt_string_new_with_len_hash, RuntimeArray,
 };
-use crate::value::{HeapHeader, RuntimeValue};
+use crate::value::{HeapHeader, HeapObjectType, RuntimeValue};
 use memmap2::MmapOptions;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -2403,11 +2403,22 @@ pub unsafe extern "C" fn rt_u32s_from_raw(ptr: i64, count: i64) -> RuntimeValue 
     }
     let src = ptr as usize as *const u32;
     let slice = std::slice::from_raw_parts(src, count as usize);
-    let array = rt_array_new(count as u64);
-    for value in slice {
-        rt_array_push(array, RuntimeValue::from_int(*value as i64));
+    let array = rt_array_new_uninit(count as u64);
+    if array.is_nil() {
+        return rt_array_new(0);
     }
-    array
+    if let Some(arr) = crate::value::heap::get_typed_ptr_mut::<RuntimeArray>(array, HeapObjectType::Array) {
+        let data_ptr = (*arr).data;
+        if !data_ptr.is_null() && (*arr).capacity >= count as u64 {
+            let slots = std::slice::from_raw_parts_mut(data_ptr, count as usize);
+            for (slot, &value) in slots.iter_mut().zip(slice.iter()) {
+                *slot = RuntimeValue::from_int(value as i64);
+            }
+            (*arr).len = count as u64;
+            return array;
+        }
+    }
+    rt_array_new(0)
 }
 
 /// Copy a Simple `[u32]` into caller-owned native memory.
@@ -2421,6 +2432,20 @@ pub unsafe extern "C" fn rt_write_u32s_to_raw(ptr: i64, values: RuntimeValue) ->
         return 0;
     }
     let dst = ptr as usize as *mut u32;
+    if let Some(arr) = crate::value::heap::get_typed_ptr_mut::<RuntimeArray>(values, HeapObjectType::Array) {
+        if !(*arr).is_byte_packed()
+            && !(*arr).is_u64_packed()
+            && !(*arr).is_f64_packed()
+            && !(*arr).data.is_null()
+        {
+            let n = ((*arr).len as usize).min(len as usize);
+            let slots = std::slice::from_raw_parts((*arr).data, n);
+            for (i, slot) in slots.iter().enumerate() {
+                *dst.add(i) = slot.as_int() as u32;
+            }
+            return n as i64;
+        }
+    }
     for index in 0..len {
         dst.add(index as usize)
             .write(rt_array_get(values, index).as_int() as u32);

@@ -22,6 +22,8 @@
 #
 # Last stdout line is the verdict:
 #   PASS - <n> baseline entries checked, 0 stale, 0 added vs <base>   (exit 0)
+#   PASS - tree-identical merge: <new> tree == parent <p>, published on <remote> <ref> ...
+#          (exit 0; --range with 0 changed files ONLY, see identical_merge_admission)
 #   FAIL - ...                                                        (exit 1)
 #   ERROR - nothing was checked (<reason>)                            (exit 2)
 set -u
@@ -507,6 +509,57 @@ classify_awk() {
         }' "$1" "$2" "$3" "$4"
 }
 
+# identical_merge_admission ROOT NEW: a 0-file range is admitted ONLY when NEW
+# is a merge commit whose tree is byte-identical to one of its parents, EVERY
+# parent is published on the LIVE remote (git ls-remote, never a local
+# tracking ref) as, or as an ancestor of, `main` or a versioned
+# `release/<x.y>`. Such a push (e.g. syncing main into a release line whose
+# content already carries main) adds no content, so there is nothing to scan.
+# Prints the verdict and returns 0; returns non-zero, printing nothing, for
+# every other case, so the caller's 0-file ERROR stands (fail closed).
+# Remote: MUST_CHECK_PUSH_REMOTE (set by the push dispatcher), else origin.
+identical_merge_admission() (
+    iroot=$1; inew=$2; iremote=${MUST_CHECK_PUSH_REMOTE:-origin}
+    ntree=$(git -C "$iroot" rev-parse --verify --quiet "$inew^{tree}") || exit 1
+    iparents=$(git -C "$iroot" rev-list --parents -n 1 "$inew^{commit}" 2>/dev/null) || exit 1
+    set -- $iparents; shift
+    [ $# -ge 2 ] || exit 1
+    irefs=$(mktemp) || exit 1
+    trap 'rm -f "$irefs"' EXIT
+    trap 'rm -f "$irefs"; exit 1' INT TERM HUP
+    if command -v timeout >/dev/null 2>&1; then itimeout="timeout 60"; else itimeout=; fi
+    GIT_TERMINAL_PROMPT=0 $itimeout git -C "$iroot" ls-remote "$iremote" refs/heads/main 'refs/heads/release/*' > "$irefs" 2>/dev/null || exit 1
+    # published P: prints the admitting live ref of P (tip or ancestor of
+    # main / release/<x.y>); non-zero when none admits it.
+    published() {
+        while read -r tsha tref; do
+            case $tref in
+                refs/heads/main) ;;
+                refs/heads/release/*)
+                    tver=${tref#refs/heads/release/}
+                    case $tver in *.*) ;; *) continue ;; esac
+                    case $tver in .*|*.|*..*|*[!0-9.]*) continue ;; esac ;;
+                *) continue ;;
+            esac
+            if [ "$tsha" = "$1" ] || GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$tsha" 2>/dev/null; then
+                echo "$tref ($tsha)"; return 0
+            fi
+        done < "$irefs"
+        return 1
+    }
+    # EVERY parent must be published: an unpublished extra parent would
+    # smuggle unreviewed history in behind the identical tree.
+    iident=; iref=
+    for ip in "$@"; do
+        ipub=$(published "$ip") || exit 1
+        if [ -z "$iident" ] && [ "$(git -C "$iroot" rev-parse --verify --quiet "$ip^{tree}")" = "$ntree" ]; then
+            iident=$ip; iref=$ipub
+        fi
+    done
+    [ -n "$iident" ] || exit 1
+    echo "PASS - tree-identical merge: $inew tree == parent $iident, published on $iremote $iref; all $# parents published (live ls-remote); 0 files changed, range checks do not apply"
+)
+
 range_scan() (
     rroot=$1
     case $2 in *..*) ;; *) echo "ERROR - nothing was checked (--range needs BASE..NEW, got $2)"; exit 2 ;; esac
@@ -534,6 +587,8 @@ range_scan() (
     plan_awk "$rtmp/changed" "$rtmp/bl" "$rtmp/req" "$rtmp/aff" "$drc" > "$rtmp/st" || { echo "ERROR - nothing was checked (plan failed)"; exit 2; }
     IFS= read -r st < "$rtmp/st" || st=
     case $st in
+        "ERR range changes 0 files") identical_merge_admission "$rroot" "$rnew" && exit 0
+            echo "ERROR - nothing was checked (${st#ERR } in $2)"; exit 2 ;;
         "ERR "*) echo "ERROR - nothing was checked (${st#ERR } in $2)"; exit 2 ;;
         "ADDED "*) set -- ${st#ADDED }; k=$1; rb=$2; shift 2; echo "FAIL - baseline gained $k line(s) vs $rb (removals only): $*"; exit 1 ;;
         "OK "*) ;;
@@ -657,6 +712,29 @@ range_fixture_selftest() (
     g checkout -q "$b2" 2>/dev/null || exit 2
     printf 'fn live() -> i64:\n    9\n' > "$rd/lib/m.spl"; b6=$(commit edit) || exit 2
     expect "$b2..$b6" 0 regular-blob "1 of 1 baseline entries re-verified"
+    # 0-file ranges: only a merge whose tree equals a parent, with EVERY parent
+    # published on the LIVE remote's main or release/<x.y>, is admitted.
+    rr="$rd/.git/zremote.git"
+    (git init -q --bare "$rr" && g remote add origin "$rr") >/dev/null 2>&1 || exit 2
+    g checkout -q -b zside "$b2" 2>/dev/null && printf 'side\n' > "$rd/doc/side.md" && zs=$(commit side) || exit 2
+    g checkout -q "$b6" 2>/dev/null && g merge -q -s ours --no-edit zside >/dev/null 2>&1 && zm=$(g rev-parse HEAD) || exit 2
+    g checkout -q "$b6" 2>/dev/null && printf 'q\n' > "$rd/doc/q.md" && zq=$(commit ahead) || exit 2
+    # identical parent b6 is an ANCESTOR of release/9.9; side parent is main's tip.
+    g push -q origin "$zq:refs/heads/release/9.9" "$zs:refs/heads/main" >/dev/null 2>&1 || exit 2
+    expect "$b6..$zm" 0 identical-merge-published "tree-identical merge"
+    g checkout -q -b zsmuggle "$b2" 2>/dev/null && printf 'smuggle\n' > "$rd/doc/side.md" && zt=$(commit smuggle) || exit 2
+    g checkout -q "$b6" 2>/dev/null && g merge -q -s ours --no-edit zsmuggle >/dev/null 2>&1 && zx=$(g rev-parse HEAD) || exit 2
+    expect "$b6..$zx" 2 identical-merge-unpublished-side "changes 0 files"
+    g checkout -q "$b6" 2>/dev/null && ze=$(g commit -q --allow-empty -m empty && g rev-parse HEAD) || exit 2
+    expect "$b6..$ze" 2 empty-non-merge "changes 0 files"
+    printf 'c\n' > "$rd/doc/x.md"; zp=$(commit unpublished) || exit 2
+    g merge -q -s ours --no-edit zside >/dev/null 2>&1 && zu=$(g rev-parse HEAD) || exit 2
+    g push -q origin "$zp:refs/heads/work/zp" "$zp:refs/heads/release/foo" "$zp:refs/heads/release/1" >/dev/null 2>&1 || exit 2
+    expect "$zp..$zu" 2 identical-merge-unpublished "changes 0 files"
+    g update-ref refs/remotes/origin/release/9.8 "$zp" || exit 2
+    expect "$zp..$zu" 2 identical-merge-local-ref-only "changes 0 files"
+    g remote remove origin && rm -rf "$rr" || exit 2
+    g checkout -q "$b6" 2>/dev/null || exit 2
     # --prune removes exactly the stale row and keeps the live one.
     printf 'lib/m.spl|live\nlib/m.spl|ghost\n' > "$rd/$BASELINE_REL"; g add -A || exit 2
     po=$(prune_baseline "$rd"); pc=$?
@@ -690,7 +768,7 @@ range_fixture_selftest() (
     prefix=$(printf '%.2s' "$dirty"); suffix=${dirty#??}
     rm -f "$rd/.git/objects/$prefix/$suffix" || exit 2
     expect "$b9..$b10" 2 missing-blob "non-regular blob"
-    echo 'PASS - range fixtures: untouched/empty/bad-endpoint/removal/leak/promotion/deletion/regular/sparse/index/executable/symlink/gitlink/missing-blob'
+    echo 'PASS - range fixtures: untouched/empty/bad-endpoint/removal/leak/promotion/deletion/regular/identical-merge(published-ancestor+main/unpublished-side/empty-non-merge/unpublished/local-ref-only)/sparse/index/executable/symlink/gitlink/missing-blob'
 )
 
 # Hang guard: a full tree scan over 400 baseline files and a --range scan run

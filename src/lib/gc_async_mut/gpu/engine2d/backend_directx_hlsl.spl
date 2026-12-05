@@ -1,0 +1,2145 @@
+# 2D Engine — DirectX 11 HLSL Compute Shader 5.0 (cs_5_0) Sources
+#
+# Pure functions returning HLSL cs_5_0 compute shader source strings for all
+# Engine2D raster, compositing, blur, shadow, glass, and group-restore slots
+# (0..20). Slot 21 (DX_SLOT_FONT_PACKED) is provided by
+# font_atlas_composite_directx_hlsl_source() in std.common.gpu.font_atlas_composite.
+# Slots 22..23 provide the 2-pass separable glass blur (DX_SLOT_GLASS_BLUR_H,
+# DX_SLOT_GLASS_BLUR_V).
+#
+# Bit-exact parity with:
+#   - src/lib/gc_async_mut/gpu/engine2d/color.spl (Chrome 159 blend / blend_solid)
+#   - src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_glsl.spl
+#   - src/lib/gc_async_mut/gpu/engine2d/shaders/*.comp
+#   - src/lib/gc_async_mut/gpu/engine2d/backend_metal_msl.spl
+#   - src/lib/gc_async_mut/gpu/engine2d/draw_ir_glass_material.spl
+#
+# Register bindings (aligned with spl_dx_dispatch_1uav_2srv & spl_dx_run_packed_frame):
+#   - u0: RWStructuredBuffer<uint> (destination; fb by default or bit 30, aux/snapshot on bit 31)
+#   - t0: StructuredBuffer<uint>   (srv0; source/layer/tables/profiles, or fb on bit 31, snapshot on bit 30)
+#   - t1: StructuredBuffer<uint>   (srv1; optional mask plane when mask_enabled != 0)
+#   - b0: cbuffer Params           (16-byte aligned scalar fields; 4 bytes per field)
+#
+# Colors are packed ARGB8888 u32 (0xAARRGGBB).
+
+pub val DX_SLOT_CLEAR: i64 = 0
+pub val DX_SLOT_RECT_FILLED: i64 = 1
+pub val DX_SLOT_RECT_BATCH: i64 = 2
+pub val DX_SLOT_RECT_OUTLINE: i64 = 3
+pub val DX_SLOT_LINE: i64 = 4
+pub val DX_SLOT_CIRCLE: i64 = 5
+pub val DX_SLOT_CIRCLE_FILLED: i64 = 6
+pub val DX_SLOT_ROUNDED_RECT: i64 = 7
+pub val DX_SLOT_ROUNDED_RECT_OUTLINE: i64 = 8
+pub val DX_SLOT_TRIANGLE_FILLED: i64 = 9
+pub val DX_SLOT_GRADIENT_RECT: i64 = 10
+pub val DX_SLOT_GRADIENT_LAYER: i64 = 11
+pub val DX_SLOT_RADIAL_GRADIENT: i64 = 12
+pub val DX_SLOT_BLIT_IMAGE: i64 = 13
+pub val DX_SLOT_COMPOSITE_IMAGE: i64 = 14
+pub val DX_SLOT_AFFINE_COVERAGE: i64 = 15
+pub val DX_SLOT_BLUR_RECT: i64 = 16
+pub val DX_SLOT_SHADOW_RECT: i64 = 17
+pub val DX_SLOT_GLASS_SNAPSHOT: i64 = 18
+pub val DX_SLOT_GLASS_MATERIAL: i64 = 19
+pub val DX_SLOT_CSS_GROUP_RESTORE: i64 = 20
+pub val DX_SLOT_FONT_PACKED: i64 = 21
+pub val DX_SLOT_GLASS_BLUR_H: i64 = 22
+pub val DX_SLOT_GLASS_BLUR_V: i64 = 23
+
+val DX_HLSL_RASTER_SLOT_COUNT: i64 = 21
+
+# ============================================================================
+# Shared HLSL Helper Snippets (inlined per shader for standalone D3DCompile)
+# ============================================================================
+
+@inline
+fn _hlsl_clip_helper() -> text:
+    r"""bool in_clip(int px, int py, int cx, int cy, int cw, int ch, int c_en) {
+    if (c_en == 0) return true;
+    if (cw <= 0 || ch <= 0) return false;
+    return px >= cx && px < cx + cw && py >= cy && py < cy + ch;
+}
+"""
+
+@inline
+fn _hlsl_mask_helper() -> text:
+    r"""bool mask_allows(int px, int py, int m_en, int m_w, int m_h) {
+    if (m_en == 0) return true;
+    if (m_w <= 0 || m_h <= 0) return true;
+    int mi = py * m_w + px;
+    int m_len = m_w * m_h;
+    if (mi < 0 || mi >= m_len) return true;
+    uint v = (m_en == 1)
+        ? ((srv1[uint(mi) >> 2u] >> ((uint(mi) & 3u) * 8u)) & 0xFFu)
+        : (srv1[uint(mi)] & 0xFFu);
+    return v != 0u;
+}
+"""
+
+@inline
+fn _hlsl_blend_solid_helper() -> text:
+    r"""uint blend_solid_u32(uint s, uint d) {
+    uint sa = (s >> 24u) & 0xFFu;
+    if (sa == 255u) return s;
+    if (sa == 0u) return d;
+    uint da = (d >> 24u) & 0xFFu;
+    if (da == 0u) return s;
+    uint inv = 255u - sa;
+    uint sr = (s >> 16u) & 0xFFu;
+    uint sg = (s >> 8u) & 0xFFu;
+    uint sb = s & 0xFFu;
+    uint dr = (d >> 16u) & 0xFFu;
+    uint dg = (d >> 8u) & 0xFFu;
+    uint db = d & 0xFFu;
+    if (da == 255u) {
+        uint inv256 = inv + 1u;
+        uint r = min(255u, (sr * sa + 127u) / 255u + ((dr * inv256) >> 8u));
+        uint g = min(255u, (sg * sa + 127u) / 255u + ((dg * inv256) >> 8u));
+        uint b = min(255u, (sb * sa + 127u) / 255u + ((db * inv256) >> 8u));
+        return 0xFF000000u | (r << 16u) | (g << 8u) | b;
+    }
+    uint dw = (da * inv + 127u) / 255u;
+    uint oa = sa + dw;
+    if (oa == 0u) return 0u;
+    uint pr = (sr * sa + 127u) / 255u + (((dr * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint pg = (sg * sa + 127u) / 255u + (((dg * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint pb = (sb * sa + 127u) / 255u + (((db * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint half_oa = oa / 2u;
+    uint out_r = min(255u, (pr * 255u + half_oa) / oa);
+    uint out_g = min(255u, (pg * 255u + half_oa) / oa);
+    uint out_b = min(255u, (pb * 255u + half_oa) / oa);
+    return (min(255u, oa) << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;
+}
+"""
+
+@inline
+fn _hlsl_blend_image_helper() -> text:
+    r"""uint blend_image_u32(uint s, uint d) {
+    uint sa = (s >> 24u) & 0xFFu;
+    if (sa == 255u) return s;
+    if (sa == 0u) return d;
+    uint da = (d >> 24u) & 0xFFu;
+    if (da == 0u) return s;
+    uint inv = 255u - sa;
+    uint sr = (s >> 16u) & 0xFFu;
+    uint sg = (s >> 8u) & 0xFFu;
+    uint sb = s & 0xFFu;
+    uint dr = (d >> 16u) & 0xFFu;
+    uint dg = (d >> 8u) & 0xFFu;
+    uint db = d & 0xFFu;
+    if (da == 255u) {
+        uint vr = dr * inv + 128u;
+        uint vg = dg * inv + 128u;
+        uint vb = db * inv + 128u;
+        uint r = min(255u, (sr * sa + 127u) / 255u + ((vr + (vr >> 8u)) >> 8u));
+        uint g = min(255u, (sg * sa + 127u) / 255u + ((vg + (vg >> 8u)) >> 8u));
+        uint b = min(255u, (sb * sa + 127u) / 255u + ((vb + (vb >> 8u)) >> 8u));
+        return 0xFF000000u | (r << 16u) | (g << 8u) | b;
+    }
+    uint dw = (da * inv + 127u) / 255u;
+    uint oa = sa + dw;
+    if (oa == 0u) return 0u;
+    uint pr = (sr * sa + 127u) / 255u + (((dr * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint pg = (sg * sa + 127u) / 255u + (((dg * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint pb = (sb * sa + 127u) / 255u + (((db * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint half_oa = oa / 2u;
+    uint out_r = min(255u, (pr * 255u + half_oa) / oa);
+    uint out_g = min(255u, (pg * 255u + half_oa) / oa);
+    uint out_b = min(255u, (pb * 255u + half_oa) / oa);
+    return (min(255u, oa) << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;
+}
+"""
+
+# ============================================================================
+# Slot 0: DX_SLOT_CLEAR (cs_clear)
+# cbuffer Params (16 bytes): color, fb_w, fb_h, stride_x
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_clear() -> text:
+    r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    uint color;
+    int fb_w;
+    int fb_h;
+    int stride_x;
+};
+
+[numthreads(256, 1, 1)]
+void cs_clear(uint3 gid : SV_DispatchThreadID) {
+    if (fb_w <= 0 || fb_h <= 0) return;
+    uint total = uint(fb_w) * uint(fb_h);
+    uint idx = (stride_x <= 0) ? gid.x : (gid.y * uint(stride_x) + gid.x);
+    if (idx >= total) return;
+    fb[idx] = color;
+}
+"""
+
+# ============================================================================
+# Slot 1: DX_SLOT_RECT_FILLED (cs_rect_filled)
+# cbuffer Params (64 bytes):
+#   rx, ry, rw, rh, color, fb_w, fb_h, clip_x,
+#   clip_y, clip_w, clip_h, clip_enabled, mask_enabled, mask_w, mask_h, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_rect_filled() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    uint color;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_rect_filled(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 2: DX_SLOT_RECT_BATCH (cs_rect_batch)
+# srv0: 5 uints per rect [x, y, w, h, color]
+# cbuffer Params (48 bytes):
+#   bx, by, bw, bh, n, fb_w, fb_h, clip_x, clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_rect_batch() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+
+cbuffer Params : register(b0) {
+    int bx;
+    int by;
+    int bw;
+    int bh;
+    int n;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_rect_batch(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (bw <= 0 || bh <= 0 || lx >= bw || ly >= bh) return;
+    int px = bx + lx;
+    int py = by + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    bool hit = false;
+    uint color = 0u;
+    [loop]
+    for (int k = 0; k < n; ++k) {
+        int base_idx = k * 5;
+        int rx = asint(srv0[uint(base_idx + 0)]);
+        int ry = asint(srv0[uint(base_idx + 1)]);
+        int rw = asint(srv0[uint(base_idx + 2)]);
+        int rh = asint(srv0[uint(base_idx + 3)]);
+        if (rw <= 0 || rh <= 0) continue;
+        if (px < rx || px >= rx + rw || py < ry || py >= ry + rh) continue;
+        uint c = srv0[uint(base_idx + 4)];
+        if (((c >> 24u) & 0xFFu) == 0u) continue;
+        color = c;
+        hit = true;
+    }
+    if (!hit) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    uint sa = (color >> 24u) & 0xFFu;
+    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 3: DX_SLOT_RECT_OUTLINE (cs_rect_outline)
+# cbuffer Params (64 bytes):
+#   rx, ry, rw, rh, color, thickness, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, _pad0, _pad1, _pad2
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_rect_outline() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    uint color;
+    int thickness;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_rect_outline(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    bool on_border = false;
+    if (thickness <= 1) {
+        on_border = (lx == 0 || lx == rw - 1 || ly == 0 || ly == rh - 1);
+    } else {
+        int t = min(thickness, min(rw / 2, rh / 2));
+        on_border = (t > 0) && (lx < t || lx >= rw - t || ly < t || ly >= rh - t);
+    }
+    if (!on_border) return;
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 4: DX_SLOT_LINE (cs_line)
+# Single invocation owns ordered Bresenham state (identical to _glsl_line).
+# cbuffer Params (64 bytes):
+#   x1, y1, x2, y2, color, thickness, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, _pad0, _pad1, _pad2
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_line() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+    uint color;
+    int thickness;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+"""
+    val body = r"""
+[numthreads(1, 1, 1)]
+void cs_line(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x != 0u || thickness <= 0) return;
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    int dx = abs(x2 - x1);
+    int dy = abs(y2 - y1);
+    int sx = (x1 < x2) ? 1 : -1;
+    int sy = (y1 < y2) ? 1 : -1;
+    int err = dx - dy;
+    int px = x1;
+    int py = y1;
+    int half_t = (thickness <= 1) ? 0 : (thickness / 2);
+    int max_steps = dx + dy + 1;
+
+    [loop]
+    for (int step_idx = 0; step_idx <= max_steps; ++step_idx) {
+        [loop]
+        for (int ty = -half_t; ty <= half_t; ++ty) {
+            [loop]
+            for (int tx = -half_t; tx <= half_t; ++tx) {
+                int fx = px + tx;
+                int fy = py + ty;
+                if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) continue;
+                if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) continue;
+                uint idx = uint(fy) * uint(fb_w) + uint(fx);
+                fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+            }
+        }
+        if (px == x2 && py == y2) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; px += sx; }
+        if (e2 < dx) { err += dx; py += sy; }
+    }
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 5: DX_SLOT_CIRCLE (cs_circle)
+# thickness <= 1: 1D midpoint circle replay (matches SoftwareBackend / Metal)
+# thickness > 1:  1D annulus over (2*r+1)^2 bbox (matches emu_draw_circle_thick)
+# cbuffer Params (64 bytes):
+#   cx, cy, radius, color, fb_w, fb_h, thickness, clip_x,
+#   clip_y, clip_w, clip_h, clip_enabled, stride_x, _pad0, _pad1, _pad2
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_circle() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int cx;
+    int cy;
+    int radius;
+    uint color;
+    int fb_w;
+    int fb_h;
+    int thickness;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int stride_x;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+"""
+    val body = r"""
+void plot_circle_px(int x, int y, uint c, uint sa) {
+    if (x < 0 || x >= fb_w || y < 0 || y >= fb_h) return;
+    if (!in_clip(x, y, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    uint fi = uint(y) * uint(fb_w) + uint(x);
+    fb[fi] = (sa == 255u) ? c : blend_solid_u32(c, fb[fi]);
+}
+
+[numthreads(64, 1, 1)]
+void cs_circle(uint3 gid : SV_DispatchThreadID) {
+    if (radius <= 0) return;
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    if (thickness <= 1) {
+        int i = int(gid.x);
+        int px = radius;
+        int py = 0;
+        int d = 1 - radius;
+        [loop]
+        for (int k = 0; k < i; ++k) {
+            py += 1;
+            if (d < 0) {
+                d += 2 * py + 1;
+            } else {
+                px -= 1;
+                d += 2 * py - 2 * px + 1;
+            }
+        }
+        if (px < py) return;
+        plot_circle_px(cx + px, cy + py, color, sa);
+        plot_circle_px(cx - px, cy + py, color, sa);
+        plot_circle_px(cx + px, cy - py, color, sa);
+        plot_circle_px(cx - px, cy - py, color, sa);
+        plot_circle_px(cx + py, cy + px, color, sa);
+        plot_circle_px(cx - py, cy + px, color, sa);
+        plot_circle_px(cx + py, cy - px, color, sa);
+        plot_circle_px(cx - py, cy - px, color, sa);
+        return;
+    }
+
+    int diam = 2 * radius + 1;
+    uint total = uint(diam) * uint(diam);
+    uint idx = (stride_x <= 0) ? gid.x : (gid.y * uint(stride_x) + gid.x);
+    if (idx >= total) return;
+    int lx = int(idx % uint(diam));
+    int ly = int(idx / uint(diam));
+    int dx = lx - radius;
+    int dy = ly - radius;
+    int dist_sq = dx * dx + dy * dy;
+    int r_outer_sq = radius * radius;
+    int r_inner = max(radius - thickness, 0);
+    int r_inner_sq = r_inner * r_inner;
+    if (dist_sq > r_outer_sq || dist_sq < r_inner_sq) return;
+    int fx = cx + dx;
+    int fy = cy + dy;
+    if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
+    if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    uint fi = uint(fy) * uint(fb_w) + uint(fx);
+    fb[fi] = (sa == 255u) ? color : blend_solid_u32(color, fb[fi]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 6: DX_SLOT_CIRCLE_FILLED (cs_circle_filled)
+# cbuffer Params (48 bytes):
+#   cx, cy, radius, color, fb_w, fb_h, clip_x, clip_y,
+#   clip_w, clip_h, clip_enabled, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_circle_filled() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int cx;
+    int cy;
+    int radius;
+    uint color;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int _pad0;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_circle_filled(uint3 gid : SV_DispatchThreadID) {
+    if (radius <= 0) return;
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    int diam = 2 * radius + 1;
+    if (lx >= diam || ly >= diam) return;
+    int px = cx - radius + lx;
+    int py = cy - radius + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    int dx = px - cx;
+    int dy = py - cy;
+    if (dx * dx + dy * dy > radius * radius) return;
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 7: DX_SLOT_ROUNDED_RECT (cs_rounded_rect)
+# Exact 64-bit integer isqrt_q14 via 32-bit limbs (matches shaders/rounded_rect.comp
+# and emu_draw_rounded_rect bit-for-bit). Optional mask_srv (t1).
+# cbuffer Params (64 bytes):
+#   rx, ry, rw, rh, radius, color, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, mask_enabled, mask_w, mask_h
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_rounded_rect() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int radius;
+    uint color;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+};
+"""
+    val body = r"""
+uint isqrt_q14(uint q) {
+    if (q == 0u) return 0u;
+    uint hi = q >> 18u;
+    uint lo = q << 14u;
+    uint res_hi = 0u;
+    uint res_lo = 0u;
+    uint bit_hi = 0x40000000u;
+    uint bit_lo = 0u;
+
+    [loop]
+    while (bit_hi > hi || (bit_hi == hi && bit_lo > lo)) {
+        bit_lo = (bit_lo >> 2u) | ((bit_hi & 3u) << 30u);
+        bit_hi = bit_hi >> 2u;
+        if (bit_hi == 0u && bit_lo == 0u) return 0u;
+    }
+
+    [loop]
+    while (bit_hi != 0u || bit_lo != 0u) {
+        uint sum_lo = res_lo + bit_lo;
+        uint c1 = (sum_lo < res_lo) ? 1u : 0u;
+        uint sum_hi = res_hi + bit_hi + c1;
+
+        res_lo = (res_lo >> 1u) | ((res_hi & 1u) << 31u);
+        res_hi = res_hi >> 1u;
+
+        if (hi > sum_hi || (hi == sum_hi && lo >= sum_lo)) {
+            uint borrow = (lo < sum_lo) ? 1u : 0u;
+            lo = lo - sum_lo;
+            hi = hi - sum_hi - borrow;
+            uint nlo = res_lo + bit_lo;
+            uint c2 = (nlo < res_lo) ? 1u : 0u;
+            res_lo = nlo;
+            res_hi = res_hi + bit_hi + c2;
+        }
+        bit_lo = (bit_lo >> 2u) | ((bit_hi & 3u) << 30u);
+        bit_hi = bit_hi >> 2u;
+    }
+    return res_lo;
+}
+
+uint corner_cov256(int dx, int dy, int r) {
+    uint ex = uint(2 * dx + 1);
+    uint ey = uint(2 * dy + 1);
+    uint q = ex * ex + ey * ey;
+    uint dist256 = isqrt_q14(q);
+    int cov = r * 256 + 128 - int(dist256);
+    if (cov <= 0) return 0u;
+    if (cov >= 256) return 256u;
+    return uint(cov);
+}
+
+uint modulate_alpha(uint c, uint cov) {
+    if (cov >= 256u) return c;
+    uint a = (c >> 24u) & 0xFFu;
+    uint a_eff = (a * cov) / 256u;
+    return (c & 0x00FFFFFFu) | (a_eff << 24u);
+}
+
+[numthreads(16, 16, 1)]
+void cs_rounded_rect(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    uint base_a = (color >> 24u) & 0xFFu;
+    if (base_a == 0u) return;
+
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    int r = radius;
+    if (r < 0) r = 0;
+    if (r > rw / 2) r = rw / 2;
+    if (r > rh / 2) r = rh / 2;
+
+    uint eff_color = color;
+    if (r > 0) {
+        bool in_left = lx < r;
+        bool in_right = lx >= rw - r;
+        bool in_top = ly < r;
+        bool in_bottom = ly >= rh - r;
+        if ((in_left || in_right) && (in_top || in_bottom)) {
+            int dx = in_left ? (r - 1 - lx) : (lx - (rw - r));
+            int dy = in_top ? (r - 1 - ly) : (ly - (rh - r));
+            uint cov = corner_cov256(dx, dy, r);
+            if (cov == 0u) return;
+            eff_color = modulate_alpha(color, cov);
+        }
+    }
+
+    uint sa = (eff_color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? eff_color : blend_solid_u32(eff_color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 8: DX_SLOT_ROUNDED_RECT_OUTLINE (cs_rounded_rect_outline)
+# Exact twin of kernel_draw_rounded_rect_outline & SoftwareBackend.draw_rounded_rect_outline.
+# cbuffer Params (64 bytes):
+#   rx, ry, rw, rh, radius, color, thickness, fb_w,
+#   fb_h, clip_x, clip_y, clip_w, clip_h, clip_enabled, _pad0, _pad1
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_rounded_rect_outline() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int radius;
+    uint color;
+    int thickness;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int _pad0;
+    int _pad1;
+};
+"""
+    val body = r"""
+bool rr_ring_hit(int rad, int ax, int ay) {
+    if (rad < 0) return false;
+    int px = rad;
+    int py = 0;
+    int d = 1 - rad;
+    [loop]
+    while (px >= py) {
+        if ((px == ax && py == ay) || (py == ax && px == ay)) return true;
+        py += 1;
+        if (d <= 0) {
+            d += 2 * py + 1;
+        } else {
+            px -= 1;
+            d += 2 * py - 2 * px + 1;
+        }
+    }
+    return false;
+}
+
+[numthreads(16, 16, 1)]
+void cs_rounded_rect_outline(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || thickness <= 0 || lx >= rw || ly >= rh) return;
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+
+    int r = radius;
+    if (r < 0) r = 0;
+    if (r > rw / 2) r = rw / 2;
+    if (r > rh / 2) r = rh / 2;
+    int t = thickness;
+    if (t > r + 1) t = r + 1;
+
+    bool covered = false;
+    int span_w = rw - 2 * r;
+    int span_h = rh - 2 * r;
+    if (span_w > 0 && lx >= r && lx < r + span_w && ly >= 0 && ly < t) covered = true;
+    if (span_w > 0 && lx >= r && lx < r + span_w && ly >= rh - t && ly < rh) covered = true;
+    if (span_h > 0 && lx >= 0 && lx < t && ly >= r && ly < r + span_h) covered = true;
+    if (span_h > 0 && lx >= rw - t && lx < rw && ly >= r && ly < r + span_h) covered = true;
+
+    if (!covered) {
+        int tlx = r;
+        int tly = r;
+        int trx = rw - 1 - r;
+        int bry = rh - 1 - r;
+        if (!covered) {
+            int ax = tlx - lx;
+            int ay = tly - ly;
+            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
+                [loop]
+                for (int off = 0; off < t; ++off) {
+                    if (rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
+                }
+            }
+        }
+        if (!covered) {
+            int ax = lx - trx;
+            int ay = tly - ly;
+            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
+                [loop]
+                for (int off = 0; off < t; ++off) {
+                    if (rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
+                }
+            }
+        }
+        if (!covered) {
+            int ax = tlx - lx;
+            int ay = ly - bry;
+            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
+                [loop]
+                for (int off = 0; off < t; ++off) {
+                    if (rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
+                }
+            }
+        }
+        if (!covered) {
+            int ax = lx - trx;
+            int ay = ly - bry;
+            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
+                [loop]
+                for (int off = 0; off < t; ++off) {
+                    if (rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
+                }
+            }
+        }
+    }
+
+    if (!covered) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 9: DX_SLOT_TRIANGLE_FILLED (cs_triangle_filled)
+# cbuffer Params (64 bytes):
+#   x1, y1, x2, y2, x3, y3, color, fb_w,
+#   fb_h, min_x, min_y, clip_x, clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_triangle_filled() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+    int x3;
+    int y3;
+    uint color;
+    int fb_w;
+    int fb_h;
+    int min_x;
+    int min_y;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_triangle_filled(uint3 gid : SV_DispatchThreadID) {
+    int max_x = max(x1, max(x2, x3));
+    int max_y = max(y1, max(y2, y3));
+    int bw = max_x - min_x + 1;
+    int bh = max_y - min_y + 1;
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (bw <= 0 || bh <= 0 || lx >= bw || ly >= bh) return;
+
+    int px = min_x + lx;
+    int py = min_y + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    int d = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3);
+    if (d == 0) return;
+
+    int w1 = (y2 - y3) * (px - x3) + (x3 - x2) * (py - y3);
+    int w2 = (y3 - y1) * (px - x3) + (x1 - x3) * (py - y3);
+    int w3 = (y1 - y2) * (px - x2) + (x2 - x1) * (py - y2);
+
+    bool inside = (d > 0)
+        ? (w1 >= 0 && w2 >= 0 && w3 >= 0)
+        : (w1 <= 0 && w2 <= 0 && w3 <= 0);
+    if (!inside) return;
+
+    uint sa = (color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? color : blend_solid_u32(color, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 10: DX_SLOT_GRADIENT_RECT (cs_gradient_rect)
+# Integer channel interpolation matching emu_draw_gradient_rect (dir=0) and
+# SoftwareBackend.draw_gradient_rect_h (dir=1). Optional mask_srv (t1).
+# cbuffer Params (80 bytes):
+#   rx, ry, rw, rh, top_color, bottom_color, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, dir, mask_enabled, mask_w,
+#   mask_h, _pad0, _pad1, _pad2
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_gradient_rect() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    uint top_color;
+    uint bottom_color;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int dir;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_gradient_rect(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+
+    int t_pos = (dir == 0) ? ly : lx;
+    int denom = (dir == 0) ? (rh - 1) : (rw - 1);
+    if (denom < 1) denom = 1;
+
+    int ta = int((top_color >> 24u) & 0xFFu);
+    int tr = int((top_color >> 16u) & 0xFFu);
+    int tg = int((top_color >> 8u) & 0xFFu);
+    int tb = int(top_color & 0xFFu);
+
+    int ba = int((bottom_color >> 24u) & 0xFFu);
+    int br = int((bottom_color >> 16u) & 0xFFu);
+    int bg = int((bottom_color >> 8u) & 0xFFu);
+    int bb = int(bottom_color & 0xFFu);
+
+    int oa = clamp(ta + (ba - ta) * t_pos / denom, 0, 255);
+    if (oa == 0) return;
+    int or_c = clamp(tr + (br - tr) * t_pos / denom, 0, 255);
+    int og_c = clamp(tg + (bg - tg) * t_pos / denom, 0, 255);
+    int ob_c = clamp(tb + (bb - tb) * t_pos / denom, 0, 255);
+
+    uint c = (uint(oa) << 24u) | (uint(or_c) << 16u) | (uint(og_c) << 8u) | uint(ob_c);
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    if (oa == 255) {
+        fb[idx] = c;
+    } else if (dir == 0) {
+        fb[idx] = blend_solid_u32(c, fb[idx]);
+    } else {
+        fb[idx] = blend_image_u32(c, fb[idx]);
+    }
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + _hlsl_blend_solid_helper() + _hlsl_blend_image_helper() + body
+
+# ============================================================================
+# Slot 11: DX_SLOT_GRADIENT_LAYER (cs_gradient_layer)
+# Twin of shaders/gradient_layer.comp (pure 32-bit uint arithmetic via
+# umul32_64/uadd64, Chrome 159 chrome_layer_src_over).
+# Reads tables from srv0 (t0) and composites in-place into fb (u0).
+# cbuffer Params (64 bytes):
+#   x0, y0, w, h, fb_w, fb_h, mode, tab_off,
+#   col_off, row_off, clip_x, clip_y, clip_w, clip_h, clip_enabled, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_gradient_layer() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+
+cbuffer Params : register(b0) {
+    int x0;
+    int y0;
+    int w;
+    int h;
+    int fb_w;
+    int fb_h;
+    int mode;
+    int tab_off;
+    int col_off;
+    int row_off;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int _pad0;
+};
+"""
+    val body = r"""
+uint div255r(uint v) {
+    return (v + 128u + ((v + 128u) >> 8u)) >> 8u;
+}
+
+uint chrome_layer_src_over(uint s, uint d) {
+    uint a = s >> 24u;
+    if (a == 0u) return d;
+    if (a == 255u) return s;
+    uint inv = 255u - a;
+    uint da = d >> 24u;
+    uint sr = (s >> 16u) & 255u;
+    uint sg = (s >> 8u) & 255u;
+    uint sb = s & 255u;
+    uint dr = (d >> 16u) & 255u;
+    uint dg = (d >> 8u) & 255u;
+    uint db = d & 255u;
+    if (da == 255u) {
+        uint r = (sr * a + 127u) / 255u + div255r(dr * inv);
+        uint g = (sg * a + 127u) / 255u + div255r(dg * inv);
+        uint b = (sb * a + 127u) / 255u + div255r(db * inv);
+        return 0xFF000000u | (r << 16u) | (g << 8u) | b;
+    }
+    uint dw = div255r(da * inv);
+    uint oa = a + dw;
+    uint r = (sr * a + dr * dw + oa / 2u) / oa;
+    uint g = (sg * a + dg * dw + oa / 2u) / oa;
+    uint b = (sb * a + db * dw + oa / 2u) / oa;
+    return (oa << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+void umul32_64(uint a, uint b, out uint hi, out uint lo) {
+    uint a0 = a & 0xFFFFu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xFFFFu;
+    uint b1 = b >> 16u;
+    uint p00 = a0 * b0;
+    uint p01 = a0 * b1;
+    uint p10 = a1 * b0;
+    uint p11 = a1 * b1;
+    uint mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    lo = (p00 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
+    hi = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+}
+
+uint uadd64_lo(uint a_lo, uint b_lo, out uint carry) {
+    uint lo = a_lo + b_lo;
+    carry = (lo < a_lo) ? 1u : 0u;
+    return lo;
+}
+
+bool square_exceeds(uint g, uint hi, uint lo) {
+    uint sh = 0u;
+    uint sl = 0u;
+    umul32_64(g, g, sh, sl);
+    return sh > hi || (sh == hi && sl > lo);
+}
+
+uint isqrt64(uint hi, uint lo) {
+    float f = float(hi) * 4294967296.0 + float(lo);
+    uint g = uint(sqrt(f));
+    [loop]
+    while (g > 0u && square_exceeds(g, hi, lo)) {
+        g = g - 1u;
+    }
+    [loop]
+    while (g < 0xFFFFFFFFu && !square_exceeds(g + 1u, hi, lo)) {
+        g = g + 1u;
+    }
+    return g;
+}
+
+uint udiv64_32(uint hi, uint lo, uint d) {
+    uint r = 0u;
+    uint q = 0u;
+    [loop]
+    for (int i = 63; i >= 0; --i) {
+        uint bit = (i >= 32) ? ((hi >> uint(i - 32)) & 1u) : ((lo >> uint(i)) & 1u);
+        bool top = (r & 0x80000000u) != 0u;
+        r = (r << 1u) | bit;
+        if (top || r >= d) {
+            r = r - d;
+            if (i < 32) {
+                q = q | (1u << uint(i));
+            }
+        }
+    }
+    return q;
+}
+
+[numthreads(16, 16, 1)]
+void cs_gradient_layer(uint3 gid : SV_DispatchThreadID) {
+    int px = int(gid.x);
+    int py = int(gid.y);
+    if (w <= 0 || h <= 0 || px >= w || py >= h) return;
+
+    int fx = x0 + px;
+    int fy = y0 + py;
+    if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
+    if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    uint t_max = srv0[uint(tab_off)];
+    uint beyond = srv0[uint(tab_off + 1)];
+    uint lut0 = uint(tab_off + 4);
+
+    bool past_end = false;
+    uint t16 = 0u;
+    if (mode == 0) {
+        int u = asint(srv0[uint(col_off + px)]);
+        int v = asint(srv0[uint(row_off + py)]);
+        uint au = uint(abs(u));
+        uint av = uint(abs(v));
+        uint uh = 0u; uint ul = 0u;
+        uint vh = 0u; uint vl = 0u;
+        umul32_64(au, au, uh, ul);
+        umul32_64(av, av, vh, vl);
+        uint carry = 0u;
+        uint lo = uadd64_lo(ul, vl, carry);
+        uint hi = uh + vh + carry;
+        t16 = isqrt64(hi, lo);
+        past_end = t16 >= t_max;
+    } else {
+        uint cl = srv0[uint(col_off + 2 * px)];
+        uint ch = srv0[uint(col_off + 2 * px + 1)];
+        uint rl = srv0[uint(row_off + 2 * py)];
+        uint rh = srv0[uint(row_off + 2 * py + 1)];
+        uint carry = 0u;
+        uint lo = uadd64_lo(cl, rl, carry);
+        uint hi = ch + rh + carry;
+        if (asint(hi) >= 0 && (hi != 0u || lo != 0u)) {
+            uint dv = srv0[uint(tab_off + 2)];
+            uint shift = srv0[uint(tab_off + 3)];
+            if (shift == 16u) {
+                if ((hi >> 16u) != 0u) {
+                    past_end = true;
+                } else {
+                    hi = (hi << 16u) | (lo >> 16u);
+                    lo = lo << 16u;
+                }
+            }
+            if (!past_end) {
+                uint mh = 0u; uint ml = 0u;
+                umul32_64(t_max, dv, mh, ml);
+                if (hi > mh || (hi == mh && lo >= ml)) {
+                    past_end = true;
+                } else {
+                    t16 = udiv64_32(hi, lo, dv);
+                }
+            }
+        }
+    }
+
+    uint s = past_end ? beyond : srv0[lut0 + (t16 * 1024u + t_max / 2u) / t_max];
+    uint fi = uint(fy) * uint(fb_w) + uint(fx);
+    fb[fi] = chrome_layer_src_over(s, fb[fi]);
+}
+"""
+    header + _hlsl_clip_helper() + body
+
+# ============================================================================
+# Slot 12: DX_SLOT_RADIAL_GRADIENT (cs_radial_gradient)
+# Exact integer twin of emu_draw_radial_gradient (backend_emu.spl).
+# cbuffer Params (48 bytes):
+#   cx, cy, radius, center_color, edge_color, fb_w, fb_h, clip_x,
+#   clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_radial_gradient() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int cx;
+    int cy;
+    int radius;
+    uint center_color;
+    uint edge_color;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+    val body = r"""
+uint isqrt32(uint v) {
+    if (v == 0u) return 0u;
+    uint res = 0u;
+    uint bit = 1u << 30u;
+    [loop]
+    while (bit > v) {
+        bit >>= 2u;
+    }
+    [loop]
+    while (bit != 0u) {
+        if (v >= res + bit) {
+            v -= res + bit;
+            res = (res >> 1u) + bit;
+        } else {
+            res >>= 1u;
+        }
+        bit >>= 2u;
+    }
+    return res;
+}
+
+[numthreads(16, 16, 1)]
+void cs_radial_gradient(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    int diam = (radius <= 0) ? 1 : (2 * radius + 1);
+    if (lx >= diam || ly >= diam) return;
+
+    int dx = (radius <= 0) ? 0 : (lx - radius);
+    int dy = (radius <= 0) ? 0 : (ly - radius);
+    int px = cx + dx;
+    int py = cy + dy;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    uint c = center_color;
+    if (radius > 0) {
+        int dist_sq = dx * dx + dy * dy;
+        int r_sq = radius * radius;
+        if (dist_sq > r_sq) return;
+        int dist = int(isqrt32(uint(dist_sq)));
+        int cr = int((center_color >> 16u) & 0xFFu);
+        int cg = int((center_color >> 8u) & 0xFFu);
+        int cb = int(center_color & 0xFFu);
+        int ca = int((center_color >> 24u) & 0xFFu);
+        int er = int((edge_color >> 16u) & 0xFFu);
+        int eg = int((edge_color >> 8u) & 0xFFu);
+        int eb = int(edge_color & 0xFFu);
+        int ea = int((edge_color >> 24u) & 0xFFu);
+        int rr = clamp(cr + (er - cr) * dist / radius, 0, 255);
+        int gg = clamp(cg + (eg - cg) * dist / radius, 0, 255);
+        int bb = clamp(cb + (eb - cb) * dist / radius, 0, 255);
+        int aa = clamp(ca + (ea - ca) * dist / radius, 0, 255);
+        c = (uint(aa) << 24u) | (uint(rr) << 16u) | (uint(gg) << 8u) | uint(bb);
+    }
+
+    uint sa = (c >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    fb[idx] = (sa == 255u) ? c : blend_solid_u32(c, fb[idx]);
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_blend_solid_helper() + body
+
+# ============================================================================
+# Slot 13: DX_SLOT_BLIT_IMAGE (cs_blit_image)
+# Nearest-neighbor copy from srv0 (t0) -> fb (u0) honoring clip and mask (t1).
+# cbuffer Params (64 bytes):
+#   rx, ry, rw, rh, src_w, src_h, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, mask_enabled, mask_w, mask_h
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_blit_image() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int src_w;
+    int src_h;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_blit_image(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || src_w <= 0 || src_h <= 0 || lx >= rw || ly >= rh) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+    int sx = (lx * src_w) / rw;
+    int sy = (ly * src_h) / rh;
+    uint src_idx = uint(sy) * uint(src_w) + uint(sx);
+    uint dst_idx = uint(py) * uint(fb_w) + uint(px);
+    fb[dst_idx] = srv0[src_idx];
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + body
+
+# ============================================================================
+# Slot 14: DX_SLOT_COMPOSITE_IMAGE (cs_composite_image)
+# Exact twin of _glsl_blit:
+#   composite_mode == 0 -> copy
+#   composite_mode == 1 -> Chrome 159 image src-over (blend_image_u32)
+#   composite_mode == 2 -> Chrome 159 solid src-over (blend_solid_u32)
+# Honors opacity_milli, clip, and optional mask_srv (t1).
+# cbuffer Params (80 bytes):
+#   rx, ry, rw, rh, src_w, src_h, fb_w, fb_h,
+#   clip_x, clip_y, clip_w, clip_h, clip_enabled, opacity_milli, composite_mode, mask_enabled,
+#   mask_w, mask_h, _pad0, _pad1
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_composite_image() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+StructuredBuffer<uint> srv1 : register(t1);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int src_w;
+    int src_h;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+    int opacity_milli;
+    int composite_mode;
+    int mask_enabled;
+    int mask_w;
+    int mask_h;
+    int _pad0;
+    int _pad1;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_composite_image(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || src_w <= 0 || src_h <= 0 || lx >= rw || ly >= rh) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!mask_allows(px, py, mask_enabled, mask_w, mask_h)) return;
+
+    int sx = (lx * src_w) / rw;
+    int sy = (ly * src_h) / rh;
+    uint src_idx = uint(sy) * uint(src_w) + uint(sx);
+    uint dst_idx = uint(py) * uint(fb_w) + uint(px);
+    uint s = srv0[src_idx];
+    if (composite_mode == 0) {
+        fb[dst_idx] = s;
+        return;
+    }
+
+    uint op = uint(clamp(opacity_milli, 0, 1000));
+    uint sa = ((s >> 24u) * op + 500u) / 1000u;
+    if (sa == 0u) return;
+    uint eff_s = (s & 0x00FFFFFFu) | (sa << 24u);
+    if (composite_mode == 2) {
+        fb[dst_idx] = (sa == 255u) ? eff_s : blend_solid_u32(eff_s, fb[dst_idx]);
+    } else {
+        fb[dst_idx] = (sa == 255u) ? eff_s : blend_image_u32(eff_s, fb[dst_idx]);
+    }
+}
+"""
+    header + _hlsl_clip_helper() + _hlsl_mask_helper() + _hlsl_blend_solid_helper() + _hlsl_blend_image_helper() + body
+
+# ============================================================================
+# Slot 15: DX_SLOT_AFFINE_COVERAGE (cs_affine_coverage)
+# Exact twin of shaders/affine_coverage_rect.comp + clip guard.
+# cbuffer Params (80 bytes):
+#   rx, ry, rw, rh, fb_w, fb_h, color, local_w,
+#   local_h, m_a, m_b, m_c, m_d, tx, ty, clip_x,
+#   clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_affine_coverage() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int fb_w;
+    int fb_h;
+    uint color;
+    float local_w;
+    float local_h;
+    float m_a;
+    float m_b;
+    float m_c;
+    float m_d;
+    float tx;
+    float ty;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+    val body = r"""
+float side_distance(float2 p, int side, float px, float py) {
+    if (side == 0) return p.x - px;
+    if (side == 1) return px + 1.0 - p.x;
+    if (side == 2) return p.y - py;
+    return py + 1.0 - p.y;
+}
+
+float square_coverage(float px, float py) {
+    float2 shape[8];
+    float2 clipped[8];
+    shape[0] = float2(tx, ty);
+    shape[1] = float2(m_a * local_w + tx, m_b * local_w + ty);
+    shape[2] = float2(m_a * local_w + m_c * local_h + tx, m_b * local_w + m_d * local_h + ty);
+    shape[3] = float2(m_c * local_h + tx, m_d * local_h + ty);
+    int cnt = 4;
+    for (int side = 0; side < 4; ++side) {
+        int next_cnt = 0;
+        for (int i = 0; i < cnt; ++i) {
+            float2 p_from = shape[i];
+            float2 p_to = shape[(i + 1) % cnt];
+            float d0 = side_distance(p_from, side, px, py);
+            float d1 = side_distance(p_to, side, px, py);
+            bool inside0 = d0 >= 0.0;
+            bool inside1 = d1 >= 0.0;
+            if (inside0 != inside1) {
+                float t = d0 / (d0 - d1);
+                clipped[next_cnt++] = lerp(p_from, p_to, t);
+            }
+            if (inside1) clipped[next_cnt++] = p_to;
+        }
+        cnt = next_cnt;
+        if (cnt == 0) return 0.0;
+        for (int j = 0; j < cnt; ++j) shape[j] = clipped[j];
+    }
+    float twice_area = 0.0;
+    for (int k = 0; k < cnt; ++k) {
+        float2 p = shape[k] - float2(px, py);
+        float2 q = shape[(k + 1) % cnt] - float2(px, py);
+        twice_area += p.x * q.y - q.x * p.y;
+    }
+    return clamp(abs(twice_area) * 0.5, 0.0, 1.0);
+}
+
+uint blend_affine_opaque(uint src, uint dst, float coverage) {
+    float remainder = 1.0 - coverage;
+    uint r = uint(round(float((src >> 16u) & 255u) * coverage + float((dst >> 16u) & 255u) * remainder));
+    uint g = uint(round(float((src >> 8u) & 255u) * coverage + float((dst >> 8u) & 255u) * remainder));
+    uint b = uint(round(float(src & 255u) * coverage + float(dst & 255u) * remainder));
+    return 0xFF000000u | (min(r, 255u) << 16u) | (min(g, 255u) << 8u) | min(b, 255u);
+}
+
+[numthreads(16, 16, 1)]
+void cs_affine_coverage(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (rw <= 0 || rh <= 0 || lx >= rw || ly >= rh) return;
+    int px = rx + lx;
+    int py = ry + ly;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h) return;
+    if (!in_clip(px, py, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    float coverage = square_coverage(float(px), float(py));
+    if (coverage <= 0.0) return;
+    uint idx = uint(py) * uint(fb_w) + uint(px);
+    if (coverage >= 1.0) {
+        fb[idx] = color;
+    } else {
+        fb[idx] = blend_affine_opaque(color, fb[idx], coverage);
+    }
+}
+"""
+    header + _hlsl_clip_helper() + body
+
+# ============================================================================
+# Slot 16: DX_SLOT_BLUR_RECT (cs_blur_rect)
+# Pass 1 of 2-pass on-device blur (spl_dx_run_packed_frame bit 31:
+#   u0 = aux destination rw*rh, t0 = fb).
+# Pass 2 uses DX_SLOT_BLIT_IMAGE with bit 30 (u0 = fb, t0 = aux).
+# Exact integer twin of shaders/blur_rect.comp & emu_draw_blur_rect().
+# cbuffer Params (32 bytes): rx, ry, rw, rh, fb_w, fb_h, radius, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_blur_rect() -> text:
+    r"""RWStructuredBuffer<uint> dst : register(u0);
+StructuredBuffer<uint> fb : register(t0);
+
+cbuffer Params : register(b0) {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int fb_w;
+    int fb_h;
+    int radius;
+    int _pad0;
+};
+
+uint pack_rgba_blur(int r, int g, int b, int a) {
+    return (uint(clamp(a, 0, 255)) << 24u)
+         | (uint(clamp(r, 0, 255)) << 16u)
+         | (uint(clamp(g, 0, 255)) << 8u)
+         | uint(clamp(b, 0, 255));
+}
+
+[numthreads(16, 16, 1)]
+void cs_blur_rect(uint3 gid : SV_DispatchThreadID) {
+    int px = int(gid.x);
+    int py = int(gid.y);
+    if (rw <= 0 || rh <= 0 || radius <= 0 || px >= rw || py >= rh) return;
+
+    int sr = 0;
+    int sg = 0;
+    int sb = 0;
+    int sa = 0;
+    int cnt = 0;
+    int r = radius;
+    [loop]
+    for (int off = -r; off <= r; ++off) {
+        int fy = ry + py + off;
+        if (fy < 0 || fy >= fb_h) continue;
+        int row = fy * fb_w;
+        [loop]
+        for (int dxo = -r; dxo <= r; ++dxo) {
+            int fx = rx + px + dxo;
+            if (fx < 0 || fx >= fb_w) continue;
+            uint p = fb[uint(row + fx)];
+            sr += int((p >> 16u) & 255u);
+            sg += int((p >> 8u) & 255u);
+            sb += int(p & 255u);
+            sa += int((p >> 24u) & 255u);
+            cnt += 1;
+        }
+    }
+
+    uint outv = 0u;
+    if (cnt > 0) {
+        outv = pack_rgba_blur(sr / cnt, sg / cnt, sb / cnt, sa / cnt);
+    }
+    dst[uint(py) * uint(rw) + uint(px)] = outv;
+}
+"""
+
+# ============================================================================
+# Slot 17: DX_SLOT_SHADOW_RECT (cs_shadow_rect)
+# Matches bit 30 (u0 = fb read+written in-place, t0 = aux profiles [prof_x, prof_y]).
+# Exact integer twin of shaders/shadow_rect.comp & emu_draw_shadow_rect().
+# cbuffer Params (64 bytes):
+#   mx, my, mw, mh, fb_w, fb_h, sr, sg,
+#   sb, shadow_a, prof_off, clip_x, clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_shadow_rect() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+
+cbuffer Params : register(b0) {
+    int mx;
+    int my;
+    int mw;
+    int mh;
+    int fb_w;
+    int fb_h;
+    int sr;
+    int sg;
+    int sb;
+    int shadow_a;
+    int prof_off;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+    val body = r"""
+int shadow_premul_over(int s, int sa, int d, int da, int inv, int oa) {
+    int p = (s * sa + 127) / 255 + (((d * da + 127) / 255) * inv + 127) / 255;
+    int v = (p * 255 + oa / 2) / oa;
+    return (v > 255) ? 255 : v;
+}
+
+[numthreads(16, 16, 1)]
+void cs_shadow_rect(uint3 gid : SV_DispatchThreadID) {
+    int px = int(gid.x);
+    int py = int(gid.y);
+    if (mw <= 0 || mh <= 0 || px >= mw || py >= mh) return;
+
+    int fx = mx + px;
+    int fy = my + py;
+    if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
+    if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    int cov_x = asint(srv0[uint(prof_off + px)]);
+    int cov_y = asint(srv0[uint(prof_off + mw + py)]);
+    int cov = ((cov_x * cov_y + 127) / 255 * shadow_a + 127) / 255;
+    if (cov <= 0) return;
+
+    uint fi = uint(fy) * uint(fb_w) + uint(fx);
+    uint dstv = fb[fi];
+    uint outv = dstv;
+    uint da = (dstv >> 24u) & 255u;
+    if (da != 255u) {
+        if (cov >= 255 || da == 0u) {
+            uint ca = uint((cov >= 255) ? 255 : cov);
+            outv = (ca << 24u) | (uint(sr) << 16u) | (uint(sg) << 8u) | uint(sb);
+        } else {
+            int ida = int(da);
+            int inv = 255 - cov;
+            int oa = cov + (ida * inv + 127) / 255;
+            int rr = shadow_premul_over(sr, cov, int((dstv >> 16u) & 255u), ida, inv, oa);
+            int rg = shadow_premul_over(sg, cov, int((dstv >> 8u) & 255u), ida, inv, oa);
+            int rb = shadow_premul_over(sb, cov, int(dstv & 255u), ida, inv, oa);
+            outv = (uint(oa) << 24u) | (uint(rr) << 16u) | (uint(rg) << 8u) | uint(rb);
+        }
+    } else {
+        int dr = int((dstv >> 16u) & 255u);
+        int dg = int((dstv >> 8u) & 255u);
+        int db = int(dstv & 255u);
+        int rr = (sr * cov + dr * (255 - cov)) / 255;
+        int rg = (sg * cov + dg * (255 - cov)) / 255;
+        int rb = (sb * cov + db * (255 - cov)) / 255;
+        outv = 0xFF000000u | (uint(rr) << 16u) | (uint(rg) << 8u) | uint(rb);
+    }
+    fb[fi] = outv;
+}
+"""
+    header + _hlsl_clip_helper() + body
+
+# ============================================================================
+# Slot 18: DX_SLOT_GLASS_SNAPSHOT (cs_glass_snapshot)
+# Pass 1 of 2-pass glass (spl_dx_run_packed_frame bit 31:
+#   u0 = snapshot/aux, t0 = fb).
+# cbuffer Params (16 bytes): pixel_count, stride_x, _pad0, _pad1
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_glass_snapshot() -> text:
+    r"""RWStructuredBuffer<uint> dst : register(u0);
+StructuredBuffer<uint> fb : register(t0);
+
+cbuffer Params : register(b0) {
+    int pixel_count;
+    int stride_x;
+    int _pad0;
+    int _pad1;
+};
+
+[numthreads(256, 1, 1)]
+void cs_glass_snapshot(uint3 gid : SV_DispatchThreadID) {
+    if (pixel_count <= 0) return;
+    uint idx = (stride_x <= 0) ? gid.x : (gid.y * uint(stride_x) + gid.x);
+    if (idx >= uint(pixel_count)) return;
+    dst[idx] = fb[idx];
+}
+"""
+
+# ============================================================================
+# Slot 19: DX_SLOT_GLASS_MATERIAL (cs_glass_material)
+# Pass 2 of 2-pass glass (spl_dx_run_packed_frame bit 30:
+#   u0 = fb, t0 = snapshot/aux).
+# Exact integer twin of shaders/glass_material.comp & draw_ir_glass_material.spl
+# (double-truncated separable box blur + truncating _glass_blend_over).
+# cbuffer Params (80 bytes):
+#   fb_w, fb_h, rx, ry, rw, rh, corner_radius, blur_radius,
+#   saturation_milli, surface_alpha_milli, surface_color, gradient_from,
+#   gradient_to, gradient_enabled, gradient_layered, clip_x,
+#   clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+fn _hlsl_glass_color_helpers() -> text:
+    r"""
+int chan_r(uint p) { return int((p >> 16u) & 255u); }
+int chan_g(uint p) { return int((p >> 8u) & 255u); }
+int chan_b(uint p) { return int(p & 255u); }
+int chan_a(uint p) { return int((p >> 24u) & 255u); }
+
+uint pack_rgba_glass(int r, int g, int b, int a) {
+    return (uint(clamp(a, 0, 255)) << 24u)
+         | (uint(clamp(r, 0, 255)) << 16u)
+         | (uint(clamp(g, 0, 255)) << 8u)
+         | uint(clamp(b, 0, 255));
+}
+"""
+
+@inline
+fn _hlsl_glass_material_header() -> text:
+    r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+
+cbuffer Params : register(b0) {
+    int fb_w;
+    int fb_h;
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int corner_radius;
+    int blur_radius;
+    int saturation_milli;
+    int surface_alpha_milli;
+    uint surface_color;
+    uint gradient_from;
+    uint gradient_to;
+    int gradient_enabled;
+    int gradient_layered;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+
+@inline
+fn _hlsl_glass_composite_helpers() -> text:
+    r"""
+uint glass_blend_over(uint s, uint d) {
+    int sa = chan_a(s);
+    if (sa == 255) return s;
+    if (sa == 0) return d;
+    int da = chan_a(d);
+    int inv_a = 255 - sa;
+    int dst_weight = (da * inv_a) / 255;
+    int out_a = sa + dst_weight;
+    int out_r = (chan_r(s) * sa + chan_r(d) * dst_weight) / out_a;
+    int out_g = (chan_g(s) * sa + chan_g(d) * dst_weight) / out_a;
+    int out_b = (chan_b(s) * sa + chan_b(d) * dst_weight) / out_a;
+    return pack_rgba_glass(out_r, out_g, out_b, out_a);
+}
+
+bool glass_inside_rounded(int px, int py) {
+    int r = corner_radius;
+    if (r <= 0) return true;
+    if (px >= r && px < rw - r) return true;
+    if (py >= r && py < rh - r) return true;
+    int cx = (px < r) ? r : (rw - r - 1);
+    int cy = (py < r) ? r : (rh - r - 1);
+    int dx = px - cx;
+    int dy = py - cy;
+    return dx * dx + dy * dy <= r * r;
+}
+
+int glass_lerp_ch(int from_val, int to_val, int row, int den) {
+    if (den <= 0) return from_val;
+    return (from_val * (den - row) + to_val * row) / den;
+}
+"""
+
+@inline
+fn _hlsl_glass_material_prelude() -> text:
+    r"""    int px = int(gid.x);
+    int py = int(gid.y);
+    if (rw <= 0 || rh <= 0 || px >= rw || py >= rh) return;
+
+    int ox = rx + px;
+    int oy = ry + py;
+    if (ox < 0 || ox >= fb_w || oy < 0 || oy >= fb_h) return;
+    if (!in_clip(ox, oy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+    if (!glass_inside_rounded(px, py)) return;
+"""
+
+@inline
+fn _hlsl_glass_material_tail() -> text:
+    r"""
+    uint saturated = blurred;
+    int sat = clamp(saturation_milli, 0, 3000);
+    if (sat != 1000) {
+        int sr = chan_r(blurred);
+        int sg = chan_g(blurred);
+        int sb = chan_b(blurred);
+        int lum = (sr * 54 + sg * 183 + sb * 19 + 128) / 256;
+        saturated = pack_rgba_glass(
+            clamp(lum + (sr - lum) * sat / 1000, 0, 255),
+            clamp(lum + (sg - lum) * sat / 1000, 0, 255),
+            clamp(lum + (sb - lum) * sat / 1000, 0, 255),
+            chan_a(blurred));
+    }
+
+    int surface_alpha = clamp(255 * clamp(surface_alpha_milli, 0, 1000) / 1000, 0, 255);
+    uint tint = pack_rgba_glass(chan_r(surface_color), chan_g(surface_color),
+                                chan_b(surface_color), surface_alpha);
+    uint surface = glass_blend_over(tint, saturated);
+    uint result = surface;
+    if (gradient_enabled != 0) {
+        int den = rh - 1;
+        int grad_alpha = (gradient_layered != 0)
+            ? glass_lerp_ch(chan_a(gradient_from), chan_a(gradient_to), py, den)
+            : surface_alpha;
+        uint grad_tint = pack_rgba_glass(
+            glass_lerp_ch(chan_r(gradient_from), chan_r(gradient_to), py, den),
+            glass_lerp_ch(chan_g(gradient_from), chan_g(gradient_to), py, den),
+            glass_lerp_ch(chan_b(gradient_from), chan_b(gradient_to), py, den),
+            grad_alpha);
+        uint grad_dst = (gradient_layered != 0) ? surface : saturated;
+        result = glass_blend_over(grad_tint, grad_dst);
+    }
+    fb[uint(oy) * uint(fb_w) + uint(ox)] = result;
+}
+"""
+
+@inline
+pub fn dx_hlsl_glass_material() -> text:
+    val entry_head = r"""
+[numthreads(16, 16, 1)]
+void cs_glass_material(uint3 gid : SV_DispatchThreadID) {
+"""
+    val blur_body = r"""
+    int r = clamp(blur_radius, 0, 4);
+    int vr = 0;
+    int vg = 0;
+    int vb = 0;
+    int va = 0;
+    int vs = 0;
+    [loop]
+    for (int off = -r; off <= r; ++off) {
+        int fy = ry + py + off;
+        if (fy < 0 || fy >= fb_h) continue;
+        int hr = 0;
+        int hg = 0;
+        int hb = 0;
+        int ha = 0;
+        int hs = 0;
+        [loop]
+        for (int dxo = -r; dxo <= r; ++dxo) {
+            int fx = rx + px + dxo;
+            if (fx < 0 || fx >= fb_w) continue;
+            uint p = srv0[uint(fy) * uint(fb_w) + uint(fx)];
+            hr += chan_r(p);
+            hg += chan_g(p);
+            hb += chan_b(p);
+            ha += chan_a(p);
+            hs += 1;
+        }
+        uint row_avg = 0u;
+        if (hs > 0) {
+            row_avg = pack_rgba_glass(hr / hs, hg / hs, hb / hs, ha / hs);
+        }
+        vr += chan_r(row_avg);
+        vg += chan_g(row_avg);
+        vb += chan_b(row_avg);
+        va += chan_a(row_avg);
+        vs += 1;
+    }
+
+    uint blurred = 0u;
+    if (vs > 0) {
+        blurred = pack_rgba_glass(vr / vs, vg / vs, vb / vs, va / vs);
+    }
+"""
+    (_hlsl_glass_material_header() +
+     _hlsl_clip_helper() +
+     _hlsl_glass_color_helpers() +
+     _hlsl_glass_composite_helpers() +
+     entry_head +
+     _hlsl_glass_material_prelude() +
+     blur_body +
+     _hlsl_glass_material_tail())
+
+# ============================================================================
+# Slot 22: DX_SLOT_GLASS_BLUR_H (cs_glass_blur_h)
+# Pass 1 of 2-pass separable glass blur (bit 31: u0 = aux, t0 = src_fb).
+# Exact integer horizontal box blur over rw x (rh + 2*r) rows.
+# cbuffer Params (32 bytes): fb_w, fb_h, rx, ry, rw, rh, blur_radius, _pad0
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_glass_blur_h() -> text:
+    val header = r"""RWStructuredBuffer<uint> aux : register(u0);
+StructuredBuffer<uint> src_fb : register(t0);
+
+cbuffer Params : register(b0) {
+    int fb_w;
+    int fb_h;
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int blur_radius;
+    int _pad0;
+};
+"""
+    val body = r"""
+[numthreads(16, 16, 1)]
+void cs_glass_blur_h(uint3 gid : SV_DispatchThreadID) {
+    int px = int(gid.x);
+    int row = int(gid.y);
+    int r = clamp(blur_radius, 0, 4);
+    int exp_h = rh + 2 * r;
+    if (rw <= 0 || rh <= 0 || px >= rw || row >= exp_h) return;
+
+    int ox = rx + px;
+    if (ox < 0 || ox >= fb_w) return;
+    int fy = ry + row - r;
+    uint out_idx = uint(row) * uint(rw) + uint(px);
+    if (fy < 0 || fy >= fb_h) {
+        aux[out_idx] = 0u;
+        return;
+    }
+
+    int hr = 0, hg = 0, hb = 0, ha = 0, hs = 0;
+    [loop]
+    for (int dxo = -r; dxo <= r; ++dxo) {
+        int fx = ox + dxo;
+        if (fx < 0 || fx >= fb_w) continue;
+        uint p = src_fb[uint(fy) * uint(fb_w) + uint(fx)];
+        hr += chan_r(p);
+        hg += chan_g(p);
+        hb += chan_b(p);
+        ha += chan_a(p);
+        hs += 1;
+    }
+    aux[out_idx] = (hs > 0) ? pack_rgba_glass(hr / hs, hg / hs, hb / hs, ha / hs) : 0u;
+}
+"""
+    header + _hlsl_glass_color_helpers() + body
+
+# ============================================================================
+# Slot 23: DX_SLOT_GLASS_BLUR_V (cs_glass_blur_v)
+# Pass 2 of 2-pass separable glass blur (bit 30: u0 = fb, t0 = aux row_avg).
+# Exact 80-byte cbuffer Params + composite tail as cs_glass_material.
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_glass_blur_v() -> text:
+    val entry_head = r"""
+[numthreads(16, 16, 1)]
+void cs_glass_blur_v(uint3 gid : SV_DispatchThreadID) {
+"""
+    val blur_body = r"""
+    int r = clamp(blur_radius, 0, 4);
+    int vr = 0, vg = 0, vb = 0, va = 0, vs = 0;
+    [loop]
+    for (int off = -r; off <= r; ++off) {
+        int fy = ry + py + off;
+        if (fy < 0 || fy >= fb_h) continue;
+        int row = py + off + r;
+        uint row_avg = srv0[uint(row) * uint(rw) + uint(px)];
+        vr += chan_r(row_avg);
+        vg += chan_g(row_avg);
+        vb += chan_b(row_avg);
+        va += chan_a(row_avg);
+        vs += 1;
+    }
+    uint blurred = (vs > 0) ? pack_rgba_glass(vr / vs, vg / vs, vb / vs, va / vs) : 0u;
+"""
+    (_hlsl_glass_material_header() +
+     _hlsl_clip_helper() +
+     _hlsl_glass_color_helpers() +
+     _hlsl_glass_composite_helpers() +
+     entry_head +
+     _hlsl_glass_material_prelude() +
+     blur_body +
+     _hlsl_glass_material_tail())
+
+# ============================================================================
+# Slot 20: DX_SLOT_CSS_GROUP_RESTORE (cs_css_group_restore)
+# Matches bit 30 (u0 = fb read+written in-place, t0 = aux/group layer).
+# Exact integer twin of shaders/css_group_restore.comp &
+# css_opacity_group_composite_pixel().
+# cbuffer Params (48 bytes):
+#   x0, y0, w, h, fb_w, fb_h, alpha8, clip_x, clip_y, clip_w, clip_h, clip_enabled
+# ============================================================================
+
+@inline
+pub fn dx_hlsl_css_group_restore() -> text:
+    val header = r"""RWStructuredBuffer<uint> fb : register(u0);
+StructuredBuffer<uint> srv0 : register(t0);
+
+cbuffer Params : register(b0) {
+    int x0;
+    int y0;
+    int w;
+    int h;
+    int fb_w;
+    int fb_h;
+    int alpha8;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+};
+"""
+    val body = r"""
+int grp_premul(int c, int a) {
+    if (a >= 255) return c;
+    return (c * a + 127) / 255;
+}
+
+int grp_unpremul(int c, int a) {
+    if (a >= 255) return c;
+    if (a <= 0) return 0;
+    int v = (c * 255 + a / 2) / a;
+    return (v > 255) ? 255 : v;
+}
+
+[numthreads(16, 16, 1)]
+void cs_css_group_restore(uint3 gid : SV_DispatchThreadID) {
+    int lx = int(gid.x);
+    int ly = int(gid.y);
+    if (w <= 0 || h <= 0 || lx >= w || ly >= h) return;
+
+    int fx = x0 + lx;
+    int fy = y0 + ly;
+    if (fx < 0 || fx >= fb_w || fy < 0 || fy >= fb_h) return;
+    if (!in_clip(fx, fy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
+
+    uint s = srv0[uint(ly) * uint(w) + uint(lx)];
+    int la = int((s >> 24u) & 255u);
+    if (la == 0 || alpha8 <= 0) return;
+
+    uint fi = uint(fy) * uint(fb_w) + uint(fx);
+    uint d = fb[fi];
+    int da = int((d >> 24u) & 255u);
+    int sc = alpha8 + 1;
+    int p = 0xFFFF - la * sc;
+    int ds = (p + (p >> 8)) >> 8;
+    int oa = (da >= 255) ? 255 : ((la * sc + da * ds) >> 8);
+    uint outv = uint(oa) << 24u;
+    [unroll]
+    for (int sh = 16; sh >= 0; sh -= 8) {
+        int l = grp_premul(int((s >> uint(sh)) & 255u), la);
+        int dc = grp_premul(int((d >> uint(sh)) & 255u), da);
+        int c = grp_unpremul((l * sc + dc * ds) >> 8, oa);
+        outv |= uint(c) << uint(sh);
+    }
+    fb[fi] = outv;
+}
+"""
+    header + _hlsl_clip_helper() + body
+
+# ============================================================================
+# Slot Lookup Helpers
+# ============================================================================
+
+# reason: HLSL compute kernel slot registry uses small integer slot indices.
+@allow(primitive_api)
+pub fn dx_hlsl_slot_count() -> i64:
+    DX_HLSL_RASTER_SLOT_COUNT
+
+# reason: HLSL compute kernel slot registry uses small integer slot indices.
+@allow(primitive_api)
+pub fn dx_hlsl_entry_for_slot(slot: i64) -> text:
+    if slot == DX_SLOT_CLEAR: return "cs_clear"
+    if slot == DX_SLOT_RECT_FILLED: return "cs_rect_filled"
+    if slot == DX_SLOT_RECT_BATCH: return "cs_rect_batch"
+    if slot == DX_SLOT_RECT_OUTLINE: return "cs_rect_outline"
+    if slot == DX_SLOT_LINE: return "cs_line"
+    if slot == DX_SLOT_CIRCLE: return "cs_circle"
+    if slot == DX_SLOT_CIRCLE_FILLED: return "cs_circle_filled"
+    if slot == DX_SLOT_ROUNDED_RECT: return "cs_rounded_rect"
+    if slot == DX_SLOT_ROUNDED_RECT_OUTLINE: return "cs_rounded_rect_outline"
+    if slot == DX_SLOT_TRIANGLE_FILLED: return "cs_triangle_filled"
+    if slot == DX_SLOT_GRADIENT_RECT: return "cs_gradient_rect"
+    if slot == DX_SLOT_GRADIENT_LAYER: return "cs_gradient_layer"
+    if slot == DX_SLOT_RADIAL_GRADIENT: return "cs_radial_gradient"
+    if slot == DX_SLOT_BLIT_IMAGE: return "cs_blit_image"
+    if slot == DX_SLOT_COMPOSITE_IMAGE: return "cs_composite_image"
+    if slot == DX_SLOT_AFFINE_COVERAGE: return "cs_affine_coverage"
+    if slot == DX_SLOT_BLUR_RECT: return "cs_blur_rect"
+    if slot == DX_SLOT_SHADOW_RECT: return "cs_shadow_rect"
+    if slot == DX_SLOT_GLASS_SNAPSHOT: return "cs_glass_snapshot"
+    if slot == DX_SLOT_GLASS_MATERIAL: return "cs_glass_material"
+    if slot == DX_SLOT_CSS_GROUP_RESTORE: return "cs_css_group_restore"
+    if slot == DX_SLOT_GLASS_BLUR_H: return "cs_glass_blur_h"
+    if slot == DX_SLOT_GLASS_BLUR_V: return "cs_glass_blur_v"
+    ""
+
+# reason: HLSL compute kernel slot registry uses small integer slot indices.
+@allow(primitive_api)
+pub fn dx_hlsl_source_for_slot(slot: i64) -> text:
+    if slot == DX_SLOT_CLEAR: return dx_hlsl_clear()
+    if slot == DX_SLOT_RECT_FILLED: return dx_hlsl_rect_filled()
+    if slot == DX_SLOT_RECT_BATCH: return dx_hlsl_rect_batch()
+    if slot == DX_SLOT_RECT_OUTLINE: return dx_hlsl_rect_outline()
+    if slot == DX_SLOT_LINE: return dx_hlsl_line()
+    if slot == DX_SLOT_CIRCLE: return dx_hlsl_circle()
+    if slot == DX_SLOT_CIRCLE_FILLED: return dx_hlsl_circle_filled()
+    if slot == DX_SLOT_ROUNDED_RECT: return dx_hlsl_rounded_rect()
+    if slot == DX_SLOT_ROUNDED_RECT_OUTLINE: return dx_hlsl_rounded_rect_outline()
+    if slot == DX_SLOT_TRIANGLE_FILLED: return dx_hlsl_triangle_filled()
+    if slot == DX_SLOT_GRADIENT_RECT: return dx_hlsl_gradient_rect()
+    if slot == DX_SLOT_GRADIENT_LAYER: return dx_hlsl_gradient_layer()
+    if slot == DX_SLOT_RADIAL_GRADIENT: return dx_hlsl_radial_gradient()
+    if slot == DX_SLOT_BLIT_IMAGE: return dx_hlsl_blit_image()
+    if slot == DX_SLOT_COMPOSITE_IMAGE: return dx_hlsl_composite_image()
+    if slot == DX_SLOT_AFFINE_COVERAGE: return dx_hlsl_affine_coverage()
+    if slot == DX_SLOT_BLUR_RECT: return dx_hlsl_blur_rect()
+    if slot == DX_SLOT_SHADOW_RECT: return dx_hlsl_shadow_rect()
+    if slot == DX_SLOT_GLASS_SNAPSHOT: return dx_hlsl_glass_snapshot()
+    if slot == DX_SLOT_GLASS_MATERIAL: return dx_hlsl_glass_material()
+    if slot == DX_SLOT_CSS_GROUP_RESTORE: return dx_hlsl_css_group_restore()
+    if slot == DX_SLOT_GLASS_BLUR_H: return dx_hlsl_glass_blur_h()
+    if slot == DX_SLOT_GLASS_BLUR_V: return dx_hlsl_glass_blur_v()
+    ""
+
+export DX_SLOT_CLEAR, DX_SLOT_RECT_FILLED, DX_SLOT_RECT_BATCH, DX_SLOT_RECT_OUTLINE
+export DX_SLOT_LINE, DX_SLOT_CIRCLE, DX_SLOT_CIRCLE_FILLED
+export DX_SLOT_ROUNDED_RECT, DX_SLOT_ROUNDED_RECT_OUTLINE, DX_SLOT_TRIANGLE_FILLED
+export DX_SLOT_GRADIENT_RECT, DX_SLOT_GRADIENT_LAYER, DX_SLOT_RADIAL_GRADIENT
+export DX_SLOT_BLIT_IMAGE, DX_SLOT_COMPOSITE_IMAGE, DX_SLOT_AFFINE_COVERAGE
+export DX_SLOT_BLUR_RECT, DX_SLOT_SHADOW_RECT, DX_SLOT_GLASS_SNAPSHOT
+export DX_SLOT_GLASS_MATERIAL, DX_SLOT_CSS_GROUP_RESTORE, DX_SLOT_FONT_PACKED
+export DX_SLOT_GLASS_BLUR_H, DX_SLOT_GLASS_BLUR_V
+export DX_HLSL_RASTER_SLOT_COUNT
+export dx_hlsl_clear, dx_hlsl_rect_filled, dx_hlsl_rect_batch, dx_hlsl_rect_outline
+export dx_hlsl_line, dx_hlsl_circle, dx_hlsl_circle_filled
+export dx_hlsl_rounded_rect, dx_hlsl_rounded_rect_outline, dx_hlsl_triangle_filled
+export dx_hlsl_gradient_rect, dx_hlsl_gradient_layer, dx_hlsl_radial_gradient
+export dx_hlsl_blit_image, dx_hlsl_composite_image, dx_hlsl_affine_coverage
+export dx_hlsl_blur_rect, dx_hlsl_shadow_rect, dx_hlsl_glass_snapshot
+export dx_hlsl_glass_material, dx_hlsl_css_group_restore
+export dx_hlsl_glass_blur_h, dx_hlsl_glass_blur_v
+export dx_hlsl_slot_count, dx_hlsl_entry_for_slot, dx_hlsl_source_for_slot

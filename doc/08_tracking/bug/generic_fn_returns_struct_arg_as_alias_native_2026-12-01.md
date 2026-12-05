@@ -334,6 +334,14 @@ decision of 2026-11-29; fixed, see
   specialization must be gated to free fns with a value-struct `T` only). Suggested slicing: (a) owner decision to
   allow value-struct specialization, (b) HIR clone + subst module with a spec over its pure function, (c) call-site
   inference + registry, (d) caller-side `[Struct]` typing.
+- **Pure-Simple twin: caller-side release of a redirected spec result landed 2026-12-05 (MIR level, Stage 2 not
+  run; follows #14388 slices a-d).** A clone is summarized into `fresh_struct_returns` / `fresh_array_returns`
+  the moment `generic_spec_plan_v1` creates it (`generic_spec_note_fresh_v1`, gated on the fresh analysis having
+  run); `val r = g(a)` / a discarded `g(a)` is admitted at scan time on the strictest escape rule and confirmed at
+  registration only when `last_plain_struct_call_name` is that clone's link (`generic_spec_redirected_v1`, the
+  twin of seed #14391 `is_fresh_spec_call`), so a call that stayed erased (aliases its argument) is never freed.
+  The call result local is typed with the clone's `[S]` / `S`. Spec: `generic_struct_specialization_spec.spl`
+  (caller release + negatives: erased i64/class, global store, return, single-mention `[x]`).
 
 ## Not the fix
 

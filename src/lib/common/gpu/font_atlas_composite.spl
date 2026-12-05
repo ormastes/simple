@@ -317,4 +317,127 @@ fn font_atlas_composite_vulkan_glsl_source() -> text:
     "    uint b=((color&255u)*sa+(d&255u)*dwgt)/oa;\n" +
     "    dst[di]=(oa<<24u)|(r<<16u)|(g<<8u)|b;\n" +
     "}\n"
-export FONT_ATLAS_COMPOSITE_ENTRY, FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_atlas_subrect_pixels_preblended, font_destination_origin, font_atlas_composite_opencl_source, font_atlas_composite_hip_source, font_atlas_composite_cuda_source, font_atlas_composite_metal_source, font_atlas_composite_metal_packed_source, font_atlas_composite_vulkan_glsl_source, font_atlas_composite_vulkan_legacy_glsl_source
+
+pub fn font_atlas_composite_directx_hlsl_source() -> text:
+    """Packed HLSL Compute Shader 5.0 twin of `font_atlas_batch.comp`.
+
+    Identical word layout: 8 header words, 7 words per glyph, optional LCD
+    trailer (word 7 bit 31) with overlap chains and s32 blend_lcd16 tables,
+    and optional gray A8 preblend 8x256 tables (word 7 bit 30).
+    """
+    "StructuredBuffer<uint> atlas : register(t0);\n" +
+    "RWStructuredBuffer<uint> dst : register(u0);\n" +
+    "StructuredBuffer<uint> words : register(t1);\n" +
+    "cbuffer FontBatchCb : register(b0) {{\n" +
+    "    uint num_groups_x;\n" +
+    "    uint _pad0;\n" +
+    "    uint _pad1;\n" +
+    "    uint _pad2;\n" +
+    "}};\n" +
+    "groupshared uint quad_opaque;\n" +
+    "uint canon3(uint v) {{ uint b = v >> 5u; return (b << 5u) | (b << 2u) | (b >> 1u); }}\n" +
+    "[numthreads(64, 1, 1)]\n" +
+    "void cs_font_atlas_composite_packed(uint3 gid : SV_DispatchThreadID, uint3 lid_v : SV_GroupThreadID, uint3 group_id : SV_GroupID) {{\n" +
+    "    uint lid = lid_v.x, first = group_id.y;\n" +
+    "    uint nw = 0u; uint _stride_unused = 0u;\n" +
+    "    words.GetDimensions(nw, _stride_unused);\n" +
+    "    uint atlas_len = 0u; atlas.GetDimensions(atlas_len, _stride_unused);\n" +
+    "    uint dst_len = 0u; dst.GetDimensions(dst_len, _stride_unused);\n" +
+    "    if (nw < 8u || first >= words[6]) {{ return; }}\n" +
+    "    uint aw = words[0], ah = words[1], ac = words[2];\n" +
+    "    uint dw = words[3], dh = words[4], dc = words[5];\n" +
+    "    if (aw * ah != ac || dw * dh != dc || ac > atlas_len || dc > dst_len) {{ return; }}\n" +
+    "    uint gc = words[6], trailer_at = 8u + gc * 7u;\n" +
+    "    bool trailer = (words[7] & 0x80000000u) != 0u;\n" +
+    "    bool gray_pre = (words[7] & 0x40000000u) != 0u;\n" +
+    "    uint gray_at = trailer_at + (trailer ? gc : 0u);\n" +
+    "    uint lcd_tables_at = gray_at + (gray_pre ? 2048u : 0u);\n" +
+    "    if (gray_pre && lcd_tables_at > nw) {{ return; }}\n" +
+    "    uint chain = 1u;\n" +
+    "    if (trailer) {{\n" +
+    "        if (trailer_at + first >= nw) {{ return; }}\n" +
+    "        chain = words[trailer_at + first] >> 16u;\n" +
+    "    }}\n" +
+    "    uint stride = max(num_groups_x, 1u) * 64u;\n" +
+    "    for (uint link = 0u; link < chain; link++) {{\n" +
+    "        uint glyph = first + link;\n" +
+    "        uint base = 8u + glyph * 7u;\n" +
+    "        if (glyph >= gc || base + 6u >= nw) {{ return; }}\n" +
+    "        uint ax = words[base], ay = words[base + 1u];\n" +
+    "        uint qw = words[base + 2u], qh = words[base + 3u];\n" +
+    "        int dx0 = asint(words[base + 4u]), dy0 = asint(words[base + 5u]);\n" +
+    "        uint color = words[base + 6u], count = qw * qh;\n" +
+    "        uint tbl = 0u;\n" +
+    "        if (trailer && trailer_at + glyph < nw) {{\n" +
+    "            uint t = words[trailer_at + glyph] & 0xFFFFu;\n" +
+    "            if (t < 4096u) {{\n" +
+    "                uint off = lcd_tables_at + t * 768u;\n" +
+    "                if (off + 768u <= nw) {{ tbl = off; }}\n" +
+    "            }}\n" +
+    "        }}\n" +
+    "        uint gray_tbl = 0u;\n" +
+    "        if (gray_pre) {{\n" +
+    "            uint lum = (canon3((color >> 16u) & 255u) * 54u + canon3((color >> 8u) & 255u) * 183u +\n" +
+    "                        canon3(color & 255u) * 19u) >> 8u;\n" +
+    "            gray_tbl = gray_at + (lum >> 5u) * 256u;\n" +
+    "        }}\n" +
+    "        bool lcd = tbl != 0u;\n" +
+    "        if (lcd) {{\n" +
+    "            if (lid == 0u) {{ quad_opaque = 1u; }}\n" +
+    "            GroupMemoryBarrierWithGroupSync();\n" +
+    "            for (uint k = lid; k < count; k += 64u) {{\n" +
+    "                int kx = dx0 + int(k % qw), ky = dy0 + int(k / qw);\n" +
+    "                if (kx >= 0 && ky >= 0 && kx < int(dw) && ky < int(dh) &&\n" +
+    "                    (dst[uint(ky) * dw + uint(kx)] >> 24u) != 255u) {{\n" +
+    "                    InterlockedAnd(quad_opaque, 0u);\n" +
+    "                }}\n" +
+    "            }}\n" +
+    "            GroupMemoryBarrierWithGroupSync();\n" +
+    "            lcd = quad_opaque != 0u;\n" +
+    "        }}\n" +
+    "        for (uint pixel = gid.x; pixel < count; pixel += stride) {{\n" +
+    "            uint lx = pixel % qw, ly = pixel / qw, si = (ay + ly) * aw + ax + lx;\n" +
+    "            int dx = dx0 + int(lx), dy = dy0 + int(ly);\n" +
+    "            if (si >= ac || dx < 0 || dy < 0 || dx >= int(dw) || dy >= int(dh)) {{ continue; }}\n" +
+    "            uint di = uint(dy) * dw + uint(dx);\n" +
+    "            uint cell = atlas[si];\n" +
+    "            uint d = dst[di];\n" +
+    "            if (lcd) {{\n" +
+    "                uint a = cell >> 24u, cr = a, cg = a, cb = a;\n" +
+    "                if ((cell & 0xFFFFFFu) != 0xFFFFFFu) {{ cr = (cell >> 16u) & 255u; cg = (cell >> 8u) & 255u; cb = cell & 255u; }}\n" +
+    "                int sr = int((color >> 16u) & 255u), sg = int((color >> 8u) & 255u), sb = int(color & 255u);\n" +
+    "                int dr = int((d >> 16u) & 255u), dg = int((d >> 8u) & 255u), db = int(d & 255u);\n" +
+    "                int r = dr + (((sr - dr) * asint(words[tbl + cr])) >> 5);\n" +
+    "                int g = dg + (((sg - dg) * asint(words[tbl + 256u + cg])) >> 5);\n" +
+    "                int b = db + (((sb - db) * asint(words[tbl + 512u + cb])) >> 5);\n" +
+    "                dst[di] = 0xFF000000u | (uint(r) << 16u) | (uint(g) << 8u) | uint(b);\n" +
+    "            }} else {{\n" +
+    "                uint cov = cell >> 24u;\n" +
+    "                if (gray_tbl != 0u && cov != 0u) {{ cov = words[gray_tbl + cov]; }}\n" +
+    "                uint sa = (cov * (color >> 24u) + 127u) / 255u;\n" +
+    "                if (sa == 0u) {{ continue; }}\n" +
+    "                uint da = d >> 24u, inv = 255u - sa;\n" +
+    "                uint cr = (color >> 16u) & 255u, cg = (color >> 8u) & 255u, cb = color & 255u;\n" +
+    "                uint dr = (d >> 16u) & 255u, dg = (d >> 8u) & 255u, db = d & 255u;\n" +
+    "                if (sa == 255u || da == 0u) {{ dst[di] = (sa << 24u) | (color & 0xFFFFFFu); continue; }}\n" +
+    "                if (da != 255u) {{\n" +
+    "                    uint oa = sa + (da * inv + 127u) / 255u, ho = oa / 2u;\n" +
+    "                    uint pr = (cr * sa + 127u) / 255u + (((dr * da + 127u) / 255u) * inv + 127u) / 255u;\n" +
+    "                    uint pg = (cg * sa + 127u) / 255u + (((dg * da + 127u) / 255u) * inv + 127u) / 255u;\n" +
+    "                    uint pb = (cb * sa + 127u) / 255u + (((db * da + 127u) / 255u) * inv + 127u) / 255u;\n" +
+    "                    dst[di] = (oa << 24u) | (min((pr * 255u + ho) / oa, 255u) << 16u) | (min((pg * 255u + ho) / oa, 255u) << 8u) | min((pb * 255u + ho) / oa, 255u);\n" +
+    "                    continue;\n" +
+    "                }}\n" +
+    "                uint vr = dr * inv + 128u, vg = dg * inv + 128u, vb = db * inv + 128u;\n" +
+    "                uint r = (cr * sa + 127u) / 255u + ((vr + (vr >> 8u)) >> 8u);\n" +
+    "                uint g = (cg * sa + 127u) / 255u + ((vg + (vg >> 8u)) >> 8u);\n" +
+    "                uint b = (cb * sa + 127u) / 255u + ((vb + (vb >> 8u)) >> 8u);\n" +
+    "                dst[di] = 0xFF000000u | (r << 16u) | (g << 8u) | b;\n" +
+    "            }}\n" +
+    "        }}\n" +
+    "        if (chain > 1u) {{\n" +
+    "            DeviceMemoryBarrierWithGroupSync();\n" +
+    "        }}\n" +
+    "    }}\n" +
+    "}}\n"
+export FONT_ATLAS_COMPOSITE_ENTRY, FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_atlas_subrect_pixels_preblended, font_destination_origin, font_atlas_composite_opencl_source, font_atlas_composite_hip_source, font_atlas_composite_cuda_source, font_atlas_composite_metal_source, font_atlas_composite_metal_packed_source, font_atlas_composite_directx_hlsl_source, font_atlas_composite_vulkan_glsl_source, font_atlas_composite_vulkan_legacy_glsl_source
