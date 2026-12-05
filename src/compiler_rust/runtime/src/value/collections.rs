@@ -5124,18 +5124,20 @@ pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
 /// See doc/08_tracking/bug/rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26.md
 #[no_mangle]
 pub extern "C" fn rt_interp_cstr(value: RuntimeValue) -> *const u8 {
-    let data = rt_string_data(value);
-    if data.is_null() {
+    let Some(str_ptr) = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String) else {
         return value.to_raw() as usize as *const u8;
+    };
+    unsafe {
+        let len = (*str_ptr).len as usize;
+        let data = str_ptr.add(1) as *const u8;
+        INTERP_CSTR_BUFFER.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            buffer.clear();
+            buffer.extend_from_slice(std::slice::from_raw_parts(data, len));
+            buffer.push(0);
+            buffer.as_ptr()
+        })
     }
-    let len = rt_string_len(value) as usize;
-    INTERP_CSTR_BUFFER.with(|buffer| {
-        let mut buffer = buffer.borrow_mut();
-        buffer.clear();
-        buffer.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-        buffer.push(0);
-        buffer.as_ptr()
-    })
 }
 
 #[cfg(test)]
@@ -5166,43 +5168,37 @@ mod interp_cstr_tests {
 /// Concatenate two strings
 #[no_mangle]
 pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
-    let len_a = rt_string_len(a);
-    let len_b = rt_string_len(b);
-
-    if len_a < 0 || len_b < 0 {
+    let Some(ptr_a) = get_typed_ptr::<RuntimeString>(a, HeapObjectType::String) else {
         return RuntimeValue::NIL;
-    }
-
-    let total_len = len_a as u64 + len_b as u64;
-    if total_len == 0 {
-        return short_string_cache()[0];
-    }
-    if total_len == 1 {
-        let byte = unsafe {
-            if len_a == 1 {
-                *rt_string_data(a)
-            } else {
-                *rt_string_data(b)
-            }
-        };
-        return short_string_cache()[byte as usize + 1];
-    }
+    };
+    let Some(ptr_b) = get_typed_ptr::<RuntimeString>(b, HeapObjectType::String) else {
+        return RuntimeValue::NIL;
+    };
 
     unsafe {
+        let len_a = (*ptr_a).len;
+        let len_b = (*ptr_b).len;
+        let data_a = ptr_a.add(1) as *const u8;
+        let data_b = ptr_b.add(1) as *const u8;
+
+        let total_len = len_a + len_b;
+        if total_len == 0 {
+            return short_string_cache()[0];
+        }
+        if total_len == 1 {
+            let byte = if len_a == 1 { *data_a } else { *data_b };
+            return short_string_cache()[byte as usize + 1];
+        }
+
         let Some(ptr) = alloc_runtime_string(total_len) else {
             return RuntimeValue::NIL;
         };
 
-        // Copy first string
         let data_ptr = ptr.add(1) as *mut u8;
-        let data_a = rt_string_data(a);
-        if !data_a.is_null() && len_a > 0 {
+        if len_a > 0 {
             std::ptr::copy_nonoverlapping(data_a, data_ptr, len_a as usize);
         }
-
-        // Copy second string
-        let data_b = rt_string_data(b);
-        if !data_b.is_null() && len_b > 0 {
+        if len_b > 0 {
             std::ptr::copy_nonoverlapping(data_b, data_ptr.add(len_a as usize), len_b as usize);
         }
 
@@ -8008,11 +8004,9 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                 let (start, end, len) = if ascii {
                     (start, end, byte_len)
                 } else {
-                    (
-                        text_cp_to_byte(src, start as usize) as i64,
-                        text_cp_to_byte(src, end as usize) as i64,
-                        byte_len,
-                    )
+                    let s_byte = text_cp_to_byte(src, start as usize);
+                    let e_byte = s_byte + text_cp_to_byte(&src[s_byte..], (end - start) as usize);
+                    (s_byte as i64, e_byte as i64, byte_len)
                 };
 
                 // UTF-8 slice audit, stage 1 (COUNTING ONLY, default off).

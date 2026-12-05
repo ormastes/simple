@@ -283,11 +283,28 @@ pub extern "C" fn rt_dict_get(dict: RuntimeValue, key: RuntimeValue) -> RuntimeV
 
 #[no_mangle]
 pub extern "C" fn rt_dict_get_i64_raw(dict: RuntimeValue, key: i64) -> i64 {
-    let runtime_key = RuntimeValue::from_int(key);
-    if !rt_dict_contains(dict, runtime_key) {
-        return 0;
+    let d = as_typed_ptr!(dict, HeapObjectType::Dict, RuntimeDict, 0);
+    unsafe {
+        let capacity = (*d).capacity;
+        if capacity == 0 {
+            return 0;
+        }
+        let runtime_key = RuntimeValue::from_int(key);
+        let hash = hash_value(runtime_key);
+        let data_ptr = (*d).data as *const RuntimeValue;
+        let mask = capacity - 1;
+        for i in 0..capacity {
+            let idx = ((hash + i) & mask) as usize;
+            let k = *data_ptr.add(idx * 2);
+            if k.is_nil() {
+                return 0;
+            }
+            if k.to_raw() == runtime_key.to_raw() || keys_equal(k, runtime_key) {
+                return (*data_ptr.add(idx * 2 + 1)).to_raw() as i64;
+            }
+        }
+        0
     }
-    rt_dict_get(dict, runtime_key).to_raw() as i64
 }
 
 /// Return whether a dictionary contains a key, independently of its value.

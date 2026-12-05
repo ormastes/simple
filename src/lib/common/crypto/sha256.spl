@@ -77,48 +77,56 @@ pub fn sha256_bytes(data: [u8]) -> [u8]:
     # for the full before/after measurement and the separate, larger
     # remaining cause (interpreter_gc_root_scan_blowup_large_array). Output
     # is unchanged — verified against NIST FIPS 180-4 vectors.
+    # Stream full 64-byte blocks directly from `data` with a fixed 128-byte
+    # tail buffer (O(1) extra RAM instead of copying the entire input) and
+    # reuse one hoisted 64-word schedule `w` across all blocks.
     val data_len = data.len() as i64
-    val min_len = data_len + 9  # data + 0x80 marker + 8-byte bit-length suffix
-    val block_count = (min_len + 63) / 64
-    val total_len = block_count * 64
-    var padded: [u8] = [0u8; total_len]
-    var pi = 0
-    while pi < data_len:
-        padded[pi] = data[pi]
-        pi = pi + 1
-
-    # Append 0x80 byte. Zero padding is already in place from the array's
-    # zero-initialized allocation above.
-    padded[data_len] = 128u8
-
-    # Append original bit-length as 8-byte big-endian, at the fixed tail.
+    val full_bytes = (data_len / 64) * 64
+    val rem = data_len - full_bytes
+    val tail_blocks = if rem < 56: 1 else: 2
+    val tail_len = tail_blocks * 64
+    var tail: [u8] = [0u8; 128]
+    var ti = 0
+    while ti < rem:
+        tail[ti] = data[full_bytes + ti]
+        ti = ti + 1
+    tail[rem] = 128u8
     val bit_len = data_len * 8
-    padded[total_len - 8] = ((bit_len >> 56) & 255).to_u8()
-    padded[total_len - 7] = ((bit_len >> 48) & 255).to_u8()
-    padded[total_len - 6] = ((bit_len >> 40) & 255).to_u8()
-    padded[total_len - 5] = ((bit_len >> 32) & 255).to_u8()
-    padded[total_len - 4] = ((bit_len >> 24) & 255).to_u8()
-    padded[total_len - 3] = ((bit_len >> 16) & 255).to_u8()
-    padded[total_len - 2] = ((bit_len >>  8) & 255).to_u8()
-    padded[total_len - 1] = ( bit_len        & 255).to_u8()
+    tail[tail_len - 8] = ((bit_len >> 56) & 255).to_u8()
+    tail[tail_len - 7] = ((bit_len >> 48) & 255).to_u8()
+    tail[tail_len - 6] = ((bit_len >> 40) & 255).to_u8()
+    tail[tail_len - 5] = ((bit_len >> 32) & 255).to_u8()
+    tail[tail_len - 4] = ((bit_len >> 24) & 255).to_u8()
+    tail[tail_len - 3] = ((bit_len >> 16) & 255).to_u8()
+    tail[tail_len - 2] = ((bit_len >>  8) & 255).to_u8()
+    tail[tail_len - 1] = ( bit_len        & 255).to_u8()
 
-    # Process each 64-byte block.
+    var w: [i64] = [0; 64]
+    val total_len = full_bytes + tail_len
     var block_offset = 0
     while block_offset < total_len:
-        # Build message schedule w[0..63] in a pre-sized buffer (see PERF
-        # note above — no per-element `.push()`).
-        var w: [i64] = [0; 64]
         var wi = 0
-        while wi < 16:
-            val base = block_offset + wi * 4
-            val word = (
-                ((padded[base    ] as i64) << 24) |
-                ((padded[base + 1] as i64) << 16) |
-                ((padded[base + 2] as i64) <<  8) |
-                 (padded[base + 3] as i64)
-            ) & mask32
-            w[wi] = word
-            wi = wi + 1
+        if block_offset < full_bytes:
+            while wi < 16:
+                val base = block_offset + wi * 4
+                w[wi] = (
+                    ((data[base    ] as i64) << 24) |
+                    ((data[base + 1] as i64) << 16) |
+                    ((data[base + 2] as i64) <<  8) |
+                     (data[base + 3] as i64)
+                ) & mask32
+                wi = wi + 1
+        else:
+            val tail_off = block_offset - full_bytes
+            while wi < 16:
+                val base = tail_off + wi * 4
+                w[wi] = (
+                    ((tail[base    ] as i64) << 24) |
+                    ((tail[base + 1] as i64) << 16) |
+                    ((tail[base + 2] as i64) <<  8) |
+                     (tail[base + 3] as i64)
+                ) & mask32
+                wi = wi + 1
 
         wi = 16
         while wi < 64:

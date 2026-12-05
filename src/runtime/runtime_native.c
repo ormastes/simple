@@ -1689,7 +1689,7 @@ static inline void core_aux_dict_entries_free(RtCoreDict* d) {
     free(d->entries);
     d->entries = NULL;
 }
-static RtCoreString* rt_core_short_string_cache[257] = {0};
+static _Atomic(RtCoreString*) rt_core_short_string_cache[257];
 static atomic_flag rt_core_short_string_cache_lock = ATOMIC_FLAG_INIT;
 static _Atomic uint32_t rt_core_transient_array_scope_next_id = 1;
 static _Thread_local uint32_t rt_core_transient_array_scope_id = 0;
@@ -5362,18 +5362,21 @@ int64_t rt_string_new(const uint8_t* bytes, uint64_t len) {
     if (len > 1) return rt_string_new_uncached(bytes, len);
 
     size_t index = len == 0 ? 0 : (size_t)bytes[0] + 1;
-    while (atomic_flag_test_and_set_explicit(&rt_core_short_string_cache_lock, memory_order_acquire)) { }
-    RtCoreString* cached = rt_core_short_string_cache[index];
+    RtCoreString* cached = atomic_load_explicit(&rt_core_short_string_cache[index], memory_order_acquire);
     if (!cached) {
-        int64_t value = rt_string_new_uncached_persistent(bytes, len);
-        cached = rt_core_as_string(value);
-        if (cached) {
-            /* process-wide shared: never freeable */
-            cached->reserved |= RT_CORE_STRING_FLAG_SHARED;
-            rt_core_short_string_cache[index] = cached;
+        while (atomic_flag_test_and_set_explicit(&rt_core_short_string_cache_lock, memory_order_acquire)) { }
+        cached = atomic_load_explicit(&rt_core_short_string_cache[index], memory_order_relaxed);
+        if (!cached) {
+            int64_t value = rt_string_new_uncached_persistent(bytes, len);
+            cached = rt_core_as_string(value);
+            if (cached) {
+                /* process-wide shared: never freeable */
+                cached->reserved |= RT_CORE_STRING_FLAG_SHARED;
+                atomic_store_explicit(&rt_core_short_string_cache[index], cached, memory_order_release);
+            }
         }
+        atomic_flag_clear_explicit(&rt_core_short_string_cache_lock, memory_order_release);
     }
-    atomic_flag_clear_explicit(&rt_core_short_string_cache_lock, memory_order_release);
     return cached
         ? (int64_t)(((uint64_t)(uintptr_t)cached) | RT_VALUE_TAG_HEAP)
         : rt_core_nil();
@@ -5686,12 +5689,20 @@ int64_t rt_string_builder_new(void) {
 
 int64_t rt_string_builder_push(int64_t handle, int64_t string) {
     RtStringBuilder* builder = rt_string_builder_from_handle(handle);
+    if (!builder) return 0;
+    const char* src_data = NULL;
+    size_t src_len = 0;
     RtCoreString* value = rt_core_as_string_or_data(string);
-    if (!builder || !value) return 0;
-    if (value->len == 0) return 1;
-    if (value->len > SIZE_MAX - builder->len) return 0;
+    if (value) {
+        src_data = (const char*)value->data;
+        src_len = (size_t)value->len;
+    } else if (!rt_text_view_abi(string, &src_data, &src_len) || !src_data) {
+        return 0;
+    }
+    if (src_len == 0) return 1;
+    if (src_len > SIZE_MAX - builder->len) return 0;
 
-    size_t required = builder->len + (size_t)value->len;
+    size_t required = builder->len + src_len;
     if (required > builder->cap) {
         size_t next_cap = builder->cap == 0 ? 64 : builder->cap;
         while (next_cap < required) {
@@ -5706,7 +5717,7 @@ int64_t rt_string_builder_push(int64_t handle, int64_t string) {
         builder->data = next;
         builder->cap = next_cap;
     }
-    memcpy(builder->data + builder->len, value->data, (size_t)value->len);
+    memcpy(builder->data + builder->len, src_data, src_len);
     builder->len = required;
     return 1;
 }
@@ -7038,7 +7049,11 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
         if (finish < 0) finish = 0;
         if (finish > len) finish = len;
         int64_t count = 0;
-        for (int64_t i = begin; (step > 0) ? i < finish : i > finish; i += step) count++;
+        if (step > 0) {
+            if (begin < finish) count = (finish - begin - 1) / step + 1;
+        } else {
+            if (begin > finish) count = (begin - finish - 1) / (-step) + 1;
+        }
         SplArray* result = (array->flags & RT_CORE_ARRAY_FLAG_BYTES)
             ? rt_byte_array_new((uint64_t)count)
             : ((array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)
@@ -7048,11 +7063,30 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
                     : rt_array_new(count)));
         RtCoreArray* out = rt_core_as_array((int64_t)(uintptr_t)result);
         if (!out) return rt_core_nil();
-        for (int64_t i = begin; (step > 0) ? i < finish : i > finish; i += step) {
-            if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-                ((uint8_t*)out->data)[out->len++] = ((uint8_t*)array->data)[i];
+        if (count > 0) {
+            if (step == 1) {
+                if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+                    memcpy(out->data, ((const uint8_t*)array->data) + begin, (size_t)count);
+                } else {
+                    memcpy(out->data, ((const int64_t*)array->data) + begin, (size_t)count * sizeof(int64_t));
+                }
+                out->len = count;
+            } else if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+                uint8_t* dst = (uint8_t*)out->data;
+                const uint8_t* src = (const uint8_t*)array->data;
+                int64_t k = 0;
+                for (int64_t i = begin; (step > 0) ? i < finish : i > finish; i += step) {
+                    dst[k++] = src[i];
+                }
+                out->len = k;
             } else {
-                ((int64_t*)out->data)[out->len++] = ((int64_t*)array->data)[i];
+                int64_t* dst = (int64_t*)out->data;
+                const int64_t* src = (const int64_t*)array->data;
+                int64_t k = 0;
+                for (int64_t i = begin; (step > 0) ? i < finish : i > finish; i += step) {
+                    dst[k++] = src[i];
+                }
+                out->len = k;
             }
         }
         return (int64_t)(uintptr_t)result;
@@ -7082,7 +7116,7 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
         uint64_t cp_count = 0;
         for (int64_t i = begin; i < finish; i += stride) cp_count++;
         uint64_t b = ascii ? (uint64_t)begin : spl_text_cp_to_byte(sd, s->len, (uint64_t)begin);
-        uint64_t bend = ascii ? (uint64_t)finish : spl_text_cp_to_byte(sd, s->len, (uint64_t)finish);
+        uint64_t bend = ascii ? (uint64_t)finish : (b + spl_text_cp_to_byte(sd + b, s->len - b, (uint64_t)(finish - begin)));
         if (ascii) {
             out_len = cp_count;
         } else {
@@ -7112,8 +7146,10 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
         return rt_core_string_publish_or_nil(out);
     }
     if (!ascii) {
-        begin = (int64_t)spl_text_cp_to_byte(sd, s->len, (uint64_t)begin);
-        finish = (int64_t)spl_text_cp_to_byte(sd, s->len, (uint64_t)finish);
+        uint64_t b_byte = spl_text_cp_to_byte(sd, s->len, (uint64_t)begin);
+        uint64_t f_byte = b_byte + spl_text_cp_to_byte(sd + b_byte, s->len - b_byte, (uint64_t)(finish - begin));
+        begin = (int64_t)b_byte;
+        finish = (int64_t)f_byte;
         len = byte_len;
     }
     /* UTF-8 slice audit, stage 1 (COUNTING ONLY, default off). This range is
@@ -8840,55 +8876,240 @@ static int rt_sort_cmp(int64_t a, int64_t b) {
  * of this file already handles element-at-a-time. */
 static int rt_sorted_byte_cmp(const void* lhs, const void* rhs);
 static int rt_sorted_u64_cmp(const void* lhs, const void* rhs);
+
+/* Stable O(n log n) bottom-up merge sort on raw doubles. Uses `!(a > b)` so
+ * equal values preserve order and NaN compares Equal (matching rt_sort_cmp and
+ * rt_sorted_value_cmp without heap-boxing any RtCoreFloat). */
+static void rt_merge_sort_f64(double* data, size_t n) {
+    if (n < 2) return;
+    if (n <= 32) {
+        for (size_t i = 1; i < n; i++) {
+            double key = data[i];
+            size_t j = i;
+            while (j > 0 && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+    double* scratch = (double*)rt_observed_malloc_v1(n * sizeof(double));
+    if (!scratch) {
+        for (size_t i = 1; i < n; i++) {
+            double key = data[i];
+            size_t j = i;
+            while (j > 0 && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+    /* Insertion-sort runs of width 16 first for better cache locality. */
+    const size_t run = 16;
+    for (size_t start = 0; start < n; start += run) {
+        size_t end = start + run < n ? start + run : n;
+        for (size_t i = start + 1; i < end; i++) {
+            double key = data[i];
+            size_t j = i;
+            while (j > start && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+    }
+    double* src = data;
+    double* dst = scratch;
+    for (size_t width = run; width < n; ) {
+        for (size_t left = 0; left < n; ) {
+            size_t middle = left + (width < n - left ? width : n - left);
+            size_t right = middle + (width < n - middle ? width : n - middle);
+            size_t i = left;
+            size_t j = middle;
+            size_t out = left;
+            while (i < middle && j < right) {
+                dst[out++] = !(src[i] > src[j]) ? src[i++] : src[j++];
+            }
+            while (i < middle) dst[out++] = src[i++];
+            while (j < right) dst[out++] = src[j++];
+            left = right;
+        }
+        double* next = src;
+        src = dst;
+        dst = next;
+        if (width >= n - width) break;
+        width *= 2;
+    }
+    if (src != data) memcpy(data, src, n * sizeof(double));
+    free(scratch);
+}
+
+/* Fast path when every element is a tagged immediate integer (low 3 bits == 0):
+ * signed int64_t order equals untagged (v >> 3) order, eliminating O(n log n)
+ * indirect comparator calls and tag-dispatch checks. */
+static void rt_merge_sort_tagged_ints(int64_t* data, size_t n) {
+    if (n <= 32) {
+        for (size_t i = 1; i < n; i++) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j > 0 && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+    int64_t* scratch = (int64_t*)rt_observed_malloc_v1(n * sizeof(int64_t));
+    if (!scratch) {
+        for (size_t i = 1; i < n; i++) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j > 0 && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+    const size_t run = 16;
+    for (size_t start = 0; start < n; start += run) {
+        size_t end = start + run < n ? start + run : n;
+        for (size_t i = start + 1; i < end; i++) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j > start && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+    }
+    int64_t* src = data;
+    int64_t* dst = scratch;
+    for (size_t width = run; width < n; ) {
+        for (size_t left = 0; left < n; ) {
+            size_t middle = left + (width < n - left ? width : n - left);
+            size_t right = middle + (width < n - middle ? width : n - middle);
+            size_t i = left;
+            size_t j = middle;
+            size_t out = left;
+            while (i < middle && j < right) {
+                dst[out++] = src[i] <= src[j] ? src[i++] : src[j++];
+            }
+            while (i < middle) dst[out++] = src[i++];
+            while (j < right) dst[out++] = src[j++];
+            left = right;
+        }
+        int64_t* next = src;
+        src = dst;
+        dst = next;
+        if (width >= n - width) break;
+        width *= 2;
+    }
+    if (src != data) memcpy(data, src, n * sizeof(int64_t));
+    free(scratch);
+}
+
+/* Stable O(n log n) bottom-up merge sort on tagged i64 slots with comparator. */
+static void rt_merge_sort_i64(int64_t* data, size_t n, int (*cmp)(int64_t, int64_t)) {
+    if (n < 2) return;
+    /* Both rt_sort_cmp and rt_sorted_value_cmp compare two tagged ints by
+     * signed value; check in one branchless OR-reduction pass. */
+    uint64_t tag_or = 0;
+    for (size_t k = 0; k < n; k++) {
+        tag_or |= (uint64_t)data[k];
+    }
+    if ((tag_or & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
+        rt_merge_sort_tagged_ints(data, n);
+        return;
+    }
+    if (n <= 32) {
+        for (size_t i = 1; i < n; i++) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j > 0 && cmp(data[j - 1], key) > 0) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+    int64_t* scratch = (int64_t*)rt_observed_malloc_v1(n * sizeof(int64_t));
+    if (!scratch) {
+        for (size_t i = 1; i < n; i++) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j > 0 && cmp(data[j - 1], key) > 0) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+    const size_t run = 16;
+    for (size_t start = 0; start < n; start += run) {
+        size_t end = start + run < n ? start + run : n;
+        for (size_t i = start + 1; i < end; i++) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j > start && cmp(data[j - 1], key) > 0) {
+                data[j] = data[j - 1];
+                j--;
+            }
+            data[j] = key;
+        }
+    }
+    int64_t* src = data;
+    int64_t* dst = scratch;
+    for (size_t width = run; width < n; ) {
+        for (size_t left = 0; left < n; ) {
+            size_t middle = left + (width < n - left ? width : n - left);
+            size_t right = middle + (width < n - middle ? width : n - middle);
+            size_t i = left;
+            size_t j = middle;
+            size_t out = left;
+            while (i < middle && j < right) {
+                dst[out++] = cmp(src[i], src[j]) <= 0 ? src[i++] : src[j++];
+            }
+            while (i < middle) dst[out++] = src[i++];
+            while (j < right) dst[out++] = src[j++];
+            left = right;
+        }
+        int64_t* next = src;
+        src = dst;
+        dst = next;
+        if (width >= n - width) break;
+        width *= 2;
+    }
+    if (src != data) memcpy(data, src, n * sizeof(int64_t));
+    free(scratch);
+}
+
 int64_t rt_sort(int64_t receiver) {
-    SplArray* arr = rt_core_as_array(receiver) ? (SplArray*)(uintptr_t)receiver : NULL;
-    if (!arr) rt_refuse_non_array_sort_receiver();
-    int64_t n = rt_array_len(arr);
-    if (n < 0) n = 0;
+    RtCoreArray* packed = rt_core_as_array(receiver);
+    if (!packed) rt_refuse_non_array_sort_receiver();
+    int64_t n = packed->len;
     if (n < 2) return receiver;
-    RtCoreArray* packed = rt_core_array_ptr(arr);
-    if (packed && (packed->flags & RT_CORE_ARRAY_FLAG_BYTES)) {
-        /* Raw slots, sorted in place like rt_array_sorted: the buffer + set
-         * path below re-decoded a raw byte that is a multiple of 8 as tagged
-         * (56 -> 7) and compared raw bytes as tagged words. Equal integers
-         * are indistinguishable, so qsort's instability is unobservable. */
+    if (packed->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         qsort(packed->data, (size_t)n, sizeof(uint8_t), rt_sorted_byte_cmp);
         return receiver;
     }
-    if (packed && (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) {
-        /* The stable insertion sort below, on the raw doubles: rt_sort_cmp of
-         * two floats is `>`, and a NaN pair compares Equal. */
-        double* values = (double*)packed->data;
-        for (int64_t i = 1; i < n; i++) {
-            double key = values[i];
-            int64_t j = i - 1;
-            while (j >= 0 && values[j] > key) {
-                values[j + 1] = values[j];
-                j--;
-            }
-            values[j + 1] = key;
-        }
+    if (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        rt_merge_sort_f64((double*)packed->data, (size_t)n);
         return receiver;
     }
-    if (packed && (packed->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) {
+    if (packed->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
         qsort(packed->data, (size_t)n, sizeof(uint64_t), rt_sorted_u64_cmp);
         return receiver;
     }
-    int64_t* buf = (int64_t*)rt_observed_malloc_v1((size_t)n * sizeof(int64_t));
-    if (!buf) return receiver;
-    for (int64_t i = 0; i < n; i++) buf[i] = rt_array_get(arr, i);
-    for (int64_t i = 1; i < n; i++) {
-        int64_t key = buf[i];
-        int64_t j = i - 1;
-        /* strict `> 0` keeps equal elements in original order = stable */
-        while (j >= 0 && rt_sort_cmp(buf[j], key) > 0) {
-            buf[j + 1] = buf[j];
-            j--;
-        }
-        buf[j + 1] = key;
-    }
-    for (int64_t i = 0; i < n; i++) rt_array_set(arr, i, buf[i]);
-    free(buf);
+    rt_merge_sort_i64((int64_t*)packed->data, (size_t)n, rt_sort_cmp);
     return receiver;
 }
 
@@ -8978,8 +9199,11 @@ int64_t rt_array_sorted(int64_t receiver) {
         qsort(array->data, n, sizeof(uint8_t), rt_sorted_byte_cmp);
         return (int64_t)(uintptr_t)copy;
     }
-    int is_f64 = (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
-    if (!is_f64 && (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) {
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        rt_merge_sort_f64((double*)array->data, n);
+        return (int64_t)(uintptr_t)copy;
+    }
+    if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
         qsort(array->data, n, sizeof(uint64_t), rt_sorted_u64_cmp);
         return (int64_t)(uintptr_t)copy;
     }
@@ -8987,49 +9211,7 @@ int64_t rt_array_sorted(int64_t receiver) {
         rt_array_free(copy);
         return rt_core_nil();
     }
-    /* Packed f64 runs the same merge over scratch boxes of its doubles (the
-     * second half of the buffer), so the order -- NaN and signed zeros
-     * included -- is the boxed array's; the doubles are written back below. */
-    int64_t* scratch = (int64_t*)rt_observed_malloc_v1(n * sizeof(int64_t) * (is_f64 ? 2 : 1));
-    if (!scratch) {
-        rt_array_free(copy);
-        return rt_core_nil();
-    }
-    int64_t* data = (int64_t*)array->data;
-    if (is_f64) {
-        data = scratch + n;
-        for (size_t i = 0; i < n; i++) data[i] = rt_value_float(((const double*)array->data)[i]);
-    }
-    int64_t* src = data;
-    int64_t* dst = scratch;
-    for (size_t width = 1; width < n; ) {
-        for (size_t left = 0; left < n; ) {
-            size_t middle = left + (width < n - left ? width : n - left);
-            size_t right = middle + (width < n - middle ? width : n - middle);
-            size_t i = left;
-            size_t j = middle;
-            size_t out = left;
-            while (i < middle && j < right) {
-                dst[out++] = rt_sorted_value_cmp(src[i], src[j]) <= 0 ? src[i++] : src[j++];
-            }
-            while (i < middle) dst[out++] = src[i++];
-            while (j < right) dst[out++] = src[j++];
-            left = right;
-        }
-        int64_t* next = src;
-        src = dst;
-        dst = next;
-        if (width >= n - width) break;
-        width *= 2;
-    }
-    if (src != data) memcpy(data, src, n * sizeof(int64_t));
-    if (is_f64) {
-        for (size_t i = 0; i < n; i++) {
-            ((double*)array->data)[i] = rt_core_as_float(data[i]);
-            spl_core_scratch_float_release(data[i]);
-        }
-    }
-    free(scratch);
+    rt_merge_sort_i64((int64_t*)array->data, n, rt_sorted_value_cmp);
     return (int64_t)(uintptr_t)copy;
 }
 
@@ -10763,13 +10945,21 @@ static SplArray* rt_core_zero_array_alloc(int64_t len, int floating) {
     if (len < 0) len = 0;
     SplArray* array = rt_array_new(len);
     if (!array) return NULL;
-    for (int64_t i = 0; i < len; i++) {
-        int64_t zero = floating ? rt_value_float(0.0) : rt_value_int(0);
-        if (!rt_array_push(array, zero)) {
-            rt_array_free(array);
-            return NULL;
-        }
+    RtCoreArray* core = rt_core_array_ptr(array);
+    if (!core) {
+        rt_array_free(array);
+        return NULL;
     }
+    if (!floating) {
+        /* rt_array_new zero-fills via calloc and rt_value_int(0) == 0. */
+        core->len = len;
+        return array;
+    }
+    int64_t* items = (int64_t*)core->data;
+    for (int64_t i = 0; i < len; i++) {
+        items[i] = rt_value_float(0.0);
+    }
+    core->len = len;
     return array;
 }
 
@@ -12545,15 +12735,20 @@ int8_t rt_array_set_text(SplArray* a, int64_t idx, int64_t val) {
     return rt_array_set(a, idx, val);
 }
 
+static int8_t rt_core_array_reserve_ptr(RtCoreArray* array, int64_t min_cap);
+
 int8_t rt_array_push(SplArray* a, int64_t val) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 0;
     double f64_val = 0.0;
-    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) f64_val = spl_core_f64_store_arg(val);
-    if (!rt_core_array_reserve(a, array->len + 1)) return 0;
-    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+    uint8_t flags = array->flags;
+    if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) f64_val = spl_core_f64_store_arg(val);
+    if (array->len >= array->cap) {
+        if (!rt_core_array_reserve_ptr(array, array->len + 1)) return 0;
+    }
+    if (flags & RT_CORE_ARRAY_FLAG_BYTES) {
         ((uint8_t*)array->data)[array->len++] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
-    } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+    } else if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[array->len++] = f64_val;
     } else {
         ((int64_t*)array->data)[array->len++] = val;
@@ -12603,12 +12798,16 @@ int64_t rt_range(int64_t start, int64_t end) {
     }
     SplArray* result = rt_array_new((int64_t)len);
     if (!result) return rt_core_nil();
-    for (int64_t value = start; value < end; value++) {
-        if (!rt_array_push(result, rt_value_int(value))) {
-            rt_array_free(result);
-            return rt_core_nil();
-        }
+    RtCoreArray* core = rt_core_array_ptr(result);
+    if (!core) {
+        rt_array_free(result);
+        return rt_core_nil();
     }
+    int64_t* items = (int64_t*)core->data;
+    for (uint64_t i = 0; i < len; i++) {
+        items[i] = rt_value_int(start + (int64_t)i);
+    }
+    core->len = (int64_t)len;
     return (int64_t)(uintptr_t)result;
 }
 
@@ -12617,11 +12816,13 @@ int64_t rt_range(int64_t start, int64_t end) {
  * returns the concatenated value. Other receiver kinds fail closed to nil. */
 int64_t rt_push(int64_t receiver, int64_t value) {
     SplArray* array = (SplArray*)(uintptr_t)receiver;
-    RtCoreArray* core = rt_core_array_ptr(array);
+    RtCoreArray* core = rt_core_array_ptr_hot(array);
     if (core) {
         /* Decode first: a trapped store must not have grown the array. */
         if (core->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) (void)spl_core_f64_store_arg(value);
-        if (!rt_core_array_reserve(array, core->len + 1)) return rt_core_nil();
+        if (core->len >= core->cap) {
+            if (!rt_core_array_reserve_ptr(core, core->len + 1)) return rt_core_nil();
+        }
         spl_core_store_element(core, core->len, value);
         core->len++;
         return receiver;
@@ -12807,6 +13008,11 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
         if (left->len > 0) memcpy(out->data, left->data, (size_t)left->len * sizeof(uint64_t));
         if (right->len > 0) {
             memcpy((uint64_t*)out->data + left->len, right->data, (size_t)right->len * sizeof(uint64_t));
+        }
+    } else if (!left_bytes && !right_bytes) {
+        if (left->len > 0) memcpy(out->data, left->data, (size_t)left->len * sizeof(int64_t));
+        if (right->len > 0) {
+            memcpy((int64_t*)out->data + left->len, right->data, (size_t)right->len * sizeof(int64_t));
         }
     } else {
         int64_t* items = (int64_t*)out->data;
@@ -13292,8 +13498,7 @@ int8_t rt_array_set_len_known_text(int64_t header_ptr, int64_t len) {
     return rt_array_set_len_known(header_ptr, len);
 }
 
-static int8_t rt_core_array_reserve(SplArray* a, int64_t min_cap) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+static int8_t rt_core_array_reserve_ptr(RtCoreArray* array, int64_t min_cap) {
     if (!array) return 0;
     if (!rt_core_array_capacity_valid(min_cap, array->flags)) return 0;
     if (array->cap >= min_cap) return 1;
@@ -13307,15 +13512,18 @@ static int8_t rt_core_array_reserve(SplArray* a, int64_t min_cap) {
     int64_t old_bytes = core_aux_array_data_bytes(array);
     void* data = rt_observed_realloc_v1(array->data, (size_t)new_cap * elem_size);
     if (!data) {
-        array->len = 0;
-        array->cap = 0;
-        core_aux_note_array(-old_bytes); /* cap 0: later free counts 0 */
+        /* C realloc leaves array->data untouched on failure; preserve len/cap/aux accounting. */
         return 0;
     }
     array->data = data;
     array->cap = new_cap;
     core_aux_note_array(core_aux_array_data_bytes(array) - old_bytes);
     return 1;
+}
+
+static int8_t rt_core_array_reserve(SplArray* a, int64_t min_cap) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    return rt_core_array_reserve_ptr(array, min_cap);
 }
 
 int64_t rt_bytes_u8_at(SplArray* a, int64_t idx) {
@@ -15409,14 +15617,20 @@ static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth) {
     int u64 = (a->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     int f64 = (a->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     for (int64_t i = 0; i < a->len; i++) {
-        /* Packed f64 hashes each element as the float box it stands for, so
-         * the key meets an equal boxed array in the same bucket. */
-        int64_t boxed = f64 ? rt_value_float(((const double*)a->data)[i]) : 0;
-        uint64_t element = bytes ? rt_core_dict_int_hash((uint64_t)((uint8_t*)a->data)[i])
-            : f64 ? rt_core_dict_element_hash(boxed, depth)
-            : u64 ? rt_core_dict_int_hash(((uint64_t*)a->data)[i])
-            : rt_core_dict_element_hash(((int64_t*)a->data)[i], depth);
-        if (f64) spl_core_scratch_float_release(boxed);
+        uint64_t element;
+        if (bytes) {
+            element = rt_core_dict_int_hash((uint64_t)((uint8_t*)a->data)[i]);
+        } else if (f64) {
+            double dv = ((const double*)a->data)[i];
+            if (dv == 0.0) dv = 0.0;
+            uint64_t dbits = 0;
+            memcpy(&dbits, &dv, sizeof(dbits));
+            element = rt_core_dict_mix(dbits);
+        } else if (u64) {
+            element = rt_core_dict_int_hash(((uint64_t*)a->data)[i]);
+        } else {
+            element = rt_core_dict_element_hash(((int64_t*)a->data)[i], depth);
+        }
         h = (h * 1099511628211ULL) ^ element;
     }
     return h;
@@ -15492,11 +15706,21 @@ static void rt_core_dict_resize(RtCoreDict* d, int64_t new_cap) {
     else d->read_backing++;
     d->entries = fresh;
     d->cap = new_cap;
-    d->len = 0;
+    d->len = live;
     d->tombstones = 0;
+    int64_t mask = new_cap - 1;
     for (int64_t r = 0; r < live; r++) {
-        RtCoreDictEntry* e = &old[order[r]];
-        core_dict_put_seq(d, e->key, e->value, r);
+        RtCoreDictEntry* old_e = &old[order[r]];
+        /* Keys in `old` are already canonical, unique, and carry cached hashes. */
+        int64_t idx = (int64_t)(old_e->hash & (uint64_t)mask);
+        while (fresh[idx].occupied != 0) {
+            idx = (idx + 1) & mask;
+        }
+        fresh[idx].key = old_e->key;
+        fresh[idx].value = old_e->value;
+        fresh[idx].hash = old_e->hash;
+        fresh[idx].seq = r;
+        fresh[idx].occupied = 1;
     }
     d->next_seq = live;
     free(order);
@@ -15608,11 +15832,17 @@ static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed) {
 }
 
 int64_t rt_dict_new(int64_t cap_hint) {
-    (void)cap_hint;
     RtCoreDict* d = (RtCoreDict*)rt_observed_calloc_v1(1, sizeof(RtCoreDict));
     if (!d) return rt_core_nil();
     d->kind = RT_VALUE_HEAP_DICT;
-    d->cap = RT_CORE_DICT_INIT_CAP;
+    int64_t init_cap = RT_CORE_DICT_INIT_CAP;
+    if (cap_hint > 0) {
+        int64_t capped_hint = cap_hint > (1LL << 25) ? (1LL << 25) : cap_hint;
+        while (init_cap * 7 < capped_hint * 10 && init_cap < (1LL << 26)) {
+            init_cap *= 2;
+        }
+    }
+    d->cap = init_cap;
     d->len = 0;
     d->tombstones = 0;
     d->entries = (RtCoreDictEntry*)rt_observed_calloc_v1((size_t)d->cap, sizeof(RtCoreDictEntry));
@@ -15646,9 +15876,8 @@ int64_t rt_dict_get(int64_t dict, int64_t key) {
 
 int64_t rt_dict_get_i64_raw(int64_t dict, int64_t key) {
     RtCoreDict* d = rt_core_as_dict(dict);
-    int64_t runtime_key = rt_value_int(key);
-    if (!rt_core_dict_has(d, runtime_key)) return 0;
-    return rt_core_dict_lookup(d, runtime_key);
+    RtCoreDictEntry* e = rt_core_dict_find(d, rt_value_int(key));
+    return e ? e->value : 0;
 }
 
 int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value) {
@@ -15885,7 +16114,12 @@ int64_t rt_dict_keys(int64_t dict) {
     if (!arr) return rt_core_nil();
     int64_t n = 0;
     int64_t* slots = core_dict_ordered_slots(d, &n);
-    for (int64_t i = 0; i < n; i++) rt_array_push(arr, d->entries[slots[i]].key);
+    RtCoreArray* out = rt_core_array_ptr(arr);
+    if (out && n > 0) {
+        int64_t* items = (int64_t*)out->data;
+        for (int64_t i = 0; i < n; i++) items[i] = d->entries[slots[i]].key;
+        out->len = n;
+    }
     free(slots);
     return (int64_t)(uintptr_t)arr;
 }
@@ -15897,7 +16131,12 @@ int64_t rt_dict_values(int64_t dict) {
     if (!arr) return rt_core_nil();
     int64_t n = 0;
     int64_t* slots = core_dict_ordered_slots(d, &n);
-    for (int64_t i = 0; i < n; i++) rt_array_push(arr, d->entries[slots[i]].value);
+    RtCoreArray* out = rt_core_array_ptr(arr);
+    if (out && n > 0) {
+        int64_t* items = (int64_t*)out->data;
+        for (int64_t i = 0; i < n; i++) items[i] = d->entries[slots[i]].value;
+        out->len = n;
+    }
     free(slots);
     return (int64_t)(uintptr_t)arr;
 }
@@ -15910,14 +16149,19 @@ int64_t rt_dict_entries(int64_t dict) {
     if (!arr) return rt_core_nil();
     int64_t n = 0;
     int64_t* slots = core_dict_ordered_slots(d, &n);
-    for (int64_t i = 0; i < n; i++) {
-        RtCoreDictEntry* e = &d->entries[slots[i]];
-        int64_t pair = rt_tuple_new(2);
-        if (pair != rt_core_nil()) {
-            rt_tuple_set(pair, 0, e->key);
-            rt_tuple_set(pair, 1, e->value);
+    RtCoreArray* out = rt_core_array_ptr(arr);
+    if (out && n > 0) {
+        int64_t* items = (int64_t*)out->data;
+        for (int64_t i = 0; i < n; i++) {
+            RtCoreDictEntry* e = &d->entries[slots[i]];
+            int64_t pair = rt_tuple_new(2);
+            if (pair != rt_core_nil()) {
+                rt_tuple_set(pair, 0, e->key);
+                rt_tuple_set(pair, 1, e->value);
+            }
+            items[i] = pair;
         }
-        rt_array_push(arr, pair);
+        out->len = n;
     }
     free(slots);
     return (int64_t)(uintptr_t)arr;

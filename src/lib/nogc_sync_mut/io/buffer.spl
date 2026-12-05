@@ -167,10 +167,14 @@ class BufferedReader with Read, Close:
         var remaining = size
         while remaining > 0:
             val chunk = self.read(remaining)?
-            if chunk.len() == 0:
+            val chunk_len = chunk.len()
+            if chunk_len == 0:
                 return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "buffered read_exact: got {result.len()} of {size} bytes", source: None))
-            result = result + chunk
-            remaining = remaining - chunk.len()
+            var ci = 0
+            while ci < chunk_len:
+                result.push(chunk[ci])
+                ci = ci + 1
+            remaining = remaining - chunk_len
         Ok(result)
 
     me read_all() -> Result<[u8], IoError>:
@@ -218,14 +222,18 @@ class BufferedReader with Read, Close:
             var i = self.pos
             while i < self.filled:
                 if self.buf[i] == 10:  # '\n'
-                    val segment = self.buf.slice(self.pos, i + 1)
-                    line = line + segment
+                    var k = self.pos
+                    while k <= i:
+                        line.push(self.buf[k])
+                        k = k + 1
                     self.pos = i + 1
                     return _line_text(line)
                 i = i + 1
             # No newline found, consume entire buffer
-            val segment = self.buf.slice(self.pos, self.filled)
-            line = line + segment
+            var k = self.pos
+            while k < self.filled:
+                line.push(self.buf[k])
+                k = k + 1
             self.pos = self.filled
         _line_text(line)
 
@@ -310,7 +318,7 @@ class BufferedWriter with Write, Close:
         if self.pos > 0:
             val data = self.buf.slice(0, self.pos)
             self.inner.write_all(data)?
-            self.buf = []
+            self.buf.clear()
             self.pos = 0
         Ok(())
 
@@ -325,16 +333,20 @@ class BufferedWriter with Write, Close:
         Returns:
             Result with bytes accepted
         """
+        val dlen = data.len()
         # If data is larger than buffer, flush and write directly
-        if data.len() >= self.buf_size:
+        if dlen >= self.buf_size:
             self.flush_buf()?
             return self.inner.write(data)
         # If data won't fit, flush first
-        if self.pos + data.len() > self.buf_size:
+        if self.pos + dlen > self.buf_size:
             self.flush_buf()?
-        self.buf = self.buf + data
-        self.pos = self.pos + data.len()
-        Ok(data.len())
+        var i = 0
+        while i < dlen:
+            self.buf.push(data[i])
+            i = i + 1
+        self.pos = self.pos + dlen
+        Ok(dlen)
 
     fn write_all(data: [u8]) -> Result<(), IoError>:
         """Write all bytes.
@@ -393,9 +405,10 @@ class BufferedWriter with Write, Close:
 # ============================================================================
 
 fn _sync_io_buffer_text_to_bytes(s: text) -> [u8]:
+    val n = s.byte_len()
     var out: [u8] = []
     var i = 0
-    while i < s.byte_len():
+    while i < n:
         out.push(s.byte_at(i))
         i = i + 1
     out
@@ -407,22 +420,33 @@ fn _line_text(line: [u8]) -> Result<text, IoError>:
         case Err(error): Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid UTF-8 at byte {error.byte_offset}", source: None))
 
 fn _bytes_to_text(bytes: [u8]) -> text:
-    var result = ""
+    val n = bytes.len()
+    if n == 0:
+        return ""
+    var sanitized: [u8] = []
     var i = 0
-    while i < bytes.len():
+    var has_high = false
+    while i < n:
         val b = bytes[i] as i64
-        if b == 10:
-            result = result + "\n"
-        elif b == 13:
-            result = result + "\r"
-        elif b == 9:
-            result = result + "\t"
-        elif b >= 128:
-            result = result + "?"
-        else:
-            result = result + char_from_code(b)
+        if b >= 128:
+            has_high = true
+            break
         i = i + 1
-    result
+    if not has_high:
+        match bytes_to_text_checked(bytes):
+            case Ok(value): return value
+            case Err(_): pass
+    i = 0
+    while i < n:
+        val b = bytes[i] as i64
+        if b >= 128:
+            sanitized.push(63u8)
+        else:
+            sanitized.push(bytes[i])
+        i = i + 1
+    match bytes_to_text_checked(sanitized):
+        case Ok(value): value
+        case Err(_): ""
 
 # ============================================================================
 # Exports
