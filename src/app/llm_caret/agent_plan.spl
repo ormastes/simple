@@ -1,4 +1,7 @@
 # LLM Caret - Agent/team planning helpers
+use std.common.contracts.orchestration.agent_cli_v1.{AgentCliCapabilityV1, AgentCliRequestV1, agent_cli_invocation_v1}
+
+val CHECKED_AGENT_PLAN_MODE_V1 = "agent_checked_cli_v1"
 
 struct AgentLaunchRequest:
     provider: text
@@ -15,6 +18,13 @@ struct AgentLaunchPlan:
     prompt: text
     argv: [text]
     summary: text
+
+# A plan whose argv came from the versioned CLI contract for an observed
+# executable, not from the legacy provider-guessing argv builder.
+struct CheckedAgentLaunchPlanV1:
+    plan: AgentLaunchPlan
+    capability: AgentCliCapabilityV1
+    output_format: text
 
 struct AgentReviewRequest:
     reviewer: text
@@ -83,6 +93,13 @@ fn _base_argv(provider: text, prompt: text, model: text, session_id: text, extra
 
 pub fn agent_plan_launch_error_v1(plan: AgentLaunchPlan) -> text:
     if plan.provider == "team": return "team_plan_not_executable"
+    # Only build_checked_agent_launch_plan_v1 produces this mode; its argv is
+    # the versioned adapter's, never a legacy guess.
+    if plan.mode == CHECKED_AGENT_PLAN_MODE_V1:
+        if plan.provider != "codex" and plan.provider != "claude" and plan.provider != "kimi":
+            return "provider_adapter_required:" + plan.provider
+        if plan.argv.len() == 0: return "provider_adapter_required:" + plan.provider
+        return ""
     if (plan.provider != "" and plan.provider != "claude" and plan.provider != "claude_cli" and
             plan.provider != "codex" and plan.provider != "agy" and plan.provider != "agy_cli"):
         return "provider_adapter_required:" + plan.provider
@@ -109,6 +126,28 @@ pub fn build_agent_launch_plan(req: AgentLaunchRequest) -> AgentLaunchPlan:
         argv: _base_argv(provider, prompt, req.model, req.session_id, req.extra_args),
         summary: "agent:" + req.agent_md_path
     )
+
+fn _checked_cli_provider(provider: text) -> text:
+    if provider == "" or provider == "claude" or provider == "claude_cli": return "claude"
+    if provider == "codex": return "codex"
+    if provider == "kimi" or provider == "kimi_cli": return "kimi"
+    ""
+
+# Plan an agent launch through the versioned CLI adapter. The capability must
+# match the requested provider; caller extra args are refused because they
+# could override the adapter's output contract or option termination.
+pub fn build_checked_agent_launch_plan_v1(req: AgentLaunchRequest, capability: AgentCliCapabilityV1,
+        mode: text) -> Result<CheckedAgentLaunchPlanV1, text>:
+    val provider = _checked_cli_provider(req.provider)
+    if provider == "": return Err("provider_adapter_required:" + req.provider)
+    if provider != capability.provider: return Err("agent-cli-provider-mismatch")
+    if req.extra_args.len() != 0: return Err("agent-cli-extra-args-unsupported")
+    val prompt = _agent_prompt(req)
+    val request = AgentCliRequestV1(mode: mode, prompt: prompt, model: req.model, resume_id: req.session_id)
+    val invocation = agent_cli_invocation_v1(capability, request)?
+    val plan = AgentLaunchPlan(provider: provider, mode: CHECKED_AGENT_PLAN_MODE_V1, prompt: prompt,
+        argv: invocation.argv, summary: "agent:" + req.agent_md_path)
+    Ok(CheckedAgentLaunchPlanV1(plan: plan, capability: capability, output_format: invocation.output_format))
 
 pub fn build_agent_capability_launch_plan(req: AgentLaunchRequest, caps: AgentCapabilitySet) -> AgentLaunchPlan:
     val provider = _provider_or_default(req.provider)
@@ -243,4 +282,5 @@ pub fn build_codex_goal_plan(objective: text, context: text) -> AgentLaunchPlan:
 
 export AgentLaunchRequest, AgentLaunchPlan, AgentReviewRequest, AgentFileChangeSet, AgentFileFingerprint, AgentCapabilitySet, AgentTeamMessage
 export agent_plan_launch_error_v1
+export CheckedAgentLaunchPlanV1, build_checked_agent_launch_plan_v1
 export build_agent_launch_plan, build_agent_capability_launch_plan, build_agent_team_plan, build_agent_team_interaction_plan, build_btw_side_interaction_plan, build_low_agent_review_plan, build_agent_change_review_plan, track_agent_file_changes, build_claude_advisor_plan, build_codex_goal_plan

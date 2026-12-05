@@ -1,0 +1,37 @@
+use app.llm_caret.agent_plan.{AgentLaunchRequest, AgentCapabilitySet, build_agent_launch_plan, build_agent_capability_launch_plan, build_checked_agent_launch_plan_v1, agent_plan_launch_error_v1}
+use std.common.contracts.orchestration.agent_cli_v1.agent_cli_capability_v1
+
+pub fn legacy_provider_refusal_checks():
+    val caps = AgentCapabilitySet(agent_paths: [], skill_paths: [], mcp_servers: [], plugins: [])
+    var req = AgentLaunchRequest(provider: "", agent_md_path: "agent.md", skill_path: "skill.md",
+        task_desc: "review input", model: "", session_id: "", extra_args: [])
+    for provider in ["gemini", "gemini_cli", "kimi", "kimi_cli", "opencode_cli", "unknown"]:
+        req.provider = provider
+        val plan = build_agent_launch_plan(req)
+        assert(plan.provider == provider)
+        assert(plan.argv.len() == 0)
+        assert(agent_plan_launch_error_v1(plan) == "provider_adapter_required:" + provider)
+        val capability_plan = build_agent_capability_launch_plan(req, caps)
+        assert(capability_plan.argv.len() == 0)
+        assert(agent_plan_launch_error_v1(capability_plan) == "provider_adapter_required:" + provider)
+    for provider in ["", "claude", "claude_cli", "codex"]:
+        req.provider = provider
+        val plan = build_agent_launch_plan(req)
+        assert(agent_plan_launch_error_v1(plan) == "")
+        if provider == "codex":
+            assert(plan.argv == ["exec", plan.prompt])
+        else:
+            assert(plan.argv == ["-p", plan.prompt, "--output-format", "json"])
+    req.provider = "team"
+    assert(agent_plan_launch_error_v1(build_agent_launch_plan(req)) == "team_plan_not_executable")
+    # The refusal targets guessed legacy argv, not a version-checked adapter.
+    req.provider = "kimi_cli"
+    val capability = agent_cli_capability_v1("kimi", "2.5.0", "a".repeat(64)).unwrap()
+    val checked = build_checked_agent_launch_plan_v1(req, capability, "noninteractive").unwrap()
+    assert(agent_plan_launch_error_v1(checked.plan) == "")
+    assert(checked.plan.argv == ["--output-format", "stream-json", "--prompt=" + checked.plan.prompt])
+
+fn main() -> i64:
+    legacy_provider_refusal_checks()
+    print "legacy unsupported providers refused; checked adapter preserved"
+    0
