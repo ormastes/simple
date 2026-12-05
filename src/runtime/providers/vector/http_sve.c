@@ -1,4 +1,5 @@
 #include "bitmap_kernel_private.h"
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
 #include <arm_sve.h>
 /* Predicates cover candidate starts, not the full input for CRLF. The shifted
  * LF load therefore never activates a lane beyond the borrowed input span. */
@@ -22,3 +23,8 @@ uint64_t simple_http_kernel(uint32_t op,const uint8_t *input,size_t bytes,
     }
     return iterations;
 }
+#elif defined(SIMPLE_VECTOR_LEVELLED)
+#error "http_sve.c requires an AArch64 SVE target"
+#else /* Syntax-check stub: the build compiles this TU only with -march=...+sve. */
+typedef int simple_http_sve_unused_tu_anchor;
+#endif

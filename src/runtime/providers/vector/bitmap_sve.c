@@ -1,10 +1,8 @@
 /* Scalable u32 bitmap operations shared by SVE and SVE2-required artifacts.
  * AND/OR need only SVE; compiling with +sve2 does not prove SVE2-only opcodes. */
 #include "bitmap_kernel_private.h"
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SVE)
 #include <arm_sve.h>
-#if !defined(__aarch64__) || !defined(__ARM_FEATURE_SVE)
-#error "bitmap_sve.c requires an AArch64 SVE target"
-#endif
 uint64_t simple_bitmap_kernel(uint32_t op, const uint32_t *left,
         const uint32_t *right, uint32_t *output, size_t words) {
     if(op!=SIMPLE_VECTOR_BITMAP_AND_U32 && op!=SIMPLE_VECTOR_BITMAP_OR_U32)
@@ -22,3 +20,8 @@ uint64_t simple_bitmap_kernel(uint32_t op, const uint32_t *left,
     }
     return iterations;
 }
+#elif defined(SIMPLE_VECTOR_LEVELLED)
+#error "bitmap_sve.c requires an AArch64 SVE target"
+#else /* Syntax-check stub: the build compiles this TU only with -march=...+sve. */
+typedef int simple_bitmap_sve_unused_tu_anchor;
+#endif

@@ -2,10 +2,8 @@
  * crosses the borrowed span: CRLF uses 64 candidate starts only with >=65
  * bytes remaining, so the shifted LF load is also entirely within bounds. */
 #include "bitmap_kernel_private.h"
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#if !defined(__x86_64__) || !(defined(__GNUC__) || defined(__clang__))
-#error "HTTP AVX512 kernel requires x86_64 GCC/Clang"
-#endif
 __attribute__((target("avx512f,avx512bw")))
 uint64_t simple_http_kernel(uint32_t op,const uint8_t *input,size_t bytes,
         uint8_t needle,int64_t *found) {
@@ -33,3 +31,8 @@ uint64_t simple_http_kernel(uint32_t op,const uint8_t *input,size_t bytes,
     } else return UINT64_MAX;
     return iterations;
 }
+#elif defined(SIMPLE_VECTOR_LEVELLED)
+#error "HTTP AVX512 kernel requires x86_64 GCC/Clang"
+#else /* Non-x86_64 syntax-check stub: the build compiles this TU only for x86_64. */
+typedef int simple_http_avx512_unused_tu_anchor;
+#endif
