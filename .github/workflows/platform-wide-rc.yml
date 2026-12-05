@@ -1,16 +1,21 @@
 name: Platform-Wide Cross-Compile RC
 
 # Build a platform-wide RC on a specific commit containing BOTH release and
-# debug `simple` compiler binaries + backend plugin dynamic libraries across
-# ALL GitHub Actions-available platforms:
-#   Linux cross (ubuntu-24.04-arm):
-#     linux-x86_64, linux-aarch64, linux-riscv64,
-#     windows-x86_64 (MinGW UCRT), windows-aarch64 (MinGW UCRT),
-#     freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
-#   macOS native/universal (macos-15):
-#     darwin-arm64, darwin-x86_64
-#   Windows MSVC native (windows-2025):
-#     windows-x86_64-msvc
+# debug `simple` compiler binaries + backend plugin dynamic libraries +
+# experimental SimpleOS images across ALL GitHub Actions-available platforms.
+#
+# Platform tier policy (config/ci_platform_tiers.sdn):
+#   Stable (CI-blocking):
+#     - linux-x86_64, linux-aarch64 (ubuntu-24.04-arm)
+#     - darwin-arm64 (macos-15)
+#     - windows-x86_64 (MinGW UCRT), windows-x86_64-msvc (windows-2025)
+#   Experimental (continue-on-error: true, never blocks stable publication):
+#     - darwin-x86_64 (macos-15)
+#     - windows-aarch64 (MinGW UCRT)
+#     - linux-riscv64 (ubuntu-24.04-arm)
+#     - freebsd-x86_64, freebsd-aarch64, freebsd-riscv64 (ubuntu-24.04-arm)
+#     - simpleos-x86_64 (ubuntu-24.04 QEMU kernel + disk image)
+#
 # Once published to GitHub Releases, optionally auto-triggers
 # `platform-wide-tools-rc.yml` to build and publish all Simple tool & MCP
 # binaries from the newly published `simple` RC binaries.
@@ -22,7 +27,7 @@ on:
         type: string
         default: ""
       platforms:
-        description: "all (11 GH-available platforms), cross (8 Linux/MinGW/FreeBSD), or comma-separated list"
+        description: "all (12 platforms: 5 stable + 7 experimental incl. simpleos-x86_64), stable (5 stable only), cross (8 Linux/MinGW/FreeBSD), or csv"
         type: string
         default: all
       variants:
@@ -89,6 +94,8 @@ jobs:
       cross_platforms_json: ${{ steps.plan.outputs.cross_platforms_json }}
       darwin_platforms_json: ${{ steps.plan.outputs.darwin_platforms_json }}
       win_msvc_enabled: ${{ steps.plan.outputs.win_msvc_enabled }}
+      simpleos_enabled: ${{ steps.plan.outputs.simpleos_enabled }}
+      tools_platforms_csv: ${{ steps.plan.outputs.tools_platforms_csv }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -112,10 +119,12 @@ jobs:
           sh scripts/release/cross-compile-platform-rc.shs --selftest
           sh scripts/release/native-platform-rc.shs --selftest
 
+          STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
-          ALL_DEFAULT="$CROSS_DEFAULT,darwin-arm64,darwin-x86_64,windows-x86_64-msvc"
+          ALL_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64,simpleos-x86_64"
           case "$INPUT_PLATFORMS" in
             ""|all) PLATFORMS_CSV="$ALL_DEFAULT" ;;
+            stable) PLATFORMS_CSV="$STABLE_DEFAULT" ;;
             cross) PLATFORMS_CSV="$CROSS_DEFAULT" ;;
             *) PLATFORMS_CSV="$INPUT_PLATFORMS" ;;
           esac
@@ -141,23 +150,31 @@ jobs:
 
           CROSS_LIST=""
           DARWIN_LIST=""
+          TOOLS_LIST=""
           WIN_MSVC="false"
+          SIMPLEOS="false"
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             case "$p" in
               darwin-arm64|darwin-x86_64)
                 sh scripts/release/native-platform-rc.shs \
                   --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
                 DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p"
+                TOOLS_LIST="${TOOLS_LIST:+$TOOLS_LIST,}$p"
                 ;;
               windows-x86_64-msvc)
                 sh scripts/release/native-platform-rc.shs \
                   --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
                 WIN_MSVC="true"
+                TOOLS_LIST="${TOOLS_LIST:+$TOOLS_LIST,}$p"
+                ;;
+              simpleos-x86_64)
+                SIMPLEOS="true"
                 ;;
               *)
                 sh scripts/release/cross-compile-platform-rc.shs \
                   --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
                 CROSS_LIST="${CROSS_LIST:+$CROSS_LIST,}$p"
+                TOOLS_LIST="${TOOLS_LIST:+$TOOLS_LIST,}$p"
                 ;;
             esac
           done
@@ -172,10 +189,12 @@ jobs:
           echo "cross_platforms_json=$CROSS_JSON" >> "$GITHUB_OUTPUT"
           echo "darwin_platforms_json=$DARWIN_JSON" >> "$GITHUB_OUTPUT"
           echo "win_msvc_enabled=$WIN_MSVC" >> "$GITHUB_OUTPUT"
+          echo "simpleos_enabled=$SIMPLEOS" >> "$GITHUB_OUTPUT"
+          echo "tools_platforms_csv=$TOOLS_LIST" >> "$GITHUB_OUTPUT"
           echo "Target commit: $TARGET_COMMIT"
           echo "Platforms: $PLATFORMS_CSV"
           echo "Variants: $VARIANTS_CSV"
-          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | WinMSVC: $WIN_MSVC"
+          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS"
 
   host-compiler:
     name: Prepare host compiler (linux-aarch64)
@@ -217,6 +236,12 @@ jobs:
             platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-host-v2-linux-aarch64-
             platform-rc-host-v1-linux-aarch64-
+      - name: Prune stale worker peak records from restored cache
+        if: inputs.build_host_from_commit != false
+        run: |
+          if [ -d build/platform-rc/host-cache ]; then
+            find build/platform-rc/host-cache -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Download qualified linux-aarch64 RC producer
         id: producer
         env:
@@ -318,6 +343,9 @@ jobs:
     if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.host-compiler.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
+    # Stable (blocking): linux-x86_64, linux-aarch64, windows-x86_64.
+    # Experimental (continue-on-error): linux-riscv64, windows-aarch64, freebsd-*.
+    continue-on-error: ${{ !(matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
     strategy:
       fail-fast: false
       matrix:
@@ -437,6 +465,11 @@ jobs:
             platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-
             platform-rc-cross-v1-${{ matrix.platform }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" ]; then
+            find "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Cross-compile simple binary (${{ matrix.variant }}) and backend dynlibs
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -501,6 +534,8 @@ jobs:
     if: needs.resolve.outputs.darwin_platforms_json != '[]'
     runs-on: macos-15
     timeout-minutes: 340
+    # Stable (blocking): darwin-arm64. Experimental (continue-on-error): darwin-x86_64.
+    continue-on-error: ${{ matrix.platform != 'darwin-arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -574,6 +609,11 @@ jobs:
           restore-keys: |
             platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" ]; then
+            find "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Build macOS simple binary (${{ matrix.variant }}) and backend dynlibs
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -744,6 +784,11 @@ jobs:
           restore-keys: |
             platform-rc-winmsvc-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-winmsvc-v1-${{ matrix.variant }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-rc/cache-windows-x86_64-msvc-${{ matrix.variant }}" ]; then
+            find "build/platform-rc/cache-windows-x86_64-msvc-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Build Windows MSVC simple binary (${{ matrix.variant }}) and backend dynlibs
         env:
           VARIANT: ${{ matrix.variant }}
@@ -788,9 +833,92 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  simpleos-build:
+    name: Experimental SimpleOS x86_64 (kernel + disk images)
+    needs: resolve
+    if: needs.resolve.outputs.simpleos_enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable RC publication.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Cache Rust build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/compiler_rust/target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: simpleos-rust-bootstrap-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
+          restore-keys: |
+            simpleos-rust-bootstrap-
+      - name: Install QEMU + LLVM toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            qemu-system-x86 llvm mtools dosfstools ovmf grub-efi-amd64-bin binutils libunwind-dev
+      - name: Build and deploy admitted pure-Simple host CLI
+        env:
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: "1"
+          BOOTSTRAP_STAGE2_TEST_DELEGATE: "1"
+          SIMPLE_MCDC_OFF_WAIVER_REASON: "interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
+          SIMPLE_MCDC_OFF_WAIVER_REVIEWER: "ormastes"
+          SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID: "owner-interim-2026-09-26-delegated-seed"
+          SIMPLE_MCDC_OFF_WAIVER_VERSION: "1"
+        run: sh scripts/bootstrap/prepare-simpleos-ci-host.shs
+      - name: Build SimpleOS x86_64 kernel and images (--full)
+        timeout-minutes: 60
+        run: sh scripts/check-simpleos-bootstrap-qemu.shs --full
+      - name: Stage SimpleOS experimental artifact & receipt
+        shell: bash
+        env:
+          TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+        run: |
+          set -euo pipefail
+          out="build/platform-rc/out-simpleos-x86_64-release"
+          mkdir -p "$out/os"
+          test -s build/os/simpleos_x86_64.elf
+          shopt -s nullglob
+          images=(build/os/*.img.zst)
+          test "${#images[@]}" -gt 0
+          cp build/os/simpleos_x86_64.elf "$out/os/"
+          cp "${images[@]}" "$out/os/"
+          ksha=$(sha256sum "$out/os/simpleos_x86_64.elf" | awk '{print $1}')
+          cat > "$out/receipt.sdn" <<EOF
+          schema: simple-simpleos-rc-receipt-v1
+          source_revision: $TARGET_COMMIT
+          platform: simpleos-x86_64
+          target_triple: x86_64-unknown-simpleos
+          tier: experimental
+          overall_status: ok
+          kernel_artifact: simpleos_x86_64.elf
+          kernel_sha256: $ksha
+          image_count: ${#images[@]}
+          EOF
+          cat "$out/receipt.sdn"
+      - name: Upload SimpleOS experimental artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-simpleos-x86_64-release
+          path: |
+            build/platform-rc/out-simpleos-x86_64-release/os
+            build/platform-rc/out-simpleos-x86_64-release/receipt.sdn
+          retention-days: 14
+          if-no-files-found: warn
+
   publish:
     name: Package & publish platform-wide RC
-    needs: [resolve, cross-build, darwin-build, windows-msvc-build]
+    needs: [resolve, cross-build, darwin-build, windows-msvc-build, simpleos-build]
     if: always() && needs.resolve.result == 'success' && inputs.publish != false
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
@@ -843,16 +971,49 @@ jobs:
           VERSION=$(printf '%s\n' "$TAG" | sed 's/^rc-//')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Package platform release+debug SPKs and backend archives
+      - name: Package platform release+debug SPKs, backend archives, and experimental SimpleOS image
         env:
           VERSION: ${{ steps.tag.outputs.version }}
           PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
           VARIANTS_CSV: ${{ needs.resolve.outputs.variants_csv }}
         run: |
           set -euo pipefail
-          echo "| platform | release | debug | dynlibs | packages |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          tier_of() {
+            case "$1" in
+              linux-x86_64|linux-aarch64|darwin-arm64|windows-x86_64|windows-x86_64-msvc) echo "stable" ;;
+              *) echo "experimental" ;;
+            esac
+          }
+          echo "| platform | tier | release | debug | dynlibs | packages |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            tier=$(tier_of "$platform")
+            if [ "$platform" = "simpleos-x86_64" ]; then
+              odir="build/platform-rc/in/platform-rc-simpleos-x86_64-release"
+              [ -f "$odir/receipt.sdn" ] || odir="build/platform-rc/in/platform-rc-simpleos-x86_64"
+              if [ -f "$odir/receipt.sdn" ] && [ -s "$odir/os/simpleos_x86_64.elf" ]; then
+                ostatus=$(sed -n 's/^overall_status: //p' "$odir/receipt.sdn" | tail -1)
+                if [ "$ostatus" = "ok" ]; then
+                  ospkg="simple-os-${VERSION}-simpleos-x86_64"
+                  rm -rf "$ospkg" && mkdir -p "$ospkg"
+                  cp LICENSE THIRD_PARTY_NOTICES.md "$ospkg/"
+                  cp "$odir/receipt.sdn" "$ospkg/"
+                  cp "$odir/os/"* "$ospkg/"
+                  bash scripts/check_release_payload.shs --dir "$ospkg"
+                  tar czf "${ospkg}.tar.gz" "$ospkg"
+                  bash scripts/check_release_payload.shs --tar "${ospkg}.tar.gz"
+                  sh scripts/release/phase-schema.shs validate-asset-name "${ospkg}.tar.gz"
+                  sha256sum "${ospkg}.tar.gz" > "${ospkg}.tar.gz.sha256"
+                  echo "| $platform | $tier | ok | n/a | n/a | ${ospkg}.tar.gz |" >> "$GITHUB_STEP_SUMMARY"
+                else
+                  echo "| $platform | $tier | ${ostatus:-failed} | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              else
+                echo "| $platform | $tier | missing | n/a | n/a | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              continue
+            fi
+
             exe=""
             case "$platform" in windows-*) exe=".exe" ;; esac
             rel_cell="skipped"
@@ -910,7 +1071,7 @@ jobs:
               fi
             fi
 
-            echo "| $platform | $rel_cell | $dbg_cell | $dyn_cell | ${pkg_cell:-not packaged} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| $platform | $tier | $rel_cell | $dbg_cell | $dyn_cell | ${pkg_cell:-not packaged} |" >> "$GITHUB_STEP_SUMMARY"
           done
       - name: Qualify platform-wide RC manifest
         id: policy
@@ -940,32 +1101,53 @@ jobs:
         run: |
           set -euo pipefail
           assets="build/platform-rc/platform-wide-rc-manifest.sdn"
-          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256; do
+          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256 simple-os-*.tar.gz simple-os-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
+          cat > build/platform-rc/release-notes.md <<EOF
+          # $TAG (Platform-Wide RC: $VARIANTS_CSV)
+
+          Built from exact commit \`$TARGET_COMMIT\`.
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          Tier policy: \`config/ci_platform_tiers.sdn\`
+
+          ## Stable Platforms (Tier 1, CI-blocking)
+          - \`linux-x86_64\`, \`linux-aarch64\`
+          - \`darwin-arm64\` (macOS ARM)
+          - \`windows-x86_64\` (MinGW UCRT), \`windows-x86_64-msvc\` (MSVC)
+
+          ## Experimental Binaries (Tier 2, non-blocking)
+          - \`darwin-x86_64\` (macOS Intel)
+          - \`windows-aarch64\` (Windows ARM64)
+          - \`linux-riscv64\`
+          - \`freebsd-x86_64\`, \`freebsd-aarch64\`, \`freebsd-riscv64\`
+          - \`simpleos-x86_64\` (SimpleOS kernel + disk images, when included)
+
+          See \`platform-wide-rc-manifest.sdn\` for per-platform qualification status, tier, and SHA-256 digests.
+          EOF
           # shellcheck disable=SC2086
           gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
             --title "$TAG (platform-wide RC: $VARIANTS_CSV)" \
-            --notes "Platform-wide RC (variants: $VARIANTS_CSV; simple compiler binaries + backend dynlibs across GitHub-available platforms) from exact commit $TARGET_COMMIT. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --notes-file build/platform-rc/release-notes.md \
             $assets
       - name: Dispatch Platform-Wide Tools & MCP RC workflow
-        if: steps.policy.outcome == 'success' && inputs.trigger_tools_rc != false
+        if: steps.policy.outcome == 'success' && inputs.trigger_tools_rc != false && needs.resolve.outputs.tools_platforms_csv != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
           TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
-          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          TOOLS_PLATFORMS_CSV: ${{ needs.resolve.outputs.tools_platforms_csv }}
           DISPATCH_REF: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          echo "Triggering Platform-Wide Tools & MCP RC for simple RC $TAG (commit $TARGET_COMMIT)"
+          echo "Triggering Platform-Wide Tools & MCP RC for simple RC $TAG (commit $TARGET_COMMIT; platforms=$TOOLS_PLATFORMS_CSV)"
           gh workflow run platform-wide-tools-rc.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref "$DISPATCH_REF" \
             -f "simple_rc_tag=$TAG" \
             -f "commit=$TARGET_COMMIT" \
-            -f "platforms=$PLATFORMS_CSV" \
+            -f "platforms=$TOOLS_PLATFORMS_CSV" \
             -f "tools=all" \
             -f "variant=release" \
             -f "publish=true"

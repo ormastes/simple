@@ -70,40 +70,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux platforms
+          # Linux platforms (Stable: linux-x86_64, linux-aarch64)
           - os: ubuntu-latest
             platform: linux-x86_64
           # Native arm64 runner: builds the phase-1 compiler on the target
           # instead of a cross seed that cannot satisfy release.
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
-            experimental: true
 
-          # macOS platforms
+          # macOS platforms (Stable: darwin-arm64; Experimental: darwin-x86_64)
           - os: macos-latest
             platform: darwin-arm64
           - os: macos-15-intel  # Intel Mac (until Aug 2027)
             platform: darwin-x86_64
+            experimental: true
 
-          # FreeBSD (uses Linux binary via Linuxulator)
+          # FreeBSD (Experimental)
           - os: ubuntu-latest
             platform: freebsd-x86
             cross_compile: true
+            experimental: true
 
-          # Windows platforms
+          # Windows platforms (Stable: windows-x86_64; Experimental: windows-aarch64)
           - os: windows-latest
             platform: windows-x86_64
           - os: windows-latest
             platform: windows-aarch64
             cross_compile: true
+            experimental: true
 
     runs-on: ${{ matrix.os }}
-    # Beta support contract (doc/07_guide/infra/software_release.md): the only
-    # channel-blocking row is Linux x86_64. macOS is Tier 2 (visible, not
-    # blocking); FreeBSD is blocked; aarch64/riscv64 are experimental; and the
-    # cross/freebsd legs build bootstrap-only seeds that refuse release by
-    # design. Keep those rows visible without letting them hold the release.
-    continue-on-error: ${{ matrix.cross_compile == true || matrix.experimental == true || contains(matrix.platform, 'freebsd') || startsWith(matrix.os, 'macos') }}
+    # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
+    # Stable (CI-blocking): linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64.
+    # Experimental (continue-on-error: true): darwin-x86_64, windows-aarch64,
+    # freebsd-*, linux-riscv64, and simpleos-x86_64.
+    continue-on-error: ${{ matrix.cross_compile == true || matrix.experimental == true || contains(matrix.platform, 'freebsd') }}
     # Windows x86_64 C toolchain authority (same pin as windows-build.yml):
     # src/compiler_rust/lib/build.rs refuses cl.exe for the MSVC target.
     env:
@@ -1476,11 +1477,13 @@ jobs:
           retention-days: 90
 
   simpleos-build:
-    name: SimpleOS x86_64 Kernel Build
+    name: SimpleOS x86_64 Kernel Build (Experimental)
     needs: check-version
     if: needs.check-version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    # Experimental tier (config/ci_platform_tiers.sdn): never blocks stable release.
+    continue-on-error: true
 
     steps:
       - name: Checkout
@@ -1544,7 +1547,8 @@ jobs:
     # Ref gate: publishing is TAG-ONLY. Without this, a workflow_dispatch run on a
     # branch leaves VERSION=${GITHUB_REF#refs/tags/v} unsubstituted (it stays
     # "refs/heads/main") and the job publishes a garbage "vrefs/heads/main" release.
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-bootstrap.result == 'success' && needs.build-installers.result == 'success' && needs.simpleos-build.result == 'success' && needs.whole-tests.result == 'success'
+    # SimpleOS is experimental (config/ci_platform_tiers.sdn) and does not block release.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-bootstrap.result == 'success' && needs.build-installers.result == 'success' && needs.whole-tests.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1616,17 +1620,21 @@ jobs:
 
           ### Bootstrap Packages (Runtime + Source)
 
-          Choose the package for your platform:
+          #### Stable Platforms (Tier 1)
 
           - **Linux x86_64**: \`simple-bootstrap-${VERSION}-linux-x86_64.spk\` ✅
           - **Linux ARM64**: \`simple-bootstrap-${VERSION}-linux-aarch64.spk\` ✅
-          - **Linux RISC-V**: \`simple-bootstrap-${VERSION}-linux-riscv64.spk\` ✅
           - **macOS ARM64** (Apple Silicon): \`simple-bootstrap-${VERSION}-darwin-arm64.spk\` ✅
-          - **macOS x86_64** (Intel): \`simple-bootstrap-${VERSION}-darwin-x86_64.spk\` ✅
-          - **FreeBSD x86_64**: \`simple-bootstrap-${VERSION}-freebsd-x86_64.spk\` ✅
           - **Windows x86_64**: \`simple-bootstrap-${VERSION}-windows-x86_64.spk\` ✅
-          - **Windows ARM64**: \`simple-bootstrap-${VERSION}-windows-aarch64.spk\` ✅
-          Platforms marked with ✅ include pre-built binaries.
+
+          #### Experimental Binaries (Tier 2, Best-Effort)
+
+          - **macOS x86_64** (Intel, experimental): \`simple-bootstrap-${VERSION}-darwin-x86_64.spk\`
+          - **Windows ARM64** (experimental): \`simple-bootstrap-${VERSION}-windows-aarch64.spk\`
+          - **Linux RISC-V** (experimental): \`simple-bootstrap-${VERSION}-linux-riscv64.spk\`
+          - **FreeBSD x86_64** (experimental): \`simple-bootstrap-${VERSION}-freebsd-x86_64.spk\`
+          - **SimpleOS x86_64** (experimental kernel + disk images): \`simpleos-${VERSION}-x86_64.tar.gz\`
+          Platforms marked with ✅ are stable release-blocking platforms (see \`config/ci_platform_tiers.sdn\`).
 
           ### Native Installation Packages
 
