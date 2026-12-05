@@ -509,6 +509,16 @@ separators or `..` and equal comparisons are rejected without publishing.
   the 1x tip (0.86 x 675/64 = 580.5/64) lost half a step and one pixel went
   9 levels off (disclosure_triangle_tile_seam_4x_chrome159_spec,
   disclosure_chevron_aa_1x).
+- Catalog regression bisect (2026-12-05): the #14272 merge `33244e81645`
+  (perf commit `b19e17a4d3c`) took overview/forms-media/animation off 0.00;
+  #14324 fixed the aliasing hunks but overview kept 16 px (1x) / 140 px (4x),
+  hidden by the gate's 2-decimal %. Cause: alias-free copies use
+  `Style.copy_from`, which skipped the nine `resolved_*_milli`/`_q20` and
+  `used_face_units` fields, so `_xnode_kern_pair`'s copy kerned from -1 and
+  `<a>working anchor</a>.` grew 100 -> 135 px. Any new field on `Style` must be
+  added to `copy_from` (style_copy_from_resolved_metrics_spec). To bisect a
+  page, `--simple-only` with saved Chrome refs and compare PPM md5 / px with
+  `pixel_diff.spl --ref-viewport-rows <H*K> --pair`, not the gate %.
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 
