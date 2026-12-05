@@ -179,7 +179,8 @@ fn releases_type_annotated_locals() {
 }
 
 /// Todo 878 negatives: an annotated local that escapes, is aliased or
-/// stored keeps today's behaviour, as does an element type mismatch.
+/// stored keeps today's behaviour, as do an element type mismatch, an
+/// optional slot and a moved (handed-over) source.
 #[test]
 fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        val a: [i64] = [i, i]\n        acc = acc + ident(a)[0]\n");
@@ -187,6 +188,11 @@ fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
     keeps("", "        val a: [i64] = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
     keeps("", "        val a: [f64] = [1.5, 2.5]\n        acc = acc + a.len()\n");
+    keeps("", "        val a: [i64]? = [i, i]\n        acc = acc + 1\n");
+    keeps("", "        val a: [u32] = [i, i]\n        acc = acc + a.len()\n");
+    // A dead `var` source hands its buffer over (no copy): lowering stores
+    // no fresh register, so neither binding is released.
+    keeps("", "        var q = [i, i]\n        val a: [i64] = q\n        acc = acc + a[0]\n");
 }
 
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
