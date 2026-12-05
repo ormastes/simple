@@ -88,8 +88,9 @@ use app.cli.file_worker_pool_refusal.{file_worker_pool_refusal_v1, file_worker_p
     file_worker_pool_live_unit_hir_budget_kb_v1, file_worker_pool_live_unit_mir_budget_kb_v1}
 use app.cli.shard_mem_clamp.{shard_default_threads, shard_parse_worker_budget_kb_for_v1, shard_host_worker_budget_kb,
     shard_live_threads_selected_v1}
-use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limits_cache_reset_v1}
-use app.cli.shard_mem_clamp.{build_memory_reserve_kib, build_memory_start_gate_v1, shard_tree_headroom_kib_v1}
+use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limits_cache_reset_v1, host_limit_mem_reserve_free_kib}
+use app.cli.shard_mem_clamp.{build_memory_reserve_kib, build_memory_start_gate_v1, shard_tree_headroom_kib_v1,
+    build_memory_start_admits_without_total_probe_v1}
 use std.common.crypto.sha256.{sha256_text}
 use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_mem_available_kb, shard_mem_available_kb_from_field,
@@ -629,6 +630,91 @@ pub fn native_build_cache_dir_base_for_v1(args: [text], env_cache_dir: text) -> 
             return a.substring(12)
         i = i + 1
     env_cache_dir.trim()
+
+fn _native_build_default_inprocess_worker_v1(_args: [text]) -> i64:
+    -1
+
+var _native_build_inprocess_worker_registered_v1: bool = false
+var _native_build_inprocess_worker_v1: fn([text]) -> i64 = _native_build_default_inprocess_worker_v1
+
+pub fn native_build_register_inprocess_worker_v1(runner: fn([text]) -> i64):
+    _native_build_inprocess_worker_v1 = runner
+    _native_build_inprocess_worker_registered_v1 = true
+
+var _native_build_preclosure_warm_valid_v1: bool = false
+var _native_build_preclosure_warm_state_v1: NativeBuildWarmReceiptState = NativeBuildWarmReceiptState(
+    eligible: false, hit: false, key: "", receipt_path: "",
+    candidate_path: "", artifact_path: "", artifact_digest: "",
+    collection_profile_digest: "", index_binding: "",
+    output_path: "", args: [], closure_count: 0, runtime_source_identity: "")
+var _native_build_preclosure_warm_bin_v1: text = ""
+var _native_build_preclosure_warm_policy_id_v1: text = ""
+var _native_build_preclosure_warm_args_key_v1: text = ""
+
+fn _native_build_args_handoff_key_v1(args: [text]) -> text:
+    var parts: [text] = [args.len().to_text(), ";"]
+    for arg in args:
+        parts.push(arg.len().to_text())
+        parts.push(":")
+        parts.push(arg)
+    parts.join("")
+
+pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
+    _native_build_preclosure_warm_valid_v1 = false
+    if (raw_args.contains("--refresh-source-authority") or
+            raw_args.contains("--clean") or
+            (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or
+            raw_args.contains("--group-manifest") or
+            (env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? "") != "" or
+            native_build_manifest_requested(raw_args)):
+        return -1
+    val request = match native_build_authority_request_v1(raw_args, false):
+        case Ok(value): value
+        case Err(_): return -1
+    if request.refresh:
+        return -1
+    val args = request.args
+    val simple_bin = match bootstrap_native_build_producer_binding(
+        cli_kernel_executable_path(), env_get("SIMPLE_BINARY") ?? "", env_get("SIMPLE_BIN") ?? ""):
+        case Ok(binary): binary
+        case Err(_): return -1
+    if not native_build_worker_binary_valid(simple_bin, file_exists(simple_bin)):
+        return -1
+    val old_simple_bin = native_build_env_saved_v1("SIMPLE_BINARY")
+    val old_simple_bin_short = native_build_env_saved_v1("SIMPLE_BIN")
+    val old_fe_dir = native_build_env_saved_v1("SIMPLE_FRONTEND_CACHE_DIR")
+    env_set("SIMPLE_BINARY", simple_bin)
+    env_set("SIMPLE_BIN", simple_bin)
+    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
+    if frontend_cache_dir != "":
+        env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend_cache_dir)
+    val policy = match environment_variant_policy_handoff_prepare_v1(args):
+        case Ok(value): value
+        case Err(_):
+            native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
+            native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
+            native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
+            return -1
+    val warm_receipt = native_build_warm_receipt_prepare(
+        args, simple_bin, policy.handoff.cache_identity, None)
+    if warm_receipt.hit:
+        val restored = native_build_warm_artifact_restore(warm_receipt)
+        if restored:
+            print "[native-build-warm] exact final artifact restored; worker skipped"
+            native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
+            native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
+            native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
+            return 0
+    if not warm_receipt.hit:
+        _native_build_preclosure_warm_valid_v1 = true
+        _native_build_preclosure_warm_state_v1 = warm_receipt
+        _native_build_preclosure_warm_bin_v1 = simple_bin
+        _native_build_preclosure_warm_policy_id_v1 = policy.handoff.cache_identity
+        _native_build_preclosure_warm_args_key_v1 = _native_build_args_handoff_key_v1(args)
+    native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
+    native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
+    native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
+    -1
 
 pub fn native_build_coordinator_cache_lease(args: [text]) -> Result<NativeCacheLease, text>:
     val requested = native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")
@@ -2886,7 +2972,11 @@ pub fn native_build_memory_admission_refusal_v1(args: [text]) -> text:
     if not native_build_memory_gate_applies_v1(env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "", shard_child,
             env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? "", env_get("SIMPLE_MIR_SHARD_LINK") ?? "", args):
         return ""
-    val (refusal, warning) = build_memory_start_gate_v1(shard_mem_available_kb(), build_memory_reserve_kib())
+    val avail_kib = shard_mem_available_kb()
+    if build_memory_start_admits_without_total_probe_v1(
+            avail_kib, env_get("SIMPLE_BUILD_MEMORY_RESERVE_BYTES") ?? "", host_limit_mem_reserve_free_kib(0)):
+        return ""
+    val (refusal, warning) = build_memory_start_gate_v1(avail_kib, build_memory_reserve_kib())
     if warning != "":
         eprint(warning)
     refusal
@@ -3021,7 +3111,9 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     val shard_child = (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
         (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
     native_build_coordinator_span_end_v1("route_config", route_config_start_ms)
-    if native_build_workarounds_refresh_needed_v1(env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "", shard_child):
+    val workarounds_needed = native_build_workarounds_refresh_needed_v1(env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "", shard_child) and
+        ((env_get("SIMPLE_WORKAROUND_REFRESH") ?? "") == "1" or dir_exists("doc/08_tracking/bug"))
+    if workarounds_needed:
         val refresh_start_ms = native_build_coordinator_span_start_v1()
         # The bug-DB/workaround index is an optional tool (slim core): run it
         # when an installed `check-dbs` provider exists, skip silently otherwise.
@@ -3160,12 +3252,24 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
     # Warm artifact receipts do not bind --input-manifest or the provider
     # bytes it declares. Always run the worker for dependency link builds.
+    val pre_warm_valid = _native_build_preclosure_warm_valid_v1
+    val pre_warm_state = _native_build_preclosure_warm_state_v1
+    val pre_warm_bin = _native_build_preclosure_warm_bin_v1
+    val pre_warm_policy = _native_build_preclosure_warm_policy_id_v1
+    val pre_warm_args_key = _native_build_preclosure_warm_args_key_v1
+    _native_build_preclosure_warm_valid_v1 = false
+    val pre_warm_matches = pre_warm_valid and coordinator_authority.is_none() and
+        pre_warm_bin == simple_bin and pre_warm_policy == policy.handoff.cache_identity and
+        pre_warm_args_key == _native_build_args_handoff_key_v1(args)
     val receipt_prepare_start_ms = native_build_coordinator_span_start_v1()
     val warm_receipt = if native_build_manifest_requested(args):
         NativeBuildWarmReceiptState(
             eligible: false, hit: false, key: "", receipt_path: "",
             candidate_path: "", artifact_path: "", artifact_digest: "",
-            output_path: "", args: [], closure_count: 0)
+            collection_profile_digest: "", index_binding: "",
+            output_path: "", args: [], closure_count: 0, runtime_source_identity: "")
+    elif pre_warm_matches:
+        pre_warm_state
     else:
         native_build_warm_receipt_prepare(
             args, simple_bin, policy.handoff.cache_identity, coordinator_authority)
@@ -3194,7 +3298,6 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # Warm the front-end cache in parallel BEFORE the real worker runs, so
     # its parse phase is all hits. SIMPLE_NATIVE_BUILD_WORKER is already 1
     # here, so the shard children pass the worker entrypoint guard.
-    val requested_parse_shards = native_build_parse_shard_count(args)
     # --refresh-source-authority replaced the authority above, so a request
     # prepublished (bootstrap_main) under the pre-refresh authority can no
     # longer admit. Drop it; this coordinator republishes after the refresh.
@@ -3226,7 +3329,11 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     val closure_files = native_build_closure_selected_count_v1()
     val small_closure_max = native_build_small_closure_max_v1(
         env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? "")
-    val shard_count = if presealed_mir_link: 0 else: native_build_shard_count_for_closure_v1(
+    val small_closure_skip_shards = not presealed_mir_link and
+        closure_files >= 1 and closure_files <= small_closure_max and
+        (env_get("SIMPLE_MIR_SELECTIVE") ?? "") != "1"
+    val requested_parse_shards = if small_closure_skip_shards: 0 else: native_build_parse_shard_count(args)
+    val shard_count = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_shard_count_for_closure_v1(
         requested_parse_shards, closure_files, small_closure_max)
     log_build_trace("coordinator:shards parse={shard_count} requested={requested_parse_shards} closure_files={closure_files}")
     # The request stays published for the HIR/MIR shard workers and the real
@@ -3235,7 +3342,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # all hits too. Runs AFTER the parse shards: each HIR child's own parse
     # phase is then pure cache hits. Skip when an upstream per-file worker pool
     # already lowered and sealed SIMPLE_MIR_SHARD_LINK.
-    var hir_shard_count = if presealed_mir_link: 0 else: native_build_shard_count_for_closure_v1(
+    var hir_shard_count = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_shard_count_for_closure_v1(
         native_build_hir_shard_count(args), closure_files, small_closure_max)
     # The HIR worker profile admits only a frozen entry closure. An ordinary
     # warm-up over a bulk (--entry without --entry-closure) build lowers HIR in
@@ -3300,9 +3407,9 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # nothing; any failed module blocks the final worker entirely.
     val old_mir_link = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
     val old_mir_export_dir = native_build_env_saved_v1("SIMPLE_MIR_SHARD_EXPORT_DIR")
-    val requested_mir_parallel = native_build_mir_shard_parallel(args, closure_files)
+    val requested_mir_parallel = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_mir_shard_parallel(args, closure_files)
     # A refusal (< 0) stays a refusal; only an admitted fan-out is clamped.
-    val mir_shard_parallel = if presealed_mir_link: 0 elif requested_mir_parallel < 0: requested_mir_parallel else: native_build_shard_count_for_closure_v1(requested_mir_parallel, closure_files, small_closure_max)
+    val mir_shard_parallel = if presealed_mir_link or small_closure_skip_shards: 0 elif requested_mir_parallel < 0: requested_mir_parallel else: native_build_shard_count_for_closure_v1(requested_mir_parallel, closure_files, small_closure_max)
     log_build_trace("coordinator:shards mir_parallel={mir_shard_parallel}")
     if mir_shard_parallel < 0:
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
@@ -3362,15 +3469,29 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         eprint "[native-build-trace] worker_spawn:start timeout_ms={native_build_timeout_ms(args)} args={worker_args.len()}"
     # ICE boundary: this process owns a run directory keyed by its pid and the
     # output path and exports it to the worker (SIMPLE_ICE_DIR). False, with
-    # nothing created, when the boundary is off.
+    # nothing created, when the boundary is off or the build runs in-process.
     val old_ice_skip_saved = native_build_env_saved_v1("SIMPLE_ICE_SKIP_MODULES")
     val old_ice_skip = old_ice_skip_saved ?? ""
-    val ice_owned = ice_boundary_claim_run(requested_output)
     val output_path = requested_output
+    var effective_output = output_path
     # Parse/HIR/MIR shard children exit before link by design; a missing -o
     # there is not a failure (it marked every successful parse shard FAILED).
     val shard_child_run = (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
         (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
+    val ice_env_mode = env_get("SIMPLE_ICE_BOUNDARY") ?? ""
+    val ice_env_default_or_off = ice_env_mode == "" or ice_env_mode == "off" or ice_env_mode == "0"
+    val ice_retries_env = env_get("SIMPLE_ICE_CRASH_RETRIES") ?? ""
+    val inproc_eligible = compiled_bootstrap_route and _native_build_inprocess_worker_registered_v1 and
+        closure_files >= 1 and closure_files <= small_closure_max and
+        shard_count == 0 and hir_shard_count == 0 and mir_shard_parallel == 0 and
+        not shard_child_run and ice_env_default_or_off and
+        (env_get("SIMPLE_ICE_DIR") ?? "") == "" and
+        (env_get("SIMPLE_COMPILE_FAIL_FAST") ?? "") != "1" and
+        (env_get("SIMPLE_ICE_INJECT_MODULE") ?? "") == "" and
+        (ice_retries_env == "" or ice_retries_env == "0") and
+        (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") != "1" and
+        (env_get("SIMPLE_NATIVE_FORCE_SUBPROCESS") ?? "") != "1"
+    val ice_owned = if inproc_eligible: false else: ice_boundary_claim_run(requested_output)
     val worker_timeout_ms = native_build_timeout_ms(args)
     var dll_init_attempt: i64 = 0
     val dll_init_max_retries: i64 = 2
@@ -3383,34 +3504,42 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     var code: i64 = 0
     var output_ok = false
     native_build_coordinator_span_end_v1("worker_launch_prepare", worker_launch_prepare_start_ms)
-    while true:
-        val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
-        val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
-            simple_bin, worker_args, worker_timeout_ms,
-            ice_crash_retry_budget(), attempt_stdout, attempt_stderr, attempt_code)
-        stdout = relaunch_stdout
-        stderr = relaunch_stderr
-        code_raw = relaunch_code
-        worker_code = native_build_normalize_exit_code(code_raw as i64)
-        # A re-launch stepped over a module the worker died in. The re-launched
-        # worker normally records it and fails, but a module that takes a codegen
-        # path the boundary does not bracket would be compiled silently: a build
-        # that needed a re-launch never passes, whatever the last worker reports.
-        ice_skip_now = env_get("SIMPLE_ICE_SKIP_MODULES") ?? ""
-        ice_relaunched = ice_skip_now != old_ice_skip
-        code = if ice_relaunched and worker_code == 0: 1 else: worker_code
-        output_ok = native_build_output_exists(
-            output_path, native_build_worker_success_receipt(output_path, stdout, stderr))
-        if not native_build_should_retry_dll_init_v1(code, shard_child_run, output_ok, dll_init_attempt, dll_init_max_retries):
-            break
-        val delay_ms = native_build_dll_init_retry_delay_ms_v1(dll_init_attempt)
-        dll_init_attempt = dll_init_attempt + 1
-        stderr_write("warning: native-build worker exited with code {code} (0xC0000142 STATUS_DLL_INIT_FAILED); retrying ({dll_init_attempt}/{dll_init_max_retries}) after {delay_ms}ms.\n")
-        if build_trace_enabled():
-            log_build_trace("coordinator:worker:dll_init_retry attempt={dll_init_attempt}/{dll_init_max_retries} delay_ms={delay_ms}")
-        sleep_ms(delay_ms)
-        if ice_owned:
-            ice_boundary_begin_run()
+    if inproc_eligible:
+        code = _native_build_inprocess_worker_v1(forwarded_args)
+        if output_path != "" and not file_exists(output_path) and not output_path.ends_with(".exe") and
+                file_exists(output_path + ".exe"):
+            effective_output = output_path + ".exe"
+        val out_present = effective_output != "" and file_exists(effective_output) and file_size_raw(effective_output) > 0
+        output_ok = native_build_output_exists(effective_output, code == 0 and out_present)
+    else:
+        while true:
+            val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
+            val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
+                simple_bin, worker_args, worker_timeout_ms,
+                ice_crash_retry_budget(), attempt_stdout, attempt_stderr, attempt_code)
+            stdout = relaunch_stdout
+            stderr = relaunch_stderr
+            code_raw = relaunch_code
+            worker_code = native_build_normalize_exit_code(code_raw as i64)
+            # A re-launch stepped over a module the worker died in. The re-launched
+            # worker normally records it and fails, but a module that takes a codegen
+            # path the boundary does not bracket would be compiled silently: a build
+            # that needed a re-launch never passes, whatever the last worker reports.
+            ice_skip_now = env_get("SIMPLE_ICE_SKIP_MODULES") ?? ""
+            ice_relaunched = ice_skip_now != old_ice_skip
+            code = if ice_relaunched and worker_code == 0: 1 else: worker_code
+            output_ok = native_build_output_exists(
+                output_path, native_build_worker_success_receipt(output_path, stdout, stderr))
+            if not native_build_should_retry_dll_init_v1(code, shard_child_run, output_ok, dll_init_attempt, dll_init_max_retries):
+                break
+            val delay_ms = native_build_dll_init_retry_delay_ms_v1(dll_init_attempt)
+            dll_init_attempt = dll_init_attempt + 1
+            stderr_write("warning: native-build worker exited with code {code} (0xC0000142 STATUS_DLL_INIT_FAILED); retrying ({dll_init_attempt}/{dll_init_max_retries}) after {delay_ms}ms.\n")
+            if build_trace_enabled():
+                log_build_trace("coordinator:worker:dll_init_retry attempt={dll_init_attempt}/{dll_init_max_retries} delay_ms={delay_ms}")
+            sleep_ms(delay_ms)
+            if ice_owned:
+                ice_boundary_begin_run()
     # A module still open in the breadcrumbs is where the worker died. Record
     # it while the run directory is still ours, then hand the directory back.
     var ice_dead_lines: [text] = []
@@ -3449,8 +3578,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     val strict_no_stub = (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") == "1"
     if native_build_strict_stub_violation(strict_no_stub, stdout, stderr):
         if output_ok:
-            file_delete(output_path)
-        native_build_record_postbuild_v1(false, output_path)
+            file_delete(effective_output)
+        native_build_record_postbuild_v1(false, effective_output)
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
         stderr_write("error: SIMPLE_NO_STUB_FALLBACK=1 rejected native-build output containing unresolved-symbol stub evidence.\n")
         stderr_write("  The worker reported success, but strict mode forbids publishing or caching a fabricated binary.\n")
@@ -3460,8 +3589,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         warm_receipt, stdout, code == 0, output_ok)
     native_build_coordinator_span_end_v1("warm_receipt_finish", receipt_finish_start_ms)
     native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
-    native_build_record_postbuild_v1(code == 0 and output_ok, output_path)
-    if native_build_missing_output_is_failure_v1(code, output_path, output_ok, shard_child_run):
+    native_build_record_postbuild_v1(code == 0 and output_ok, effective_output)
+    if native_build_missing_output_is_failure_v1(code, effective_output, output_ok, shard_child_run):
         # Parent-side belt-and-suspenders: never trust a bare exit code 0. If the
         # worker chain died in a way that still reports success (an early-exit
         # helper, a killed sibling, etc.) but left no output file, fail loudly

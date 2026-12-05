@@ -23,15 +23,24 @@ use app.startup.launch_metadata.{launch_metadata_for_native_build,
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.backend.runtime_compiler.{find_runtime_source_dir}
+use compiler.backend.runtime_object_cache_windows.{runtime_cached_file_sha256_v1}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
 use std.common.crypto.sha256.{sha256_text_native_or_empty}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow,
-    file_read_regular_no_follow_bounded}
+    file_modified_time, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.disk_admission.{disk_publish_admitted}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_enforce, disk_bound_cap_bytes, disk_bound_mark_used,
     disk_bound_forget}
-use std.nogc_sync_mut.io_runtime.{dir_list_optional, file_hash_sha256_or_empty, file_size_signed}
+use std.nogc_sync_mut.io_runtime.{dir_list_optional, file_hash_sha256_or_empty, file_size_raw,
+    file_size_signed, file_read_nullable, time_now_unix_micros}
 use std.scv.compile_snapshot.{
     scv_compile_snapshot_acquire_v1
 }
@@ -458,7 +467,8 @@ fn _warm_frontend_identity(
 ) -> (text, text):
     if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
         return ("", "")
-    val binary_digest = file_hash_sha256_or_shell(simple_bin)
+    val cached_bin_digest = runtime_cached_file_sha256_v1(_warm_cache_dir(args) + "/warm-artifact-v2", simple_bin)
+    val binary_digest = if _warm_valid_digest(cached_bin_digest): cached_bin_digest else: file_hash_sha256_or_shell(simple_bin)
     if not _warm_valid_digest(binary_digest):
         return ("", "")
     val scv_binding = _warm_scv_binding()
@@ -765,6 +775,185 @@ fn _warm_arg_value(args: [text], flag: text) -> text:
         i = i + 1
     result
 
+val _WARM_RT_SRC_STAT_SCHEMA_V1: text = "simple-warm-rt-src-stat-v1"
+val _WARM_RT_SRC_WIN_STAT_SCHEMA_V2: text = "simple-warm-rt-src-win-stat-v2"
+val _WARM_RT_SRC_RACY_MARGIN_NS_V1: i64 = 2000000000
+val _WARM_RT_SRC_WIN_RACY_MARGIN_S_V2: i64 = 3
+var _warm_rt_src_proc_memo_v1: Dict<text, text> = {}
+var _warm_rt_proc_root_v2: text = ""
+var _warm_rt_proc_ref_s_v2: i64 = 0
+var _warm_rt_proc_dig_v2: text = ""
+var _warm_rt_proc_paths_v2: [text] = []
+var _warm_rt_proc_sizes_v2: [i64] = []
+var _warm_rt_proc_mtimes_v2: [i64] = []
+
+fn _warm_rt_win_stat_line_v2(path: text) -> (text, i64):
+    if path == "":
+        return ("", 0)
+    val sz = file_size_raw(path)
+    if sz < 0:
+        return ("", 0)
+    val mt_s = file_modified_time(path)
+    if mt_s < 0:
+        return ("", 0)
+    ("{path}\t{sz}\t{mt_s}", mt_s)
+
+fn _warm_rt_win_proc_memo_store_v2(root: text, ref_s: i64, dig: text, paths: [text], sizes: [i64], mtimes: [i64]):
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return
+    _warm_rt_proc_root_v2 = root
+    _warm_rt_proc_ref_s_v2 = ref_s
+    _warm_rt_proc_dig_v2 = dig
+    _warm_rt_proc_paths_v2 = paths
+    _warm_rt_proc_sizes_v2 = sizes
+    _warm_rt_proc_mtimes_v2 = mtimes
+
+fn _warm_rt_win_stat_memo_try_v2(root: text, sorted_paths: [text], memo_path: text, ref_s: i64) -> (text, [text]):
+    if sorted_paths.len() == 0:
+        return ("", [])
+    if (_warm_rt_proc_root_v2 == root and _warm_rt_proc_ref_s_v2 > 0 and
+            _warm_valid_digest(_warm_rt_proc_dig_v2) and
+            _warm_rt_proc_paths_v2.len() == sorted_paths.len() and
+            _warm_rt_proc_sizes_v2.len() == sorted_paths.len() and
+            _warm_rt_proc_mtimes_v2.len() == sorted_paths.len()):
+        val p_hor = _warm_rt_proc_ref_s_v2 - _WARM_RT_SRC_WIN_RACY_MARGIN_S_V2
+        var pm = true
+        var pi = 0
+        while pi < sorted_paths.len():
+            val p = sorted_paths[pi]
+            val saved_mt = _warm_rt_proc_mtimes_v2[pi]
+            if (p != _warm_rt_proc_paths_v2[pi] or saved_mt < 0 or saved_mt >= p_hor or
+                    file_size_raw(p) != _warm_rt_proc_sizes_v2[pi] or
+                    file_modified_time(p) != saved_mt):
+                pm = false
+                break
+            pi = pi + 1
+        if pm:
+            return (_warm_rt_proc_dig_v2, [])
+    if memo_path != "":
+        val seal = (file_read_nullable(memo_path + ".sha256") ?? "").trim()
+        val body = file_read_nullable(memo_path) ?? ""
+        if _warm_valid_digest(seal) and body != "" and _warm_digest_text(body) == seal:
+            val lines = body.split("\n")
+            if lines.len() >= 5 + sorted_paths.len() and lines[0] == _WARM_RT_SRC_WIN_STAT_SCHEMA_V2 and lines[1] == root:
+                val d_ref = lines[2].to_i64() ?? 0
+                val d_dig = lines[3]
+                val d_cnt = lines[4].to_i64() ?? -1
+                val d_hor = d_ref - _WARM_RT_SRC_WIN_RACY_MARGIN_S_V2
+                if d_ref > 0 and d_cnt == sorted_paths.len() and _warm_valid_digest(d_dig):
+                    var hit_sizes: [i64] = []
+                    var hit_mtimes: [i64] = []
+                    var dm = true
+                    var di = 0
+                    while di < sorted_paths.len():
+                        val p = sorted_paths[di]
+                        val row = lines[5 + di]
+                        val first_tab = row.index_of("\t") ?? -1
+                        val last_tab = row.last_index_of("\t")
+                        if first_tab <= 0 or last_tab <= first_tab:
+                            dm = false
+                            break
+                        if row.substring(0, first_tab) != p:
+                            dm = false
+                            break
+                        val want_sz = row.substring(first_tab + 1, last_tab).to_i64() ?? -1
+                        val want_mt = row.substring(last_tab + 1).to_i64() ?? -1
+                        if (want_sz < 0 or want_mt < 0 or want_mt >= d_hor or
+                                file_size_raw(p) != want_sz or file_modified_time(p) != want_mt):
+                            dm = false
+                            break
+                        hit_sizes.push(want_sz)
+                        hit_mtimes.push(want_mt)
+                        di = di + 1
+                    if dm:
+                        _warm_rt_win_proc_memo_store_v2(root, d_ref, d_dig, sorted_paths, hit_sizes, hit_mtimes)
+                        return (d_dig, [])
+    var cur_rows: [text] = []
+    for p in sorted_paths:
+        val (sline, _mt_s) = _warm_rt_win_stat_line_v2(p)
+        if sline == "":
+            return ("", [])
+        cur_rows.push(sline)
+    ("", cur_rows)
+
+fn _warm_rt_stat_line_v1(path: text, buf: i64) -> (text, i64, i64):
+    if buf == 0 or path == "":
+        return ("", 0, 0)
+    val fd = file_open(path, 0)
+    if fd < 0:
+        return ("", 0, 0)
+    val st = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_snapshot_into_v1(fd as i64, buf)
+    file_close(fd)
+    if st != 0:
+        return ("", 0, 0)
+    val kind = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 9) as i64
+    if kind != 1:
+        return ("", 0, 0)
+    val dev = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 0) as i64
+    val ino_lo = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 1) as i64
+    val ino_hi = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 2) as i64
+    val sz = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 3) as i64
+    val mtime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 7) as i64
+    val ctime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 8) as i64
+    ("{path}\t{dev}\t{ino_lo}\t{ino_hi}\t{sz}\t{mtime}\t{ctime}", mtime, ctime)
+
+fn _warm_rt_stat_memo_try_v1(root: text, sorted_paths: [text], memo_path: text, stat_buf: i64, ref_ns: i64) -> (text, [text]):
+    if sorted_paths.len() == 0 or stat_buf == 0:
+        return ("", [])
+    var cur_rows: [text] = []
+    var cur_max_ns: i64 = 0
+    for p in sorted_paths:
+        val (sline, mt, ct) = _warm_rt_stat_line_v1(p, stat_buf)
+        if sline == "":
+            return ("", [])
+        cur_rows.push(sline)
+        if mt > cur_max_ns: cur_max_ns = mt
+        if ct > cur_max_ns: cur_max_ns = ct
+    if _warm_rt_src_proc_memo_v1.contains_key(root):
+        val proc_body = _warm_rt_src_proc_memo_v1[root]
+        val plines = proc_body.split("\n")
+        if plines.len() >= 5 + cur_rows.len():
+            val p_ref = plines[2].to_i64() ?? 0
+            val p_dig = plines[3]
+            val p_cnt = plines[4].to_i64() ?? -1
+            val p_hor = p_ref - _WARM_RT_SRC_RACY_MARGIN_NS_V1
+            if p_ref > 0 and p_cnt == cur_rows.len() and cur_max_ns < p_hor and _warm_valid_digest(p_dig):
+                var pm = true
+                var pi = 0
+                while pi < cur_rows.len():
+                    if plines[5 + pi] != cur_rows[pi]:
+                        pm = false
+                        break
+                    pi = pi + 1
+                if pm:
+                    return (p_dig, cur_rows)
+    if memo_path != "":
+        val seal = (file_read_nullable(memo_path + ".sha256") ?? "").trim()
+        val body = file_read_nullable(memo_path) ?? ""
+        if _warm_valid_digest(seal) and body != "" and _warm_digest_text(body) == seal:
+            val lines = body.split("\n")
+            if lines.len() >= 5 + sorted_paths.len() and lines[0] == _WARM_RT_SRC_STAT_SCHEMA_V1 and lines[1] == root:
+                val d_ref = lines[2].to_i64() ?? 0
+                val d_dig = lines[3]
+                val d_cnt = lines[4].to_i64() ?? -1
+                val d_hor = d_ref - _WARM_RT_SRC_RACY_MARGIN_NS_V1
+                if (d_ref > 0 and d_cnt == cur_rows.len() and cur_max_ns < d_hor and _warm_valid_digest(d_dig)):
+                    var dm = true
+                    var di = 0
+                    while di < cur_rows.len():
+                        if lines[5 + di] != cur_rows[di]:
+                            dm = false
+                            break
+                        di = di + 1
+                    if dm:
+                        var proc_rows: [text] = [_WARM_RT_SRC_STAT_SCHEMA_V1, root, "{d_ref}", d_dig, "{cur_rows.len()}"]
+                        for cr in cur_rows: proc_rows.push(cr)
+                        if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+                            _warm_rt_src_proc_memo_v1[root] = proc_rows.join("\n") + "\n"
+                        return (d_dig, cur_rows)
+    ("", cur_rows)
+
 fn _warm_runtime_source_identity_with_counters(
     args: [text], reader: WarmGenerationSnapshotReaderV1,
     counters: NativeBuildWarmReadCountersV1
@@ -799,28 +988,91 @@ fn _warm_runtime_source_identity_with_counters(
     # headers and include fragments, rather than only the chosen .c names.
     next_counters.runtime_dir_scans = next_counters.runtime_dir_scans + 1
     var pending = [root]
-    var rows: [text] = []
+    var reg_paths: [text] = []
     var directory_index = 0
     while directory_index < pending.len():
         val directory = pending[directory_index]
         val listed = dir_list_optional(directory)
-        if listed.is_none(): return ("", next_counters)
-        for entry in listed!:
-            if (not _warm_path_safe(entry) or entry == "." or entry == ".." or
-                    entry.contains("/") or entry.contains("\\")):
-                return ("", next_counters)
-            val path = directory + "/" + entry
-            if dir_is_real_no_follow(path):
-                pending.push(path)
-            else:
-                if not file_is_regular_no_follow(path): return ("", next_counters)
-                next_counters.disk_input_hashes = next_counters.disk_input_hashes + 1
-                val digest = file_hash_sha256_or_empty(path)
-                if not _warm_valid_digest(digest): return ("", next_counters)
-                rows.push(path + "\t" + digest)
+        match listed:
+            case None: return ("", next_counters)
+            case Some(entries):
+                for entry in entries:
+                    if (not _warm_path_safe(entry) or entry == "." or entry == ".." or
+                            entry.contains("/") or entry.contains("\\")):
+                        return ("", next_counters)
+                    val path = directory + "/" + entry
+                    if dir_is_real_no_follow(path):
+                        pending.push(path)
+                    else:
+                        if not file_is_regular_no_follow(path): return ("", next_counters)
+                        reg_paths.push(path)
         directory_index = directory_index + 1
-    if rows.len() == 0: return ("", next_counters)
-    (_warm_digest_text(_warm_sort_text(rows).join("\n")), next_counters)
+    if reg_paths.len() == 0: return ("", next_counters)
+    val sorted_paths = _warm_sort_text(reg_paths)
+    val warm_root = _warm_cache_dir(args) + "/warm-artifact-v2"
+    val root_hash = _warm_digest_text(root)
+    val memo_path = if _warm_valid_digest(root_hash) and warm_root != "": "{warm_root}/rt-src-stat-{root_hash}.v1" else: ""
+    val ref_ns = time_now_unix_micros() * 1000
+    val ref_s = time_now_unix_micros() / 1000000
+    val on_windows = host_os() == "windows"
+    var cur_stat_rows: [text] = []
+    if on_windows:
+        val (hit_dig, srows) = _warm_rt_win_stat_memo_try_v2(root, sorted_paths, memo_path, ref_s)
+        cur_stat_rows = srows
+        if _warm_valid_digest(hit_dig):
+            return (hit_dig, next_counters)
+    elif process_runtime_is_aot_native_v1():
+        val stat_buf = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+        if stat_buf != 0:
+            val (hit_dig, srows) = _warm_rt_stat_memo_try_v1(root, sorted_paths, memo_path, stat_buf, ref_ns)
+            unsafe(capabilities: [ffi, raw_ptr]): rt_free(stat_buf)
+            cur_stat_rows = srows
+            if _warm_valid_digest(hit_dig):
+                return (hit_dig, next_counters)
+    var rows: [text] = []
+    for path in sorted_paths:
+        next_counters.disk_input_hashes = next_counters.disk_input_hashes + 1
+        val digest = file_hash_sha256_or_empty(path)
+        if not _warm_valid_digest(digest): return ("", next_counters)
+        rows.push(path + "\t" + digest)
+    val tree_digest = _warm_digest_text(rows.join("\n"))
+    if _warm_valid_digest(tree_digest) and cur_stat_rows.len() == sorted_paths.len():
+        val memo_schema = if on_windows: _WARM_RT_SRC_WIN_STAT_SCHEMA_V2 else: _WARM_RT_SRC_STAT_SCHEMA_V1
+        val memo_ref = if on_windows: "{ref_s}" else: "{ref_ns}"
+        if on_windows:
+            var miss_sizes: [i64] = []
+            var miss_mtimes: [i64] = []
+            var parsed_ok = true
+            for sr in cur_stat_rows:
+                val first_tab = sr.index_of("\t") ?? -1
+                val last_tab = sr.last_index_of("\t")
+                if first_tab <= 0 or last_tab <= first_tab:
+                    parsed_ok = false
+                    break
+                val m_sz = sr.substring(first_tab + 1, last_tab).to_i64() ?? -1
+                val m_mt = sr.substring(last_tab + 1).to_i64() ?? -1
+                if m_sz < 0 or m_mt < 0:
+                    parsed_ok = false
+                    break
+                miss_sizes.push(m_sz)
+                miss_mtimes.push(m_mt)
+            if parsed_ok:
+                _warm_rt_win_proc_memo_store_v2(root, ref_s, tree_digest, sorted_paths, miss_sizes, miss_mtimes)
+        else:
+            var proc_rows: [text] = [memo_schema, root, memo_ref, tree_digest, "{cur_stat_rows.len()}"]
+            for sr in cur_stat_rows: proc_rows.push(sr)
+            if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+                _warm_rt_src_proc_memo_v1[root] = proc_rows.join("\n") + "\n"
+        if memo_path != "" and dir_create_all(warm_root):
+            var disk_rows: [text] = [memo_schema, root, memo_ref, tree_digest, "{cur_stat_rows.len()}"]
+            for sr in cur_stat_rows: disk_rows.push(sr)
+            val disk_body = disk_rows.join("\n") + "\n"
+            val disk_seal = _warm_digest_text(disk_body)
+            if _warm_valid_digest(disk_seal):
+                val _w1 = file_atomic_write(memo_path, disk_body)
+                val _w2 = file_atomic_write(memo_path + ".sha256", disk_seal)
+    (tree_digest, next_counters)
 
 fn _warm_runtime_source_identity(args: [text]) -> text:
     val (identity, _counters) = _warm_runtime_source_identity_with_counters(
@@ -1060,6 +1312,8 @@ fn _warm_restore_launch_metadata(args: [text], output: text) -> bool:
         i = i + width
     val metadata = render_launch_metadata_sidecar(
         launch_metadata_for_native_build("host", "", "native"))
+    if file_exists(sidecar) and (file_read_nullable(sidecar) ?? "") == metadata:
+        return true
     file_atomic_write(sidecar, metadata)
 
 pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) -> bool:
@@ -1069,9 +1323,15 @@ pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) ->
     val profile_identity = native_build_warm_collection_profile_digest(state.args)
     if not profile_identity[0] or profile_identity[1] != state.collection_profile_digest:
         return false
+    val existing_sz = file_size_raw(state.output_path)
+    val cached_sz = file_size_raw(state.artifact_path)
+    val already_exact = (_warm_valid_digest(state.artifact_digest) and
+        file_is_regular_no_follow(state.output_path) and
+        existing_sz > 0 and existing_sz == cached_sz and
+        file_hash_sha256_or_empty(state.output_path) == state.artifact_digest)
     # Verify the staged bytes before publication. Hashing the cache file at
     # lookup would read it twice and still leave a race before the copy.
-    if _warm_copy_verified_atomic(
+    if already_exact or _warm_copy_verified_atomic(
             state.artifact_path, state.output_path, state.artifact_digest):
         if not _warm_restore_launch_metadata(state.args, state.output_path):
             return false
@@ -1160,7 +1420,8 @@ pub fn native_build_warm_receipt_finish_with_counters_v1(
                         input_paths.push(runtime_path)
                     val input_rows = if runtime_ok: _warm_rows_for_paths(input_paths) else: []
                     counters.disk_input_hashes = counters.disk_input_hashes + input_paths.len() + 1
-                    val output_digest = file_hash_sha256_or_shell(state.output_path)
+                    val fast_output_digest = file_hash_sha256_or_empty(state.output_path)
+                    val output_digest = if _warm_valid_digest(fast_output_digest): fast_output_digest else: file_hash_sha256_or_shell(state.output_path)
                     val warm_root = _warm_parent_dir(state.artifact_path)
                     if (object_paths.len() > 0 and input_rows.len() > 0 and
                             _warm_valid_digest(output_digest) and

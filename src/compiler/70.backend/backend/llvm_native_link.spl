@@ -10,9 +10,10 @@ use compiler.backend.simpleos_native_trivial_body.{simpleos_body_is_trivial_cons
 use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_elf_weak_empty_names_v1}
 use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
 use compiler.backend.llvm_capability.{find_nm_portable}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_WEAK_EXTERNAL}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
 use std.platform.{is_macos}
-use std.nogc_sync_mut.io_runtime.{process_run, file_exists}
+use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_result}
 
 # ---------------------------------------------------------------------------
 # Hosted-lane extern-fabrication fence
@@ -132,6 +133,24 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                 for weak_name in weak_names:
                     fabricated.push("{weak_name} (weak empty definition in {obj})")
             case None:
+                var coff_clean = false
+                match file_read_bytes_result(obj):
+                    case Ok(obj_bytes):
+                        match coff_scan_symbols_only(obj_bytes):
+                            case Ok(coff_syms):
+                                var has_weak = false
+                                for csym in coff_syms:
+                                    if csym.storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
+                                        has_weak = true
+                                        break
+                                if not has_weak:
+                                    coff_clean = true
+                            case Err(_):
+                                ()
+                    case Err(_):
+                        ()
+                if coff_clean:
+                    continue
                 if not nm_probed:
                     nm = find_nm_portable()
                     nm_probed = true

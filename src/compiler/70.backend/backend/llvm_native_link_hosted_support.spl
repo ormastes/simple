@@ -382,8 +382,9 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     val c_source = c_parts.join("")
 
     val use_msvc = _is_msvc_cc(cc)
+    val expected_source_digest = if startup_discovery_complete: sha256_text(c_source) else: ""
     val rt_cache_disabled = (env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
-    val cacheable_entry = (init_names.len() == 0 and not xray_thread_context_v1 and
+    val cacheable_entry = (not xray_thread_context_v1 and
         not xray_startup_consumer_v1 and not native_tool_strict_requested_v1() and
         not rt_cache_disabled)
     var entry_cache_dir = ""
@@ -396,10 +397,11 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
             val entry_key_material = "{cc}\n{cc_ver}\nmode={entry_mode}|os={host_os()}|opt={opt_level}|ext={ext}|target={target_flags}\n{c_source}"
             val entry_key = sha256_text(startup_extensions.cache_material(entry_key_material)).substring(0, 40)
             val cache_root_env = (env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? "").trim()
+            val local_app = (env_get("LOCALAPPDATA") ?? "").trim()
             val cache_base = if cache_root_env != "":
                 cache_root_env
-            elif _is_windows() and (env_get("LOCALAPPDATA") ?? "") != "":
-                (env_get("LOCALAPPDATA") ?? "").replace("\\", "/") + "/Simple/cache/runtime-objects-v1"
+            elif _is_windows() and local_app != "":
+                local_app.replace("\\", "/") + "/Simple/cache/runtime-objects-v1"
             else:
                 "{tmp_dir}/simple-rt-objcache"
             entry_cache_dir = "{cache_base}/entry-{entry_key}"
@@ -407,10 +409,15 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
             if file_exists(entry_cache_obj) and _entry_stage_cached_object_v1(entry_cache_obj, entry_o):
                 if verbose:
                     print "[entry-cache] hit: {entry_cache_obj}"
-                return Ok(NativeEntryObjectV2(object_path: entry_o, startup: None))
+                val hit_obj_digest = if startup_discovery_complete:
+                    file_hash_sha256(entry_o) ?? ""
+                else: ""
+                val hit_startup = native_initializer_startup_observe_v2(startup_discovery_complete,
+                    true, expected_source_digest, expected_source_digest,
+                    expected_source_digest, hit_obj_digest, init_names)
+                return Ok(NativeEntryObjectV2(object_path: entry_o, startup: hit_startup))
 
     val entry_source_written = file_write(entry_c, c_source)
-    val expected_source_digest = if startup_discovery_complete: sha256_text(c_source) else: ""
     val written_source_digest = if startup_discovery_complete and entry_source_written:
         file_hash_sha256(entry_c)
     else: None
