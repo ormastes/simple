@@ -1,11 +1,14 @@
 """Provider lifecycle normalization for durably queued hook events."""
 
-use app.llm_caret.messaging.adapter.store.pure_sql_store.{PureSqlMessagingStore, StoredHookCorrelation}
+use app.llm_caret.messaging.adapter.store.pure_sql_store.{PureSqlMessagingStore, StoredHookEvent, StoredHookCorrelation}
 use app.llm_caret.messaging.application.task_service.{TaskState, transition_task}
 use app.llm_caret.messaging.application.message_service.{prepare_message}
 use app.llm_caret.messaging.domain.model.{MessageOrigin}
 use app.llm_caret.messaging.domain.receipt.{MessageReceipt, ReceiptState, ReceiptEvidence}
 use app.llm_caret.observer.observer_log.{observer_record_hook, observer_record_skill, OBSERVER_HOOK_GENERATION}
+use app.llm_caret.observer.skill_enforcement_journal.{SkillJournalEvent, skill_journal_record_event, skill_journal_live}
+use app.llm_caret.observer.provider_adapters.{claude_loaded_skill, codex_loaded_skill}
+use app.llm_caret.json_helpers.{extract_json_string, extract_json_int}
 
 struct HookBridgeDecision:
     accepted: bool
@@ -45,10 +48,42 @@ fn codex_hook_decision(event_name: text) -> HookBridgeDecision:
     if event_name == "turn/interrupted": return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "canceled", error: "")
     HookBridgeDecision(accepted: false, lifecycle_state: "", progress_kind: "", error: "unknown_codex_notification")
 
+fn kimi_hook_decision(event_name: text) -> HookBridgeDecision:
+    if event_name == "SessionStart" or event_name == "session_start":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "session", error: "")
+    if event_name == "UserPromptSubmit" or event_name == "pre_prompt" or event_name == "PreToolUse" or event_name == "pre_tool" or event_name == "PostToolUse" or event_name == "post_tool" or event_name == "PreCompact" or event_name == "context_compact":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "running", progress_kind: "milestone", error: "")
+    if event_name == "SubagentStart" or event_name == "subagent_start":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "running", progress_kind: "subagent_join", error: "")
+    if event_name == "SubagentStop" or event_name == "subagent_stop":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "subagent_stop", error: "")
+    if event_name == "hook_timeout" or event_name == "PostToolUseFailure":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "blocked", progress_kind: "blocked", error: "")
+    if event_name == "Stop" or event_name == "TaskCompleted":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "completed", progress_kind: "terminal", error: "")
+    if event_name == "SessionEnd" or event_name == "session_end":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "session_end", error: "")
+    HookBridgeDecision(accepted: false, lifecycle_state: "", progress_kind: "", error: "unknown_kimi_hook")
+
+fn antigravity_hook_decision(event_name: text) -> HookBridgeDecision:
+    if event_name == "session_start":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "session", error: "")
+    if event_name == "pre_prompt" or event_name == "pre_tool" or event_name == "post_tool":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "running", progress_kind: "milestone", error: "")
+    if event_name == "child_start":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "running", progress_kind: "subagent_join", error: "")
+    if event_name == "child_stop":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "subagent_stop", error: "")
+    if event_name == "session_end":
+        return HookBridgeDecision(accepted: true, lifecycle_state: "idle", progress_kind: "session_end", error: "")
+    HookBridgeDecision(accepted: false, lifecycle_state: "", progress_kind: "", error: "unknown_antigravity_hook")
+
 fn normalize_hook_event(provider: text, event_name: text) -> HookBridgeDecision:
     if provider == "claude": return claude_hook_decision(event_name)
     if provider == "gemini": return gemini_hook_decision(event_name)
     if provider == "codex": return codex_hook_decision(event_name)
+    if provider == "kimi": return kimi_hook_decision(event_name)
+    if provider == "antigravity" or provider == "agy": return antigravity_hook_decision(event_name)
     HookBridgeDecision(accepted: false, lifecycle_state: "", progress_kind: "", error: "unknown_hook_provider")
 
 fn hook_task_state(state: text) -> TaskState:
@@ -118,6 +153,55 @@ fn apply_hook_task_event(store: PureSqlMessagingStore, event_id: text,
                         detail: correlation.task_id)).ok: return false
     found
 
+fn _hook_skill_name(provider: text, event_name: text, payload: text) -> text:
+    if provider == "claude":
+        val s = claude_loaded_skill(event_name, payload)
+        if s != "":
+            return s
+    elif provider == "codex":
+        val s = codex_loaded_skill(event_name, payload)
+        if s != "":
+            return s
+    extract_json_string(payload, "skill")
+
+fn _hook_journal_event(event: StoredHookEvent, correlation: StoredHookCorrelation,
+        decision: HookBridgeDecision) -> SkillJournalEvent:
+    val payload_run = extract_json_string(event.payload, "run_id")
+    val run_id = if payload_run != "": payload_run else: correlation.task_id
+    val parent_id = extract_json_string(event.payload, "parent_id")
+    val module_name = extract_json_string(event.payload, "module_name")
+    val skill = _hook_skill_name(event.provider, event.event_name, event.payload)
+    val payload_attempt = extract_json_int(event.payload, "attempt")
+    val attempt = if payload_attempt > 0: payload_attempt else: 1
+    val status = if decision.accepted: decision.lifecycle_state else: "hook_rejected"
+    val reason = if decision.accepted: decision.progress_kind else: decision.error
+    val next_seq = skill_journal_live().events.len() + 1
+    SkillJournalEvent(
+        seq: next_seq,
+        timestamp_ms: event.received_at,
+        invocation_id: event.event_id,
+        idempotency_key: event.event_id,
+        run_id: run_id,
+        parent_id: parent_id,
+        agent_id: correlation.agent_id,
+        generation: OBSERVER_HOOK_GENERATION,
+        attempt: attempt,
+        provider: event.provider,
+        module_name: module_name,
+        skill: skill,
+        skill_revision: "",
+        policy_rule: "",
+        policy_digest: "",
+        tool_or_op: event.event_name,
+        file_or_symbol_id: "",
+        snapshot: "",
+        decision_or_status: status,
+        latency_ms: 0,
+        evidence_source: "diagnostic_hook",
+        replacement_command: "",
+        debug_reason: reason
+    )
+
 fn drain_hook_events(store: PureSqlMessagingStore, limit: i64) -> (i64, i64):
     var handled = 0
     var failed = 0
@@ -136,6 +220,7 @@ fn drain_hook_events(store: PureSqlMessagingStore, limit: i64) -> (i64, i64):
         # notifications, so the skill signal is recorded independent of acceptance.
         if correlation.event_id != "":
             observer_record_skill(event.provider, correlation.agent_id, event.event_name, event.payload, event.event_id)
+            skill_journal_record_event(_hook_journal_event(event, correlation, decision))
         if decision.accepted and apply_hook_task_event(store, event.event_id, decision, event.received_at):
             store.append_audit("agent_hook_" + decision.progress_kind, event.provider,
                 event.event_id, "state=" + decision.lifecycle_state, event.received_at)
@@ -149,4 +234,4 @@ fn drain_hook_events(store: PureSqlMessagingStore, limit: i64) -> (i64, i64):
             failed = failed + 1
     (handled, failed)
 
-export HookBridgeDecision, normalize_hook_event, drain_hook_events
+export HookBridgeDecision, normalize_hook_event, drain_hook_events, kimi_hook_decision, antigravity_hook_decision

@@ -8,7 +8,8 @@ use std.nogc_sync_mut.spipe.codebase_ingest.{spipe_codebase_get, spipe_codebase_
 use std.nogc_sync_mut.spipe.hook_event.{spipe_hook_event, spipe_hook_rules}
 use app.spipe_mcp.skill_enforce_tools.{
     spipe_mcp_handle_hook_v2, spipe_mcp_handle_skill_enforce, spipe_mcp_handle_file_inspect,
-    spipe_mcp_handle_doctor_skills, spipe_mcp_handle_status_skills
+    spipe_mcp_handle_doctor_skills, spipe_mcp_handle_status_skills,
+    spipe_mcp_handle_provider_matrix, spipe_mcp_handle_buffer_excerpt, spipe_mcp_handle_buffer_patch_preview
 }
 use std.nogc_sync_mut.spipe.minimality.{spipe_minimality_check, spipe_minimality_debt, spipe_minimality_review}
 use std.nogc_sync_mut.spipe.tree_context.{ContextStore, spipe_context_get, spipe_context_put, spipe_context_raw, spipe_context_search, spipe_context_store_new, spipe_parse_source, spipe_parse_text, spipe_render_tree, spipe_match_parser, spipe_parser_names, spipe_raw_context, spipe_source_blob}
@@ -47,6 +48,9 @@ fn print_help():
     print "  file-inspect -f FILE [--op=tables|schema|keys|get|rows|next] [--table=T] [--path=P]"
     print "  doctor-skills --provider=claude [--exercise-child=true]"
     print "  status-skills --run=RUN [--tree]"
+    print "  provider-matrix"
+    print "  buffer-excerpt -f FILE [--expected-version=V] [--encoding=utf-8] [--start=1] [--end=20]"
+    print "  buffer-patch-preview -f FILE --expected-version=V [--encoding=utf-8] [--start=1] [--end=1] [--replacement=TEXT]"
     print "  hook-render --provider=codex --event=tool_start [--tool=NAME|--toolName=NAME|--tool-name=NAME]"
     print "  hook-rules --provider=codex"
     print "  codebase-profile"
@@ -171,6 +175,8 @@ fn _spipe_tools_list_payload() -> text:
     val inspect_props = "{\"path\":" + text_prop + ",\"operation\":" + text_prop + ",\"table\":" + text_prop + ",\"jq_path\":" + text_prop + ",\"eq_col\":" + text_prop + ",\"eq_val\":" + text_prop + ",\"columns\":" + text_prop + ",\"limit\":" + int_prop + ",\"cursor\":" + text_prop + ",\"scope\":" + text_prop + "}"
     val doctor_props = "{\"provider\":" + text_prop + ",\"exercise_child\":" + text_prop + "}"
     val status_props = "{\"run_id\":" + text_prop + ",\"current_only\":" + text_prop + "}"
+    val buf_excerpt_props = "{" + "\"path\":" + text_prop + ",\"expected_version\":" + text_prop + ",\"encoding\":" + text_prop + ",\"start_line\":" + int_prop + ",\"end_line\":" + int_prop + "}"
+    val buf_patch_props = "{" + "\"path\":" + text_prop + ",\"expected_version\":" + text_prop + ",\"encoding\":" + text_prop + ",\"start_line\":" + int_prop + ",\"end_line\":" + int_prop + ",\"replacement\":" + text_prop + "}"
     val codebase_ingest_props = "{" + source_id_props + "," + packed_text_props + ",\"include_patterns\":" + text_prop + ",\"includePatterns\":" + text_prop + ",\"ignore_patterns\":" + text_prop + ",\"ignorePatterns\":" + text_prop + ",\"exclude_patterns\":" + text_prop + ",\"excludePatterns\":" + text_prop + "}"
     val codebase_pack_props = "{" + source_id_props + ",\"root\":" + text_prop + ",\"cwd\":" + text_prop + ",\"repo\":" + text_prop + ",\"path\":" + text_prop + ",\"repository\":" + text_prop + ",\"include_patterns\":" + text_prop + ",\"includePatterns\":" + text_prop + ",\"ignore_patterns\":" + text_prop + ",\"ignorePatterns\":" + text_prop + ",\"exclude_patterns\":" + text_prop + ",\"excludePatterns\":" + text_prop + ",\"timeout_ms\":" + int_prop + ",\"timeoutMs\":" + int_prop + "}"
     val codebase_save_props = "{" + source_id_props + "," + packed_text_props + ",\"codebase\":" + text_prop + "}"
@@ -203,6 +209,9 @@ fn _spipe_tools_list_payload() -> text:
     tools.push(_tool_def("spipe_file_inspect", "Run typed read-only SDN/file inspection matching CLI semantics.", inspect_props, "[\"path\"]"))
     tools.push(_tool_def("spipe_doctor_skills", "Run SPipe skill qualification fixture check for a provider.", doctor_props, "[\"provider\"]"))
     tools.push(_tool_def("spipe_status_skills", "Render SPipe skill enforcement status tree for a run.", status_props, "[\"run_id\"]"))
+    tools.push(_tool_def("spipe_provider_matrix", "Return SPipe provider capability and limitation matrix JSON.", "{}", "[]"))
+    tools.push(_tool_def("spipe_buffer_excerpt", "Read a version-bound line excerpt from a file buffer.", buf_excerpt_props, "[\"path\"]"))
+    tools.push(_tool_def("spipe_buffer_patch_preview", "Preview a non-mutating version-bound line patch.", buf_patch_props, "[\"path\",\"expected_version\"]"))
     tools.push(_tool_def("spipe_hook_rules", "List provider hook event-to-phase mappings.", "{\"provider\":" + text_prop + "}", "[\"provider\"]"))
     tools.push(_tool_def("spipe_hook_render", "Render a normalized hook event. Alias of spipe_hook_event.", hook_props, "[\"provider\",\"event\"]"))
     tools.push(_tool_def("spipe_codebase_profile", "Return focused Simple MCP RepoMix include/ignore profile.", "{}", "[]"))
@@ -347,6 +356,26 @@ fn _dispatch_tool(id: text, tool_name: text, args_raw: text) -> text:
         return _tool_text_result(id, spipe_mcp_handle_status_skills(
             _arg_str(args_raw, "run_id", "run-0"),
             _arg_str(args_raw, "current_only", "true") != "false"
+        ))
+    if tool_name == "spipe_provider_matrix":
+        return _tool_text_result(id, spipe_mcp_handle_provider_matrix())
+    if tool_name == "spipe_buffer_excerpt":
+        val b_start = _arg_i64(args_raw, "start_line", _arg_i64(args_raw, "startLine", 1))
+        val b_end = _arg_i64(args_raw, "end_line", _arg_i64(args_raw, "endLine", b_start))
+        return _tool_text_result(id, spipe_mcp_handle_buffer_excerpt(
+            _arg_str(args_raw, "path", ""),
+            _arg_str(args_raw, "expected_version", _arg_str(args_raw, "expectedVersion", "")),
+            _arg_str(args_raw, "encoding", "utf-8"),
+            b_start, b_end
+        ))
+    if tool_name == "spipe_buffer_patch_preview":
+        val p_start = _arg_i64(args_raw, "start_line", _arg_i64(args_raw, "startLine", 1))
+        val p_end = _arg_i64(args_raw, "end_line", _arg_i64(args_raw, "endLine", p_start))
+        return _tool_text_result(id, spipe_mcp_handle_buffer_patch_preview(
+            _arg_str(args_raw, "path", ""),
+            _arg_str(args_raw, "expected_version", _arg_str(args_raw, "expectedVersion", "")),
+            _arg_str(args_raw, "encoding", "utf-8"),
+            p_start, p_end, _arg_str(args_raw, "replacement", "")
         ))
     if tool_name == "spipe_hook_event" or tool_name == "spipe_hook_render":
         val provider = _arg_str(args_raw, "provider", "generic")
@@ -570,6 +599,29 @@ fn spipe_mcp_run(args: [text]) -> i64:
         return 0
     if cmd == "status-skills":
         print spipe_mcp_handle_status_skills(_value(args, "--run", "run-0"), _value(args, "--current-only", "true") != "false")
+        return 0
+    if cmd == "provider-matrix":
+        print spipe_mcp_handle_provider_matrix()
+        return 0
+    if cmd == "buffer-excerpt":
+        val b_start = _to_i64(_value(args, "--start", _value(args, "--start-line", "1")), 1)
+        val b_end = _to_i64(_value(args, "--end", _value(args, "--end-line", str(b_start))), b_start)
+        print spipe_mcp_handle_buffer_excerpt(
+            _value(args, "-f", _value(args, "--path", "")),
+            _value(args, "--expected-version", ""),
+            _value(args, "--encoding", "utf-8"),
+            b_start, b_end
+        )
+        return 0
+    if cmd == "buffer-patch-preview":
+        val p_start = _to_i64(_value(args, "--start", _value(args, "--start-line", "1")), 1)
+        val p_end = _to_i64(_value(args, "--end", _value(args, "--end-line", str(p_start))), p_start)
+        print spipe_mcp_handle_buffer_patch_preview(
+            _value(args, "-f", _value(args, "--path", "")),
+            _value(args, "--expected-version", ""),
+            _value(args, "--encoding", "utf-8"),
+            p_start, p_end, _value(args, "--replacement", "")
+        )
         return 0
     if cmd == "file-inspect":
         print spipe_mcp_handle_file_inspect(

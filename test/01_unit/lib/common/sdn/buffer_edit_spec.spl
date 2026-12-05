@@ -1,0 +1,114 @@
+# Purpose: verify pure document buffer excerpt, optimistic version checks, non-ASCII preservation, and JSON rendering.
+# @req REQ-SUE-010
+
+use std.spec.*
+use std.common.sdn.query.{sdn_compute_snapshot_token}
+use std.common.sdn.buffer_edit.{
+    DocumentBufferV1, ExcerptResultV1, PatchApplyResultV1,
+    buffer_new, buffer_excerpt, buffer_preview_patch, buffer_apply_patch,
+    buffer_excerpt_to_json, buffer_patch_to_json
+}
+
+describe "std.common.sdn.buffer_edit":
+    it "defaults empty encoding to utf-8 and computes snapshot version":
+        val body = "alpha\nbeta\ngamma\n"
+        val buf = buffer_new("src/demo.sdn", body, "")
+        expect(buf.path).to_equal("src/demo.sdn")
+        expect(buf.encoding).to_equal("utf-8")
+        expect(buf.version).to_equal(sdn_compute_snapshot_token(body))
+
+        val buf16 = buffer_new("src/demo16.sdn", body, "UTF-16")
+        expect(buf16.encoding).to_equal("utf-16")
+
+    it "extracts 1-based inclusive excerpts and preserves non-ASCII text":
+        val body = "line1\nhéllo 世界\n🚀 rocket\nline4\n"
+        val buf = buffer_new("docs/unicode.txt", body, "utf-8")
+        val ex = buffer_excerpt(buf, buf.version, 2, 3)
+        expect(ex.status).to_equal("ok")
+        expect(ex.start_line).to_equal(2)
+        expect(ex.end_line).to_equal(3)
+        expect(ex.total_lines).to_equal(4)
+        expect(ex.text_body).to_equal("héllo 世界\n🚀 rocket")
+        expect(ex.diagnostic).to_equal("")
+
+    it "returns stale_version with refreshed bounds when excerpt expected_version mismatches":
+        val buf = buffer_new("a.sdn", "one\ntwo\nthree", "utf-8")
+        val stale = buffer_excerpt(buf, "snap-old-version", 2, 99)
+        expect(stale.status).to_equal("stale_version")
+        expect(stale.version).to_equal(buf.version)
+        expect(stale.start_line).to_equal(2)
+        expect(stale.end_line).to_equal(3)
+        expect(stale.total_lines).to_equal(3)
+        expect(stale.text_body).to_equal("")
+        expect(stale.diagnostic).to_contain("stale version")
+
+    it "rejects unsupported encoding and invalid line ranges cleanly":
+        val bad_enc = buffer_new("a.txt", "hello\nworld", "latin-1")
+        val ex_enc = buffer_excerpt(bad_enc, "", 1, 1)
+        expect(ex_enc.status).to_equal("unsupported_encoding")
+        expect(ex_enc.text_body).to_equal("")
+
+        val buf = buffer_new("a.txt", "hello\nworld", "utf-8")
+        val bad_r1 = buffer_excerpt(buf, "", 0, 1)
+        expect(bad_r1.status).to_equal("invalid_range")
+        val bad_r2 = buffer_excerpt(buf, "", 2, 1)
+        expect(bad_r2.status).to_equal("invalid_range")
+        val bad_r3 = buffer_excerpt(buf, "", 1, 5)
+        expect(bad_r3.status).to_equal("invalid_range")
+
+        val empty_buf = buffer_new("empty.txt", "", "utf-8")
+        val bad_empty = buffer_excerpt(empty_buf, "", 1, 1)
+        expect(bad_empty.status).to_equal("invalid_range")
+        expect(bad_empty.total_lines).to_equal(0)
+
+    it "previews and applies patches atomically with refreshed bounds and non-ASCII text":
+        val orig = "first\nhéllo\nlast\n"
+        val buf = buffer_new("note.txt", orig, "utf-8")
+
+        val prev = buffer_preview_patch(buf, buf.version, 2, 2, "世界\n🚀")
+        expect(prev.status).to_equal("preview")
+        expect(prev.old_version).to_equal(buf.version)
+        expect(prev.refreshed_start_line).to_equal(2)
+        expect(prev.refreshed_end_line).to_equal(3)
+        expect(prev.updated_content).to_equal("first\n世界\n🚀\nlast\n")
+        expect(prev.diff_preview).to_contain("-héllo")
+        expect(prev.diff_preview).to_contain("+世界")
+        expect(prev.diff_preview).to_contain("+🚀")
+
+        val applied = buffer_apply_patch(buf, buf.version, 2, 2, "世界\n🚀")
+        expect(applied.status).to_equal("applied")
+        expect(applied.updated_content).to_equal("first\n世界\n🚀\nlast\n")
+        expect(applied.new_version).to_equal(sdn_compute_snapshot_token("first\n世界\n🚀\nlast\n"))
+        expect(buf.content).to_equal(orig)
+
+    it "rejects stale version and invalid range on patch without mutating content":
+        val orig = "k1: v1\nk2: v2\n"
+        val buf = buffer_new("cfg.sdn", orig, "utf-8")
+        val stale = buffer_apply_patch(buf, "snap-0-0", 1, 10, "k1: changed")
+        expect(stale.status).to_equal("stale_version")
+        expect(stale.updated_content).to_equal(orig)
+        expect(stale.new_version).to_equal(buf.version)
+        expect(stale.refreshed_start_line).to_equal(1)
+        expect(stale.refreshed_end_line).to_equal(2)
+        expect(stale.diff_preview).to_equal("")
+
+        val invalid = buffer_apply_patch(buf, buf.version, 5, 6, "x")
+        expect(invalid.status).to_equal("invalid_range")
+        expect(invalid.updated_content).to_equal(orig)
+        expect(invalid.new_version).to_equal(buf.version)
+
+    it "renders excerpt and patch results as escaped JSON":
+        val buf = buffer_new("q.sdn", "a: \"x\"\nb: 2\n", "utf-8")
+        val ex = buffer_excerpt(buf, buf.version, 1, 1)
+        val ex_json = buffer_excerpt_to_json(ex)
+        expect(ex_json).to_start_with("{")
+        expect(ex_json).to_end_with("}")
+        expect(ex_json).to_contain("\"status\":\"ok\"")
+        expect(ex_json).to_contain("\"total_lines\":2")
+
+        val pat = buffer_apply_patch(buf, buf.version, 2, 2, "b: 3")
+        val pat_json = buffer_patch_to_json(pat)
+        expect(pat_json).to_start_with("{")
+        expect(pat_json).to_end_with("}")
+        expect(pat_json).to_contain("\"status\":\"applied\"")
+        expect(pat_json).to_contain("\"refreshed_start_line\":2")

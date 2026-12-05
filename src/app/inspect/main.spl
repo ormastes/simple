@@ -10,6 +10,7 @@ use std.nogc_sync_mut.spipe.file_role_registry.{
 use std.common.sdn.query.{
     FileInspectResult, sdn_compute_snapshot_token, sdn_query_tables, sdn_query_keys, file_inspect_render
 }
+use app.inspect.domain_dispatch.{inspect_domain_dispatch}
 
 fn _flag_val(args: [text], flag: text, default_val: text) -> text:
     val prefix = flag + "="
@@ -119,6 +120,24 @@ pub fn inspect_file_static(path: text, content: text, alias_target: text) -> Fil
             value_json: "null", returned: key_res.returned, truncated: false, next_cursor: "",
             receipt_id: key_res.receipt_id, original_exit_code: 0, diagnostic: desc.explain,
             next_commands: [desc.replacement_command]
+        )
+
+    val dom = inspect_domain_dispatch(desc.normalized_path, desc.kind, content)
+    if dom.handled:
+        val dom_kind = if dom.kind != "": dom.kind else: desc.kind
+        val dom_diag = if dom.diagnostic != "": dom.diagnostic else: (desc.explain + " (domain_status=" + dom.status + ")")
+        var res_status = dom.status
+        if dom.status == "EMPTY_VALID" or dom.status == "OK":
+            res_status = "completed"
+        elif dom.status == "CORRUPT" or dom.status == "POLICY_MISMATCH":
+            res_status = "corrupt"
+        val dom_exit = if res_status == "completed" or res_status == "empty_completed" or res_status == "pending": 0 else: 1
+        return FileInspectResult(
+            status: res_status, kind: dom_kind, operation: "inspect", path: desc.normalized_path,
+            snapshot: snap, columns: dom.columns, rows: dom.rows, value_json: "null",
+            returned: dom.rows.len(), truncated: false, next_cursor: "",
+            receipt_id: "op-inspect-" + snap, original_exit_code: dom_exit,
+            diagnostic: dom_diag, next_commands: [desc.replacement_command] + dom.next_commands
         )
 
     val outline = _outline_rows_for_content(desc, content)

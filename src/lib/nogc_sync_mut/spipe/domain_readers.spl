@@ -1,0 +1,763 @@
+# Static domain readers for SPipe file inspection.
+# Pure static analysis over path, kind, and content text: zero execution, zero reseal, zero src/app imports.
+
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+
+pub struct DomainInspectSummary:
+    handled: bool
+    status: text
+    kind: text
+    dialect: text
+    columns: [text]
+    rows: [[text]]
+    diagnostic: text
+    next_commands: [text]
+
+fn _has_nul_byte(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        if s.byte_at(i) == 0:
+            return true
+        i = i + 1
+    false
+
+fn _split_lines_raw(s: text) -> [text]:
+    var out: [text] = []
+    val n = s.byte_len()
+    var start = 0
+    var i = 0
+    while i < n:
+        if s.byte_at(i) == 10:
+            val end_idx = if i > start and s.byte_at(i - 1) == 13: i - 1 else: i
+            out.push(s.slice(start, end_idx))
+            start = i + 1
+        i = i + 1
+    val last_end = if n > start and s.byte_at(n - 1) == 13: n - 1 else: n
+    out.push(s.slice(start, last_end))
+    out
+
+fn _scalar_str(v: SdnValue) -> text:
+    match v:
+        case SdnValue.Null: "null"
+        case SdnValue.Bool(b): if b: "true" else: "false"
+        case SdnValue.Int(i): i.to_text()
+        case SdnValue.Float(f): f.to_text()
+        case SdnValue.String(s): s
+        case _: v.to_text()
+
+fn _preview_one_line(s: text, max_bytes: i64) -> text:
+    val clean = s.replace("\r", "").replace("\n", " ").trim()
+    if clean.byte_len() <= max_bytes:
+        return clean
+    var cut = max_bytes
+    while cut > 0 and clean.byte_at(cut) >= 128 and clean.byte_at(cut) < 192:
+        cut = cut - 1
+    clean.slice(0, cut) + "..."
+
+fn _infer_kind_from_path(path: text) -> text:
+    val norm = path.trim().replace("\\", "/")
+    val parts = norm.split("/")
+    val base = if parts.len() > 0: parts[parts.len() - 1] else: norm
+    if base.ends_with(".snb.sdn"): return "sdn.notebook"
+    if base.ends_with(".ui.sdn"): return "sdn.ui"
+    if base == "rules.sdl": return "policy.rules_sdl"
+    if base.ends_with(".sdnstream"): return "sdn.stream"
+    if base.ends_with(".spipe"): return "spipe.spec"
+    if base.ends_with(".feature"): return "gherkin.feature"
+    if base.ends_with(".csm"): return "sdn.seal_sidecar"
+    if base.ends_with(".sui"): return "web.sui"
+    if base.ends_with(".simple-theme"): return "web.theme"
+    if base.ends_with(".cmm"): return "t32.practice"
+    if base.ends_with(".t32"): return "t32.config"
+    if base.ends_with(".lean"): return "formal.lean"
+    if base.ends_with(".tla"): return "formal.tla"
+    if base.ends_with(".vhd"): return "hdl.vhdl"
+    if base.ends_with(".byl"): return "formal.byl"
+    if base.ends_with(".saml"): return "saml.spec"
+    if base.ends_with(".smf"): return "binary.smf"
+    ""
+
+fn _summary(handled: bool, status: text, kind: text, dialect: text, cols: [text], rows: [[text]], diag: text, cmds: [text]) -> DomainInspectSummary:
+    DomainInspectSummary(
+        handled: handled, status: status, kind: kind, dialect: dialect,
+        columns: cols, rows: rows, diagnostic: diag, next_commands: cmds
+    )
+
+# 1. sdn.notebook (.snb.sdn)
+fn _inspect_notebook(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "sdn.notebook", "notebook", [], [], "binary NUL byte in notebook", [])
+    match parse(content):
+        case Err(reason):
+            _summary(true, "corrupt", "sdn.notebook", "notebook", [], [], "notebook parse error: " + reason, [])
+        case Ok(root):
+            var rows: [[text]] = []
+            var cells_val: SdnValue? = None
+            match root:
+                case SdnValue.Dict(d):
+                    if d.contains_key("cells"):
+                        cells_val = Some(d["cells"])
+                case SdnValue.Array(_):
+                    cells_val = Some(root)
+                case _:
+                    pass
+            match cells_val:
+                case Some(cv):
+                    match cv:
+                        case SdnValue.Array(items):
+                            var idx: i64 = 0
+                            while idx < items.len():
+                                val item = items[idx]
+                                match item:
+                                    case SdnValue.Dict(cd):
+                                        var ctype = "unknown"
+                                        if cd.contains_key("cell_type"): ctype = _scalar_str(cd["cell_type"])
+                                        elif cd.contains_key("type"): ctype = _scalar_str(cd["type"])
+                                        elif cd.contains_key("kind"): ctype = _scalar_str(cd["kind"])
+                                        var src_text = ""
+                                        if cd.contains_key("source"): src_text = _scalar_str(cd["source"])
+                                        elif cd.contains_key("code"): src_text = _scalar_str(cd["code"])
+                                        elif cd.contains_key("text"): src_text = _scalar_str(cd["text"])
+                                        elif cd.contains_key("content"): src_text = _scalar_str(cd["content"])
+                                        rows.push([idx.to_text(), ctype, _preview_one_line(src_text, 80)])
+                                    case other:
+                                        rows.push([idx.to_text(), other.type_name(), _preview_one_line(_scalar_str(other), 80)])
+                                idx = idx + 1
+                        case SdnValue.Table(headers, trows):
+                            var tcol: i64 = -1
+                            var hi: i64 = 0
+                            while hi < headers.len():
+                                if headers[hi] == "cell_type" or headers[hi] == "type":
+                                    tcol = hi
+                                    break
+                                hi = hi + 1
+                            var idx: i64 = 0
+                            while idx < trows.len():
+                                val r = trows[idx]
+                                val ctype = if tcol >= 0 and tcol < r.len(): _scalar_str(r[tcol]) else: "row"
+                                val prev = if r.len() > 0: _preview_one_line(_scalar_str(r[r.len() - 1]), 80) else: ""
+                                rows.push([idx.to_text(), ctype, prev])
+                                idx = idx + 1
+                        case _:
+                            pass
+                case None:
+                    pass
+            val diag = if rows.len() == 0: "no notebook cells found" else: ""
+            _summary(true, "completed", "sdn.notebook", "notebook", ["index", "cell_type", "preview"], rows, diag, ["simple inspect " + path + " --format json"])
+
+# 2. sdn.ui (.ui.sdn)
+fn _collect_ui_node(name: text, v: SdnValue, rows: [[text]], depth: i64) -> [[text]]:
+    var out = rows
+    if depth > 16:
+        return out
+    match v:
+        case SdnValue.Dict(nd):
+            var wkind = "widget"
+            if nd.contains_key("kind"): wkind = _scalar_str(nd["kind"])
+            elif nd.contains_key("type"): wkind = _scalar_str(nd["type"])
+            elif nd.contains_key("widget"): wkind = _scalar_str(nd["widget"])
+            var parts: [text] = []
+            if nd.contains_key("actions"):
+                val act = _scalar_str(nd["actions"]).trim()
+                if act != "": parts.push("actions=" + act)
+            if nd.contains_key("bindings"):
+                parts.push("bindings=" + _scalar_str(nd["bindings"]))
+            if nd.contains_key("on_click"):
+                parts.push("on_click=" + _scalar_str(nd["on_click"]))
+            if nd.contains_key("source_file"):
+                var src = _scalar_str(nd["source_file"])
+                if nd.contains_key("source_line"):
+                    src = src + ":" + _scalar_str(nd["source_line"])
+                parts.push("source=" + src)
+            out.push([name, wkind, parts.join(", ")])
+            if nd.contains_key("children"):
+                out = _collect_ui_container("children", nd["children"], out, depth + 1)
+        case SdnValue.Array(items):
+            out = _collect_ui_container(name, SdnValue.Array(items), out, depth + 1)
+        case other:
+            out.push([name, other.type_name(), _scalar_str(other)])
+    out
+
+fn _collect_ui_container(prefix: text, v: SdnValue, rows: [[text]], depth: i64) -> [[text]]:
+    var out = rows
+    if depth > 16:
+        return out
+    match v:
+        case SdnValue.Dict(d):
+            for k in d.keys():
+                out = _collect_ui_node(k, d[k], out, depth + 1)
+        case SdnValue.Array(items):
+            var i: i64 = 0
+            while i < items.len():
+                out = _collect_ui_node(prefix + "[" + i.to_text() + "]", items[i], out, depth + 1)
+                i = i + 1
+        case _:
+            pass
+    out
+
+fn _inspect_ui(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "sdn.ui", "ui_tree", [], [], "binary NUL byte in UI SDN", [])
+    match parse(content):
+        case Err(reason):
+            _summary(true, "corrupt", "sdn.ui", "ui_tree", [], [], "UI SDN parse error: " + reason, [])
+        case Ok(root):
+            var rows: [[text]] = []
+            match root:
+                case SdnValue.Dict(d):
+                    var found_tree = false
+                    for k in d.keys():
+                        if k == "nodes" or k == "widgets" or k == "children" or k == "bindings" or k == "root":
+                            found_tree = true
+                            rows = _collect_ui_container(k, d[k], rows, 0)
+                        else:
+                            rows.push([k, "meta", _preview_one_line(_scalar_str(d[k]), 80)])
+                    if not found_tree and rows.len() == 0:
+                        for k in d.keys():
+                            rows.push([k, d[k].type_name(), _preview_one_line(_scalar_str(d[k]), 80)])
+                case other:
+                    rows.push(["<root>", other.type_name(), _preview_one_line(_scalar_str(other), 80)])
+            _summary(true, "completed", "sdn.ui", "ui_tree", ["key_or_node", "kind", "details"], rows, "", ["simple inspect " + path + " --format json"])
+
+# 3. sdn.stream (.sdnstream)
+fn _is_balanced_stream_record(t: text) -> bool:
+    val n = t.byte_len()
+    var in_str = false
+    var escaped = false
+    var stack: [i64] = []
+    var i = 0
+    while i < n:
+        val c = t.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif c == 92:
+                escaped = true
+            elif c == 34:
+                in_str = false
+        else:
+            if c == 34:
+                in_str = true
+            elif c == 123 or c == 91:
+                stack.push(c)
+            elif c == 125 or c == 93:
+                if stack.len() == 0:
+                    return false
+                val top = stack[stack.len() - 1]
+                if (c == 125 and top != 123) or (c == 93 and top != 91):
+                    return false
+                stack.pop()
+        i = i + 1
+    if in_str or stack.len() != 0:
+        return false
+    if t.starts_with("{") and not t.ends_with("}"):
+        return false
+    if t.starts_with("[") and not t.ends_with("]"):
+        return false
+    true
+
+fn _inspect_stream(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "sdn.stream", "sdnstream", [], [], "binary NUL byte in stream", [])
+    val n = content.byte_len()
+    val ends_nl = n > 0 and content.byte_at(n - 1) == 10
+    val lines = _split_lines_raw(content)
+    var last_nonempty: i64 = -1
+    var idx: i64 = 0
+    while idx < lines.len():
+        if lines[idx].trim() != "":
+            last_nonempty = idx
+        idx = idx + 1
+    var rows: [[text]] = []
+    var complete_count: i64 = 0
+    var pending_count: i64 = 0
+    var rec_idx: i64 = 0
+    idx = 0
+    while idx < lines.len():
+        val t = lines[idx].trim()
+        if t != "":
+            val balanced = _is_balanced_stream_record(t)
+            var parses_ok = balanced
+            if balanced and (t.starts_with("{") or t.starts_with("[")):
+                match parse(t):
+                    case Err(_): parses_ok = false
+                    case Ok(_): parses_ok = true
+            val trailing_incomplete = (idx == last_nonempty) and (not ends_nl) and (t.ends_with(":") or t.ends_with(",") or t.ends_with("\\"))
+            if not balanced or not parses_ok or trailing_incomplete:
+                if idx == last_nonempty:
+                    pending_count = pending_count + 1
+                    rows.push([rec_idx.to_text(), "pending", _preview_one_line(t, 80)])
+                else:
+                    return _summary(true, "corrupt", "sdn.stream", "sdnstream", ["record_index", "state", "summary"], rows, "malformed stream record at line " + (idx + 1).to_text(), [])
+            else:
+                complete_count = complete_count + 1
+                rows.push([rec_idx.to_text(), "complete", _preview_one_line(t, 80)])
+            rec_idx = rec_idx + 1
+        idx = idx + 1
+    if pending_count > 0:
+        return _summary(
+            true, "pending", "sdn.stream", "sdnstream",
+            ["record_index", "state", "summary"], rows,
+            complete_count.to_text() + " complete records, " + pending_count.to_text() + " incomplete trailing record",
+            ["simple inspect " + path + " --format json"]
+        )
+    _summary(true, "completed", "sdn.stream", "sdnstream", ["record_index", "state", "summary"], rows, "", ["simple inspect " + path + " --format json"])
+
+# 4. spipe.spec (.spipe) & gherkin.feature (.feature)
+fn _extract_after_prefix(t: text, prefix: text) -> text:
+    t.slice(prefix.byte_len(), t.byte_len()).trim()
+
+fn _inspect_bdd_spec(path: text, kind: text, dialect: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", kind, dialect, [], [], "binary NUL byte in spec", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t.starts_with("Feature:"):
+            rows.push([ln, "feature", _extract_after_prefix(t, "Feature:")])
+        elif t.starts_with("Rule:"):
+            rows.push([ln, "rule", _extract_after_prefix(t, "Rule:")])
+        elif t.starts_with("Background:"):
+            rows.push([ln, "background", _extract_after_prefix(t, "Background:")])
+        elif t.starts_with("Scenario Outline:"):
+            rows.push([ln, "scenario_outline", _extract_after_prefix(t, "Scenario Outline:")])
+        elif t.starts_with("Scenario:"):
+            rows.push([ln, "scenario", _extract_after_prefix(t, "Scenario:")])
+        elif t.starts_with("describe "):
+            rows.push([ln, "describe", _extract_after_prefix(t, "describe ")])
+        elif t.starts_with("context "):
+            rows.push([ln, "context", _extract_after_prefix(t, "context ")])
+        elif t.starts_with("it "):
+            rows.push([ln, "it", _extract_after_prefix(t, "it ")])
+        i = i + 1
+    _summary(true, "completed", kind, dialect, ["line", "construct", "title"], rows, "", [])
+
+# 5. sdn.seal_sidecar (.csm) — verify only, NEVER reseals
+fn _csm_expected_hex_len(algo: text) -> i64:
+    if algo == "crc32": return 8
+    if algo == "xxh3": return 16
+    if algo == "blake3": return 64
+    -1
+
+fn _is_lower_hex(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    var i = 0
+    while i < s.byte_len():
+        val c = s.byte_at(i)
+        val ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102)
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _has_malformed_csm_bytes(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 0 or b >= 127:
+            return true
+        if b < 32 and b != 9 and b != 10 and b != 13:
+            return true
+        i = i + 1
+    false
+
+fn _csm_glob_match(pattern: text, target: text) -> bool:
+    val star = pattern.index_of("*")
+    if star < 0:
+        return target == pattern
+    val head = pattern.slice(0, star)
+    var tail = pattern.slice(star, pattern.byte_len())
+    while tail.starts_with("*") or tail.starts_with("/"):
+        tail = tail.slice(1, tail.byte_len())
+    target.starts_with(head) and target.ends_with(tail)
+
+fn _csm_policy_expected_algo(seal_policy_sdn: text, target_sdn_path: text) -> text:
+    if seal_policy_sdn.trim() == "":
+        return ""
+    val norm = target_sdn_path.replace("\\", "/")
+    for raw in _split_lines_raw(seal_policy_sdn):
+        if not raw.starts_with("    "):
+            continue
+        val row = raw.trim()
+        if row == "" or row.starts_with("#"):
+            continue
+        val comma = row.index_of(",")
+        if comma < 0:
+            continue
+        val pat = row.slice(0, comma).trim()
+        val algo = row.slice(comma + 1, row.byte_len()).trim()
+        if _csm_glob_match(pat, norm):
+            return algo
+        var i = 0
+        while i < norm.byte_len():
+            if norm.byte_at(i) == 47 and _csm_glob_match(pat, norm.slice(i + 1, norm.byte_len())):
+                return algo
+            i = i + 1
+    "xxh3"
+
+fn _parse_csm_path_info(path: text) -> (text, text, text):
+    val norm = path.replace("\\", "/")
+    val no_csm = if norm.ends_with(".csm"): norm.slice(0, norm.byte_len() - 4) else: norm
+    var slash = -1
+    var dot = -1
+    var i = 0
+    while i < no_csm.byte_len():
+        val b = no_csm.byte_at(i)
+        if b == 47:
+            slash = i
+            dot = -1
+        elif b == 46:
+            dot = i
+        i = i + 1
+    if dot > slash and dot >= 0:
+        val tag = no_csm.slice(dot + 1, no_csm.byte_len())
+        if tag.contains("_"):
+            val us = tag.index_of("_")
+            val algo = tag.slice(0, us)
+            val hx = tag.slice(us + 1, tag.byte_len())
+            val target_sdn = no_csm.slice(0, dot) + ".sdn"
+            return (target_sdn, algo, hx)
+        if tag == "sdn":
+            return (no_csm, "", "")
+    (no_csm + ".sdn", "", "")
+
+fn _parse_csm_token(tok: text) -> (text, text, bool):
+    val t = tok.trim()
+    var sep = t.index_of("_")
+    if sep < 0:
+        sep = t.index_of(":")
+    if sep < 0:
+        sep = t.index_of(" ")
+    if sep >= 0:
+        val algo = t.slice(0, sep).trim()
+        val hx = t.slice(sep + 1, t.byte_len()).trim()
+        return (algo, hx, true)
+    ("", t, false)
+
+fn _inspect_csm(path: text, content: text, seal_policy_sdn: text) -> DomainInspectSummary:
+    val cols = ["state", "associated_sdn", "declared_algo", "policy_algo", "hex"]
+    val pinfo = _parse_csm_path_info(path)
+    val target_sdn = pinfo.0
+    val path_algo = pinfo.1
+    val path_hex = pinfo.2
+    val policy_algo = _csm_policy_expected_algo(seal_policy_sdn, target_sdn)
+
+    if _has_malformed_csm_bytes(content):
+        return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, path_algo, policy_algo, path_hex]], "malformed bytes in .csm sidecar", [])
+
+    if path_algo != "" or path_hex != "":
+        val want = _csm_expected_hex_len(path_algo)
+        if want < 0 or path_hex.byte_len() != want or not _is_lower_hex(path_hex):
+            return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, path_algo, policy_algo, path_hex]], "malformed algorithm/hex tag in sidecar path", [])
+
+    val trimmed = content.trim()
+    if trimmed == "":
+        if path_algo != "" and policy_algo != "" and path_algo != policy_algo:
+            return _summary(true, "POLICY_MISMATCH", "sdn.seal_sidecar", "csm", cols, [["POLICY_MISMATCH", target_sdn, path_algo, policy_algo, path_hex]], "sidecar algo '" + path_algo + "' disagrees with policy '" + policy_algo + "'", [])
+        return _summary(true, "EMPTY_VALID", "sdn.seal_sidecar", "csm", cols, [["EMPTY_VALID", target_sdn, path_algo, policy_algo, path_hex]], "", [])
+
+    val tok = _parse_csm_token(trimmed)
+    val tok_algo = tok.0
+    val tok_hex = tok.1
+    var eff_algo = tok_algo
+    if tok.2:
+        val want = _csm_expected_hex_len(tok_algo)
+        if want < 0 or tok_hex.byte_len() != want or not _is_lower_hex(tok_hex):
+            return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, tok_algo, policy_algo, tok_hex]], "invalid seal token '" + trimmed + "'", [])
+        if path_algo != "" and path_algo != tok_algo:
+            return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, tok_algo, policy_algo, tok_hex]], "content algo differs from sidecar filename algo", [])
+    else:
+        if not _is_lower_hex(tok_hex):
+            return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, path_algo, policy_algo, tok_hex]], "non-hex sidecar content", [])
+        val hlen = tok_hex.byte_len()
+        if hlen == 8: eff_algo = "crc32"
+        elif hlen == 16: eff_algo = "xxh3"
+        elif hlen == 64: eff_algo = "blake3"
+        else:
+            return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, path_algo, policy_algo, tok_hex]], "unexpected hex digest length " + hlen.to_text(), [])
+
+    if policy_algo != "" and eff_algo != policy_algo:
+        return _summary(true, "POLICY_MISMATCH", "sdn.seal_sidecar", "csm", cols, [["POLICY_MISMATCH", target_sdn, eff_algo, policy_algo, tok_hex]], "declared algo '" + eff_algo + "' disagrees with policy '" + policy_algo + "'", [])
+    _summary(true, "OK", "sdn.seal_sidecar", "csm", cols, [["OK", target_sdn, eff_algo, policy_algo, tok_hex]], "", [])
+
+# 6. web.sui (.sui)
+fn _inspect_sui(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "web.sui", "sui_template", [], [], "binary NUL byte in .sui template", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    val open2 = "{" + "{"
+    val close2 = "}" + "}"
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t.starts_with("@section") or t.starts_with("@block") or t.starts_with("@slot"):
+            rows.push([ln, "directive", t])
+        elif t.contains(open2 + "#") or t.contains(open2 + "@"):
+            rows.push([ln, "block", _preview_one_line(t, 80)])
+        elif t.contains("<section") or t.contains("<template") or t.contains("<slot"):
+            rows.push([ln, "region", _preview_one_line(t, 80)])
+        elif t.contains(open2) and t.contains(close2):
+            rows.push([ln, "binding", _preview_one_line(t, 80)])
+        i = i + 1
+    _summary(true, "completed", "web.sui", "sui_template", ["line", "region_kind", "name"], rows, "", [])
+
+# 7. web.theme (.simple-theme)
+fn _inspect_theme(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "web.theme", "css_theme", [], [], "binary NUL byte in theme", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t.starts_with("@"):
+            val colon = t.index_of(":")
+            if colon > 0:
+                val name = t.slice(0, colon).trim()
+                val v = t.slice(colon + 1, t.byte_len()).trim()
+                rows.push([ln, "meta", name, v])
+        elif t.starts_with("--") and t.contains(":"):
+            val colon = t.index_of(":")
+            val name = t.slice(0, colon).trim()
+            var v = t.slice(colon + 1, t.byte_len()).trim()
+            if v.ends_with(";"):
+                v = v.slice(0, v.byte_len() - 1).trim()
+            rows.push([ln, "token", name, v])
+        elif t.ends_with("{") and not t.starts_with("/*"):
+            val sel = t.slice(0, t.byte_len() - 1).trim()
+            if sel != "":
+                rows.push([ln, "selector", sel, ""])
+        i = i + 1
+    _summary(true, "completed", "web.theme", "css_theme", ["line", "entry_kind", "name", "value"], rows, "", [])
+
+# 8. t32.practice (.cmm)
+fn _inspect_cmm(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "t32.practice", "cmm_practice", [], [], "binary NUL byte in .cmm script", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t != "" and not t.starts_with(";"):
+            val upper = t.to_upper()
+            if t.ends_with(":") and not t.contains(" "):
+                rows.push([ln, "label", t.slice(0, t.byte_len() - 1)])
+            elif upper.starts_with("DO ") or upper.starts_with("GOSUB ") or upper.starts_with("ENTRY ") or upper.starts_with("LOCAL ") or upper.starts_with("GLOBAL "):
+                val sp = t.index_of(" ")
+                val kw = t.slice(0, sp).trim()
+                val rest = t.slice(sp + 1, t.byte_len()).trim()
+                rows.push([ln, kw.to_lower(), rest])
+            else:
+                rows.push([ln, "command", t])
+        i = i + 1
+    _summary(true, "completed", "t32.practice", "cmm_practice", ["line", "kind", "symbol"], rows, "", [])
+
+# 9. t32.config (.t32)
+fn _inspect_t32(path: text, content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "t32.config", "t32_config", [], [], "binary NUL byte in .t32 config", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t != "" and not t.starts_with(";"):
+            val eq = t.index_of("=")
+            if eq >= 0:
+                val k = t.slice(0, eq).trim()
+                val v = t.slice(eq + 1, t.byte_len()).trim()
+                rows.push([ln, k, v])
+            else:
+                rows.push([ln, t, ""])
+        i = i + 1
+    _summary(true, "completed", "t32.config", "t32_config", ["line", "key", "value"], rows, "", [])
+
+# 10, 14, 15. Shared keyword declaration reader for formal.lean, formal.byl, saml.spec
+fn _first_ident_after(t: text, kw: text) -> text:
+    val rest = t.slice(kw.byte_len(), t.byte_len()).trim()
+    var i = 0
+    while i < rest.byte_len():
+        val b = rest.byte_at(i)
+        if b == 32 or b == 9 or b == 40 or b == 123 or b == 91 or b == 58:
+            return rest.slice(0, i)
+        i = i + 1
+    rest
+
+fn _inspect_keyword_decls(kind: text, dialect: text, content: text, kws: [text], comment1: text, comment2: text, allow_sections: bool, allow_xml: bool) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", kind, dialect, [], [], "binary NUL byte in " + kind, [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t != "" and (comment1 == "" or not t.starts_with(comment1)) and (comment2 == "" or not t.starts_with(comment2)):
+            var matched = false
+            for kw in kws:
+                if t.starts_with(kw):
+                    rows.push([ln, kw.trim(), _first_ident_after(t, kw)])
+                    matched = true
+                    break
+            if not matched and allow_sections and t.ends_with(":") and not t.contains(" "):
+                rows.push([ln, "section", t.slice(0, t.byte_len() - 1)])
+            elif not matched and allow_xml and (t.starts_with("<EntityDescriptor") or t.starts_with("<Assertion") or t.starts_with("<Attribute")):
+                rows.push([ln, "xml_element", _preview_one_line(t, 80)])
+        i = i + 1
+    val col1 = if kind == "formal.lean": "decl_kind" else: "kind"
+    _summary(true, "completed", kind, dialect, ["line", col1, "name"], rows, "", [])
+
+# 11. formal.tla (.tla)
+fn _inspect_tla(content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "formal.tla", "tla_plus", [], [], "binary NUL byte in .tla file", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t.contains("MODULE "):
+            var name = t.slice(t.index_of("MODULE ") + 7, t.byte_len()).trim()
+            if name.contains("-"): name = name.slice(0, name.index_of("-")).trim()
+            rows.push([ln, "module", name])
+        elif t.starts_with("EXTENDS "): rows.push([ln, "extends", _extract_after_prefix(t, "EXTENDS ")])
+        elif t.starts_with("THEOREM "): rows.push([ln, "theorem", _extract_after_prefix(t, "THEOREM ")])
+        elif t.starts_with("INVARIANT "): rows.push([ln, "invariant", _extract_after_prefix(t, "INVARIANT ")])
+        elif t.starts_with("VARIABLES ") or t.starts_with("VARIABLE "):
+            rows.push([ln, "variable", t.slice(t.index_of(" ") + 1, t.byte_len()).trim()])
+        elif t.starts_with("CONSTANTS ") or t.starts_with("CONSTANT "):
+            rows.push([ln, "constant", t.slice(t.index_of(" ") + 1, t.byte_len()).trim()])
+        elif t.contains("==") and not t.starts_with("\\*"):
+            val op = t.slice(0, t.index_of("==")).trim()
+            if op != "": rows.push([ln, "operator", op])
+        i = i + 1
+    _summary(true, "completed", "formal.tla", "tla_plus", ["line", "decl_kind", "name"], rows, "", [])
+
+# 12. hdl.vhdl (.vhd)
+fn _inspect_vhdl(content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "hdl.vhdl", "vhdl", [], [], "binary NUL byte in .vhd file", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t != "" and not t.starts_with("--"):
+            val low = t.to_lower()
+            if low.starts_with("entity ") and low.contains(" is"):
+                rows.push([ln, "entity", _first_ident_after(t, "entity ")])
+            elif low.starts_with("architecture "):
+                rows.push([ln, "architecture", _first_ident_after(t, "architecture ")])
+            elif low.starts_with("component "):
+                rows.push([ln, "component", _first_ident_after(t, "component ")])
+            elif low.starts_with("library "):
+                var lib = t.slice(8, t.byte_len()).trim()
+                if lib.ends_with(";"): lib = lib.slice(0, lib.byte_len() - 1).trim()
+                rows.push([ln, "library", lib])
+            elif low.contains(" : in ") or low.contains(" : out ") or low.contains(" : inout ") or low.contains(": in ") or low.contains(": out ") or low.contains(": inout "):
+                val colon = t.index_of(":")
+                if colon > 0: rows.push([ln, "port", t.slice(0, colon).trim()])
+            elif low.starts_with("signal "):
+                val colon = t.index_of(":")
+                if colon > 7: rows.push([ln, "signal", t.slice(7, colon).trim()])
+        i = i + 1
+    _summary(true, "completed", "hdl.vhdl", "vhdl", ["line", "decl_kind", "name"], rows, "", [])
+
+# 13. policy.rules_sdl (rules.sdl) — static gate extraction, never runs cmd
+fn _inspect_rules_sdl(content: text) -> DomainInspectSummary:
+    if _has_nul_byte(content):
+        return _summary(true, "corrupt", "policy.rules_sdl", "sdl_rules", [], [], "binary NUL byte in rules.sdl", [])
+    val lines = _split_lines_raw(content)
+    var rows: [[text]] = []
+    var cur_line = ""
+    var cur_id = ""
+    var cur_group = ""
+    var cur_min = ""
+    var cur_status = "active"
+    var i: i64 = 0
+    while i < lines.len():
+        val t = lines[i].trim()
+        val ln = (i + 1).to_text()
+        if t.starts_with("- id:"):
+            if cur_id != "": rows.push([cur_line, cur_id, cur_group, cur_min, cur_status])
+            cur_line = ln
+            cur_id = _extract_after_prefix(t, "- id:")
+            cur_group = ""
+            cur_min = ""
+            cur_status = "active"
+        elif cur_id != "" and t != "" and not t.starts_with("#"):
+            if t.starts_with("group:"): cur_group = _extract_after_prefix(t, "group:")
+            elif t.starts_with("min:"): cur_min = _extract_after_prefix(t, "min:")
+            elif t.starts_with("status:"): cur_status = _extract_after_prefix(t, "status:")
+        i = i + 1
+    if cur_id != "": rows.push([cur_line, cur_id, cur_group, cur_min, cur_status])
+    _summary(true, "completed", "policy.rules_sdl", "sdl_rules", ["line", "gate_id", "group", "min", "status"], rows, "", [])
+
+# 16. binary.smf (.smf) — static header probe only, NEVER executes
+fn _has_smf_magic_at(s: text, off: i64) -> bool:
+    if off < 0 or off + 4 > s.byte_len():
+        return false
+    s.byte_at(off) == 83 and s.byte_at(off + 1) == 77 and s.byte_at(off + 2) == 70 and s.byte_at(off + 3) == 0
+
+fn _read_u32_le(s: text, off: i64) -> i64:
+    s.byte_at(off) + s.byte_at(off + 1) * 256 + s.byte_at(off + 2) * 65536 + s.byte_at(off + 3) * 16777216
+
+fn _inspect_smf(content: text) -> DomainInspectSummary:
+    val n = content.byte_len()
+    var hdr_off: i64 = -1
+    if _has_smf_magic_at(content, 0): hdr_off = 0
+    elif n >= 96 and _has_smf_magic_at(content, n - 96): hdr_off = n - 96
+    elif n >= 128 and _has_smf_magic_at(content, n - 128): hdr_off = n - 128
+    if hdr_off < 0:
+        return _summary(true, "corrupt", "binary.smf", "smf_module", ["field", "value"], [], "missing SMF\\0 magic header or trailer", [])
+    var rows: [[text]] = [["magic", "SMF\\0"], ["header_offset", hdr_off.to_text()], ["byte_len", n.to_text()]]
+    if hdr_off + 8 <= n:
+        rows.push(["version", content.byte_at(hdr_off + 4).to_text() + "." + content.byte_at(hdr_off + 5).to_text()])
+        rows.push(["platform", content.byte_at(hdr_off + 6).to_text()])
+        rows.push(["arch", content.byte_at(hdr_off + 7).to_text()])
+    if hdr_off + 48 <= n:
+        rows.push(["flags", _read_u32_le(content, hdr_off + 8).to_text()])
+        rows.push(["compression", content.byte_at(hdr_off + 12).to_text()])
+        rows.push(["section_count", _read_u32_le(content, hdr_off + 16).to_text()])
+        rows.push(["symbol_count", _read_u32_le(content, hdr_off + 40).to_text()])
+        rows.push(["exported_count", _read_u32_le(content, hdr_off + 44).to_text()])
+    _summary(true, "completed", "binary.smf", "smf_module", ["field", "value"], rows, "", [])
+
+pub fn spipe_domain_inspect(path: text, kind: text, content: text, seal_policy_sdn: text) -> DomainInspectSummary:
+    val eff_kind = if kind.trim() != "": kind.trim() else: _infer_kind_from_path(path)
+    if eff_kind == "sdn.notebook": return _inspect_notebook(path, content)
+    if eff_kind == "sdn.ui": return _inspect_ui(path, content)
+    if eff_kind == "sdn.stream": return _inspect_stream(path, content)
+    if eff_kind == "spipe.spec": return _inspect_bdd_spec(path, "spipe.spec", "spipe_dsl", content)
+    if eff_kind == "gherkin.feature": return _inspect_bdd_spec(path, "gherkin.feature", "gherkin", content)
+    if eff_kind == "sdn.seal_sidecar": return _inspect_csm(path, content, seal_policy_sdn)
+    if eff_kind == "web.sui": return _inspect_sui(path, content)
+    if eff_kind == "web.theme": return _inspect_theme(path, content)
+    if eff_kind == "t32.practice": return _inspect_cmm(path, content)
+    if eff_kind == "t32.config": return _inspect_t32(path, content)
+    if eff_kind == "formal.lean":
+        return _inspect_keyword_decls("formal.lean", "lean4", content, ["theorem ", "lemma ", "def ", "inductive ", "structure ", "axiom ", "namespace ", "class ", "instance "], "--", "", false, false)
+    if eff_kind == "formal.tla": return _inspect_tla(content)
+    if eff_kind == "hdl.vhdl": return _inspect_vhdl(content)
+    if eff_kind == "policy.rules_sdl": return _inspect_rules_sdl(content)
+    if eff_kind == "formal.byl":
+        return _inspect_keyword_decls("formal.byl", "byl", content, ["lane ", "rule ", "theorem ", "lemma ", "invariant ", "axiom ", "spec ", "verify ", "def ", "fn "], "#", "//", true, false)
+    if eff_kind == "saml.spec":
+        return _inspect_keyword_decls("saml.spec", "saml", content, ["module ", "spec ", "component ", "entity ", "fn ", "function ", "method ", "requires ", "ensures ", "invariant ", "evidence ", "property ", "axiom "], "#", "//", false, true)
+    if eff_kind == "binary.smf": return _inspect_smf(content)
+    _summary(false, "unhandled", eff_kind, "unknown", [], [], "unsupported domain kind: " + eff_kind, [])
