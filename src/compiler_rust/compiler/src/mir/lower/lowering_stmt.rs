@@ -2439,10 +2439,16 @@ impl<'a> MirLowerer<'a> {
                 // `collection_desugar.spl`): lower it as the text loop, whose
                 // `rt_string_chars` array is fresh and released at loop exit
                 // on the JIT lane (todo 878). Lowered as a method call, the
-                // array came back unowned and was never freed.
+                // array came back unowned and was never freed. Builtin `text`
+                // receivers only: a user type named `String` keeps its own
+                // `chars` method.
                 let iterable = match &iterable.kind {
                     HirExprKind::MethodCall { receiver, method, args, .. }
-                        if method == "chars" && args.is_empty() && is_text_ty(receiver.ty) =>
+                        if method == "chars"
+                            && args.is_empty()
+                            && text_registry
+                                .and_then(|registry| registry.get(receiver.ty))
+                                .is_some_and(|ty| matches!(ty, HirType::String)) =>
                     {
                         &**receiver
                     }

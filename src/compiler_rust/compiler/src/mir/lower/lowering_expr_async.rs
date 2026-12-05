@@ -259,9 +259,13 @@ impl<'a> MirLowerer<'a> {
     fn lower_outlined_body_expr(&mut self, body: &HirExpr) -> MirLowerResult<VReg> {
         let lambda_frames = std::mem::take(&mut self.lambda_frames);
         let example_scopes = std::mem::take(&mut self.example_scopes);
+        // A `for` loop of the enclosing body owns its entry array; a
+        // `return` in the outlined body must not release it (todo 878).
+        let for_entry_snapshots = std::mem::take(&mut self.for_entry_snapshots);
         let result = self.lower_expr(body);
         self.lambda_frames = lambda_frames;
         self.example_scopes = example_scopes;
+        self.for_entry_snapshots = for_entry_snapshots;
         result
     }
 }
