@@ -1653,6 +1653,31 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Traps: flat HIR has no `type_` on literals/fields (`has_type_` false), so modes come from elements and
   params; a `Let` carries a present-but-uninformative declared type, so compare only a resolved one.
 
+## 2026-12-05 — pure-Simple twin: text-loop character release (seed #14468)
+
+- `for ch in s:` / `for ch in s.chars():` lowers to `chars = rt_string_chars(s)` plus the counted array
+  loop (`lower_for_array_indexed`); the loop variable is `Copy(rt_interp_cstr(rt_array_get(chars, i)))`, an
+  interior pointer into the element string. Nothing freed the element strings.
+- `text_loop_char_release_v1` (same file as `text_accum_release_v1`, run right after it at the end of
+  function lowering, under `free_returned_structs` like the other twin releases) inserts `rt_string_free(element)` at the top of the block that steps the
+  counter. It is a proof on the finished MIR, not on HIR: twin HIR is mostly untyped, so "only read" is
+  decided from what lowering emitted.
+- Rules: the array is single-def `rt_string_chars`, read only by `rt_array_len` and one `rt_array_get`;
+  aliases are the element, `rt_interp_cstr` of an alias and single-def `Copy`/`Move` of an alias; every
+  other alias read is a `TAR_BORROWING_CALLS` argument; each read is dominated by its alias's definition
+  (reachability with the defining block removed); the counter has two defs (start = `Copy` of a constant 0
+  in the `chars` block, `i = Copy(i + 1)` in one block); that block is reached only through the body and no alias is read
+  after it.
+- Kept (never miscompiled): pushed (`rt_interp_cstr` again, then `rt_string_new`), stored, returned,
+  passed to a user function, captured, copied into a reassigned variable, a named `val cs = s.chars()`.
+  `break` / `return` skip that iteration's free.
+- A `defer` in a loop body, the seed's last negative, cannot be written in the twin (top-level `defer` is
+  replayed as statements, any other placement is a build error).
+- Runtime contract read in `src/runtime/runtime_native.c` only: `rt_string_free` refuses shared cache
+  strings and unregistered pointers, `rt_array_free` is shallow. Not yet run natively.
+- Spec `text_loop_char_release_spec.spl` (MIR level); its last group runs the pass on hand-edited MIR for
+  the rules source cannot break.
+
 ## 2026-12-05 — string interpolation of an Optional
 
 - Owner decision (2026-12-05, second ruling): `"{x}"` prints EVERY Optional
