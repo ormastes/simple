@@ -731,6 +731,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
     var fixed = 0
     var items = 0
     var base_frac_sum: i64 = 0
+    var base_frac: [i32] = []
     var c = child_index.first_child[i]
     while c >= 0:
         val kst = style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[c], iw), iw, 0), iw, content_height_limit)
@@ -738,6 +739,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             if nodes[c].tag == "::marker" and kst.display == "marker":
                 g_lay_saw_marker = true
             base = base.push(-1)
+            base_frac = base_frac.push(0)
             grow = grow.push(0)
             shrink = shrink.push(0)
             floor = floor.push(-1)
@@ -745,10 +747,15 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             val kh = resolve_percent_height_px(kst.height_px, content_height_limit)
             val rst = if kh > 0 and kh != kst.height_px: style_with_percent_height(kst, kh, content_height_limit) else: kst
             var kbase = col_flex_base_h(nodes, child_index, c, rst)
-            # A definite base keeps its LayoutUnit rest (30.5px, 50% of 61 px),
-            # so the growers share the exact free space.
-            if kbase >= 0 and rst.height_px > 0:
-                base_frac_sum = base_frac_sum + (container_height_frac_milli(nodes, styles, rst) as i64)
+            var kfrac = 0
+            # A base that IS the height keeps its LayoutUnit rest (30.5px, 50%
+            # of 61 px, a content-box height's padding fractions), so the
+            # growers share the exact free space; a zero or `flex-basis` base
+            # has none (Chrome 159: `flex:1;height:10.5px` and
+            # `flex-basis:20px;height:30.5px` flex from 0 and 20).
+            if kbase >= 0 and rst.height_px > 0 and not flex_item_zero_basis(rst) and rst.flex_basis_px <= 0:
+                kfrac = item_outer_frac_milli(nodes, styles, rst, nodes[c].has_widget_class or nodes[c].has_icon_image_class or rst.border_box)
+                base_frac_sum = base_frac_sum + (kfrac as i64)
             if kbase < 0:
                 val k_ml = resolve_horizontal_margin(rst.margin_l, rst.margin_l_pct, iw)
                 val k_mr = resolve_horizontal_margin(rst.margin_r, rst.margin_r_pct, iw)
@@ -778,6 +785,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                     if kbase < kmin:
                         kbase = kmin
             base = base.push(kbase)
+            base_frac = base_frac.push(kfrac)
             grow = grow.push(rst.flex_grow)
             shrink = shrink.push(rst.flex_shrink)
             floor = floor.push(col_flex_shrink_floor_h(nodes, child_index, c, rst))
@@ -853,7 +861,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             while k < n:
                 if base[k] >= 0 and grow[k] > 0:
                     val after_m = free_milli * (used_m + (grow[k] as i64)) / (grow_total as i64)
-                    exact[k] = base[k] * 1000 + (after_m - assigned_m) as i32
+                    exact[k] = base[k] * 1000 + base_frac[k] + (after_m - assigned_m) as i32
                     used_m = used_m + (grow[k] as i64)
                     assigned_m = after_m
                 k = k + 1
@@ -4636,6 +4644,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # ordered item: its line (-1 when out of flow). The pass after the
             # loop aligns each item inside its line (CSS Flexbox 9.4 step 11).
             var line_cross: [i32] = [0; children_for_i_count]
+            # Each line's exact cross size (milli px, forward wrap): its
+            # measured size with the `align-content` share, or its tallest
+            # item's exact outer height (a 10.5 px item makes a 10.5 px line).
+            var line_exact: [i32] = [0; children_for_i_count]
+            var wrap_any_frac_item = false
             var line_top: [i32] = [0; children_for_i_count]
             var wrap_item_line: [i32] = [-1; ordered_row_child_count]
             # Milli px each item's exact height differs from its whole-px box.
@@ -4688,9 +4701,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             # one: `line_heights` estimates an auto-height item
                             # as one line box.
                             val placed_line_h = if line_cross[line_index_wrap] > line_h_wrap: line_cross[line_index_wrap] else: line_h_wrap
-                            cy_wrap = cy_wrap + placed_line_h + row_wrap_row_gap + align_content_gap_extra
-                            cy_wrap = cy_wrap + cursor_advance_px(wrap_frac, st.row_gap_milli + ac_gap_frac + ac_line_frac)
-                            wrap_frac = cursor_advance_frac(wrap_frac, st.row_gap_milli + ac_gap_frac + ac_line_frac)
+                            val line_adv_milli = (if line_exact[line_index_wrap] > 0: line_exact[line_index_wrap] else: placed_line_h * 1000 + ac_line_frac) + (row_wrap_row_gap + align_content_gap_extra) * 1000 + st.row_gap_milli + ac_gap_frac
+                            cy_wrap = cy_wrap + cursor_advance_px(wrap_frac, line_adv_milli)
+                            wrap_frac = cursor_advance_frac(wrap_frac, line_adv_milli)
                         line_index_wrap = line_index_wrap + 1
                         line_h_wrap = if line_index_wrap < line_count: line_heights[line_index_wrap] + align_content_line_extra else: 0
                         flex_child_count_wrap = 0
@@ -4813,6 +4826,15 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             line_cross[line_index_wrap] = line_h_wrap
                         if item_outer_h > line_cross[line_index_wrap]:
                             line_cross[line_index_wrap] = item_outer_h
+                        if not reverse_wrap:
+                            val line_est_milli = (line_heights[line_index_wrap] + align_content_line_extra) * 1000 + ac_line_frac
+                            val item_exact_milli = item_outer_h * 1000 + wrap_item_frac[fc_wrap_i]
+                            if line_est_milli > line_exact[line_index_wrap]:
+                                line_exact[line_index_wrap] = line_est_milli
+                            if item_exact_milli > line_exact[line_index_wrap]:
+                                line_exact[line_index_wrap] = item_exact_milli
+                            if wrap_item_frac[fc_wrap_i] != 0:
+                                wrap_any_frac_item = true
                     flex_child_count_wrap = flex_child_count_wrap + 1
                 fc_wrap_i = fc_wrap_i + 1
             # Align each item inside its line: an auto-height `stretch` item
@@ -4829,16 +4851,19 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         val al_outer = al_st.margin_t + lay_bh_at(al_n) + al_st.margin_b
                         val al_free = line_cross[al_line] - al_outer
                         val al_align = effective_item_align(st, al_st)
-                        if al_free > 0 and nodes[al_n].tag != "#text" and not al_st.margin_t_auto and not al_st.margin_b_auto:
+                        # The exact free space gates the move (k = 1: a 10.5 px
+                        # item beside an 11 px one has no whole-px room).
+                        val al_free_milli = (line_exact[al_line] as i64) - (al_outer as i64) * 1000 - (wrap_item_frac[al_i] as i64)
+                        if (al_free > 0 or al_free_milli > 0) and nodes[al_n].tag != "#text" and not al_st.margin_t_auto and not al_st.margin_b_auto:
                             if (al_align == "stretch" or al_align == "normal" or al_align == "") and al_st.height_px == 0 and al_st.max_height_px <= 0 and not grid_item_is_replaced(nodes[al_n]):
-                                lay_set_bh(al_n, lay_bh_at(al_n) + al_free)
+                                if al_free > 0:
+                                    lay_set_bh(al_n, lay_bh_at(al_n) + al_free)
                             elif (al_align == "flex-end" or al_align == "end" or al_align == "center") and al_st.height_px > 0 and al_st.margin_t_milli == 0 and al_st.margin_b_milli == 0:
                                 # A definite-height item sits on its exact
                                 # offset in the line (Chrome 159: a 10 px item
                                 # centred in a 21 px line starts 5.5 down, a
                                 # 15 px one in the 20 px line below at 23.5);
                                 # its subtree keeps the new cursor residual.
-                                val al_free_milli = (al_free as i64) * 1000 + (ac_line_frac as i64) - (wrap_item_frac[al_i] as i64)
                                 val al_off = lu_div_milli(al_free_milli, if al_align == "center": 2 else: 1)
                                 val al_origin = cursor_advance_frac(line_frac[al_line], al_off)
                                 val al_exact = offset_layout_subtree(child_index, al_n, 0, cursor_advance_px(line_frac[al_line], al_off), [], [])
@@ -4848,7 +4873,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                     lay_set_bh(al_n, cursor_advance_px(al_origin, lay_bh_at(al_n) * 1000 + wrap_item_frac[al_i]))
                                 if layout_device_scale() > 1:
                                     box_device_top_shift(child_index, al_n, al_origin - line_frac[al_line])
-                            elif al_align == "flex-end" or al_align == "end" or al_align == "center":
+                            elif (al_align == "flex-end" or al_align == "end" or al_align == "center") and al_free > 0:
                                 val al_dy = if al_align == "center": al_free / 2 else: al_free
                                 val al_moved = offset_layout_subtree(child_index, al_n, 0, al_dy, [], [])
                             val al_bottom = line_top[al_line] + line_cross[al_line]
@@ -4874,10 +4899,20 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val measured_h = wrap_content_bottom - y + st.pad_b + st.border_b
                 if measured_h > flex_h_wrap:
                     flex_h_wrap = measured_h
+            # An auto height ends on its last line's exact end when an item
+            # height is fractional (Chrome 159: a 10.5 px line and a 10 px line end
+            # at 20.5).
+            var wrap_exact_end = false
+            var wrap_exact_frac = 0
+            if st.height_px <= 0 and not reverse_wrap and line_count > 0 and st.min_height_px <= 0 and st.max_height_px <= 0 and wrap_any_frac_item:
+                val wrap_tail = line_exact[line_count - 1] + st.pad_b_milli
+                flex_h_wrap = line_top[line_count - 1] + cursor_advance_px(line_frac[line_count - 1], wrap_tail) - y + st.pad_b + st.border_b
+                wrap_exact_frac = cursor_advance_frac(line_frac[line_count - 1], wrap_tail)
+                wrap_exact_end = true
             lay_set_bh(i, flex_h_wrap)
             val wrap_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, flex_h_wrap, [], [])
             val wrap_placed = relative_layout_result(child_index, i, st, [], [], [], [], [], [], [], flex_h_wrap)
-            val wrap_end_frac = if st.height_px <= 0 and flex_h_wrap == wrap_auto_h: cursor_advance_frac(origin_frac, wrap_frac_total) elif st.height_px > 0: cursor_advance_frac(origin_frac, wrap_h_frac) else: origin_frac
+            val wrap_end_frac = if wrap_exact_end: wrap_exact_frac elif st.height_px <= 0 and flex_h_wrap == wrap_auto_h: cursor_advance_frac(origin_frac, wrap_frac_total) elif st.height_px > 0: cursor_advance_frac(origin_frac, wrap_h_frac) else: origin_frac
             if layout_device_scale() > 1:
                 box_device_extra_h_record(nodes.len() as i32, i, box_device_top_px(wrap_end_frac * layout_device_scale()) - box_device_top_px(origin_frac * layout_device_scale()))
             return LayoutResult(bx: wrap_placed.bx, by: wrap_placed.by, bw: wrap_placed.bw, bh: wrap_placed.bh, wrap_starts: wrap_placed.wrap_starts, wrap_ends: wrap_placed.wrap_ends, intrinsic_widths: wrap_placed.intrinsic_widths, height: wrap_placed.height, end_frac_milli: wrap_end_frac, end_frac_valid: true)
@@ -5675,9 +5710,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if not sl_st.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(sl_st)) and nodes[sl_n].tag != "#text" and not sl_st.margin_t_auto and not sl_st.margin_b_auto:
                     val sl_free = max_child_h - (sl_st.margin_t + lay_bh_at(sl_n) + sl_st.margin_b)
                     val sl_align = effective_item_align(st, sl_st)
-                    if sl_free > 0:
+                    # The exact free space gates the move: at k = 1 a 10.5 px
+                    # item beside an 11 px one is an 11 px box with no whole-px
+                    # room, and still ends half a px down.
+                    if sl_free > 0 or flex_max_outer_milli > flex_item_outer_millis[sl_i]:
                         if (sl_align == "stretch" or sl_align == "normal" or sl_align == "") and sl_st.height_px == 0 and sl_st.max_height_px <= 0 and not grid_item_is_replaced(nodes[sl_n]):
-                            lay_set_bh(sl_n, lay_bh_at(sl_n) + sl_free)
+                            if sl_free > 0:
+                                lay_set_bh(sl_n, lay_bh_at(sl_n) + sl_free)
                         elif (sl_align == "flex-end" or sl_align == "end" or sl_align == "center") and sl_st.height_px > 0 and sl_st.margin_t >= 0 and sl_st.margin_b >= 0 and sl_st.margin_t_milli == 0 and sl_st.margin_b_milli == 0:
                             # A definite-height item sits on its exact offset in
                             # the line, as in a wrap line (Chrome 159: a 10 px
@@ -5696,7 +5735,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                 lay_set_bh(sl_n, cursor_advance_px(cursor_advance_frac(sl_line_frac, sl_off), sl_own_milli))
                             if layout_device_scale() > 1:
                                 box_device_top_shift(child_index, sl_n, cursor_advance_frac(sl_line_frac, sl_off) - sl_line_frac)
-                        elif sl_align == "flex-end" or sl_align == "end" or sl_align == "center":
+                        elif (sl_align == "flex-end" or sl_align == "end" or sl_align == "center") and sl_free > 0:
                             val sl_moved = offset_layout_subtree(child_index, sl_n, 0, if sl_align == "center": sl_free / 2 else: sl_free, [], [])
                 sl_i = sl_i + 1
         val flex_pad_frac = st.pad_t_milli + st.pad_b_milli
@@ -5931,10 +5970,18 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # A definite fractional height ends past its whole-px box (at
                 # k > 1 the box stays whole): from half a px up the cursor
                 # takes the px and keeps the rest, as in block flow.
-                if child.end_frac_valid and child.end_frac_milli >= 500 and child.end_frac_milli < 1500 and resolved_cst.height_px > 0 and not resolved_cst.margin_b_auto:
+                # Not for an exact flex target: the block below ends it.
+                if col_tm < 0 and child.end_frac_valid and child.end_frac_milli >= 500 and child.end_frac_milli < 1500 and resolved_cst.height_px > 0 and not resolved_cst.margin_b_auto:
                     cy_flex = cy_flex + 1
                     col_frac = child.end_frac_milli - 1000
-                if col_tm >= 0 and child.height == col_t and not resolved_cst.margin_b_auto:
+                # k = 1: a content-box target's own padding fraction can round
+                # the box 1 px past its exact target; the target wins.
+                var col_child_h = child.height
+                if col_tm >= 0 and col_child_h == col_t + 1 and layout_device_scale() <= 1 and not resolved_cst.border_box and resolved_cst.pad_t_milli + resolved_cst.pad_b_milli > 0:
+                    lay_set_bh(flex_c, col_t)
+                    cy_flex = cy_flex - 1
+                    col_child_h = col_t
+                if col_tm >= 0 and col_child_h == col_t and not resolved_cst.margin_b_auto:
                     col_frac = cursor_advance_frac(col_item_frac, col_tm)
                     val col_tk = layout_device_scale()
                     if col_tk > 1:
