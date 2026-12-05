@@ -80,5 +80,16 @@ Measured with seed `4782e31b6ea`, px over tolerance 8, against Chrome at 3x:
 | authored `13.333px` `Alpha` | 0 | 0 (51 with a milli snap) |
 | authored `13.333333px` `Alpha` (open) | 51 | 51 |
 
-Pinned by `test/01_unit/browser_engine/ua_control_font_exact_third_dsf3_chrome159_spec.spl`:
-before the fix 0 of 2 examples pass, after it 2 of 2.
+A second, latent bug surfaced. At 4x the UA label is 53333 milli and an
+authored 13.333px one is 53332, so they share one 26.6 size (3413). The
+`_lcd_phase_glyphs` key in `font_renderer.spl` `_lcd_apply_pen_phases` held
+the 26.6 size but not the atlas cell index. The second size therefore got
+the first size's cell, never placed it, and fell back to whole-px glyphs:
+760 px per authored label, and the 4x page was no longer byte-identical.
+The fix adds the cell index to the key. Before this change, any two
+authored sizes 1 to 3 milli apart on one page (13.333px and 13.334px) hit
+the same bug.
+
+Pinned by `test/01_unit/browser_engine/ua_control_font_exact_third_dsf3_chrome159_spec.spl`.
+On base 554ddc875a7, AC-1 and AC-2 fail. With only the thirds change, AC-3
+(the 4x cell) fails. With both, 3 of 3 pass.
