@@ -706,15 +706,50 @@ separators or `..` and equal comparisons are rejected without publishing.
   fractional right edges 1775 / 1854 -> 0 / 0.
   The "`Delta` input 187 px in flow" residual of the right-anchor entry
   no longer reproduces (0 px at 1x on base 10d046f4555; 2 px at 4x).
-  Residuals: (1) `Wi Alpha` at 13.333px Arial, k = 4, in ANY placement
-  (plain block too): the `l` inks a quarter device px right of Chrome,
-  78 px. Not layout (the run's first and last ink columns match); cause
-  not established.
-  (2) A viewport-FIXED `right:40px` submit at 1x is 102 px off: Chrome's
-  label there has R = G = B (the abs one is LCD); the fixed `Beta` input
-  beside it is LCD and matches. Cause not established.
+  Residuals: (1) `Wi Alpha` at 13.333px Arial, k = 4: 0 px in a plain
+  block on 9279068b525 (the fractional-size unit grid landed since). The
+  same 76-78 px came back for ANY spaced run, because
+  `_lcd_apply_pen_phases` dropped the exact unit grid when letter- or
+  word-spacing was set; fixed 2026-12-05, see "Spaced runs" below.
+  (2) A viewport-FIXED `right:40px` submit at 1x: Chrome's label is gray
+  because of Blink's layer merge, see "Fixed boxes: LCD or gray" below.
   (3) A LEFT-anchored fractional input / submit in a relative parent
   (`left:7.3px` / `12.6px`): 46 px at 1x, 616 at 4x, unchanged.
+- Spaced runs (2026-12-05, input_value_letter_spacing_pen_chrome159_spec,
+  red 0/3 -> 3/3):
+  - A text `<input>` value did not carry `letter-spacing-milli` /
+    `word-spacing-milli` (a `#text` run does), so its glyphs sat on the
+    rounded whole-px pens; and a centred / right value aligned its unspaced
+    width (Blink adds the spacing to every advance, the last one too).
+    Six spaced values: 1133 / 11442 px at 1x / 4x -> 0 / 0.
+  - `_lcd_apply_pen_phases` (font_renderer.spl) cleared the exact unit grids
+    for a spaced run and took the milli pens: a pen within half a milli of a
+    quarter tie rounded the wrong way (`Wi Alpha`, the `l`, 76-78 px a line
+    at k = 4). The spacing is now a per-glyph milli term added exactly to
+    each grid (1/1000 px = upem x 16 / (125 x upem x 128)).
+  - The same loop declined the whole run when the END pen was over 3 px
+    from the summed advances; at k > 1 the last advance absorbs the device
+    rounding (`word-spacing:0.5px` at 4x lost every gray cell, 1202 px).
+    The end pen moves no glyph and no longer declines.
+  - Open: `letter-spacing` on a submit / `<button>` / `<select>` changes the
+    control's WIDTH in Chrome; the engine keeps the unspaced width (one row
+    of three controls: 1321 px at 1x, 16141 at 4x). Layout, not raster.
+  - Open: `<span>Wi</span> Alpha` (13.333px Arial, k = 4): the ` Alpha`
+    run after the span is 230 px off, a quarter device px on `l`, `p`, `a`
+    (same ink columns at a 100 threshold). Unspaced, so not the grid above:
+    the run's milli pen ORIGIN after the span, not established.
+- Fixed boxes: LCD or gray (2026-12-05,
+  fixed_layer_merge_lcd_text_chrome159_spec, red 0/5 -> 5/5). Chrome's choice
+  is per cc layer, and the layers of fixed boxes come from Blink's
+  PendingLayer merge, not from the DOM: chunk opaque rects, a 10000 px^2
+  sparsity tolerance, "never merge away LCD text", and
+  `gfx::MaximumCoveredRect`. Rule, sources and the rows it does not derive:
+  `doc/08_tracking/bug/fixed_position_text_lcd_vs_gray_rule_2026-12-05.md`.
+  Traps: (a) probe labels must be identical, a shrink-to-fit `#fff` div is
+  LCD or gray by the FRACTION of its text width (`Div one` 51.11 gray,
+  `Div two` 52 LCD); (b) a right decision can cost px: the engine's 1x gray
+  glyph is not Chrome's light-hinted quarter-phase gray (`Go`: 102 px as
+  wrong-LCD, 108 px as gray), so count LCD / gray bands, not only px.
 - Aligned line inside a flex / grid item, control margin fraction
   (2026-12-05, review follow-ups of #14450 / #14476 / #14485;
   flex_item_aligned_line_control_margin_chrome159_spec, red 0/4 -> 4/4):

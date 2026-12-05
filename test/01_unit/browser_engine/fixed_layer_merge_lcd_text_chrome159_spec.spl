@@ -1,0 +1,90 @@
+"""
+## Purpose and audience
+Purpose: Pin which text in `position:fixed` boxes Chrome 159 paints with LCD
+fringes and which in grayscale, as decided by Blink's layerization of the
+fixed boxes (PaintChunker opaque rects, PendingLayer::CanMerge sparsity and
+LCD rules, gfx::MaximumCoveredRect) and cc's opaque-for-text bit:
+- A text / button `<input>` or `<select>` paints its label in a chunk of its
+  own. Alone it merges into its box's layer and is LCD; stacked under
+  another fixed box within the sparsity tolerance, the merged layer's opaque
+  rect is the larger box (the first of two equal ones), so the second label
+  is refused and layers alone, gray. A larger second box, or one far away,
+  keeps LCD.
+- A `<button>` paints its label in the box's chunk: LCD after an input too.
+- A shrink-to-fit `#fff` div is gray when its width has a fraction under
+  1/2 px (`Div one`, 51.11 px: the snapped background is 51 px, the text's
+  enclosing rect 52), LCD when it snaps up or has no fraction (`Div two`,
+  52 px), with 1 px of padding, and gray again under a rounded background.
+- A transparent fixed box before an input makes one gray layer of both.
+Audience: web renderer Draw IR text lane (`text-lcd`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text`,
+1x, 400x300). A band is LCD when it has a pixel whose red and blue differ by
+more than 16. Base 80314c53682 painted every control label LCD and every
+opaque-background div LCD (AC-1, AC-2, AC-3, AC-4, AC-5 red).
+"""
+
+"""
+Traceability: REQ-WEB-TEXT-LCD-003 — text in a position:fixed box is grayscale exactly when Chrome's layer for it is not opaque for text.
+"""
+# @tag: unit, browser_engine, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+
+val W: i32 = 400
+val H: i32 = 300
+val HEAD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .f{{position:fixed}}</style></head><body>"
+val TAIL: text = "</body></html>"
+val IN1: text = "<input class=f style=\"left:20px;top:10px\" value=\"Input one\">"
+
+fn _chan(px: u32, shift: u32) -> i32:
+    ((px >> shift) & 0xFFu32).to_i32()
+
+# "L" when rows y0..y1 hold an LCD fringe pixel, "g" when they hold none.
+fn _band(px: [u32], y0: i32, y1: i32) -> text:
+    var i = y0 * W
+    while i < y1 * W:
+        val d = _chan(px[i], 16u32) - _chan(px[i], 0u32)
+        if d > 16 or d < -16:
+            return "L"
+        i = i + 1
+    "g"
+
+# The verdict of the 40 px bands starting at 0, 40 and 240.
+fn _bands(body: text) -> text:
+    val px = simple_web_render_html_to_pixels_with_engine2d_backend(HEAD + body + TAIL, W, H, "cpu_simd")
+    expect(px.len()).to_equal((W * H) as i64)
+    _band(px, 0, 40) + _band(px, 40, 80) + _band(px, 240, 280)
+
+describe "Text in position:fixed boxes follows Chrome 159's layer merge (LCD vs gray)":
+    it "AC-1: a submit placed under a fixed input within the sparsity tolerance is gray":
+        expect(_bands("<input value=\"Beta\" style=\"position:fixed;right:7.3px;top:5px;border:1px solid #94a3b8\"><input type=\"submit\" value=\"Go\" style=\"position:fixed;right:40px;top:60px\">")).to_equal("Lgg")
+        expect(_bands(IN1 + "<input type=submit class=f style=\"left:20px;top:50px\" value=\"Go\">")).to_equal("Lgg")
+        expect(_bands("<input type=submit class=f style=\"left:20px;top:10px\" value=\"Go\">")).to_equal("Lgg")
+        expect(_bands(IN1 + "<input type=submit class=f style=\"left:20px;top:250px\" value=\"Go\">")).to_equal("LgL")
+
+    it "AC-2: the second of two stacked fixed inputs is gray unless it is larger or far away":
+        expect(_bands(IN1 + "<input class=f style=\"left:20px;top:50px\" value=\"Input two\">")).to_equal("Lgg")
+        expect(_bands("<input class=f style=\"left:20px;top:10px\" size=10 value=\"Input one\"><input class=f style=\"left:20px;top:50px\" size=30 value=\"Input two\">")).to_equal("LLg")
+        expect(_bands("<input class=f style=\"left:20px;top:10px\" size=30 value=\"Input one\"><input class=f style=\"left:20px;top:50px\" size=10 value=\"Input two\">")).to_equal("Lgg")
+        expect(_bands(IN1 + "<input class=f style=\"left:20px;top:250px\" value=\"Input two\">")).to_equal("LgL")
+        expect(_bands(IN1 + "<input class=f style=\"left:180px;top:50px\" value=\"Input two\">")).to_equal("LLg")
+
+    it "AC-3: a button keeps LCD after an input; a select does not":
+        expect(_bands(IN1 + "<button class=f style=\"left:20px;top:50px\">Go</button>")).to_equal("LLg")
+        expect(_bands(IN1 + "<select class=f style=\"left:20px;top:50px\"><option>Select one</option></select>")).to_equal("Lgg")
+        expect(_bands("<input type=submit class=f style=\"left:20px;top:10px\" value=\"Go\"><input type=submit class=f style=\"left:20px;top:50px\" value=\"Go longer\">")).to_equal("LLg")
+
+    it "AC-4: a shrink-to-fit opaque div is LCD only when its snapped background holds the text":
+        expect(_bands("<div class=f style=\"left:20px;top:10px;background:#fff\">Div one</div>")).to_equal("ggg")
+        expect(_bands("<div class=f style=\"left:20px;top:10px;background:#fff\">Div two</div>")).to_equal("Lgg")
+        expect(_bands("<div class=f style=\"left:20px;top:10px;background:#fff;padding:0 1px\">Div one</div>")).to_equal("Lgg")
+        expect(_bands("<div class=f style=\"left:20px;top:10px;width:60px;background:#fff\">Div one</div><div class=f style=\"left:20px;top:50px;background:#fff;border-radius:6px;width:80px\">Div one</div>")).to_equal("Lgg")
+
+    it "AC-5: a transparent fixed box before an input makes one gray layer of both":
+        expect(_bands("<div class=f style=\"left:20px;top:10px\">Div one</div><input class=f style=\"left:20px;top:50px\" value=\"Input two\">")).to_equal("ggg")
+        expect(_bands(IN1 + "<div class=f style=\"left:20px;top:50px\">Div two</div>")).to_equal("Lgg")
