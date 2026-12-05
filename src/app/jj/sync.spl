@@ -1,14 +1,14 @@
 # JJ Sync - Full sync workflow with file count safety
 #
-# Implements: sj raw jj git fetch && sj raw jj rebase -d main@origin && sj bookmark set main -r @- && sj git push --bookmark main
+# Implements: sj raw jj git fetch && sj raw jj rebase -d main@origin && sj bookmark set work/... -r @- && sj git push --bookmark work/...
 # With file count safety guard: checks file count before/after rebase to detect unexpected file reduction.
 #
 # Usage: use app.jj.sync.{jj_sync, SyncResult}
 
-extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+use app.io.process_ops.{process_run}
 
 fn run_sj(args: [text]) -> (text, text, i64):
-    rt_process_run("bin/simple", ["run", "src/app/sj/main.spl"] + args)
+    process_run("bin/simple", ["run", "src/app/sj/main.spl"] + args)
 
 # Result of a sync step
 struct StepResult:
@@ -64,6 +64,16 @@ fn run_step(step_name: text, sj_args: [text]) -> StepResult:
         exit_code: code
     )
 
+fn current_work_bookmark() -> text:
+    """Discover the active owned work/* bookmark on @ or @- (never main)."""
+    val (stdout, _stderr, code) = run_sj(["raw", "jj", "bookmark", "list", "-r", "@ | @-", "-T", "name ++ \"\\n\""])
+    if code == 0:
+        for line in stdout.split("\n"):
+            val trimmed = line.trim()
+            if trimmed.starts_with("work/") and not trimmed.contains(".."):
+                return trimmed
+    ""
+
 fn jj_sync(push: bool) -> SyncResult:
     """Execute full jj sync workflow with file count safety
 
@@ -72,8 +82,8 @@ fn jj_sync(push: bool) -> SyncResult:
     2. sj raw jj git fetch
     3. sj raw jj rebase -d main@origin
     4. Count files after rebase (safety check)
-    5. sj bookmark set main -r @-
-    6. sj git push --bookmark main (if push=true)
+    5. Discover owned work/* bookmark and update it to @-
+    6. sj git push --bookmark <work_branch> (if push=true)
     """
     var steps: [StepResult] = []
     var file_count_warning = false
@@ -161,14 +171,28 @@ fn jj_sync(push: bool) -> SyncResult:
             file_count_warning: true, warning_message: warning_message
         )
 
-    # Step 5: sj bookmark set main -r @-
-    val bookmark_result = run_step("sj bookmark set main -r @-", ["bookmark", "set", "main", "-r", "@-"])
+    # Step 5: discover owned work/* bookmark and update it to @-
+    val work_branch = current_work_bookmark()
+    if work_branch == "":
+        steps.push(StepResult(
+            step_name: "Discover owned work/* bookmark",
+            success: false,
+            output: "No owned work/* bookmark found on @ or @-; refusing to touch main",
+            exit_code: 1
+        ))
+        return SyncResult(
+            success: false, steps: steps,
+            file_count_before: count_before, file_count_after: count_after,
+            file_count_warning: false, warning_message: ""
+        )
+
+    val bookmark_result = run_step("sj bookmark set {work_branch} -r @-", ["bookmark", "set", work_branch, "-r", "@-"])
     steps.push(bookmark_result)
     if not bookmark_result.success:
         # Non-fatal: bookmark might not exist or might already be set
         if not bookmark_result.output.contains("error"):
             steps[steps.len() - 1] = StepResult(
-                step_name: "sj bookmark set main -r @- (warning)",
+                step_name: "sj bookmark set {work_branch} -r @- (warning)",
                 success: true,
                 output: bookmark_result.output,
                 exit_code: 0
@@ -176,7 +200,7 @@ fn jj_sync(push: bool) -> SyncResult:
 
     # Step 6: jj git push (if requested)
     if push:
-        val push_result = run_step("sj git push --bookmark main", ["git", "push", "--bookmark", "main"])
+        val push_result = run_step("sj git push --bookmark {work_branch}", ["git", "push", "--bookmark", work_branch])
         steps.push(push_result)
         if not push_result.success:
             return SyncResult(

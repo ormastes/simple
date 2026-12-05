@@ -18,7 +18,7 @@ test('falls back to the centralized worktree root without creating a third root'
         SIMPLE_WORKTREE_STORAGE_ROOT: worktreeRoot,
         HOME: '/Users/example',
     }, '/w', 'fixed');
-    assert.equal(result.root, worktreeRoot);
+    assert.equal(result.root, path.resolve(worktreeRoot));
 });
 
 test('fails closed when both approved roots exceed the socket budget', () => {

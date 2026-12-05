@@ -50,6 +50,7 @@ extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value_str: text) -> bool
 use std.io_runtime.{cwd as io_runtime_cwd}
 use std.io_runtime.{thread_sleep}
 extern fn rt_time_now_unix_micros() -> i64
@@ -74,10 +75,16 @@ fn env_or(key: text, fallback: text) -> text:
 fn scratch_dir() -> text:
     val t = rt_env_get("SIMPLE_TEST_SCRATCH_DIR") ?? ""
     if t != "":
-        return t
+        return t.replace("\\", "/")
     val tmp = rt_env_get("TMPDIR") ?? ""
-    if tmp != "" and tmp.starts_with("/"):
-        return tmp
+    if tmp != "":
+        return tmp.replace("\\", "/")
+    val win_temp = rt_env_get("TEMP") ?? ""
+    if win_temp != "":
+        return win_temp.replace("\\", "/")
+    val win_tmp = rt_env_get("TMP") ?? ""
+    if win_tmp != "":
+        return win_tmp.replace("\\", "/")
     return "/tmp"
 
 fn repo_root() -> text:
@@ -118,21 +125,20 @@ fn start_lab_server_with_env(max_requests: i64, extra_env: [text]) -> LabServerP
     if rt_file_exists(portfile):
         val _ = rt_file_delete(portfile)
 
-    var args = [
-        "SIMPLE_EXECUTION_MODE=interpreter",
-        "SIMPLE_LAB_HTTP_PORT=0",
-        "SIMPLE_LAB_HTTP_MAX={max_requests}",
-        "SIMPLE_LAB_HTTP_PORTFILE={portfile}",
-        "SIMPLE_LAB_HTTP_ACCEPT_TIMEOUT_MS=30000",
-        "SIMPLE_LAB_NOTEBOOK_ROOT={notebook_root}"
-    ]
+    val simple_bin = env_or("SIMPLE_BINARY", "{root}/bin/simple")
+    val _e1 = rt_env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+    val _e2 = rt_env_set("SIMPLE_LAB_HTTP_PORT", "0")
+    val _e3 = rt_env_set("SIMPLE_LAB_HTTP_MAX", "{max_requests}")
+    val _e4 = rt_env_set("SIMPLE_LAB_HTTP_PORTFILE", portfile)
+    val _e5 = rt_env_set("SIMPLE_LAB_HTTP_ACCEPT_TIMEOUT_MS", "30000")
+    val _e6 = rt_env_set("SIMPLE_LAB_NOTEBOOK_ROOT", notebook_root)
+    val _c1 = rt_env_set("SIMPLE_LAB_TOKEN", "")
     for pair in extra_env:
-        args.push(pair)
-    args.push("{root}/bin/simple")
-    args.push("run")
-    args.push("{root}/{SERVER_ENTRYPOINT}")
+        val eq = pair.index_of("=")
+        if eq > 0:
+            val _ep = rt_env_set(pair.slice(0, eq), pair.slice(eq + 1, pair.len()))
 
-    val pid = rt_process_spawn_async("env", args)
+    val pid = rt_process_spawn_async(simple_bin, ["run", "{root}/{SERVER_ENTRYPOINT}"])
     if pid <= 0:
         return server
     server.pid = pid

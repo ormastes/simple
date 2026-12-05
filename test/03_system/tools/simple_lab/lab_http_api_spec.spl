@@ -37,6 +37,7 @@ extern fn rt_file_read_text(path: text) -> text?
 extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value_str: text) -> bool
 use std.io_runtime.{cwd as io_runtime_cwd}
 use std.io_runtime.{thread_sleep}
 extern fn rt_time_now_unix_micros() -> i64
@@ -67,10 +68,16 @@ fn env_or(key: text, fallback: text) -> text:
 fn scratch_dir() -> text:
     val t = rt_env_get("SIMPLE_TEST_SCRATCH_DIR")
     if t != nil and t != "":
-        return t
+        return t.replace("\\", "/")
     val tmp = rt_env_get("TMPDIR")
-    if tmp != nil and tmp != "" and tmp.starts_with("/"):
-        return tmp
+    if tmp != nil and tmp != "":
+        return tmp.replace("\\", "/")
+    val win_temp = rt_env_get("TEMP")
+    if win_temp != nil and win_temp != "":
+        return win_temp.replace("\\", "/")
+    val win_tmp = rt_env_get("TMP")
+    if win_tmp != nil and win_tmp != "":
+        return win_tmp.replace("\\", "/")
     return "/tmp"
 
 fn repo_root() -> text:
@@ -115,19 +122,15 @@ fn start_lab_server(max_requests: i64) -> LabServerProc:
     # JIT: this repo's own notes document named-function-as-value route
     # handlers (exactly what lab_server.spl's Router registration does)
     # returning garbage under the JIT (`bin/simple run` bare default).
-    val args = [
-        "SIMPLE_EXECUTION_MODE=interpreter",
-        "SIMPLE_LAB_HTTP_PORT=0",
-        "SIMPLE_LAB_HTTP_MAX={max_requests}",
-        "SIMPLE_LAB_HTTP_PORTFILE={portfile}",
-        "SIMPLE_LAB_HTTP_ACCEPT_TIMEOUT_MS=20000",
-        "SIMPLE_LAB_NOTEBOOK_ROOT={notebook_root}",
-        "SIMPLE_LAB_TOKEN={TEST_TOKEN}",
-        "{root}/bin/simple",
-        "run",
-        "{root}/{SERVER_ENTRYPOINT}"
-    ]
-    val pid = rt_process_spawn_async("env", args)
+    val simple_bin = env_or("SIMPLE_BINARY", "{root}/bin/simple")
+    val _e1 = rt_env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+    val _e2 = rt_env_set("SIMPLE_LAB_HTTP_PORT", "0")
+    val _e3 = rt_env_set("SIMPLE_LAB_HTTP_MAX", "{max_requests}")
+    val _e4 = rt_env_set("SIMPLE_LAB_HTTP_PORTFILE", portfile)
+    val _e5 = rt_env_set("SIMPLE_LAB_HTTP_ACCEPT_TIMEOUT_MS", "20000")
+    val _e6 = rt_env_set("SIMPLE_LAB_NOTEBOOK_ROOT", notebook_root)
+    val _e7 = rt_env_set("SIMPLE_LAB_TOKEN", TEST_TOKEN)
+    val pid = rt_process_spawn_async(simple_bin, ["run", "{root}/{SERVER_ENTRYPOINT}"])
     if pid <= 0:
         return server
     server.pid = pid
@@ -352,14 +355,14 @@ describe "Simple Lab HTTP/WS API (real loopback)":
         val frames2 = ws_connect_and_drain(server.addr, events_path, 1)
         expect(frames2.len()).to_equal(0)  # oracle: value fixed by the spec contract
 
-        step("PUT .../notebooks/{name} saves a real .snb.sdn, validated by L1's snb_sdn.spl on the server")
-        val nb_body = "{ snb_version: 1 nbformat_minor: 5 metadata_json: \"{}\" cells: [ { cell_type: \"code\" metadata_json: \"{}\" source: \"print(\\\"lab-http-api-ok\\\")\" has_execution_count: true execution_count: 1 outputs: [] } ] }"
+        step("PUT .../notebooks/{{name}} saves a real .snb.sdn, validated by L1's snb_sdn.spl on the server")
+        val nb_body = "{ snb_version: 1, nbformat_minor: 5, metadata_json: \"{}\", cells: [ { cell_type: \"code\", metadata_json: \"{}\", source: \"print(\\\"lab-http-api-ok\\\")\", has_execution_count: true, execution_count: 1, outputs: [] } ] }"
         val put_resp = http_request(server.addr, "PUT", "/api/lab/notebooks/{NB_NAME}", nb_body)
         expect(put_resp.ok).to_equal(true)
         expect(put_resp.status).to_equal(200)  # oracle: value fixed by the spec contract
         expect(put_resp.body).to_contain("\"saved\":true")
 
-        step("GET .../notebooks/{name} reads back the exact bytes just saved")
+        step("GET .../notebooks/{{name}} reads back the exact bytes just saved")
         val get_resp = http_request(server.addr, "GET", "/api/lab/notebooks/{NB_NAME}", "")
         expect(get_resp.ok).to_equal(true)
         expect(get_resp.status).to_equal(200)  # oracle: value fixed by the spec contract
@@ -391,8 +394,8 @@ describe "Simple Lab HTTP/WS API (real loopback)":
 
         server.stop()
 
-    it "GET .../notebooks/{name} on a name that was never saved returns 404 with the version header":
-        step("Verify: GET .../notebooks/{name} on a name that was never saved returns 404 with the version header")
+    it "GET .../notebooks/{{name}} on a name that was never saved returns 404 with the version header":
+        step("Verify: GET .../notebooks/{{name}} on a name that was never saved returns 404 with the version header")
         # @req: REQ-TOOLS-LabHttpApi-001
         val server = start_lab_server(20)
         if not server.started:
