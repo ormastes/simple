@@ -315,6 +315,16 @@ through an ancestor of `release/9.9` plus `main`'s tip). Push the sync merge on
 a `work/<topic>` branch with upstream `release/<x.y>`, as any other
 release-line PR.
 
+The same predicate (shared: `scripts/check/lib/tree-identical-merge-admission.shs`)
+also admits such a tip in `check-no-stale-snapshot-rewind.shs`, which otherwise
+scans main's interior commits arriving through parent 2 (#14421 failed on 17
+"rewinds" in `e4ce64e689f`). Every commit below an admitted tip is already
+published history and the tip adds no content, so nothing can be rewound:
+`PASS — 0 commit(s) checked: tree-identical merge: ...`. Any other range is
+scanned as before. Note the required CI job runs the **base's**
+`scripts/check` (`run-trusted-base-gate.shs`), so a gate fix only takes effect
+on PRs opened after it lands on the base.
+
 ## Pre-push guards
 
 **(2026-09-28) Merging main into a stale PR branch no longer trips the 64-commit bound:** `check-push-must-pass.shs` excludes `refs/remotes/<remote>/main` from the conflict-tree union and uses the tip's merge-base with it as the per-ref range base, so only the branch's own commits count; `check-tree-size-push.shs` bands a merge against its closest parent. Missing remote main ⇒ NOTE on stderr and the old range (fail-closed); 65 genuinely new commits still FAIL. **(2026-11-17) Release lines too:** the per-ref base is the closest unique merge-base among remote main and every `refs/remotes/<remote>/release/<x.y>` (conflict-tree union already excluded advertised release tips), so merging an advanced `release/1.0.0` into a release-based PR counts only the branch's own commits (selftest: release-line merge fixture).
