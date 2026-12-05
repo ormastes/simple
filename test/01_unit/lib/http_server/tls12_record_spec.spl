@@ -33,6 +33,20 @@ fn session_at(client_seq: i64, server_seq: i64) -> TlsSessionState:
         server_seq: server_seq
     )
 
+fn session_with_key_len(n: i64) -> TlsSessionState:
+    val iv = wire_key(100, 4)
+    val key = wire_key(1, n)
+    TlsSessionState(
+        keys: TlsSessionKeys(
+            client_write_key: key, server_write_key: key,
+            client_write_iv: iv, server_write_iv: iv,
+            client_write_mac_key: "", server_write_mac_key: ""
+        ),
+        cipher_suite: 0,
+        client_seq: 1,
+        server_seq: 1
+    )
+
 describe "HTTP TLS 1.2 AES-GCM application records":
     it "uses the sequence as the eight-byte explicit nonce and plaintext length in AAD":
         expect(build_gcm_explicit_nonce_hex(66051) == "0000000000010203").to_equal(true)
@@ -63,17 +77,22 @@ describe "HTTP TLS 1.2 AES-GCM application records":
         expect(tls_decrypt_record(record, session_at(6, 6)).is_none()).to_equal(true)
 
     it "rejects a tampered explicit nonce, ciphertext or tag":
-        val record = tls_encrypt_record("hello", session_at(3, 3))
-        var bad_nonce = record
+        var bad_nonce = tls_encrypt_record("hello", session_at(3, 3))
         bad_nonce[12] = (bad_nonce[12].to_i64() + 1).to_u8()
         expect(tls_decrypt_record(bad_nonce, session_at(3, 3)).is_none()).to_equal(true)
-        var bad_ct = record
+        var bad_ct = tls_encrypt_record("hello", session_at(3, 3))
         bad_ct[13] = (bad_ct[13].to_i64() + 1).to_u8()
         expect(tls_decrypt_record(bad_ct, session_at(3, 3)).is_none()).to_equal(true)
-        var bad_tag = record
+        var bad_tag = tls_encrypt_record("hello", session_at(3, 3))
         val last = bad_tag.len() - 1
         bad_tag[last] = (bad_tag[last].to_i64() + 1).to_u8()
         expect(tls_decrypt_record(bad_tag, session_at(3, 3)).is_none()).to_equal(true)
+
+    it "fails closed on a wrong key or salt length":
+        val good = tls_encrypt_record("hello", session_at(1, 1))
+        expect(tls_decrypt_record(good, session_with_key_len(15)).is_none()).to_equal(true)
+        expect(tls_encrypt_record("hello", session_with_key_len(15)).len()).to_equal(0)
+        expect(tls_encrypt_record("hello", session_with_key_len(17)).len()).to_equal(0)
 
     it "rejects records too short for the explicit nonce plus tag":
         # 23-byte payload: one byte short of 8 + 16.

@@ -1,4 +1,3 @@
-
 # Pure HTTP worker wire and response helpers.
 #
 # This module contains no worker lifecycle or mutable connection owner. It is
@@ -28,6 +27,8 @@ use std.tls.types.{
 
 # RFC 5288 3: the GCM nonce_explicit travels in the clear, 8 bytes per record.
 val TLS_GCM_EXPLICIT_NONCE_LENGTH: i64 = 8
+val TLS_GCM_SALT_LENGTH: i64 = 4
+val TLS_AES128_KEY_LENGTH: i64 = 16
 
 pub(package) struct TlsSessionState:
     """Per-connection TLS session keys and sequence counters.
@@ -118,8 +119,12 @@ pub(package) fn tls_decrypt_record(raw_bytes: [u8], session: TlsSessionState) ->
     val plaintext_len = ciphertext_len - TLS_AEAD_TAG_LENGTH_V1
     val explicit_start = TLS_RECORD_HEADER_LENGTH_V1
     val ciphertext_start = explicit_start + TLS_GCM_EXPLICIT_NONCE_LENGTH
-    val key_hex = bytes_to_hex_text(text_to_bytes(session.keys.client_write_key))
-    val iv_hex = bytes_to_hex_text(text_to_bytes(session.keys.client_write_iv))
+    val key_bytes = text_to_bytes(session.keys.client_write_key)
+    val salt_bytes = text_to_bytes(session.keys.client_write_iv)
+    if key_bytes.len() != TLS_AES128_KEY_LENGTH or salt_bytes.len() != TLS_GCM_SALT_LENGTH:
+        return nil
+    val key_hex = bytes_to_hex_text(key_bytes)
+    val iv_hex = bytes_to_hex_text(salt_bytes)
     val explicit_nonce_hex = bytes_to_hex_text(raw_bytes.slice(explicit_start, ciphertext_start))
     val ciphertext_hex = bytes_to_hex_text(raw_bytes.slice(ciphertext_start, ciphertext_start + ciphertext_len))
     val nonce_hex = iv_hex + explicit_nonce_hex
@@ -129,7 +134,10 @@ pub(package) fn tls_decrypt_record(raw_bytes: [u8], session: TlsSessionState) ->
     val pt_hex = tls_aes_gcm_decrypt_hex(key_hex, nonce_hex, ciphertext_hex, aad_hex)
     if pt_hex == nil:
         return nil
-    val plaintext_bytes = hex_text_to_bytes(pt_hex)
+    val decoded = hex_text_to_bytes(pt_hex)
+    if decoded.is_none():
+        return nil
+    val plaintext_bytes = decoded ?? []
     if plaintext_bytes.len() != plaintext_len:
         return nil
     bytes_to_text(plaintext_bytes)
@@ -152,8 +160,12 @@ pub(package) fn tls_encrypt_record(plaintext: text, session: TlsSessionState) ->
     val data_len = plain_bytes.len()
     if data_len > TLS_MAX_FRAGMENT_LENGTH_V1:
         return []
-    val key_hex = bytes_to_hex_text(text_to_bytes(session.keys.server_write_key))
-    val iv_hex = bytes_to_hex_text(text_to_bytes(session.keys.server_write_iv))
+    val key_bytes = text_to_bytes(session.keys.server_write_key)
+    val salt_bytes = text_to_bytes(session.keys.server_write_iv)
+    if key_bytes.len() != TLS_AES128_KEY_LENGTH or salt_bytes.len() != TLS_GCM_SALT_LENGTH:
+        return []
+    val key_hex = bytes_to_hex_text(key_bytes)
+    val iv_hex = bytes_to_hex_text(salt_bytes)
     val explicit_nonce_hex = build_gcm_explicit_nonce_hex(session.server_seq)
     val nonce_hex = iv_hex + explicit_nonce_hex
     # AES-GCM appends a 16-byte tag; the AAD carries the plaintext length.
@@ -171,7 +183,10 @@ pub(package) fn tls_encrypt_record(plaintext: text, session: TlsSessionState) ->
     record.push((record_len / 256).to_u8())
     record.push((record_len % 256).to_u8())
 
-    val payload_bytes = hex_text_to_bytes(explicit_nonce_hex + ct_hex)
+    val payload = hex_text_to_bytes(explicit_nonce_hex + ct_hex)
+    if payload.is_none():
+        return []
+    val payload_bytes = payload ?? []
     if payload_bytes.len() != record_len:
         return []
     for b in payload_bytes:
@@ -203,20 +218,28 @@ fn bytes_to_hex_text(bytes: [u8]) -> text:
     out
 
 fn hex_nibble_value(code: i64) -> i64:
-    if code >= 97:
+    if code >= 48 and code <= 57:
+        return code - 48
+    if code >= 97 and code <= 102:
         return code - 87
-    if code >= 65:
+    if code >= 65 and code <= 70:
         return code - 55
-    code - 48
+    -1
 
-fn hex_text_to_bytes(hex: text) -> [u8]:
-    """Decode lowercase/uppercase hex text into raw bytes."""
+fn hex_text_to_bytes(hex: text) -> [u8]?:
+    """Decode hex text into raw bytes; None on odd length or a non-hex digit."""
+    if hex.len() % 2 != 0:
+        return None
     var out: [u8] = []
     var idx = 0
-    while idx + 1 < hex.len():
-        out.push((hex_nibble_value(hex.char_code_at(idx)) * 16 + hex_nibble_value(hex.char_code_at(idx + 1))).to_u8())
+    while idx < hex.len():
+        val hi = hex_nibble_value(hex.char_code_at(idx))
+        val lo = hex_nibble_value(hex.char_code_at(idx + 1))
+        if hi < 0 or lo < 0:
+            return None
+        out.push((hi * 16 + lo).to_u8())
         idx = idx + 2
-    out
+    Some(out)
 
 fn be_bytes_hex(value: i64, width: i64) -> text:
     """Encode a non-negative integer as `width` big-endian bytes of lowercase hex."""
