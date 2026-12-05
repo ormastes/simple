@@ -96,8 +96,7 @@ Still open (todo 878 stays open for these):
 1. Pure-Simple twin port of the three fixes into
    `src/compiler/50.mir/array_move/mir_array_move.spl` (S1; the pure-Simple MIR
    has no block-end array release yet, so none of the fixes has a twin). The
-   seed side is about 3.9k lines and is blocked until R10 finishes, because of
-   the bootstrap memory budget.
+   seed side is about 3.9k lines. Owned by lane `simple-twin-port-878`.
 2. The last 128 B per software `draw_image_blend` (item 3 of the update below).
 3. Text concat, in its own lane (item 4 of the update below).
 
@@ -105,7 +104,8 @@ Still open (todo 878 stays open for these):
 
 Seeds built from release `7334e9ff9ae`, features `''`: base sha256
 `3d7169dcd4491fc5`, with #14480 sha256 `4d8323742f54d327`. Software lane,
-1120x720, array capacity per call from the IDE primitive harness.
+1120x720, array capacity per call from the IDE primitive harness. The
+#14489 row is a library change, measured before and after on the base seed.
 
 | primitive | before | after | PR |
 |---|---|---|---|
@@ -133,7 +133,8 @@ Seeds built from release `7334e9ff9ae`, features `''`: base sha256
    release or zero-capacity empty literals.
 4. `t = t + ch`: measured on the base seed, the replaced strings are released.
    Five iterations leave one string per call (the final accumulator), not
-   five. With non-ASCII input one more string per character stays. Owned by
+   five. With non-ASCII input one more string per character stays (1,000
+   calls on "éàüöß" left 6,001 strings; on "abcde" 1,258). Owned by
    lane `simple-concat-leak-878d`.
 5. Found on the base, before any change: 7 Rust `array_release_tests` fail
    (`default_lowering_emits_no_release`, `keeps_float_and_u64_element_arrays`,
