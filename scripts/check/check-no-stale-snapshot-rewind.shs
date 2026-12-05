@@ -108,7 +108,7 @@
 #   PASS  — <n> commit(s) checked, 0 rewind(s)     exit 0   (n is ALWAYS > 0)
 #   PASS  — 0 commit(s) checked: tree-identical merge: ...   exit 0   ONLY when the
 #           range is two-dot, its tip is a merge whose tree equals its FIRST
-#           parent, and EVERY parent is
+#           parent, that parent is anchored on the range base, and EVERY parent is
 #           published on the live main / release/<x.y> (see
 #           identical_merge_range_admission); otherwise the scan runs.
 #   FAIL  — ... naming the files and the commit    exit 1
@@ -282,9 +282,12 @@ prefetch_blobs() {
     [ -n "$_pf_remote" ] || return 0
     mkdir -p "$_pf/x" || return 0
     : > "$_pf/oids"
-    while IFS= read -r _pf_c; do
+    # Every (commit, judged parent) pair the scan reads: the first parent, and
+    # the base-side parents of a merge ($2/extra, written by scan()).
+    { sed 's/$/ -/' "$2/commits"; tr '\t' ' ' < "$2/extra"; } > "$_pf/pairs" 2>/dev/null
+    while read -r _pf_c _pf_p; do
         [ -n "$_pf_c" ] || continue
-        _pf_p=$(git -C "$_pf_repo" rev-parse --quiet --verify "$_pf_c^1" 2>/dev/null)
+        [ "$_pf_p" != - ] || _pf_p=$(git -C "$_pf_repo" rev-parse --quiet --verify "$_pf_c^1" 2>/dev/null)
         [ -n "$_pf_p" ] || continue
         raw_rows "$_pf_repo" "$_pf_p" "$_pf_c" > "$_pf/c"
         [ -s "$_pf/c" ] || continue
@@ -306,7 +309,7 @@ prefetch_blobs() {
             awk -F'\t' 'NR == FNR { c[$0] = 1; next } ($1 in c) { print $3; print $4 }' \
                 "$_pf/changed" "$_pf/x/$_pf_x" >> "$_pf/oids"
         done < "$_pf/window"
-    done < "$2/commits"
+    done < "$_pf/pairs"
     sort -u "$_pf/oids" | grep -v '^0*$' > "$_pf/want"
     # --batch-all-objects lists local objects only; it never lazy-fetches.
     git -C "$_pf_repo" cat-file --batch-all-objects --unordered \
@@ -342,6 +345,27 @@ scan() {
         return 0
     fi
 
+    # A merge is judged against its first parent like any commit, and ALSO
+    # against every parent that carries history of the range base which the
+    # first parent lacks (base_side_parents): `commit-tree OLD^{tree} -p OLD
+    # -p TIP`, or a stale topic that merged the tip with `-s ours`, has an
+    # empty first-parent diff while it rewinds the line it lands on.
+    _base=${_range%%..*}
+    [ -n "$_base" ] || _base=HEAD
+    : > "$_work/extra"
+    while IFS= read -r C; do
+        [ -n "$C" ] || continue
+        _bsp=$(base_side_parents "$_repo" "$_base" "$C"); _bsp_rc=$?
+        if [ "$_bsp_rc" -eq 3 ]; then
+            echo "SHALLOWCUT" > "$TMPROOT/result"
+            return 0
+        elif [ "$_bsp_rc" -ne 0 ]; then
+            echo "SCANERROR" > "$TMPROOT/result"
+            return 0
+        fi
+        for _bp in $_bsp; do printf '%s\t%s\n' "$C" "$_bp" >> "$_work/extra"; done
+    done < "$_work/commits"
+
     _ncommits=0
     _nrewinds=0
     prefetch_blobs "$_repo" "$_work"
@@ -355,6 +379,26 @@ scan() {
         fi
         _ncommits=$((_ncommits + 1))
     done < "$_work/commits"
+    # The content a merge is compared with on its base side is the AUTO-MERGE
+    # of that parent with the first parent (git merge-tree, conflict markers
+    # included), so only what the merge itself dropped counts: what the
+    # brought-in commits changed was judged on those commits. Swapped parents
+    # auto-merge to the base-side tree, so the whole rewind shows. Without a
+    # usable auto-merge (git < 2.38, or it errors) the parent itself is the
+    # comparison, which is stricter.
+    while read -r C _bp; do
+        [ -n "$C" ] || continue
+        _am=$(git -C "$_repo" merge-tree --write-tree --no-messages "$_bp" "$C^1" 2>/dev/null); _am_rc=$?
+        _am=$(printf '%s\n' "$_am" | sed -n 1p)
+        if [ "$_am_rc" -gt 1 ] || [ "$(git -C "$_repo" cat-file -t "$_am" 2>/dev/null)" != tree ]; then
+            _am=$_bp
+        fi
+        printf '  %s: merge also judged against base-side parent %s\n' "$(short "$_repo" "$C")" "$(short "$_repo" "$_bp")"
+        if ! scan_commit "$_repo" "$C" "$_work" "$_bp" "$_am"; then
+            echo "SCANERROR" > "$TMPROOT/result"
+            return 0
+        fi
+    done < "$_work/extra"
 
     _nrewinds=$(sort -u "$_work/findings" 2>/dev/null | wc -l | tr -d " ")
     printf 'EV_COMMITS=%s\nEV_REWINDS=%s\n' "$_ncommits" "$_nrewinds" > "$TMPROOT/result"
@@ -404,16 +448,23 @@ exact_crlf_to_lf_only() {
     return 1
 }
 
+# scan_commit REPO C WORK [PARENT [TREE]]: judge C against PARENT (default: C's
+# first parent). PARENT supplies the contributor window; the content C is
+# compared with is TREE when given (scan() passes a base-side parent of a merge
+# together with the auto-merge of that parent and C's first parent), else
+# PARENT itself.
 scan_commit() {
     _repo=$1; C=$2; _work=$3
     _c=$_work/c
     rm -rf "$_c"; mkdir -p "$_c"
 
-    P=$( cd "$_repo" && git rev-parse --quiet --verify "$C^1" 2>/dev/null )
+    P=${4:-}
+    [ -n "$P" ] || P=$( cd "$_repo" && git rev-parse --quiet --verify "$C^1" 2>/dev/null )
     if [ -z "$P" ]; then
         printf '  %s: root commit, nothing to rewind\n' "$(short "$_repo" "$C")"
         return 0
     fi
+    T=${5:-$P}
     _nparents=$( cd "$_repo" && git rev-list --parents -n1 "$C" 2>/dev/null | wc -w )
     _nparents=$((_nparents - 1))
 
@@ -421,7 +472,7 @@ scan_commit() {
     # `-M` so a moved file is compared against its destination content, not
     # against an absent path (which would score 100% lost for every file of a
     # legitimate 20-file move).
-    ( cd "$_repo" && git diff --raw -M "$P" "$C" 2>/dev/null ) > "$_c/raw" || true
+    ( cd "$_repo" && git diff --raw -M "$T" "$C" 2>/dev/null ) > "$_c/raw" || true
     awk -F'\t' '
         {
             split($1, a, " ")
@@ -527,9 +578,9 @@ scan_commit() {
             DST=$(awk -F'\t' -v f="$F" '$1 == f { print $2; exit }' "$_c/scoped")
             [ -n "$DST" ] || DST=$F
 
-            exact_crlf_to_lf_only "$_repo" "$P" "$F" "$C" "$DST" "$_work" && continue
+            exact_crlf_to_lf_only "$_repo" "$T" "$F" "$C" "$DST" "$_work" && continue
 
-            PL=$(blob_lines "$_repo" "$P" "$F" "$_work")
+            PL=$(blob_lines "$_repo" "$T" "$F" "$_work")
             CL=$(blob_lines "$_repo" "$C" "$DST" "$_work")
 
             comm -12 "$_c/add" "$PL" > "$_c/live" 2>/dev/null || true
@@ -603,9 +654,9 @@ IMA_LIB="$(dirname "$0")/lib/tree-identical-merge-admission.shs"
 . "$IMA_LIB"
 identical_merge_range_admission() {
     case $2 in *...*) return 1 ;; *..*) ;; *) return 1 ;; esac
-    _ima_tip=${2#*..}
-    [ -n "$_ima_tip" ] || return 1
-    identical_merge_admission "$1" "$_ima_tip"
+    _ima_tip=${2#*..}; _ima_base=${2%%..*}
+    [ -n "$_ima_tip" ] && [ -n "$_ima_base" ] || return 1
+    identical_merge_admission "$1" "$_ima_tip" "$_ima_base"
 }
 
 # ---------------------------------------------------------------------------
@@ -942,6 +993,152 @@ This reverts commit $_parent_sha."
         echo "  [selftest FAIL] an empty non-merge commit was admitted"; _fail=$((_fail + 1))
     fi
 
+    # --- fixture: base anchoring (swapped-parent rewind) -------------------
+    # `commit-tree OLD^{tree} -p OLD -p TIP` (a stale checkout that "merges"
+    # the line it lands on with `-s ours`) has an empty diff against its first
+    # parent and every parent published, yet landing it rewinds TIP to OLD.
+    # The admission must refuse it (the first parent does not carry the range
+    # base) and the scan must judge it against the base-side parent and FAIL,
+    # also when the stale side has commits of its own and when the line moved
+    # on after the merge was cut. Still admitted: a sync merge whose first
+    # parent is the base, or an older point of the base line when no other
+    # parent carries base history. A real merge of the base into a topic is
+    # judged against the base-side parent too and stays clean. A dead remote
+    # admits nothing.
+    FB=$_st/base-anchor; mkfixture "$FB"; FBR=$FB/.git/zremote.git
+    mkdir -p "$FB/src"
+    for _fb in a b c d e g; do gen_lines 60 "$_fb base" > "$FB/src/$_fb.spl"; done
+    fx_commit "$FB" base
+    ( cd "$FB" && git init -q --bare "$FBR" && git remote add origin "$FBR" \
+      && git checkout -q -b rel && git branch old \
+      && git checkout -q -b mainb && printf 'm\n' > src/m.spl && git add src/m.spl && git commit -qm mainwork \
+      && git checkout -q rel \
+      && for _fb in a b c d e g; do gen_lines 40 "$_fb landed" >> "src/$_fb.spl" || exit 1; done \
+      && git commit -qam landed && git branch t1 \
+      && git push -q origin t1:refs/heads/release/9.9 mainb:refs/heads/main \
+      && git branch swap "$(git commit-tree 'old^{tree}' -p old -p t1 -m 'Merge release into stale')" \
+      && git checkout -q -b sync t1 && git merge -q -s ours --no-edit mainb \
+      && git checkout -q -b topic old && printf 't\n' > src/t.spl && git add src/t.spl && git commit -qm topicwork \
+      && git merge -q --no-edit t1 \
+      && git checkout -q -b staletopic old && printf 's\n' > src/s.spl && git add src/s.spl && git commit -qm stalework \
+      && git merge -q -s ours --no-edit t1 \
+      && git checkout -q rel && printf 'n\n' > src/n.spl && git add src/n.spl && git commit -qm advance \
+      && git branch t2 && git push -q origin t2:refs/heads/release/9.9 ) >/dev/null 2>&1
+    _ran=$((_ran + 1))
+    if ! ( cd "$FB" && git rev-parse -q --verify swap && git rev-parse -q --verify 'sync^2' \
+           && git rev-parse -q --verify 'topic^2' && git rev-parse -q --verify 'staletopic^2' \
+           && git rev-parse -q --verify t2 ) >/dev/null 2>&1; then
+        echo "  [selftest FAIL] base-anchor fixture was not built"; _fail=$((_fail + 1))
+    else
+        if _fm_adm "$FB" "t1..swap" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] a merge whose first parent is an OLD commit of the line it rewinds was admitted"; _fail=$((_fail + 1))
+        fi
+        if _fm_adm "$FB" "t2..swap" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] the swapped-parent rewind was admitted once the line advanced"; _fail=$((_fail + 1))
+        fi
+        if ! _fm_out=$(_fm_adm "$FB" "t1..sync" 2>&1); then
+            echo "  [selftest FAIL] a sync merge whose first parent is the range base was refused ($_fm_out)"; _fail=$((_fail + 1))
+        fi
+        if ! _fm_out=$(_fm_adm "$FB" "t2..sync" 2>&1); then
+            echo "  [selftest FAIL] a sync merge was refused after its line advanced past the first parent ($_fm_out)"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t1..swap"
+        if ! grep -q '^EV_REWINDS=6$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] the swapped-parent rewind was not flagged by the scan ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t2..swap"
+        if ! grep -q '^EV_REWINDS=6$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] the swapped-parent rewind was not flagged once the line advanced ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t1..staletopic"
+        if ! grep -q '^EV_REWINDS=6$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] a stale topic that ours-merged the base was not flagged ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t1..topic"
+        if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] a real merge of the base into a topic was flagged ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t1..sync"
+        if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] a sync merge of main into the release line was flagged by the scan ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        # The two "stays clean" cases below need the auto-merge (git >= 2.38);
+        # on an older git the comparison is the stricter parent itself.
+        _fb_mt=0
+        git -C "$FB" merge-tree --write-tree --no-messages t1 t2 >/dev/null 2>&1 && _fb_mt=1
+        # A `git revert` topic that later merged its base: the merge drops
+        # nothing beyond what the (excused) revert commit already did.
+        ( cd "$FB" && git checkout -q -b revtopic t1 && git revert --no-edit t1 && git merge -q --no-edit t2 ) >/dev/null 2>&1
+        if ! ( cd "$FB" && git rev-parse -q --verify 'revtopic^2' ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] revert-topic fixture was not built"; _fail=$((_fail + 1))
+        else
+            scan "$FB" "t2..revtopic"
+            if [ "$_fb_mt" = 1 ] && ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] a declared revert was flagged after its topic merged the base ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+        fi
+        # Six topic commits each drop ONE file's landed lines (each under the
+        # threshold on its own), then the topic merges its base: the merge
+        # itself drops nothing, so the base-side judgement must stay clean.
+        ( cd "$FB" && git checkout -q -b sixtopic t1 \
+          && for _fb in a b c d e g; do git show "old:src/$_fb.spl" > "src/$_fb.spl" && git commit -qam "drop $_fb" || exit 1; done \
+          && git merge -q --no-edit t2 ) >/dev/null 2>&1
+        if ! ( cd "$FB" && git rev-parse -q --verify 'sixtopic^2' ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] six-commit topic fixture was not built"; _fail=$((_fail + 1))
+        else
+            scan "$FB" "t2..sixtopic"
+            if [ "$_fb_mt" = 1 ] && ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] a topic's own judged commits were re-counted on its merge of the base ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+        fi
+        # First parent AHEAD of the base (t2 is published, the range base is
+        # t1): the commits between them change the line, so no admission.
+        ( cd "$FB" && git branch ahead "$(git commit-tree 't2^{tree}' -p t2 -p mainb -m ahead)" ) >/dev/null 2>&1
+        if ! ( cd "$FB" && git rev-parse -q --verify ahead ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] ahead-of-base fixture was not built"; _fail=$((_fail + 1))
+        elif _fm_adm "$FB" "t1..ahead" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] a merge whose first parent is ahead of the range base was admitted"; _fail=$((_fail + 1))
+        fi
+        # Octopus: the base-side parent is the THIRD parent.
+        ( cd "$FB" && git branch octo "$(git commit-tree 'old^{tree}' -p old -p mainb -p t1 -m octopus)" ) >/dev/null 2>&1
+        if _fm_adm "$FB" "t1..octo" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] an octopus whose third parent is the rewound tip was admitted"; _fail=$((_fail + 1))
+        fi
+        scan "$FB" "t1..octo"
+        if ! grep -q '^EV_REWINDS=6$' "$TMPROOT/result" 2>/dev/null; then
+            echo "  [selftest FAIL] an octopus rewind through its third parent was not flagged ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+        fi
+        # No base, or a base that does not resolve: refused.
+        if ( MUST_CHECK_PUSH_REMOTE=origin; identical_merge_admission "$FB" sync ) >/dev/null 2>&1 \
+           || ( MUST_CHECK_PUSH_REMOTE=origin; identical_merge_admission "$FB" sync no-such-rev ) >/dev/null 2>&1; then
+            echo "  [selftest FAIL] the admission passed without a resolvable range base"; _fail=$((_fail + 1))
+        fi
+        # SHALLOW clone whose cut hides that parent 2 is base history: the scan
+        # must report it (never "no base-side parent"), and the lagging
+        # admission must refuse.
+        FBS=$_st/base-anchor-shallow
+        ( cd "$FB" && git checkout -q rel && _e=0 \
+          && while [ "$_e" -lt 60 ]; do git commit -q --allow-empty -m "adv$_e" || exit 1; _e=$((_e + 1)); done \
+          && git push -q origin rel:refs/heads/release/9.9 swap:refs/heads/work/swap sync:refs/heads/work/sync \
+          && git clone -q --depth=42 --no-single-branch "file://$FBR" "$FBS" ) >/dev/null 2>&1
+        if [ "$(git -C "$FBS" rev-parse --is-shallow-repository 2>/dev/null)" != true ] \
+           || git -C "$FBS" merge-base origin/release/9.9 origin/work/swap >/dev/null 2>&1; then
+            echo "  [selftest FAIL] shallow base-anchor fixture was not built (the cut must hide the common ancestor)"; _fail=$((_fail + 1))
+        else
+            scan "$FBS" "origin/release/9.9..origin/work/swap"
+            if ! grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
+                echo "  [selftest FAIL] a shallow cut was read as 'no base-side parent' ($(tr '\n' ' ' < "$TMPROOT/result"))"; _fail=$((_fail + 1))
+            fi
+            if _fm_adm "$FBS" "origin/release/9.9..origin/work/sync" >/dev/null 2>&1; then
+                echo "  [selftest FAIL] a shallow clone admitted a sync merge whose first parent is behind the base"; _fail=$((_fail + 1))
+            fi
+        fi
+        ( cd "$FB" && git remote set-url origin "$FB/.git/no-such-remote.git" ) >/dev/null 2>&1
+        if _fm_adm "$FB" "t1..sync" >/dev/null 2>&1; then
+            echo "  [selftest FAIL] a sync merge was admitted with the live remote unreachable"; _fail=$((_fail + 1))
+        fi
+    fi
+
     if [ "$_ran" -eq 0 ]; then
         echo "  [selftest FAIL] no fixture ran"
         return 1
@@ -1076,6 +1273,9 @@ if grep -q '^SCANERROR$' "$TMPROOT/result" 2>/dev/null; then
     die_error "contributor cache I/O failed; the range scan is incomplete"
 fi
 
+if grep -q '^SHALLOWCUT$' "$TMPROOT/result" 2>/dev/null; then
+    die_error "this shallow clone cannot show whether a merge parent in '$RANGE' carries history of the range base; fetch the commit history first (scripts/check/pr-range-exact-fetch.shs)"
+fi
 if grep -q '^NOTGIT$' "$TMPROOT/result" 2>/dev/null; then
     die_error "not a git repository"
 fi
@@ -1105,10 +1305,10 @@ fi
 # for an exhaustive clean one.
 VERDICT_NOTE=
 if [ -s "$TMPROOT/work/allowed" ]; then
-    VERDICT_NOTE=" (Rewind-Allowed accepted: $(tr '\t' '=' < "$TMPROOT/work/allowed" | tr '\n' ' ' | sed 's/ $//'))"
+    VERDICT_NOTE=" (Rewind-Allowed accepted: $(sort -u "$TMPROOT/work/allowed" | tr '\t' '=' | tr '\n' ' ' | sed 's/ $//'))"
 fi
 if [ -s "$TMPROOT/work/capped" ]; then
-    VERDICT_NOTE="$VERDICT_NOTE (early stop at $MAX_FLAGGED on $(nlines "$TMPROOT/work/capped") commit(s); counts are LOWER BOUNDS)"
+    VERDICT_NOTE="$VERDICT_NOTE (early stop at $MAX_FLAGGED on $(sort -u "$TMPROOT/work/capped" | wc -l | tr -d ' ') commit(s); counts are LOWER BOUNDS)"
 fi
 
 if [ "$NR" -gt 0 ]; then
