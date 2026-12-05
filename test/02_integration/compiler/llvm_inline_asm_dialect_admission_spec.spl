@@ -12,6 +12,9 @@ use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.llvm_target.{LlvmTargetConfig}
 use compiler.backend.llvm_backend_tools.{compile_ir_to_object, compile_ir_to_object_path, llvm_object_code_bytes}
 
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
 fn port_probe_ir(template: text, dialect: text, constraints: text, arguments: text, result_type: text) -> text:
     val assignment = if result_type == "void": "" else: "%result = "
     "target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @inline_asm_probe() {{\n  " + assignment + "call " + result_type + " asm sideeffect" + dialect + " \"" + template + "\", \"" + constraints + "\"(" + arguments + ")\n  ret void\n}}\n"
@@ -20,7 +23,7 @@ fn assert_rejected_port_probe(ir: text, port_loss_probe: bool = false):
     val config = LlvmTargetConfig.for_target_portable_numeric(CodegenTarget.X86_64, nil)
     # Observe the actual selected LLVM producer first. Never synthesize a
     # zero exit or claim its partial-object failure from a nonzero tool exit.
-    val raw_prefix = "/tmp/inline-asm-tool-result-{getpid()}-{time_now_unix_micros()}"
+    val raw_prefix = "{TMP_ROOT}/inline-asm-tool-result-{getpid()}-{time_now_unix_micros()}"
     val raw_ir_path = raw_prefix + ".ll"
     val raw_object_path = raw_prefix + ".o"
     expect(file_write(raw_ir_path, ir)).to_equal(true)
@@ -46,7 +49,7 @@ fn assert_rejected_port_probe(ir: text, port_loss_probe: bool = false):
     match compile_ir_to_object(ir, config, OptimizationLevel.None_, true):
         case Err(message): expect(message).to_contain("error:")
         case Ok(_): fail("invalid inline assembly was admitted as an object")
-    val prefix = "/tmp/inline-asm-rejected-{getpid()}-{time_now_unix_micros()}"
+    val prefix = "{TMP_ROOT}/inline-asm-rejected-{getpid()}-{time_now_unix_micros()}"
     val object_path = prefix + ".o"
     val diagnostic_path = prefix + ".diagnostic"
     expect(file_exists(object_path)).to_equal(false)
@@ -63,7 +66,7 @@ fn assert_port_probe_bytes(template: text, dialect: text, constraints: text, arg
     match compile_ir_to_object(ir, config, OptimizationLevel.None_, true):
         case Err(message): fail(message)
         case Ok(object_code):
-            val path = "/tmp/inline-asm-bytes-{getpid()}-{time_now_unix_micros()}.o"
+            val path = "{TMP_ROOT}/inline-asm-bytes-{getpid()}-{time_now_unix_micros()}.o"
             expect(file_write_bytes(path, llvm_object_code_bytes(object_code))).to_equal(true)
             assert_port_disassembly(path, opcode, mnemonic, instruction_count)
 
@@ -117,7 +120,7 @@ describe "LLVM port instruction object admission":
         assert_port_probe_bytes(labeled_warning_asm, " inteldialect", r"{dx},{al}", "i16 128, i8 0", "void", "ee", "out")
         val ir = port_probe_ir(labeled_warning_asm, " inteldialect", r"{dx},{al}", "i16 128, i8 0", "void")
         val config = LlvmTargetConfig.for_target_portable_numeric(CodegenTarget.X86_64, nil)
-        val prefix = "/tmp/inline-asm-warning-published-{getpid()}-{time_now_unix_micros()}"
+        val prefix = "{TMP_ROOT}/inline-asm-warning-published-{getpid()}-{time_now_unix_micros()}"
         val object_path = prefix + ".o"
         val diagnostic_path = prefix + ".diagnostic"
         expect(file_exists(object_path)).to_equal(false)
