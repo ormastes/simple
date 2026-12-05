@@ -186,3 +186,23 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
   snapshotted at all (`maybe_copy_struct_value` declines a decoded `i64` element). Spec:
   `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`. The twin does not yet cover the
   `break` / `continue` and `for` edges or inner element blocks (#14325 seed only).
+
+## Moved param element is owned again (2026-12-05, `work/seed-param-move-fresh-array-20261205`)
+
+#14348 narrowed array-literal place snapshots to real duplicates, so
+`fn wrap(x: Memo) -> [Memo]: [x]` left `compute_fresh_array_returns` and its
+callers leaked the header and buffer (wrap x100k: 300,134 live blocks).
+`array_element_owned` now also accepts a bare by-value param element that
+`array_literal_param_moves` moves (non-mut, non-self, keeps its site-J entry
+copy, every mention a bare element of the returned literal, no lambda or
+hazard): the last mention hands the private entry copy to the array. The
+`keeps_entry_copy` predicate is threaded into `compute_fresh_array_returns`
+(both callers). Field, global and local places mentioned once stay unowned;
+a local `[x]` literal (not a return leaf) passes an empty move set.
+
+Evidence (shim from above, wrap x100k, `native-build`, 0 unknown frees):
+seed `2262a817c45bdaae` (base a8c4192307f) 300,134 live; seed
+`3011a7426017507e` (this change) 12 live. `t4.spl` prints `a=7 n=3` on both.
+Tests: `fresh_array_local_release` 17 -> 18 passing (red first:
+`moved_param_element_makes_the_callee_fresh` got (0,0), wanted (1,1)); negatives
+`wrap_used_after`, `wrap_mut`, `one_field_callee` stay unfreed.
