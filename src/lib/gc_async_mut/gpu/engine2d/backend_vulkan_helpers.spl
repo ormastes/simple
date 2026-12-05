@@ -29,6 +29,7 @@ use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.gpu.engine2d.glyph.{render_text_to_buffer}
 use std.common.binary_io.{f32_to_bits}
 use std.nogc_sync_mut.gpu.engine2d.sffi_dispatch.{gpu_sffi_uses_interpreter_array_abi}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session_park_image_source, vulkan_shared_session_adopt_image_sources}
 
 extern fn rt_bytes_alloc(n: i64) -> [u8]?
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
@@ -213,6 +214,21 @@ pub fn vulkan_image_pack_counts() -> text:
     the exact-size scratch that must never happen for an admitted size.
     """
     "packs={_vulkan_image_pack_count} byte_fallbacks={_vulkan_image_byte_fallback_count} scratch_resizes={_vulkan_image_scratch_resize_count}"
+
+# Process-wide count of image composites that uploaded their pixels into a
+# source buffer. The per-backend `image_source_upload_count` dies with the
+# backend at `shutdown()`, so a one-shot engine's uploads (todo 800) are only
+# observable here. Ungated, like the pack counters above.
+var _vulkan_image_source_upload_total: i64 = 0
+
+pub fn vulkan_image_source_upload_note():
+    _vulkan_image_source_upload_total = _vulkan_image_source_upload_total + 1
+
+# reason: a process-wide event count, like the image pack counters above
+# @allow(primitive_api)
+pub fn vulkan_image_source_upload_total() -> i64:
+    """Image source uploads since process start, across every Vulkan backend."""
+    _vulkan_image_source_upload_total
 
 # Evidence of which payload shape the last `_enqueue_rect_batch_gpu` upload
 # actually took, and why -- read by tests/tooling that need to tell an
@@ -583,6 +599,7 @@ impl VulkanBackend:
         """
         if key == 0 or byte_count <= 0 or not self._image_source_pool_owner_matches():
             return 0
+        self._adopt_parked_image_sources()
         val pool_len = self.image_source_pool.len().to_i64()
         var i: i64 = 0
         while i < pool_len:
@@ -622,9 +639,10 @@ impl VulkanBackend:
         """
         if byte_count <= 0 or byte_count % 4 != 0:
             return 0
-        val pool_len = self.image_source_pool.len().to_i64()
         if not self._image_source_pool_owner_matches():
             return 0
+        self._adopt_parked_image_sources()
+        val pool_len = self.image_source_pool.len().to_i64()
         var i: i64 = 0
         while i < pool_len:
             val source = self.image_source_pool[i]
@@ -690,12 +708,44 @@ impl VulkanBackend:
             return
         vulkan_sffi_free_buffer(source)
 
+    me _adopt_parked_image_sources():
+        """Adopt the keyed sources a shut-down backend parked on this shared
+        session, so a one-shot engine reuses those uploads instead of repeating
+        them (todo 800). Only into an empty pool; the park bound is the pool's
+        own `VK_IMAGE_SOURCE_POOL_CAPACITY`."""
+        if self.image_source_pool.len() > 0:
+            return
+        val adopted = vulkan_shared_session_adopt_image_sources(self.session.shared_serial, self.session.device)
+        if adopted.len() == 0:
+            return
+        self.image_source_pool_device_identity = self.session.device
+        self.image_source_pool_session_generation = self.session.generation
+        self.image_source_pool_surface_identity = self.d_framebuffer
+        for parked in adopted:
+            val index = self.image_source_pool.len().to_i64()
+            self.image_source_pool.push(parked.source)
+            self.image_source_pool_capacity.push(parked.capacity)
+            self._set_image_source_pool_key(index, parked.key)
+
     me _destroy_image_source_pool():
+        """Give the pool up at `shutdown()`, after the frame fence.
+
+        A keyed slot is parked on the shared session for the next backend to
+        adopt; every other slot (unkeyed, still pending, or on a session that
+        is not the shared one) is freed as before.
+        """
+        val owner_ok = self._image_source_pool_owner_matches()
         val pool_len = self.image_source_pool.len().to_i64()
         var i: i64 = 0
         while i < pool_len:
             val source = self.image_source_pool[i]
-            if source > 0 and not vulkan_sffi_free_buffer(source):
+            val key = self._image_source_pool_key_at(i)
+            val parked = (owner_ok and source > 0 and key != 0 and
+                not self._image_source_is_pending(source) and
+                vulkan_shared_session_park_image_source(
+                    self.session.shared_serial, self.session.device, source,
+                    self.image_source_pool_capacity[i], key, VK_IMAGE_SOURCE_POOL_CAPACITY))
+            if not parked and source > 0 and not vulkan_sffi_free_buffer(source):
                 vulkan_sffi_quarantine_dependencies(0, source, 0, 0)
             i = i + 1
         self.image_source_pool = []
