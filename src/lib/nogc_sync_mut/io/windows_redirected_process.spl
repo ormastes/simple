@@ -142,6 +142,18 @@ fn windows_redirected_spawn_checked_with_memory(cmd: text, args: [text], stdout_
                 transport_digest: transport_digest))
             return Ok(WINDOWS_REDIRECTED_TOKEN_BASE + slot)
 
+fn windows_redirected_capture_digest(path: text) -> text:
+    # The digest open is read-shared only, so a transient writer (AV scan,
+    # indexer, a just-exited child's handle still draining) makes it fail under
+    # parallel load. Retry briefly; a permanent failure still yields "".
+    var attempt = 0
+    while attempt < 40:
+        val digest = windows_process_file_digest_v1(path)
+        if digest.len() == 64: return digest
+        thread_sleep(25)
+        attempt = attempt + 1
+    ""
+
 fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
     val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
     if slot < 0 or _windows_redirected_states[slot].closed: return -1
@@ -194,8 +206,11 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                             # Hash the closed capture handles' files before the test
                             # collector deletes them. Retain exact owner identity,
                             # never the facade's opaque token as a PID.
-                            val stdout_digest = windows_process_file_digest_v1(state.stdout_path)
-                            val stderr_digest = windows_process_file_digest_v1(state.stderr_path)
+                            val stdout_digest = windows_redirected_capture_digest(state.stdout_path)
+                            val stderr_digest = windows_redirected_capture_digest(state.stderr_path)
+                            if stdout_digest.len() != 64 or stderr_digest.len() != 64:
+                                if state.failure_reason == "":
+                                    state.failure_reason = "capture file digest unavailable after retries"
                             if stdout_digest.len() == 64 and stderr_digest.len() == 64:
                                 state.completion = Some(ProcessCompletionV1(
                                     pid: collected.pid, process_generation: collected.process_generation,

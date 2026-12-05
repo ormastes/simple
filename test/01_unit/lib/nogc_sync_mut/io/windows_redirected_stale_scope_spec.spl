@@ -6,6 +6,7 @@ use std.nogc_sync_mut.io.process_ops.{process_spawn_redirected, process_wait}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_delete}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.windows_redirected_process.{windows_redirected_completion, windows_redirected_failure_reason}
 
 val OUT = "build/probe/stale_scope_spec.out"
 val ERR = "build/probe/stale_scope_spec.err"
@@ -39,3 +40,29 @@ describe "windows redirected spawn private capture scope":
             expect(is_dir(OUT_LIVE + ".scope")).to_equal(false)
             file_delete(OUT_LIVE)
             file_delete(ERR_LIVE)
+
+describe "windows redirected completion receipt":
+    it "yields a validated receipt with capture digests for a collected child":
+        if host_is_windows_host():
+            val out = "build/probe/receipt_spec.out"
+            val err = "build/probe/receipt_spec.err"
+            file_delete(out)
+            file_delete(err)
+            dir_remove_all(out + ".scope")
+            val token = process_spawn_redirected("C:/Windows/System32/hostname.exe", [], out, err, 0, 1048576)
+            expect(token >= 0).to_equal(true)
+            expect(process_wait(token, 60000)).to_equal(0)
+            match windows_redirected_completion(token):
+                case Ok(receipt):
+                    expect(receipt.tree_reaped).to_equal(true)
+                    expect(receipt.stdout_digest.len()).to_equal(64)
+                    expect(receipt.stderr_digest.len()).to_equal(64)
+                case Err(reason):
+                    expect(reason).to_equal("")
+            file_delete(out)
+            file_delete(err)
+
+    it "reports an unknown token as a per-token error, never a shared failure":
+        if host_is_windows_host():
+            expect(windows_redirected_completion(1).is_err()).to_equal(true)
+            expect(windows_redirected_failure_reason(1)).to_equal("unknown owned Windows token")

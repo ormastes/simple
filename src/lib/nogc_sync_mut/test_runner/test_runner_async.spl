@@ -352,6 +352,7 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
         deadline_expired: bool = false, receipt_directory: text = "") -> ScheduledAsyncTestResultV1:
     var result = collect_async_result(run, observed_exit_code, deadline_expired, true)
     var next = schedule
+    var evidence_error = ""
     # A quarantined cleanup must not release a reservation or admit siblings.
     if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:"):
         if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
@@ -368,13 +369,23 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
                     if not completion.tree_reaped:
                         next.error = "owned Windows child tree is not reaped"
                 case None:
-                    next.error = "owned Windows child completion evidence is unavailable"
+                    val missing = "owned Windows child completion evidence is unavailable: " + sosix_test_process_failure_reason(run.pid)
+                    if process_is_running(run.pid):
+                        # Ownership of the child is unresolved: stay fail-closed.
+                        next.error = missing
+                    else:
+                        # The child is collected and its tree released; only its
+                        # receipt is missing. Fail this spec, not later admissions.
+                        evidence_error = missing
         elif process_is_running(run.pid):
             next.error = "owned child remains running after collection"
         if next.error == "":
             next = task_execution_reap_v1(next, run.inventory_index)
             next = task_execution_finish_v1(next, run.inventory_index,
-                if result.is_ok(): "SUCCEEDED" else: "FAILED")
+                if result.is_ok() and evidence_error == "": "SUCCEEDED" else: "FAILED")
+    if evidence_error != "":
+        result = _parallel_admission_failure(run.file_path,
+            "SHARED-SCHEDULER-FAILED: " + evidence_error, result.duration_ms)
     if next.error != "":
         result = _parallel_admission_failure(run.file_path,
             "SHARED-SCHEDULER-FAILED: " + next.error, result.duration_ms)
