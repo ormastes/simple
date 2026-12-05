@@ -25,6 +25,7 @@ provider is unavailable. Fix the probe, never the spec.
 # @manual_section: primary
 
 use std.spec.*
+use std.nogc_sync_mut.env.platform.{is_windows}
 use std.common.gpu.engine2d.gpu_epoch.{ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL}
 use std.common.gpu.engine2d.gpu_provider_conformance.{
     ENGINE2D_GPU_API_LEVEL_DIRECTX,
@@ -59,22 +60,23 @@ describe "Engine2D GPU provider probes":
         expect(metal_name == directx_name).to_be(false)
         expect(vulkan_name == directx_name).to_be(false)
 
-    it "never claims a fence token or device timestamps, because no extern backs them":
+    it "reports fence tokens only where backed (native Windows D3D11) and never claims device timestamps":
         # @req REQ-GPU-SCHED-PROOF-001
         step("Probe every provider and inspect the two seams that would license a device claim")
         val reports = engine2d_gpu_probe_all()
-        var fence_claims = 0
+        var unbacked_fence_claims = 0
         var timestamp_claims = 0
         var i = 0
         while i < reports.len():
             val report = reports[i]
-            if report.fence_token_available:
-                fence_claims = fence_claims + 1
+            val expected_fence = (report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available
+            if report.fence_token_available != expected_fence:
+                unbacked_fence_claims = unbacked_fence_claims + 1
             if report.device_timestamps_available:
                 timestamp_claims = timestamp_claims + 1
             i = i + 1
-        step("Both seams must be absent on every provider, available or not")
-        expect(fence_claims).to_equal(0)  # oracle: no rt_*_create_fence extern exists in this tree
+        step("Only live Windows native DirectX claims a fence token; device timestamps are absent everywhere")
+        expect(unbacked_fence_claims).to_equal(0)  # oracle: only native Windows D3D11 exposes a fence token
         expect(timestamp_claims).to_equal(0)  # oracle: no query-pool / counter-sample extern exists in this tree
 
     it "grades no provider as full conformance while those seams are missing":
@@ -123,8 +125,10 @@ describe "Engine2D GPU provider probes":
         expect(report.api_level).to_equal(ENGINE2D_GPU_API_LEVEL_DIRECTX)
         expect(report.api_level.contains("d3d12")).to_be(false)
         expect(report.api_level.contains("d3d11")).to_be(true)
-        expect(report.distinct_phases).to_be(false)  # oracle: probe owns no submitted backend frame to observe
-        expect(report.fence_token_available).to_be(false)
+        val expected_windows_native = is_windows() and report.available
+        expect(report.distinct_phases).to_equal(expected_windows_native)
+        expect(report.fence_token_available).to_equal(expected_windows_native)
+        expect(report.device_timestamps_available).to_be(false)
 
     it "answers for vulkan and metal without crashing on a host that lacks them":
         # @req REQ-GPU-SCHED-VERIFY-001

@@ -1,10 +1,19 @@
 @no_gc
-"""Canonical two-hook DirectX frame/readback facade."""
+"""Canonical DirectX facade: legacy two-hook seed intrinsics + dynamic spl_directx.dll SFFI."""
 
-use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_i32, raw_write_i64}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_i32, raw_read_u32s, raw_write_i64,
+    rt_ptr_read_i64, rt_ptr_read_u8, rt_ptr_write_i64, rt_ptr_write_u8,
+    rt_write_u32s_to_raw
+}
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.common.gpu.engine2d.directx_submission_receipt.{DirectXSubmissionReceipt, directx_submission_receipt_submitted, directx_submission_receipt_native_failure, directx_submission_receipt_reconcile_native_phase}
 
-#[runtime_intrinsics]
+# ============================================================================
+# Legacy Seed Runtime Intrinsics (preserved for existing contracts & tests)
+# ============================================================================
+
+@runtime_intrinsics
 extern fn rt_directx_execute_readback_checked(width: i64, height: i64, words_ptr: i64, words_len: i64, out_ptr: i64, out_len: i64) -> i64
 extern fn rt_directx_hardware_adapter_identity() -> i64
 extern fn rt_directx_submission_submit(width: i64, height: i64, words_ptr: i64, words_len: i64) -> i64
@@ -12,6 +21,672 @@ extern fn rt_directx_submission_poll(submission_id: i64) -> i64
 extern fn rt_directx_submission_complete(submission_id: i64) -> i64
 extern fn rt_directx_submission_retire(submission_id: i64) -> i64
 extern fn rt_directx_submission_abandon(submission_id: i64) -> i64
+
+# ============================================================================
+# Dynamic SFFI Loader Externs (spl_directx.dll)
+# ============================================================================
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "bytes-in foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
+
+extern fn rt_text_to_bytes(s: text) -> [u8]
+extern fn rt_bytes_to_text(bytes: [u8]) -> text
+@unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+
+# ============================================================================
+# Cached SFFI Provider Table (spl_directx.dll)
+# ============================================================================
+
+var _dx_probe_attempted: bool = false
+var _dx_lib_handle: i64 = 0
+var _dx_cached_probe_done: bool = false
+var _dx_cached_probe_identity: i64 = 0
+
+var _fp_dx_init: i64 = 0
+var _fp_dx_is_available: i64 = 0
+var _fp_dx_adapter_count: i64 = 0
+var _fp_dx_create_device: i64 = 0
+var _fp_dx_device_identity: i64 = 0
+var _fp_dx_destroy_device: i64 = 0
+var _fp_dx_last_error: i64 = 0
+var _fp_dx_last_error_into: i64 = 0
+var _fp_dx_alloc_rw_buffer: i64 = 0
+var _fp_dx_upload_u32s: i64 = 0
+var _fp_dx_upload_u32s_offset: i64 = 0
+var _fp_dx_download_u32s: i64 = 0
+var _fp_dx_download_u32s_region: i64 = 0
+var _fp_dx_download_u32s_with_checksum: i64 = 0
+var _fp_dx_download_u32s_region_with_checksum: i64 = 0
+var _fp_dx_copy_buffer: i64 = 0
+var _fp_dx_free_buffer: i64 = 0
+var _fp_dx_compile_cs: i64 = 0
+var _fp_dx_destroy_cs: i64 = 0
+var _fp_dx_register_kernel_slot: i64 = 0
+var _fp_dx_dispatch_1uav_2srv: i64 = 0
+var _fp_dx_dispatch_font_packed: i64 = 0
+var _fp_dx_run_packed_frame: i64 = 0
+var _fp_dx_begin_batch: i64 = 0
+var _fp_dx_submit_batch: i64 = 0
+var _fp_dx_poll_submission: i64 = 0
+var _fp_dx_wait_submission: i64 = 0
+var _fp_dx_retire_submission: i64 = 0
+var _fp_dx_create_swapchain_hwnd: i64 = 0
+var _fp_dx_resize_swapchain: i64 = 0
+var _fp_dx_present_buffer: i64 = 0
+var _fp_dx_destroy_swapchain: i64 = 0
+
+val _DX_FP_INIT: i64 = 1
+val _DX_FP_IS_AVAILABLE: i64 = 2
+val _DX_FP_ADAPTER_COUNT: i64 = 3
+val _DX_FP_CREATE_DEVICE: i64 = 4
+val _DX_FP_DEVICE_IDENTITY: i64 = 5
+val _DX_FP_DESTROY_DEVICE: i64 = 6
+val _DX_FP_LAST_ERROR: i64 = 7
+val _DX_FP_LAST_ERROR_INTO: i64 = 8
+val _DX_FP_ALLOC_RW_BUFFER: i64 = 9
+val _DX_FP_UPLOAD_U32S: i64 = 10
+val _DX_FP_UPLOAD_U32S_OFFSET: i64 = 11
+val _DX_FP_DOWNLOAD_U32S: i64 = 12
+val _DX_FP_DOWNLOAD_U32S_REGION: i64 = 13
+val _DX_FP_COPY_BUFFER: i64 = 14
+val _DX_FP_FREE_BUFFER: i64 = 15
+val _DX_FP_COMPILE_CS: i64 = 16
+val _DX_FP_DESTROY_CS: i64 = 17
+val _DX_FP_REGISTER_KERNEL_SLOT: i64 = 18
+val _DX_FP_DISPATCH_1UAV_2SRV: i64 = 19
+val _DX_FP_DISPATCH_FONT_PACKED: i64 = 20
+val _DX_FP_RUN_PACKED_FRAME: i64 = 21
+val _DX_FP_BEGIN_BATCH: i64 = 22
+val _DX_FP_SUBMIT_BATCH: i64 = 23
+val _DX_FP_POLL_SUBMISSION: i64 = 24
+val _DX_FP_WAIT_SUBMISSION: i64 = 25
+val _DX_FP_RETIRE_SUBMISSION: i64 = 26
+val _DX_FP_CREATE_SWAPCHAIN_HWND: i64 = 27
+val _DX_FP_RESIZE_SWAPCHAIN: i64 = 28
+val _DX_FP_PRESENT_BUFFER: i64 = 29
+val _DX_FP_DESTROY_SWAPCHAIN: i64 = 30
+val _DX_FP_DOWNLOAD_U32S_WITH_CHECKSUM: i64 = 31
+val _DX_FP_DOWNLOAD_U32S_REGION_WITH_CHECKSUM: i64 = 32
+
+fn _dx_lib_candidates() -> [text]:
+    var candidates: [text] = []
+    val env_path = env_get("SIMPLE_SPL_DIRECTX_PATH")
+    if env_path != "":
+        candidates.push(env_path)
+    candidates.push("build/sffi/spl_directx.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-gnu/spl_directx.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-msvc/spl_directx.dll")
+    candidates.push("spl_directx.dll")
+    candidates
+
+fn _dx_resolve_sym(handle: i64, name: text) -> i64:
+    if handle <= 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_dlsym(handle, name)
+
+fn _dx_ensure_loaded() -> bool:
+    if _dx_lib_handle > 0:
+        return true
+    if _dx_probe_attempted:
+        return false
+    _dx_probe_attempted = true
+    val candidates = _dx_lib_candidates()
+    var handle: i64 = 0
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]):
+            spl_dlopen(path)
+        if h <= 0:
+            continue
+        val fp_init = _dx_resolve_sym(h, "spl_dx_init")
+        val fp_avail = _dx_resolve_sym(h, "spl_dx_is_available")
+        val fp_cdev = _dx_resolve_sym(h, "spl_dx_create_device")
+        if fp_init == 0 or fp_avail == 0 or fp_cdev == 0:
+            unsafe(capabilities: [ffi]):
+                _ = spl_dlclose(h)
+            continue
+        _fp_dx_init = fp_init
+        _fp_dx_is_available = fp_avail
+        _fp_dx_create_device = fp_cdev
+        handle = h
+        break
+    if handle <= 0:
+        return false
+    _fp_dx_adapter_count = _dx_resolve_sym(handle, "spl_dx_adapter_count")
+    _fp_dx_device_identity = _dx_resolve_sym(handle, "spl_dx_device_identity")
+    _fp_dx_destroy_device = _dx_resolve_sym(handle, "spl_dx_destroy_device")
+    _fp_dx_last_error_into = _dx_resolve_sym(handle, "spl_dx_last_error_into")
+    _fp_dx_last_error = _dx_resolve_sym(handle, "spl_dx_last_error")
+    _fp_dx_alloc_rw_buffer = _dx_resolve_sym(handle, "spl_dx_alloc_rw_buffer")
+    _fp_dx_upload_u32s = _dx_resolve_sym(handle, "spl_dx_upload_buffer")
+    _fp_dx_upload_u32s_offset = _dx_resolve_sym(handle, "spl_dx_upload_buffer_offset")
+    _fp_dx_download_u32s = _dx_resolve_sym(handle, "spl_dx_download_buffer")
+    _fp_dx_download_u32s_region = _dx_resolve_sym(handle, "spl_dx_download_buffer_region")
+    _fp_dx_download_u32s_with_checksum = _dx_resolve_sym(handle, "spl_dx_download_buffer_with_checksum")
+    _fp_dx_download_u32s_region_with_checksum = _dx_resolve_sym(handle, "spl_dx_download_buffer_region_with_checksum")
+    _fp_dx_copy_buffer = _dx_resolve_sym(handle, "spl_dx_copy_buffer")
+    _fp_dx_free_buffer = _dx_resolve_sym(handle, "spl_dx_free_buffer")
+    _fp_dx_compile_cs = _dx_resolve_sym(handle, "spl_dx_compile_cs")
+    _fp_dx_destroy_cs = _dx_resolve_sym(handle, "spl_dx_destroy_cs")
+    _fp_dx_register_kernel_slot = _dx_resolve_sym(handle, "spl_dx_register_kernel_slot")
+    _fp_dx_dispatch_1uav_2srv = _dx_resolve_sym(handle, "spl_dx_dispatch_1uav_2srv")
+    _fp_dx_dispatch_font_packed = _dx_resolve_sym(handle, "spl_dx_dispatch_font_packed")
+    _fp_dx_run_packed_frame = _dx_resolve_sym(handle, "spl_dx_run_packed_frame")
+    _fp_dx_begin_batch = _dx_resolve_sym(handle, "spl_dx_begin_batch")
+    _fp_dx_submit_batch = _dx_resolve_sym(handle, "spl_dx_submit_batch")
+    _fp_dx_poll_submission = _dx_resolve_sym(handle, "spl_dx_poll_submission")
+    _fp_dx_wait_submission = _dx_resolve_sym(handle, "spl_dx_wait_submission")
+    _fp_dx_retire_submission = _dx_resolve_sym(handle, "spl_dx_retire_submission")
+    _fp_dx_create_swapchain_hwnd = _dx_resolve_sym(handle, "spl_dx_create_swapchain_hwnd")
+    _fp_dx_resize_swapchain = _dx_resolve_sym(handle, "spl_dx_resize_swapchain")
+    _fp_dx_present_buffer = _dx_resolve_sym(handle, "spl_dx_present_buffer")
+    _fp_dx_destroy_swapchain = _dx_resolve_sym(handle, "spl_dx_destroy_swapchain")
+    _dx_lib_handle = handle
+    true
+
+fn _dx_slot_fp(slot: i64) -> i64:
+    if not _dx_ensure_loaded():
+        return 0
+    if slot == _DX_FP_INIT: return _fp_dx_init
+    if slot == _DX_FP_IS_AVAILABLE: return _fp_dx_is_available
+    if slot == _DX_FP_ADAPTER_COUNT: return _fp_dx_adapter_count
+    if slot == _DX_FP_CREATE_DEVICE: return _fp_dx_create_device
+    if slot == _DX_FP_DEVICE_IDENTITY: return _fp_dx_device_identity
+    if slot == _DX_FP_DESTROY_DEVICE: return _fp_dx_destroy_device
+    if slot == _DX_FP_LAST_ERROR: return _fp_dx_last_error
+    if slot == _DX_FP_LAST_ERROR_INTO: return _fp_dx_last_error_into
+    if slot == _DX_FP_ALLOC_RW_BUFFER: return _fp_dx_alloc_rw_buffer
+    if slot == _DX_FP_UPLOAD_U32S: return _fp_dx_upload_u32s
+    if slot == _DX_FP_UPLOAD_U32S_OFFSET: return _fp_dx_upload_u32s_offset
+    if slot == _DX_FP_DOWNLOAD_U32S: return _fp_dx_download_u32s
+    if slot == _DX_FP_DOWNLOAD_U32S_REGION: return _fp_dx_download_u32s_region
+    if slot == _DX_FP_COPY_BUFFER: return _fp_dx_copy_buffer
+    if slot == _DX_FP_FREE_BUFFER: return _fp_dx_free_buffer
+    if slot == _DX_FP_COMPILE_CS: return _fp_dx_compile_cs
+    if slot == _DX_FP_DESTROY_CS: return _fp_dx_destroy_cs
+    if slot == _DX_FP_REGISTER_KERNEL_SLOT: return _fp_dx_register_kernel_slot
+    if slot == _DX_FP_DISPATCH_1UAV_2SRV: return _fp_dx_dispatch_1uav_2srv
+    if slot == _DX_FP_DISPATCH_FONT_PACKED: return _fp_dx_dispatch_font_packed
+    if slot == _DX_FP_RUN_PACKED_FRAME: return _fp_dx_run_packed_frame
+    if slot == _DX_FP_BEGIN_BATCH: return _fp_dx_begin_batch
+    if slot == _DX_FP_SUBMIT_BATCH: return _fp_dx_submit_batch
+    if slot == _DX_FP_POLL_SUBMISSION: return _fp_dx_poll_submission
+    if slot == _DX_FP_WAIT_SUBMISSION: return _fp_dx_wait_submission
+    if slot == _DX_FP_RETIRE_SUBMISSION: return _fp_dx_retire_submission
+    if slot == _DX_FP_CREATE_SWAPCHAIN_HWND: return _fp_dx_create_swapchain_hwnd
+    if slot == _DX_FP_RESIZE_SWAPCHAIN: return _fp_dx_resize_swapchain
+    if slot == _DX_FP_PRESENT_BUFFER: return _fp_dx_present_buffer
+    if slot == _DX_FP_DESTROY_SWAPCHAIN: return _fp_dx_destroy_swapchain
+    if slot == _DX_FP_DOWNLOAD_U32S_WITH_CHECKSUM: return _fp_dx_download_u32s_with_checksum
+    if slot == _DX_FP_DOWNLOAD_U32S_REGION_WITH_CHECKSUM: return _fp_dx_download_u32s_region_with_checksum
+    0
+
+fn _dx_call0(slot: i64) -> i64:
+    val fptr = _dx_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [], 0)
+
+fn _dx_call1(slot: i64, a0: i64) -> i64:
+    val fptr = _dx_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0], 1)
+
+fn _dx_call2(slot: i64, a0: i64, a1: i64) -> i64:
+    val fptr = _dx_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1], 2)
+
+fn _dx_call3(slot: i64, a0: i64, a1: i64, a2: i64) -> i64:
+    val fptr = _dx_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2], 3)
+
+fn _dx_call4(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64:
+    val fptr = _dx_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2, a3], 4)
+
+fn _dx_call5(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64:
+    val fptr = _dx_slot_fp(slot)
+    if fptr == 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [a0, a1, a2, a3, a4], 5)
+
+fn _dx_alloc_cstr(s: text) -> (i64, i64):
+    val bytes = rt_text_to_bytes(s)
+    val n = bytes.len().to_i64()
+    val alloc_len = n + 1
+    val ptr = raw_alloc(alloc_len)
+    if ptr == 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < n:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, i, bytes[i].to_i64())
+        i = i + 1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(ptr, n, 0)
+    (ptr, alloc_len)
+
+fn _dx_read_cstr(ptr: i64, max_len: i64) -> text:
+    if ptr <= 0 or max_len <= 0:
+        return ""
+    var n: i64 = 0
+    while n < max_len:
+        val b = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_read_u8(ptr, n)
+        if b == 0:
+            break
+        n = n + 1
+    if n <= 0:
+        return ""
+    val bytes = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_bytes_from_raw(ptr, n)
+    rt_bytes_to_text(bytes)
+
+val _DX_SCRATCH_CAP_BYTES: i64 = 67108864
+
+var _dx_dl_buf_ptr: i64 = 0
+var _dx_dl_buf_cap: i64 = 0
+var _dx_up_buf_ptr: i64 = 0
+var _dx_up_buf_cap: i64 = 0
+
+fn _dx_acquire_dl_scratch(bytes: i64) -> (i64, bool):
+    if bytes <= 0:
+        return (0, false)
+    if bytes > _DX_SCRATCH_CAP_BYTES:
+        val p = raw_alloc(bytes)
+        return (p, p > 0)
+    if _dx_dl_buf_ptr <= 0 or _dx_dl_buf_cap < bytes:
+        val next_ptr = raw_alloc(bytes)
+        if next_ptr <= 0:
+            return (0, false)
+        if _dx_dl_buf_ptr > 0:
+            raw_free(_dx_dl_buf_ptr, _dx_dl_buf_cap)
+        _dx_dl_buf_ptr = next_ptr
+        _dx_dl_buf_cap = bytes
+    (_dx_dl_buf_ptr, false)
+
+fn _dx_acquire_up_scratch(bytes: i64) -> (i64, bool):
+    if bytes <= 0:
+        return (0, false)
+    if bytes > 16777216:
+        val p = raw_alloc(bytes)
+        return (p, p > 0)
+    if _dx_up_buf_ptr <= 0 or _dx_up_buf_cap < bytes:
+        val next_ptr = raw_alloc(bytes)
+        if next_ptr <= 0:
+            return (0, false)
+        if _dx_up_buf_ptr > 0:
+            raw_free(_dx_up_buf_ptr, _dx_up_buf_cap)
+        _dx_up_buf_ptr = next_ptr
+        _dx_up_buf_cap = bytes
+    (_dx_up_buf_ptr, false)
+
+fn _dx_alloc_copy_u32s_reuse(words: [u32]) -> (i64, i64, bool):
+    val count = words.len().to_i64()
+    if count <= 0 or count > 33554432:
+        return (0, 0, false)
+    val bytes = count * 4
+    val acquired = _dx_acquire_up_scratch(bytes)
+    val ptr = acquired.0
+    val own = acquired.1
+    if ptr <= 0:
+        return (0, 0, false)
+    if rt_write_u32s_to_raw(ptr, words) != count:
+        if own:
+            raw_free(ptr, bytes)
+        return (0, 0, false)
+    (ptr, bytes, own)
+
+fn _dx_alloc_copy_u32s(words: [u32]) -> (i64, i64):
+    val count = words.len().to_i64()
+    if count <= 0 or count > 33554432:
+        return (0, 0)
+    val bytes = count * 4
+    val ptr = raw_alloc(bytes)
+    if ptr <= 0:
+        return (0, 0)
+    if rt_write_u32s_to_raw(ptr, words) != count:
+        raw_free(ptr, bytes)
+        return (0, 0)
+    (ptr, bytes)
+
+# ============================================================================
+# Dynamic spl_directx.dll Typed Wrappers
+# ============================================================================
+
+@unsafe(reason: "raw DirectX initialization facade", capabilities: [ffi])
+fn dx_sffi_init() -> bool:
+    _dx_call0(_DX_FP_INIT) != 0
+
+@unsafe(reason: "raw DirectX availability facade", capabilities: [ffi])
+fn dx_sffi_is_available() -> bool:
+    _dx_call0(_DX_FP_IS_AVAILABLE) != 0
+
+@unsafe(reason: "raw DirectX adapter-count facade", capabilities: [ffi])
+fn dx_sffi_adapter_count() -> i64:
+    _dx_call0(_DX_FP_ADAPTER_COUNT)
+
+@unsafe(reason: "raw DirectX device-creation facade", capabilities: [ffi])
+fn dx_sffi_create_device(adapter_idx: i64) -> i64:
+    _dx_call1(_DX_FP_CREATE_DEVICE, adapter_idx)
+
+@unsafe(reason: "raw DirectX device-identity facade", capabilities: [ffi])
+fn dx_sffi_device_identity(dev: i64) -> i64:
+    if dev <= 0:
+        return 0
+    _dx_call1(_DX_FP_DEVICE_IDENTITY, dev)
+
+@unsafe(reason: "raw DirectX device-release facade", capabilities: [ffi])
+fn dx_sffi_destroy_device(dev: i64) -> bool:
+    if dev <= 0:
+        return false
+    _dx_call1(_DX_FP_DESTROY_DEVICE, dev) != 0
+
+@unsafe(reason: "raw DirectX last-error facade", capabilities: [ffi])
+fn dx_sffi_last_error() -> text:
+    val fp_into = _dx_slot_fp(_DX_FP_LAST_ERROR_INTO)
+    if fp_into != 0:
+        val cap: i64 = 4096
+        val buf_ptr = raw_alloc(cap)
+        if buf_ptr == 0:
+            return ""
+        val n_raw = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_call_i64(fp_into, [buf_ptr, cap], 2)
+        val n = if n_raw < 0: 0 elif n_raw > cap: cap else: n_raw
+        var msg = ""
+        if n > 0:
+            val bytes = unsafe(capabilities: [ffi, raw_ptr]):
+                rt_bytes_from_raw(buf_ptr, n)
+            msg = rt_bytes_to_text(bytes)
+        raw_free(buf_ptr, cap)
+        return msg
+    val fp_ptr = _dx_slot_fp(_DX_FP_LAST_ERROR)
+    if fp_ptr == 0:
+        return ""
+    val cstr_ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fp_ptr, [], 0)
+    _dx_read_cstr(cstr_ptr, 4096)
+
+@unsafe(reason: "raw DirectX RW buffer allocation facade", capabilities: [ffi])
+fn dx_sffi_alloc_rw_buffer(dev: i64, byte_len: i64) -> i64:
+    if dev <= 0 or byte_len <= 0:
+        return 0
+    _dx_call2(_DX_FP_ALLOC_RW_BUFFER, dev, byte_len)
+
+@unsafe(reason: "raw DirectX bulk u32 upload facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_upload_u32s(dev: i64, buf: i64, words: [u32]) -> bool:
+    if dev <= 0 or buf <= 0:
+        return false
+    val count = words.len().to_i64()
+    if count == 0:
+        return true
+    val packed = _dx_alloc_copy_u32s_reuse(words)
+    val ptr = packed.0
+    val bytes = packed.1
+    val own = packed.2
+    if ptr <= 0:
+        return false
+    val ok = _dx_call4(_DX_FP_UPLOAD_U32S, dev, buf, ptr, bytes) != 0
+    if own:
+        raw_free(ptr, bytes)
+    ok
+
+@unsafe(reason: "raw DirectX bulk u32 offset upload facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_upload_u32s_offset(dev: i64, buf: i64, byte_offset: i64, words: [u32]) -> bool:
+    if dev <= 0 or buf <= 0 or byte_offset < 0:
+        return false
+    val count = words.len().to_i64()
+    if count == 0:
+        return true
+    val packed = _dx_alloc_copy_u32s(words)
+    val ptr = packed.0
+    val bytes = packed.1
+    if ptr <= 0:
+        return false
+    val ok = _dx_call5(_DX_FP_UPLOAD_U32S_OFFSET, dev, buf, byte_offset, ptr, bytes) != 0
+    raw_free(ptr, bytes)
+    ok
+
+@unsafe(reason: "raw DirectX bulk u32 download facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_download_u32s(dev: i64, buf: i64, word_count: i64) -> [u32]:
+    if dev <= 0 or buf <= 0 or word_count <= 0 or word_count > 33554432:
+        return []
+    val bytes = word_count * 4
+    val ptr = raw_alloc(bytes)
+    if ptr <= 0:
+        return []
+    val ok = _dx_call4(_DX_FP_DOWNLOAD_U32S, dev, buf, ptr, bytes) != 0
+    val out: [u32] = if ok: raw_read_u32s(ptr, word_count) else: []
+    raw_free(ptr, bytes)
+    out
+
+@unsafe(reason: "raw DirectX bulk u32 region download facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_download_u32s_region(dev: i64, buf: i64, byte_offset: i64, word_count: i64) -> [u32]:
+    if dev <= 0 or buf <= 0 or byte_offset < 0 or word_count <= 0 or word_count > 33554432:
+        return []
+    val bytes = word_count * 4
+    val ptr = raw_alloc(bytes)
+    if ptr <= 0:
+        return []
+    val ok = _dx_call5(_DX_FP_DOWNLOAD_U32S_REGION, dev, buf, ptr, byte_offset, bytes) != 0
+    val out: [u32] = if ok: raw_read_u32s(ptr, word_count) else: []
+    raw_free(ptr, bytes)
+    out
+
+class DxDownloadChecksumResult:
+    pixels: [u32]
+    checksum: i64
+
+@unsafe(reason: "raw DirectX bulk u32 download with checksum facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_download_u32s_with_checksum(dev: i64, buf: i64, word_count: i64) -> DxDownloadChecksumResult:
+    if dev <= 0 or buf <= 0 or word_count <= 0 or word_count > 33554432:
+        return DxDownloadChecksumResult(pixels: [], checksum: -1)
+    if _dx_slot_fp(_DX_FP_DOWNLOAD_U32S_WITH_CHECKSUM) == 0:
+        return DxDownloadChecksumResult(pixels: [], checksum: -1)
+    val bytes = word_count * 4
+    val acquired = _dx_acquire_dl_scratch(bytes)
+    val ptr = acquired.0
+    val own = acquired.1
+    if ptr <= 0:
+        return DxDownloadChecksumResult(pixels: [], checksum: -1)
+    val ck = _dx_call4(_DX_FP_DOWNLOAD_U32S_WITH_CHECKSUM, dev, buf, ptr, bytes)
+    val out: [u32] = if ck >= 0: raw_read_u32s(ptr, word_count) else: []
+    if own:
+        raw_free(ptr, bytes)
+    DxDownloadChecksumResult(pixels: out, checksum: ck)
+
+@unsafe(reason: "raw DirectX bulk u32 region download with checksum facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_download_u32s_region_with_checksum(dev: i64, buf: i64, byte_offset: i64, word_count: i64) -> DxDownloadChecksumResult:
+    if dev <= 0 or buf <= 0 or byte_offset < 0 or word_count <= 0 or word_count > 33554432:
+        return DxDownloadChecksumResult(pixels: [], checksum: -1)
+    if _dx_slot_fp(_DX_FP_DOWNLOAD_U32S_REGION_WITH_CHECKSUM) == 0:
+        return DxDownloadChecksumResult(pixels: [], checksum: -1)
+    val bytes = word_count * 4
+    val acquired = _dx_acquire_dl_scratch(bytes)
+    val ptr = acquired.0
+    val own = acquired.1
+    if ptr <= 0:
+        return DxDownloadChecksumResult(pixels: [], checksum: -1)
+    val ck = _dx_call5(_DX_FP_DOWNLOAD_U32S_REGION_WITH_CHECKSUM, dev, buf, ptr, byte_offset, bytes)
+    val out: [u32] = if ck >= 0: raw_read_u32s(ptr, word_count) else: []
+    if own:
+        raw_free(ptr, bytes)
+    DxDownloadChecksumResult(pixels: out, checksum: ck)
+
+@unsafe(reason: "raw DirectX GPU-to-GPU buffer copy facade", capabilities: [ffi])
+fn dx_sffi_copy_buffer(dev: i64, dst_buf: i64, src_buf: i64, byte_len: i64) -> bool:
+    if dev <= 0 or dst_buf <= 0 or src_buf <= 0 or byte_len <= 0:
+        return false
+    _dx_call4(_DX_FP_COPY_BUFFER, dev, dst_buf, src_buf, byte_len) != 0
+
+@unsafe(reason: "raw DirectX buffer release facade", capabilities: [ffi])
+fn dx_sffi_free_buffer(buf: i64) -> bool:
+    if buf <= 0:
+        return false
+    _dx_call1(_DX_FP_FREE_BUFFER, buf) != 0
+
+@unsafe(reason: "raw DirectX HLSL compute shader compile facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_compile_cs(dev: i64, hlsl: text, entry: text) -> i64:
+    if dev <= 0 or hlsl == "" or entry == "":
+        return 0
+    val fptr = _dx_slot_fp(_DX_FP_COMPILE_CS)
+    if fptr == 0:
+        return 0
+    val hlsl_bytes = rt_text_to_bytes(hlsl)
+    if hlsl_bytes.len() == 0:
+        return 0
+    val entry_alloc = _dx_alloc_cstr(entry)
+    val entry_ptr = entry_alloc.0
+    val entry_alloc_len = entry_alloc.1
+    if entry_ptr <= 0:
+        return 0
+    val entry_len = entry_alloc_len - 1
+    val cs = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64_with_bytes(fptr, [dev], hlsl_bytes, 0, hlsl_bytes.len(), [entry_ptr, entry_len])
+    raw_free(entry_ptr, entry_alloc_len)
+    cs
+
+@unsafe(reason: "raw DirectX compute shader release facade", capabilities: [ffi])
+fn dx_sffi_destroy_cs(cs: i64) -> bool:
+    if cs <= 0:
+        return false
+    _dx_call1(_DX_FP_DESTROY_CS, cs) != 0
+
+@unsafe(reason: "raw DirectX kernel-slot registration facade", capabilities: [ffi])
+fn dx_sffi_register_kernel_slot(dev: i64, slot: i64, cs: i64) -> bool:
+    if dev <= 0 or slot < 0 or cs <= 0:
+        return false
+    _dx_call3(_DX_FP_REGISTER_KERNEL_SLOT, dev, slot, cs) != 0
+
+@unsafe(reason: "raw DirectX 1-UAV 2-SRV compute dispatch facade (8-arg packed grid)", capabilities: [ffi, raw_ptr])
+fn dx_sffi_dispatch_1uav_2srv(dev: i64, cs: i64, uav0: i64, srv0: i64, srv1: i64, cbuf: [u32], gx: i64, gy: i64) -> bool:
+    if dev <= 0 or cs <= 0 or uav0 <= 0 or gx <= 0 or gy <= 0:
+        return false
+    val fptr = _dx_slot_fp(_DX_FP_DISPATCH_1UAV_2SRV)
+    if fptr == 0:
+        return false
+    var cbuf_ptr: i64 = 0
+    var cbuf_alloc_bytes: i64 = 0
+    val cbuf_bytes = cbuf.len().to_i64() * 4
+    if cbuf_bytes > 0:
+        val packed = _dx_alloc_copy_u32s(cbuf)
+        cbuf_ptr = packed.0
+        cbuf_alloc_bytes = packed.1
+        if cbuf_ptr <= 0:
+            return false
+    val packed_grid = (gx & 0xFFFFFFFF) | ((gy & 0xFFFFFFFF) << 32)
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [dev, cs, uav0, srv0, srv1, cbuf_ptr, cbuf_bytes, packed_grid], 8)
+    if cbuf_ptr > 0:
+        raw_free(cbuf_ptr, cbuf_alloc_bytes)
+    rc != 0
+
+@unsafe(reason: "raw DirectX packed font composite dispatch facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_dispatch_font_packed(dev: i64, cs: i64, atlas_buf: i64, dst_buf: i64, params_buf: i64, gx: i64, gy: i64) -> bool:
+    if dev <= 0 or cs <= 0 or atlas_buf <= 0 or dst_buf <= 0 or params_buf <= 0 or gx <= 0 or gy <= 0:
+        return false
+    val fptr = _dx_slot_fp(_DX_FP_DISPATCH_FONT_PACKED)
+    if fptr == 0:
+        return false
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, [dev, cs, atlas_buf, dst_buf, params_buf, gx, gy], 7)
+    rc != 0
+
+@unsafe(reason: "raw DirectX packed frame execution facade", capabilities: [ffi, raw_ptr])
+fn dx_sffi_run_packed_frame(dev: i64, fb_buf: i64, aux_buf: i64, ops: [u32]) -> bool:
+    if dev <= 0 or fb_buf <= 0 or ops.len() == 0:
+        return false
+    val ops_count = ops.len().to_i64()
+    val packed = _dx_alloc_copy_u32s_reuse(ops)
+    val ops_ptr = packed.0
+    val ops_bytes = packed.1
+    val own = packed.2
+    if ops_ptr <= 0:
+        return false
+    val rc = _dx_call5(_DX_FP_RUN_PACKED_FRAME, dev, fb_buf, ops_ptr, ops_count, aux_buf)
+    if own:
+        raw_free(ops_ptr, ops_bytes)
+    rc >= 0
+
+@unsafe(reason: "raw DirectX command-batch begin facade", capabilities: [ffi])
+fn dx_sffi_begin_batch(dev: i64) -> i64:
+    if dev <= 0:
+        return 0
+    _dx_call1(_DX_FP_BEGIN_BATCH, dev)
+
+@unsafe(reason: "raw DirectX command-batch submit facade", capabilities: [ffi])
+fn dx_sffi_submit_batch(batch: i64) -> i64:
+    if batch <= 0:
+        return 0
+    _dx_call1(_DX_FP_SUBMIT_BATCH, batch)
+
+@unsafe(reason: "raw DirectX submission poll facade", capabilities: [ffi])
+fn dx_sffi_poll_submission(submission_id: i64) -> i64:
+    if submission_id <= 0:
+        return 0
+    _dx_call1(_DX_FP_POLL_SUBMISSION, submission_id)
+
+@unsafe(reason: "raw DirectX blocking submission wait facade", capabilities: [ffi])
+fn dx_sffi_wait_submission(submission_id: i64) -> bool:
+    if submission_id <= 0:
+        return false
+    _dx_call1(_DX_FP_WAIT_SUBMISSION, submission_id) > 0
+
+@unsafe(reason: "raw DirectX submission retire facade", capabilities: [ffi])
+fn dx_sffi_retire_submission(submission_id: i64) -> bool:
+    if submission_id <= 0:
+        return false
+    _dx_call1(_DX_FP_RETIRE_SUBMISSION, submission_id) > 0
+
+@unsafe(reason: "raw DirectX HWND swapchain creation facade", capabilities: [ffi])
+fn dx_sffi_create_swapchain_hwnd(dev: i64, hwnd: i64, w: i64, h: i64) -> i64:
+    if dev <= 0 or hwnd == 0 or w <= 0 or h <= 0:
+        return 0
+    _dx_call4(_DX_FP_CREATE_SWAPCHAIN_HWND, dev, hwnd, w, h)
+
+@unsafe(reason: "raw DirectX swapchain resize facade", capabilities: [ffi])
+fn dx_sffi_resize_swapchain(sc: i64, w: i64, h: i64) -> bool:
+    if sc <= 0 or w <= 0 or h <= 0:
+        return false
+    _dx_call3(_DX_FP_RESIZE_SWAPCHAIN, sc, w, h) != 0
+
+@unsafe(reason: "raw DirectX swapchain buffer present facade", capabilities: [ffi])
+fn dx_sffi_present_buffer(sc: i64, buf: i64, w: i64, h: i64, vsync: i64) -> i64:
+    if sc <= 0 or buf <= 0 or w <= 0 or h <= 0:
+        return 0
+    _dx_call5(_DX_FP_PRESENT_BUFFER, sc, buf, w, h, vsync)
+
+@unsafe(reason: "raw DirectX swapchain release facade", capabilities: [ffi])
+fn dx_sffi_destroy_swapchain(sc: i64) -> bool:
+    if sc <= 0:
+        return false
+    _dx_call1(_DX_FP_DESTROY_SWAPCHAIN, sc) != 0
+
+# ============================================================================
+# Legacy Seed-Compatible Wrapper Functions (preserved)
+# ============================================================================
 
 class DirectXCheckedReadback:
     status: i64
@@ -67,8 +742,23 @@ fn directx_execute_readback_checked(width: i32, height: i32, words: [u32]) -> Di
     )
 
 fn directx_hardware_adapter_identity() -> i64:
+    if _dx_cached_probe_done:
+        return _dx_cached_probe_identity
+    if dx_sffi_init() and dx_sffi_is_available():
+        val dev = dx_sffi_create_device(0)
+        if dev > 0:
+            val id = dx_sffi_device_identity(dev)
+            _ = dx_sffi_destroy_device(dev)
+            if id > 0:
+                _dx_cached_probe_done = true
+                _dx_cached_probe_identity = id
+                return id
     val identity = rt_directx_hardware_adapter_identity()
-    if identity > 0: identity else: 0
+    val res = if identity > 0: identity else: 0
+    if res > 0:
+        _dx_cached_probe_done = true
+        _dx_cached_probe_identity = res
+    res
 
 fn directx_submission_submit(width: i32, height: i32, words: [u32]) -> DirectXSubmissionReceipt:
     if width <= 0 or height <= 0 or words.len() < 4:
@@ -111,6 +801,14 @@ fn directx_submission_abandon(receipt: DirectXSubmissionReceipt) -> DirectXSubmi
         return directx_submission_receipt_native_failure(receipt)
     directx_submission_receipt_native_failure(receipt)
 
-export DirectXCheckedReadback
+export DirectXCheckedReadback, DxDownloadChecksumResult
 export directx_execute_readback_checked, directx_hardware_adapter_identity
 export directx_submission_submit, directx_submission_poll, directx_submission_complete, directx_submission_retire, directx_submission_abandon
+export dx_sffi_init, dx_sffi_is_available, dx_sffi_adapter_count
+export dx_sffi_create_device, dx_sffi_device_identity, dx_sffi_destroy_device, dx_sffi_last_error
+export dx_sffi_alloc_rw_buffer, dx_sffi_upload_u32s, dx_sffi_upload_u32s_offset
+export dx_sffi_download_u32s, dx_sffi_download_u32s_region, dx_sffi_download_u32s_with_checksum, dx_sffi_download_u32s_region_with_checksum, dx_sffi_copy_buffer, dx_sffi_free_buffer
+export dx_sffi_compile_cs, dx_sffi_destroy_cs, dx_sffi_register_kernel_slot
+export dx_sffi_dispatch_1uav_2srv, dx_sffi_dispatch_font_packed, dx_sffi_run_packed_frame
+export dx_sffi_begin_batch, dx_sffi_submit_batch, dx_sffi_poll_submission, dx_sffi_wait_submission, dx_sffi_retire_submission
+export dx_sffi_create_swapchain_hwnd, dx_sffi_resize_swapchain, dx_sffi_present_buffer, dx_sffi_destroy_swapchain

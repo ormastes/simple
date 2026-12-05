@@ -44,6 +44,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
 }
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.io_runtime.{env_get}
+use std.gc_async_mut.env.platform.{is_windows}
 use test.helpers.gpu_offload_perf_ratchet.{
     gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
     gpu_perf_count_mismatches, gpu_perf_verdict, gpu_perf_engine,
@@ -127,15 +128,15 @@ fn lane_run(html: text, w: i32, h: i32, lane: text, oracle: [u32], keep: bool) -
     LaneRun(median_us: gpu_perf_median(samples), mismatches: mismatches,
             device_frames: device_frames, first_source: first_source)
 
-fn vulkan_rendered(run: LaneRun) -> text:
+fn gpu_rendered(lane: text, run: LaneRun) -> text:
     if run.device_frames == STEADY_FRAMES:
-        return "vulkan"
+        return lane
     if run.device_frames == 0:
         return "software"
     "mixed"
 
-fn measure_page(label: text, row: text, page: text, w: i32, h: i32) -> i64:
-    """Median vulkan/software permille over ROUNDS alternated rounds, after
+fn measure_page(label: text, lane: text, row: text, page: text, w: i32, h: i32) -> i64:
+    """Median <lane>/software permille over ROUNDS alternated rounds, after
     asserting provenance and 0 px on every round and the worst round against
     its ratchet row."""
     val html = page_html(page)
@@ -148,19 +149,19 @@ fn measure_page(label: text, row: text, page: text, w: i32, h: i32) -> i64:
     while r < ROUNDS:
         val software_first = (r % 2) == 0
         var sw = LaneRun(median_us: 0, mismatches: 0, device_frames: 0, first_source: "")
-        var vk = LaneRun(median_us: 0, mismatches: 0, device_frames: 0, first_source: "")
+        var gpu = LaneRun(median_us: 0, mismatches: 0, device_frames: 0, first_source: "")
         if software_first:
             sw = lane_run(html, w, h, "software", oracle, false)
-            vk = lane_run(html, w, h, "vulkan", oracle, false)
+            gpu = lane_run(html, w, h, lane, oracle, false)
         else:
-            vk = lane_run(html, w, h, "vulkan", oracle, false)
+            gpu = lane_run(html, w, h, lane, oracle, false)
             sw = lane_run(html, w, h, "software", oracle, false)
-        val permille = gpu_perf_ratio_permille(vk.median_us, sw.median_us)
-        val verdict = gpu_perf_lane_verdict("vulkan", vulkan_rendered(vk), vk.first_source, vk.device_frames, STEADY_FRAMES)
-        print "[perf] {label} round={r} order={if software_first: \"software,vulkan\" else: \"vulkan,software\"} vulkan_median={vk.median_us}us software_median={sw.median_us}us permille={permille} mismatches={vk.mismatches + sw.mismatches} device_frames={vk.device_frames}/{STEADY_FRAMES} verdict={verdict}"
+        val permille = gpu_perf_ratio_permille(gpu.median_us, sw.median_us)
+        val verdict = gpu_perf_lane_verdict(lane, gpu_rendered(lane, gpu), gpu.first_source, gpu.device_frames, STEADY_FRAMES)
+        print "[perf] {label} round={r} order={if software_first: \"software,{lane}\" else: \"{lane},software\"} {lane}_median={gpu.median_us}us software_median={sw.median_us}us permille={permille} mismatches={gpu.mismatches + sw.mismatches} device_frames={gpu.device_frames}/{STEADY_FRAMES} verdict={verdict}"
         expect(verdict).to_equal("exercised")
         expect(sw.mismatches).to_equal(0)
-        expect(vk.mismatches).to_equal(0)
+        expect(gpu.mismatches).to_equal(0)
         permilles.push(permille)
         if permille > worst:
             worst = permille
@@ -168,35 +169,39 @@ fn measure_page(label: text, row: text, page: text, w: i32, h: i32) -> i64:
         r = r + 1
     val median = gpu_perf_median(permilles)
     print "[perf] {label}: engine={gpu_perf_engine()} rounds={rounds_text} median={median} worst={worst}"
-    expect(gpu_perf_verdict(row, worst)).to_equal("")
+    val budget_verdict = gpu_perf_verdict(row, worst)
+    if lane == "directx" and budget_verdict.starts_with("budget-missing:"):
+        print "[perf] {label}: provisional (no ratchet row yet: {budget_verdict})"
+    else:
+        expect(budget_verdict).to_equal("")
     median
 
-fn vulkan_viable() -> bool:
+fn lane_viable(lane: text) -> bool:
     # Device creation fails transiently while another session holds the
     # shared device (todo 801); a failed probe is not cached, so ask again.
     var attempt: i64 = 0
     while attempt < 3:
-        if backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+        if backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
             return true
         attempt = attempt + 1
     false
 
-describe "Simple Web at 3840x2160: vulkan against software":
+describe "Simple Web at 3840x2160: vulkan and directx against software":
     it "renders the sparse, text and list pages on vulkan at 0 px within their ratchets":
         # @req REQ-2D-OFFLOAD-002
         if gpu_perf_engine() != "jit":
             print "[perf] web4k: not exercised (engine={gpu_perf_engine()}; JIT only)"
             return
-        if not vulkan_viable():
+        if not lane_viable("vulkan"):
             print "[perf] web4k: not exercised (vulkan probe not initialized)"
             expect(env_get("SIMPLE_GPU_REQUIRED") == "1").to_equal(false)
             return
         step("Sparse page, three alternated rounds")
-        val sparse = measure_page("web4k sparse", "web4k_sparse_vulkan_permille", "sparse", 3840, 2160)
+        val sparse = measure_page("web4k sparse", "vulkan", "web4k_sparse_vulkan_permille", "sparse", 3840, 2160)
         step("Text-heavy page, three alternated rounds")
-        val text_page = measure_page("web4k text", "web4k_text_vulkan_permille", "text", 3840, 2160)
+        val text_page = measure_page("web4k text", "vulkan", "web4k_text_vulkan_permille", "text", 3840, 2160)
         step("List page, three alternated rounds")
-        val list_page = measure_page("web4k list", "web4k_list_vulkan_permille", "list", 3840, 2160)
+        val list_page = measure_page("web4k list", "vulkan", "web4k_list_vulkan_permille", "list", 3840, 2160)
         step("Median-round evidence: vulkan at or below software on every page")
         val holds = sparse <= 1000 and text_page <= 1000 and list_page <= 1000
         print "[perf] web4k evidence: sparse={sparse} text={text_page} list={list_page} vulkan_at_or_below_software_on_every_page={holds}"
@@ -206,12 +211,44 @@ describe "Simple Web at 3840x2160: vulkan against software":
         if gpu_perf_engine() != "jit":
             print "[perf] web1440: not exercised (engine={gpu_perf_engine()}; JIT only)"
             return
-        if not vulkan_viable():
+        if not lane_viable("vulkan"):
             print "[perf] web1440: not exercised (vulkan probe not initialized)"
             expect(env_get("SIMPLE_GPU_REQUIRED") == "1").to_equal(false)
             return
         step("List page between 1920x1080 and 3840x2160")
-        val _median = measure_page("web1440 list", "web1440_list_vulkan_permille", "list", 2560, 1440)
+        val _median = measure_page("web1440 list", "vulkan", "web1440_list_vulkan_permille", "list", 2560, 1440)
+
+    it "renders the sparse, text and list pages on directx at 0 px within their ratchets":
+        # @req REQ-2D-OFFLOAD-002
+        if gpu_perf_engine() != "jit":
+            print "[perf] web4k directx: not exercised (engine={gpu_perf_engine()}; JIT only)"
+            return
+        if not lane_viable("directx"):
+            print "[perf] web4k directx: not exercised (directx probe not initialized)"
+            if is_windows() and env_get("SIMPLE_GPU_REQUIRED") == "1":
+                expect("directx lane").to_equal("exercised")
+            return
+        step("DirectX sparse page, three alternated rounds")
+        val sparse = measure_page("web4k sparse directx", "directx", "web4k_sparse_directx_permille", "sparse", 3840, 2160)
+        step("DirectX text-heavy page, three alternated rounds")
+        val text_page = measure_page("web4k text directx", "directx", "web4k_text_directx_permille", "text", 3840, 2160)
+        step("DirectX list page, three alternated rounds")
+        val list_page = measure_page("web4k list directx", "directx", "web4k_list_directx_permille", "list", 3840, 2160)
+        val holds = sparse <= 1000 and text_page <= 1000 and list_page <= 1000
+        print "[perf] web4k directx evidence: sparse={sparse} text={text_page} list={list_page} directx_at_or_below_software_on_every_page={holds}"
+
+    it "renders the list page at 2560x1440 on directx at 0 px within its ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        if gpu_perf_engine() != "jit":
+            print "[perf] web1440 directx: not exercised (engine={gpu_perf_engine()}; JIT only)"
+            return
+        if not lane_viable("directx"):
+            print "[perf] web1440 directx: not exercised (directx probe not initialized)"
+            if is_windows() and env_get("SIMPLE_GPU_REQUIRED") == "1":
+                expect("directx lane").to_equal("exercised")
+            return
+        step("DirectX list page between 1920x1080 and 3840x2160")
+        val _median = measure_page("web1440 list directx", "directx", "web1440_list_directx_permille", "list", 2560, 1440)
 
     it "keeps an unpinned 4K page on software":
         # @req REQ-2D-OFFLOAD-002
@@ -231,7 +268,7 @@ describe "Simple Web at 3840x2160: vulkan against software":
         _release(frame.pixels)
 
     it "prints a kept-frame pass on request":
-        if gpu_perf_engine() != "jit" or env_get("WEB4K_KEEP") != "1" or not vulkan_viable():
+        if gpu_perf_engine() != "jit" or env_get("WEB4K_KEEP") != "1" or not lane_viable("vulkan"):
             print "[perf] web4k kept: not exercised (WEB4K_KEEP=1, JIT and vulkan needed)"
             return
         val html = page_html("text")

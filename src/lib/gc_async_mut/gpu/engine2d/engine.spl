@@ -98,6 +98,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_target.{
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassExecutionResult,
     Engine2dGlassMaterialConfig,
+    engine2d_glass_execution_directx,
     engine2d_glass_execution_metal,
     engine2d_glass_execution_vulkan,
     engine2d_glass_execution_unavailable
@@ -278,6 +279,7 @@ pub fn engine2d_shutdown_has_typed_route(selected_name: text) -> bool:
     (selected_name == "vulkan" or selected_name == "vulkan-poisoned-software"
         or selected_name == "cuda" or selected_name == "cuda_vulkan"
         or selected_name == "metal"
+        or selected_name == "directx" or selected_name == "directx-software-emulation"
         or selected_name == "opencl" or selected_name == "rocm"
         or selected_name == "software")
 
@@ -1606,6 +1608,7 @@ class Engine2D with DrawIrRenderTarget:
     vulkan_font_state_unknown: bool = false
     last_vulkan_font_evidence: VulkanFontCompositeEvidence? = None
     metal_backend: MetalBackend? = None
+    directx_backend: DirectXBackend? = None
     opencl_backend: OpenClBackend? = None
     rocm_backend: RocmBackend? = None
     # Set explicitly by create_offscreen() (a software-only embedding target).
@@ -1884,6 +1887,19 @@ class Engine2D with DrawIrRenderTarget:
         self.metal_backend = Some(metal)
         self.backend = metal
 
+    me _directx_primitive_target() -> DirectXBackend?:
+        """DirectX handle for PRIMITIVE routing -- nil unless selected and initialized."""
+        if self.selected_backend_name != "directx" and self.selected_backend_name != "directx-software-emulation":
+            return None
+        if val Some(directx) = self.directx_backend:
+            if not directx.initialized:
+                return None
+        self.directx_backend
+
+    me _store_directx(directx: DirectXBackend):
+        self.directx_backend = Some(directx)
+        self.backend = directx
+
     # @allow(primitive_api): diagnostic counters/predicates for the cuda_vulkan lane, same shape as existing Engine2D diagnostics
     fn cuda_vulkan_frame_poisoned() -> bool:
         """True once a failed submit or font failure poisoned the hybrid frame."""
@@ -2032,7 +2048,7 @@ class Engine2D with DrawIrRenderTarget:
                 var sw = SoftwareBackend.create()
                 sw.init(width, height)
                 val capability = sw.capability()
-                Engine2D(backend: sw, capability: capability, software_backend: Some(sw), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
+                Engine2D(backend: sw, capability: capability, software_backend: Some(sw), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
 
     static fn create_with_backend_fast(width: i32, height: i32, backend_name: text) -> Engine2D:
         """Create an engine in native-only ("no mirror") fast mode.
@@ -2068,12 +2084,32 @@ class Engine2D with DrawIrRenderTarget:
                     cuda_backend: None, vulkan_backend: None,
                     vulkan_font_state_unknown: false,
                     last_vulkan_font_evidence: None,
-                    metal_backend: Some(metal), opencl_backend: None,
+                    metal_backend: Some(metal), directx_backend: None,
+                    opencl_backend: None,
                     rocm_backend: None, software_backend: None,
                     font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [],
                     last_font_execution_target: "",
                     w: width, h: height, pacing: make_frame_pacing_counters(),
                     selected_backend_name: "metal")
+        if requested_backend == "directx":
+            var directx = DirectXBackend.create()
+            directx.use_gpu_only()
+            if directx.init(width, height):
+                val capability = directx.capability()
+                val selected_name = directx.name()
+                return Engine2D(
+                    backend: directx, capability: capability,
+                    baremetal_backend: None, virtio_gpu_backend: None,
+                    cuda_backend: None, vulkan_backend: None,
+                    vulkan_font_state_unknown: false,
+                    last_vulkan_font_evidence: None,
+                    metal_backend: None, directx_backend: Some(directx),
+                    opencl_backend: None,
+                    rocm_backend: None, software_backend: None,
+                    font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [],
+                    last_font_execution_target: "",
+                    w: width, h: height, pacing: make_frame_pacing_counters(),
+                    selected_backend_name: selected_name)
         Engine2D.create_with_backend(width, height, backend_name)
 
     static fn create_offscreen(width: i32, height: i32) -> Engine2D:
@@ -2107,10 +2143,9 @@ class Engine2D with DrawIrRenderTarget:
         # struct-literal fields not zero-initialized when omitted); this is
         # the workaround at the call site until that's fixed upstream.
         # Only DECLARED fields may be named here: the interpreter rejects
-        # unknown named ctor args. cpu_backend/directx_backend do NOT exist on
-        # Engine2D — naming them (2026-07-16 pin-everything workaround) broke
-        # every create_offscreen caller on the hosted lane (standalone 2D
-        # showcase regression, proven 2026-07-18), so they are omitted.
+        # unknown named ctor args. cpu_backend does NOT exist on Engine2D --
+        # naming it broke every create_offscreen caller on the hosted lane, so
+        # it stays omitted while directx_backend is explicitly pinned to None.
         # TODO: [gpu][P2] BLOCKED ON BOOTSTRAP. The freestanding `ud2` /
         # no-vtable behaviour of the terminal `else self.backend` rung — the
         # premise behind this whole pin-everything workaround, and behind the
@@ -2137,7 +2172,7 @@ class Engine2D with DrawIrRenderTarget:
         # offscreen's software rasterizer and skip the two full-surface scratch
         # buffers draw_engine_opacity() would otherwise allocate per translucent
         # window (the residual first-frame heap pressure).
-        Engine2D(backend: sw, capability: capability, baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, opencl_backend: None, rocm_backend: None, software_backend: sw, font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [], last_font_execution_target: "", w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
+        Engine2D(backend: sw, capability: capability, baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None, opencl_backend: None, rocm_backend: None, software_backend: sw, font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [], last_font_execution_target: "", w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software")
 
     me create_shared_vulkan_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create one transparent child framebuffer on this engine's Vulkan session."""
@@ -2160,7 +2195,7 @@ class Engine2D with DrawIrRenderTarget:
             baremetal_backend: None, virtio_gpu_backend: None,
             cuda_backend: None, vulkan_backend: Some(vulkan),
             vulkan_font_state_unknown: false,
-            last_vulkan_font_evidence: None, metal_backend: None,
+            last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
             opencl_backend: None, rocm_backend: None, software_backend: None,
             font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [],
             last_font_execution_target: "",
@@ -2195,7 +2230,7 @@ class Engine2D with DrawIrRenderTarget:
             baremetal_backend: None, virtio_gpu_backend: None,
             cuda_backend: None, vulkan_backend: Some(vulkan),
             vulkan_font_state_unknown: false,
-            last_vulkan_font_evidence: None, metal_backend: None,
+            last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
             opencl_backend: None, rocm_backend: None, software_backend: None,
             font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [],
             last_font_execution_target: "",
@@ -2262,11 +2297,42 @@ class Engine2D with DrawIrRenderTarget:
             baremetal_backend: None, virtio_gpu_backend: None,
             cuda_backend: None, vulkan_backend: None,
             vulkan_font_state_unknown: false, last_vulkan_font_evidence: None,
-            metal_backend: Some(metal), opencl_backend: None,
+            metal_backend: Some(metal), directx_backend: None, opencl_backend: None,
             rocm_backend: None, software_backend: None, font_owner: Engine2DFontOwner.new(),
             last_font_execution_attempts: [], last_font_execution_target: "",
             w: width, h: height, pacing: make_frame_pacing_counters(),
             selected_backend_name: "metal"))
+
+    me create_shared_directx_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
+        """Create one transparent child framebuffer on this engine's DirectX session."""
+        val pixel_count = width.to_i64() * height.to_i64()
+        if width <= 0 or height <= 0 or pixel_count <= 0 or pixel_count > 536870911:
+            return Err("invalid-shared-directx-surface-size")
+        val active = self.directx_backend
+        if active.is_none():
+            return Err("shared-directx-parent-required")
+        val parent = active.unwrap()
+        val parent_sess_opt = parent.session
+        if parent_sess_opt.is_none():
+            return Err("shared-directx-session-required")
+        val parent_sess = parent_sess_opt.unwrap()
+        if not parent_sess.is_valid():
+            return Err("shared-directx-session-required")
+        var directx = DirectXBackend.create()
+        if not directx.init_with_session(width, height, parent_sess):
+            return Err(if directx.last_error == "": "shared-directx-surface-init-failed" else: directx.last_error)
+        val capability = directx.capability()
+        val selected_name = directx.name()
+        Ok(Engine2D(
+            backend: directx, capability: capability,
+            baremetal_backend: None, virtio_gpu_backend: None,
+            cuda_backend: None, vulkan_backend: None,
+            vulkan_font_state_unknown: false, last_vulkan_font_evidence: None,
+            metal_backend: None, directx_backend: Some(directx), opencl_backend: None,
+            rocm_backend: None, software_backend: None, font_owner: Engine2DFontOwner.new(),
+            last_font_execution_attempts: [], last_font_execution_target: "",
+            w: width, h: height, pacing: make_frame_pacing_counters(),
+            selected_backend_name: selected_name))
 
     static fn create_requested_backend(width: i32, height: i32, backend_name: text) -> Result<Engine2D, text>:
         """Create one canonical backend without silently falling back."""
@@ -2279,7 +2345,7 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "cuda":
             var cuda = CudaBackend.create()
             if cuda.init(width, height):
-                var engine = Engine2D(backend: cuda, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: cuda, cuda_vulkan_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cuda")
+                var engine = Engine2D(backend: cuda, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: cuda, cuda_vulkan_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cuda")
                 engine.install_pinned_cuda_font_artifact()
                 return Ok(engine)
             return Err("backend unavailable: cuda: " + cuda.last_probe.fallback_reason)
@@ -2294,7 +2360,7 @@ class Engine2D with DrawIrRenderTarget:
                     cuda_backend: None, cuda_vulkan_backend: Some(cv),
                     vulkan_backend: None,
                     vulkan_font_state_unknown: false,
-                    last_vulkan_font_evidence: None, metal_backend: None,
+                    last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                     opencl_backend: None, rocm_backend: None,
                     software_backend: None, font_owner: Engine2DFontOwner.new(),
                     last_font_execution_attempts: [],
@@ -2315,7 +2381,7 @@ class Engine2D with DrawIrRenderTarget:
                     baremetal_backend: None, virtio_gpu_backend: None,
                     cuda_backend: None, vulkan_backend: Some(vulkan),
                     vulkan_font_state_unknown: false,
-                    last_vulkan_font_evidence: None, metal_backend: None,
+                    last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                     opencl_backend: None, rocm_backend: None,
                     software_backend: None, font_owner: Engine2DFontOwner.new(),
                     last_font_execution_attempts: [],
@@ -2329,12 +2395,24 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "directx":
             var directx = DirectXBackend.create()
             if directx.init(width, height):
-                # Stamp the backend's honest self-reported name
-                # ("directx-software-emulation"): draws are CPU-rasterized by
-                # its internal SoftwareBackend even when the D3D11/DXVK device
-                # chain initializes. "directx" stays valid as the REQUESTED key.
+                val capability = directx.capability()
                 val selected_name = directx.name()
-                return Ok(Engine2D(backend: directx, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: selected_name))
+                return Ok(Engine2D(
+                    backend: directx, capability: capability,
+                    baremetal_backend: None, virtio_gpu_backend: None,
+                    cuda_backend: None, vulkan_backend: None,
+                    vulkan_font_state_unknown: false,
+                    last_vulkan_font_evidence: None, metal_backend: None,
+                    directx_backend: Some(directx),
+                    opencl_backend: None, rocm_backend: None,
+                    software_backend: None, font_owner: Engine2DFontOwner.new(),
+                    last_font_execution_attempts: [],
+                    last_font_execution_target: "",
+                    w: width, h: height,
+                    pacing: make_frame_pacing_counters(),
+                    selected_backend_name: selected_name))
+            if directx.last_error != "":
+                return Err("backend unavailable: directx: " + directx.last_error)
 
         if requested_backend == "directx-on-vulkan":
             # DirectX-on-Vulkan emulation: serve a DirectX API request through the
@@ -2354,7 +2432,7 @@ class Engine2D with DrawIrRenderTarget:
                     baremetal_backend: None, virtio_gpu_backend: None,
                     cuda_backend: None, vulkan_backend: Some(dx_vk),
                     vulkan_font_state_unknown: false,
-                    last_vulkan_font_evidence: None, metal_backend: None,
+                    last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                     opencl_backend: None, rocm_backend: None,
                     software_backend: None, font_owner: Engine2DFontOwner.new(),
                     last_font_execution_attempts: [],
@@ -2368,12 +2446,12 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "opencl":
             var opencl = OpenClBackend.create()
             if opencl.init(width, height):
-                return Ok(Engine2D(backend: opencl, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, opencl_backend: opencl, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "opencl"))
+                return Ok(Engine2D(backend: opencl, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, opencl_backend: opencl, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "opencl"))
 
         if requested_backend == "opengl":
             var opengl = OpenGLBackend.create()
             if opengl.init(width, height):
-                return Ok(Engine2D(backend: opengl, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "opengl"))
+                return Ok(Engine2D(backend: opengl, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "opengl"))
 
         if requested_backend == "metal":
             var metal = MetalBackend.create()
@@ -2385,7 +2463,7 @@ class Engine2D with DrawIrRenderTarget:
                     cuda_backend: None, vulkan_backend: None,
                     vulkan_font_state_unknown: false,
                     last_vulkan_font_evidence: None,
-                    metal_backend: Some(metal), opencl_backend: None,
+                    metal_backend: Some(metal), directx_backend: None, opencl_backend: None,
                     rocm_backend: None, software_backend: None,
                     font_owner: Engine2DFontOwner.new(), last_font_execution_attempts: [],
                     last_font_execution_target: "",
@@ -2405,7 +2483,7 @@ class Engine2D with DrawIrRenderTarget:
                     baremetal_backend: None, virtio_gpu_backend: None,
                     cuda_backend: None, vulkan_backend: Some(metal_vk),
                     vulkan_font_state_unknown: false,
-                    last_vulkan_font_evidence: None, metal_backend: None,
+                    last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                     opencl_backend: None, rocm_backend: None,
                     software_backend: None, font_owner: Engine2DFontOwner.new(),
                     last_font_execution_attempts: [],
@@ -2419,28 +2497,28 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "rocm":
             var rocm = RocmBackend.create()
             if rocm.init(width, height):
-                return Ok(Engine2D(backend: rocm, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, rocm_backend: rocm, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "rocm"))
+                return Ok(Engine2D(backend: rocm, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, rocm_backend: rocm, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "rocm"))
 
         if requested_backend == "intel":
             var intel = IntelBackend.create()
             if intel.init(width, height):
-                return Ok(Engine2D(backend: intel, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "intel"))
+                return Ok(Engine2D(backend: intel, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "intel"))
 
         if requested_backend == "qualcomm":
             var qualcomm = QualcommBackend.create()
             if qualcomm.init(width, height):
-                return Ok(Engine2D(backend: qualcomm, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "qualcomm"))
+                return Ok(Engine2D(backend: qualcomm, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "qualcomm"))
 
         if requested_backend == "webgpu":
             var webgpu = WebGpuBackend.create()
             if webgpu.init(width, height):
-                return Ok(Engine2D(backend: webgpu, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "webgpu"))
+                return Ok(Engine2D(backend: webgpu, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "webgpu"))
 
         if requested_backend == "software":
             var sw = SoftwareBackend.create()
             if sw.init(width, height):
                 val capability = sw.capability()
-                return Ok(Engine2D(backend: sw, capability: capability, software_backend: Some(sw), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software"))
+                return Ok(Engine2D(backend: sw, capability: capability, software_backend: Some(sw), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "software"))
 
         # Note: "baremetal" is NOT auto-detected. It requires a pre-initialized
         # FramebufferDriver and must be created via create_with_baremetal_backend().
@@ -2452,13 +2530,13 @@ class Engine2D with DrawIrRenderTarget:
             var cpu_simd = CpuBackend.create_simd()
             if not cpu_simd.init(width, height):
                 return Err("backend unavailable: cpu_simd init failed")
-            return Ok(Engine2D(backend: cpu_simd, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu_simd"))
+            return Ok(Engine2D(backend: cpu_simd, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu_simd"))
 
         if requested_backend == "cpu":
             var cpu = CpuBackend.create()
             if not cpu.init(width, height):
                 return Err("backend unavailable: cpu init failed")
-            return Ok(Engine2D(backend: cpu, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu"))
+            return Ok(Engine2D(backend: cpu, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, directx_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cpu"))
 
         Err("backend unavailable: " + requested_backend)
 
@@ -2477,7 +2555,7 @@ class Engine2D with DrawIrRenderTarget:
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
-                last_vulkan_font_evidence: None, metal_backend: None,
+                last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                 opencl_backend: None, rocm_backend: None,
                 software_backend: None, font_owner: Engine2DFontOwner.new(),
                 last_font_execution_attempts: [],
@@ -2497,7 +2575,7 @@ class Engine2D with DrawIrRenderTarget:
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
-                last_vulkan_font_evidence: None, metal_backend: None,
+                last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                 opencl_backend: None, rocm_backend: None,
                 software_backend: None, font_owner: Engine2DFontOwner.new(),
                 last_font_execution_attempts: [],
@@ -2522,7 +2600,7 @@ class Engine2D with DrawIrRenderTarget:
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
-                last_vulkan_font_evidence: None, metal_backend: None,
+                last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                 opencl_backend: None, rocm_backend: None,
                 software_backend: None, font_owner: Engine2DFontOwner.new(),
                 last_font_execution_attempts: [],
@@ -2546,7 +2624,7 @@ class Engine2D with DrawIrRenderTarget:
                 baremetal_backend: None, virtio_gpu_backend: None,
                 cuda_backend: None, vulkan_backend: Some(vulkan),
                 vulkan_font_state_unknown: false,
-                last_vulkan_font_evidence: None, metal_backend: None,
+                last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None,
                 opencl_backend: None, rocm_backend: None,
                 software_backend: None, font_owner: Engine2DFontOwner.new(),
                 last_font_execution_attempts: [], last_font_execution_target: "",
@@ -2602,11 +2680,11 @@ class Engine2D with DrawIrRenderTarget:
         same category) explicitly rather than adding more fields to the
         growing exception list.
         """
-        Engine2D(backend: backend, capability: backend_capability_default(), baremetal_backend: Some(backend), virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, opencl_backend: None, rocm_backend: None, software_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "baremetal")
+        Engine2D(backend: backend, capability: backend_capability_default(), baremetal_backend: Some(backend), virtio_gpu_backend: None, cuda_backend: None, vulkan_backend: None, vulkan_font_state_unknown: false, last_vulkan_font_evidence: None, metal_backend: None, directx_backend: None, opencl_backend: None, rocm_backend: None, software_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "baremetal")
 
     static fn create_with_virtio_gpu_backend(backend: VirtioGpuBackend) -> Engine2D:
         """Create engine with a pre-initialized VirtioGpuBackend."""
-        Engine2D(backend: backend, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: Some(backend), cuda_backend: None, vulkan_backend: None, metal_backend: None, opencl_backend: None, font_owner: Engine2DFontOwner.new(), w: backend.w, h: backend.h, pacing: make_frame_pacing_counters(), selected_backend_name: "virtio_gpu")
+        Engine2D(backend: backend, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: Some(backend), cuda_backend: None, vulkan_backend: None, metal_backend: None, directx_backend: None, opencl_backend: None, font_owner: Engine2DFontOwner.new(), w: backend.w, h: backend.h, pacing: make_frame_pacing_counters(), selected_backend_name: "virtio_gpu")
 
     static fn create_with_backend_strict(width: i32, height: i32, backend_name: text) -> Result<Engine2D, BackendProbeResult>:
         """Create engine with a specific backend, returning diagnostics on failure.
@@ -3316,6 +3394,20 @@ class Engine2D with DrawIrRenderTarget:
                 return engine2d_glass_execution_unavailable(
                     "device-glass-state-unknown")
             return engine2d_glass_execution_unavailable(reason)
+        if val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val applied = directx_typed.draw_ir_apply_glass_material_device(config)
+            val handle = directx_typed.device_handle
+            val identity = directx_typed.native_device_identity
+            val reason = directx_typed.last_error
+            self._store_directx(directx_typed)
+            if applied:
+                return engine2d_glass_execution_directx(handle, identity)
+            if not directx_typed.initialized:
+                return engine2d_glass_execution_unavailable(
+                    "device-glass-state-unknown")
+            return engine2d_glass_execution_unavailable(
+                if reason != "": reason else: "directx-device-glass-unavailable")
         # Plain cuda (and cpu lanes) have no device glass kernel: the caller
         # composites the glass with the CPU twin over read_pixels + draw_image.
         # That round trip is recorded as cpu_composited_material_count
@@ -3352,6 +3444,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.clear(color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.clear(color)
+            self._store_directx(directx_typed)
         else:
             self.backend.clear(color)
 
@@ -3378,6 +3474,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_rect(x, y, w, h, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rect(x, y, w, h, color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_rect(x, y, w, h, color)
 
@@ -3404,6 +3504,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_rect_filled(x, y, w, h, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rect_filled(x, y, w, h, color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_rect_filled(x, y, w, h, color)
 
@@ -3415,6 +3519,23 @@ class Engine2D with DrawIrRenderTarget:
                 rx, ry, rw, rh, local_w, local_h, a, b, c, d, tx, ty, color)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+            return drawn
+        false
+
+    me draw_affine_rect_coverage(rx: i32, ry: i32, rw: i32, rh: i32,
+        local_w: f64, local_h: f64, a: f64, b: f64, c: f64, d: f64,
+        tx: f64, ty: f64, color: u32) -> bool:
+        if val Some(vulkan) = self._vulkan_primitive_target():
+            val drawn = vulkan.draw_affine_rect_coverage(
+                rx, ry, rw, rh, local_w, local_h, a, b, c, d, tx, ty, color)
+            self.vulkan_backend = Some(vulkan)
+            self.backend = vulkan
+            return drawn
+        if val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val drawn = directx_typed.draw_affine_rect_coverage(
+                rx, ry, rw, rh, local_w, local_h, a, b, c, d, tx, ty, color)
+            self._store_directx(directx_typed)
             return drawn
         false
 
@@ -3455,6 +3576,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan.draw_rect_list_filled(rects, colors)
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rect_list_filled(rects, colors)
+            self._store_directx(directx_typed)
         else:
             self._draw_rect_list_loop(rects, colors, count)
 
@@ -3490,6 +3615,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_line(x1, y1, x2, y2, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_line(x1, y1, x2, y2, color, thickness)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_line(x1, y1, x2, y2, color, thickness)
 
@@ -3516,6 +3645,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_circle(cx, cy, r, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_circle(cx, cy, r, color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_circle(cx, cy, r, color)
 
@@ -3542,6 +3675,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_circle_filled(cx, cy, r, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_circle_filled(cx, cy, r, color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_circle_filled(cx, cy, r, color)
 
@@ -3568,6 +3705,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_rounded_rect(x, y, w, h, radius, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rounded_rect(x, y, w, h, radius, color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_rounded_rect(x, y, w, h, radius, color)
 
@@ -3594,6 +3735,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
 
@@ -3620,11 +3765,15 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
 
     me _draw_font_batch(x: i32, y: i32, batch: FontRenderBatch) -> bool:
-        self._draw_font_batch_plan(x, y, batch, ["cuda", "metal", "opencl", "vulkan", "rocm", "cpu"])
+        self._draw_font_batch_plan(x, y, batch, ["cuda", "metal", "directx", "opencl", "vulkan", "rocm", "cpu"])
 
     # Count the atlas pixels with nonzero alpha under one quad's atlas rect.
     # Answers 0 for a rect outside the atlas or an empty atlas. This is the
@@ -3898,7 +4047,9 @@ class Engine2D with DrawIrRenderTarget:
         if not self.lcd_text:
             return false
         val name = self.selected_backend_name
-        name == "cpu" or name == "cpu_simd" or name == "software" or _is_vulkan_family_backend(name) or name == "cuda_vulkan" or name == "cuda"
+        (name == "cpu" or name == "cpu_simd" or name == "software"
+            or _is_vulkan_family_backend(name) or name == "cuda_vulkan" or name == "cuda"
+            or name == "directx" or name == "directx-software-emulation")
 
     me _font_batch_receipt(source: text, content_count: i64):
         """Print only when a staged batch lost its payload (see _font_batch_receipt_count)."""
@@ -4111,6 +4262,17 @@ class Engine2D with DrawIrRenderTarget:
                     if quad_index == batch.quads.len(): winner = "metal"
                 else:
                     attempts.push("metal:unavailable")
+            elif target == "directx":
+                if val Some(directx) = self._directx_primitive_target():
+                    var directx_typed: DirectXBackend = directx
+                    self.font_backend_dispatches = self.font_backend_dispatches + 1
+                    quad_index = directx_typed.draw_font_batch(x, y, batch, self.gray_preblend)
+                    self._store_directx(directx_typed)
+                    if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
+                    attempts.push(if quad_index == batch.quads.len(): "directx:success" else: "directx:failed")
+                    if quad_index == batch.quads.len(): winner = "directx"
+                else:
+                    attempts.push("directx:unavailable")
             elif target == "opencl":
                 val active = self.opencl_backend
                 if active.is_none():
@@ -4209,6 +4371,25 @@ class Engine2D with DrawIrRenderTarget:
         self.last_font_execution_target = winner
         winner != ""
 
+    me _font_plan_with_directx(config: FontRenderConfig, plan: [text]) -> [text]:
+        if self._directx_primitive_target().is_none() or plan.contains("directx"):
+            return plan
+        if config.execution_target.trim().lower() != "auto":
+            return plan
+        var out: [text] = []
+        var inserted = false
+        for target in plan:
+            out.push(target)
+            if target == "metal":
+                out.push("directx")
+                inserted = true
+        if not inserted:
+            var prefixed: [text] = ["directx"]
+            for target in out:
+                prefixed.push(target)
+            return prefixed
+        out
+
     me draw_glyph_run(x: i32, y: i32, run: FontGlyphRun, color: u32, font_size: i32) -> bool:
         self.ensure_font_renderer()
         # Explicit read/mutate/writeback (mirrors _install_active_fonts): the
@@ -4221,7 +4402,7 @@ class Engine2D with DrawIrRenderTarget:
         self._install_active_fonts(run_fonts)
         self._font_batch_receipt("glyph-run", run.glyph_ids.len())
         self._draw_font_batch_staged(
-            x, y, ["cuda", "metal", "opencl", "vulkan", "rocm", "cpu"])
+            x, y, ["cuda", "metal", "directx", "opencl", "vulkan", "rocm", "cpu"])
 
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
         """Draw a selected vector face fail-closed, or use the bitmap default."""
@@ -4287,6 +4468,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_text(x, y, text_val, color, font_size)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_text(x, y, text_val, color, font_size)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_text(x, y, text_val, color, font_size)
 
@@ -4321,7 +4506,8 @@ class Engine2D with DrawIrRenderTarget:
         fonts.stage_text_configured(text_val, color, config)
         self._install_active_fonts(fonts)
         self._font_batch_receipt("text", text_val.len())
-        self._draw_font_batch_staged(x, y, plan)
+        val effective_plan = self._font_plan_with_directx(config, plan)
+        self._draw_font_batch_staged(x, y, effective_plan)
 
     me draw_text_points_dpi(x: i32, y: i32, text_val: text, color: u32, points: i32, dpi: i32) -> bool:
         self.last_font_size_is_100 = false
@@ -4405,9 +4591,10 @@ class Engine2D with DrawIrRenderTarget:
         fonts.stage_text_with_advances_configured(text_val, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         self._install_active_fonts(fonts)
         self._font_batch_receipt("text-advances", text_val.len())
-        var advances_drawn = self._draw_font_batch_staged(x, y, plan)
+        val effective_plan = self._font_plan_with_directx(config, plan)
+        var advances_drawn = self._draw_font_batch_staged(x, y, effective_plan)
         if not advances_drawn and self.font_owner.active[0].staged_overflowed_atlas():
-            advances_drawn = self._draw_text_atlas_tiles(x, y, text_val, advance_widths, color, config, plan, pen_origin_milli, size_milli, letter_milli, word_milli)
+            advances_drawn = self._draw_text_atlas_tiles(x, y, text_val, advance_widths, color, config, effective_plan, pen_origin_milli, size_milli, letter_milli, word_milli)
         if not advances_drawn:
             print("[e2d-batch] advances-draw-failed text='{text_val}' advances={advance_widths.len()} batch_valid={self.font_owner.active[0].staged_valid} quads={self.font_owner.active[0].staged_quads.len()}")
         advances_drawn
@@ -4483,7 +4670,8 @@ class Engine2D with DrawIrRenderTarget:
         fonts.stage_selected_glyph_run_configured(glyph_run, color, config, pen_q4)
         self._install_active_fonts(fonts)
         self._font_batch_receipt("shaped", glyph_run.glyph_ids.len())
-        self._draw_font_batch_staged(x, y, plan)
+        val effective_plan = self._font_plan_with_directx(config, plan)
+        self._draw_font_batch_staged(x, y, effective_plan)
 
     me load_font(path: text) -> bool:
         """Select one trusted TTF/OTF for process-wide Simple 2D text."""
@@ -4912,6 +5100,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_text_bg(x, y, text_val, fg, bg, font_size)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_text_bg(x, y, text_val, fg, bg, font_size)
+            self._store_directx(directx_typed)
         else:
             emu_draw_text_bg(self.backend, x, y, text_val, fg, bg, font_size)
 
@@ -4938,6 +5130,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_image(x, y, w, h, pixels)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_image(x, y, w, h, pixels)
+            self._store_directx(directx_typed)
         else:
             self.backend.draw_image(x, y, w, h, pixels)
 
@@ -4959,6 +5155,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_ellipse(metal_typed, cx, cy, rx, ry, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_ellipse(directx_typed, cx, cy, rx, ry, color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_ellipse(self.backend, cx, cy, rx, ry, color)
 
@@ -4980,6 +5180,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_ellipse_filled(metal_typed, cx, cy, rx, ry, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_ellipse_filled(directx_typed, cx, cy, rx, ry, color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_ellipse_filled(self.backend, cx, cy, rx, ry, color)
 
@@ -5001,6 +5205,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_arc(metal_typed, cx, cy, r, start_deg, end_deg, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_arc(directx_typed, cx, cy, r, start_deg, end_deg, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_arc(self.backend, cx, cy, r, start_deg, end_deg, color, thickness)
 
@@ -5022,6 +5230,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_bezier(metal_typed, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_bezier(directx_typed, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_bezier(self.backend, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
 
@@ -5043,6 +5255,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_polygon_filled(metal_typed, xs, ys, count, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_polygon_filled(directx_typed, xs, ys, count, color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_polygon_filled(self.backend, xs, ys, count, color)
 
@@ -5064,6 +5280,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_polyline(metal_typed, xs, ys, count, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_polyline(directx_typed, xs, ys, count, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_polyline(self.backend, xs, ys, count, color, thickness)
 
@@ -5085,6 +5305,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_rect_thick(x, y, w, h, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rect_thick(x, y, w, h, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_rect_thick(self.backend, x, y, w, h, color, thickness)
 
@@ -5106,6 +5330,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_circle_thick(metal_typed, cx, cy, r, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_circle_thick(cx, cy, r, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_circle_thick(self.backend, cx, cy, r, color, thickness)
 
@@ -5127,6 +5355,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_rounded_rect_outline(metal_typed, x, y, w, h, radius, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_rounded_rect_outline(self.backend, x, y, w, h, radius, color, thickness)
 
@@ -5154,6 +5386,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_gradient_rect_h(self.backend, x, y, w, h, left_color, right_color)
 
@@ -5175,6 +5411,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_radial_gradient(metal_typed, cx, cy, r, center_color, edge_color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_radial_gradient(cx, cy, r, center_color, edge_color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_radial_gradient(self.backend, cx, cy, r, center_color, edge_color)
 
@@ -5196,6 +5436,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_linear_gradient_stops(metal_typed, x, y, w, h, stop_colors, stop_positions, angle_deg)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_linear_gradient_stops(directx_typed, x, y, w, h, stop_colors, stop_positions, angle_deg)
+            self._store_directx(directx_typed)
         else:
             emu_draw_linear_gradient_stops(self.backend, x, y, w, h, stop_colors, stop_positions, angle_deg)
 
@@ -5217,6 +5461,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_radial_gradient_stops(metal_typed, cx, cy, r, stop_colors, stop_positions)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            emu_draw_radial_gradient_stops(directx_typed, cx, cy, r, stop_colors, stop_positions)
+            self._store_directx(directx_typed)
         else:
             emu_draw_radial_gradient_stops(self.backend, cx, cy, r, stop_colors, stop_positions)
 
@@ -5238,6 +5486,11 @@ class Engine2D with DrawIrRenderTarget:
             val done = cv_typed.draw_gradient_layer_device(x0, y0, w, h, mode, tables)
             self._store_cuda_vulkan(cv_typed)
             return done
+        if val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val done = directx_typed.draw_gradient_layer_device(x0, y0, w, h, mode, tables)
+            self._store_directx(directx_typed)
+            return done
         false
 
     # True when gradient layers should try the Vulkan device kernel: the same
@@ -5253,6 +5506,8 @@ class Engine2D with DrawIrRenderTarget:
         if val Some(cv) = self._cuda_vulkan_primitive_target():
             return true
         if val Some(vulkan) = self._vulkan_primitive_target():
+            return true
+        if val Some(directx) = self._directx_primitive_target():
             return true
         false
 
@@ -5330,6 +5585,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_rect_blend(x, y, w, h, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rect_blend(x, y, w, h, color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_rect_blend(self.backend, x, y, w, h, color)
 
@@ -5362,6 +5621,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_image_blend(x, y, w, h, pixels)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_image_blend(x, y, w, h, pixels)
+            self._store_directx(directx_typed)
         else:
             # emu_* free-function route like draw_image_scaled: the AOT lane
             # also flags the `self.backend.<method>` trait-object call as a
@@ -5381,6 +5644,18 @@ class Engine2D with DrawIrRenderTarget:
             var cv_typed: CudaVulkanBackend = cv_found
             cv_typed.hint_image_key(key)
             self._store_cuda_vulkan(cv_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.hint_image_key(key)
+            self._store_directx(directx_typed)
+
+    me inline_image_key(key: i64):
+        """Attach a producer-supplied inline image cache key."""
+        self.hint_image_key(key)
+
+    me text_blit_image_key(key: i64):
+        """Attach a producer-supplied text-blit image cache key."""
+        self.hint_image_key(key)
 
     me draw_engine(dst_x: i32, dst_y: i32, src: Engine2D):
         """Composite an embedded render target (typically an offscreen Engine2D
@@ -5464,6 +5739,15 @@ class Engine2D with DrawIrRenderTarget:
             return completed
         false
 
+    me draw_directx_image_blend_checked(dst_x: i32, dst_y: i32, width: i32, height: i32, pixels: [u32], opacity_milli: i32) -> bool:
+        """Blend child pixels only through the active checked DirectX path."""
+        if val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val completed = directx_typed.draw_image_blend_checked(dst_x, dst_y, width, height, pixels, opacity_milli)
+            self._store_directx(directx_typed)
+            return completed
+        false
+
     # Concrete-typed offscreen creator. Every branch already produces an
     # Engine2D (create_shared_vulkan_offscreen / create_shared_metal_offscreen /
     # create_offscreen all return Engine2D), so the trait-typed wrapper below is
@@ -5488,6 +5772,11 @@ class Engine2D with DrawIrRenderTarget:
                 Ok(target): Ok(target)
         elif self.backend_name() == "metal":
             val created = self.create_shared_metal_offscreen(width, height)
+            match created:
+                Err(reason): Err(reason)
+                Ok(target): Ok(target)
+        elif self.backend_name() == "directx":
+            val created = self.create_shared_directx_offscreen(width, height)
             match created:
                 Err(reason): Err(reason)
                 Ok(target): Ok(target)
@@ -5520,6 +5809,11 @@ class Engine2D with DrawIrRenderTarget:
                 return false
             return self.draw_cuda_vulkan_image_blend_checked(
                 dst_x, dst_y, width, height, readback.pixels, opacity_milli)
+        elif self.backend_name() == "directx":
+            if readback.source != "device_readback" or readback.backend_handle <= 0 or readback.device_identity <= 0:
+                return false
+            return self.draw_directx_image_blend_checked(
+                dst_x, dst_y, width, height, readback.pixels, opacity_milli)
         var pixels = readback.pixels
         if opacity_milli < 1000:
             # Milli composite (alpha rounded, (a*milli+500)/1000, then the
@@ -5550,6 +5844,23 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
+        if self.backend_name() == "directx" and layer.backend_name() == "directx":
+            if val Some(ldx) = layer._directx_primitive_target():
+                var ldx_typed: DirectXBackend = ldx
+                if ldx_typed.w != width or ldx_typed.h != height or ldx_typed.d_framebuffer <= 0:
+                    return false
+                if not ldx_typed.flush_pending_cmds() or ldx_typed.cpu_fallback_used or ldx_typed.cpu_fallback_host_surface:
+                    layer._store_directx(ldx_typed)
+                    return false
+                layer._store_directx(ldx_typed)
+                if val Some(dx) = self._directx_primitive_target():
+                    var dx_typed: DirectXBackend = dx
+                    val restored = dx_typed.draw_css_group_restore_device(
+                        ldx_typed.d_framebuffer, dst_x, dst_y, width, height,
+                        css_opacity_group_alpha8_milli(opacity_milli))
+                    self._store_directx(dx_typed)
+                    return restored
+            return false
         if not _is_vulkan_family_backend(self.backend_name()) or not _is_vulkan_family_backend(layer.backend_name()):
             return false
         if self.vulkan_font_state_unknown or layer.vulkan_font_state_unknown:
@@ -5574,12 +5885,38 @@ class Engine2D with DrawIrRenderTarget:
                 return restored
         false
 
+    me draw_css_group_restore(layer_buf: i64, x: i32, y: i32, w: i32, h: i32, alpha8: i32) -> bool:
+        """Restore a staged CSS opacity group layer directly on the active device."""
+        if val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val restored = directx_typed.draw_css_group_restore_device(layer_buf, x, y, w, h, alpha8)
+            self._store_directx(directx_typed)
+            return restored
+        false
+
     me draw_ir_composite_device_milli(layer: Engine2D, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32) -> bool:
         """Composite a rendered Vulkan offscreen layer directly onto this surface on the device."""
         if width <= 0 or height <= 0 or opacity_milli <= 0 or opacity_milli > 1000:
             return false
         if self._cuda_vulkan_primitive_target().is_some():
             return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
+        if self.backend_name() == "directx" and layer.backend_name() == "directx":
+            if val Some(ldx) = layer._directx_primitive_target():
+                var ldx_typed: DirectXBackend = ldx
+                if ldx_typed.w != width or ldx_typed.h != height or ldx_typed.d_framebuffer <= 0:
+                    return false
+                if not ldx_typed.flush_pending_cmds() or ldx_typed.cpu_fallback_used or ldx_typed.cpu_fallback_host_surface:
+                    layer._store_directx(ldx_typed)
+                    return false
+                layer._store_directx(ldx_typed)
+                if val Some(dx) = self._directx_primitive_target():
+                    var dx_typed: DirectXBackend = dx
+                    val restored = dx_typed.draw_css_group_restore_device(
+                        ldx_typed.d_framebuffer, dst_x, dst_y, width, height,
+                        css_opacity_group_alpha8_milli(opacity_milli))
+                    self._store_directx(dx_typed)
+                    return restored
+            return false
         if not _is_vulkan_family_backend(self.backend_name()) or not _is_vulkan_family_backend(layer.backend_name()):
             return false
         if self.vulkan_font_state_unknown or layer.vulkan_font_state_unknown:
@@ -5675,6 +6012,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            self._store_directx(directx_typed)
         else:
             emu_draw_image_scaled(self.backend, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
 
@@ -5701,6 +6042,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_image_scaled_blend(metal_typed, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            self._store_directx(directx_typed)
         else:
             emu_draw_image_scaled_blend(self.backend, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
 
@@ -5722,6 +6067,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_triangle_outline(metal_typed, x1, y1, x2, y2, x3, y3, color, thickness)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_triangle_outline(x1, y1, x2, y2, x3, y3, color, thickness)
+            self._store_directx(directx_typed)
         else:
             emu_draw_triangle_outline(self.backend, x1, y1, x2, y2, x3, y3, color, thickness)
 
@@ -5748,6 +6097,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_blur_rect(metal_typed, x, y, w, h, radius)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_blur_rect(x, y, w, h, radius)
+            self._store_directx(directx_typed)
         else:
             emu_draw_blur_rect(self.backend, x, y, w, h, radius)
 
@@ -5776,6 +6129,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_shadow_rect(metal_typed, x, y, w, h, offset_x, offset_y, blur_r, color)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+            self._store_directx(directx_typed)
         else:
             emu_draw_shadow_rect(self.backend, x, y, w, h, offset_x, offset_y, blur_r, color)
 
@@ -5795,6 +6152,8 @@ class Engine2D with DrawIrRenderTarget:
         elif val Some(cv) = self._cuda_vulkan_primitive_target():
             self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
         elif val Some(metal) = self._metal_primitive_target():
+            self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+        elif val Some(directx) = self._directx_primitive_target():
             self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
         else:
             emu_draw_shadow_rect_outside(self.backend, x, y, w, h, offset_x, offset_y, blur_r, color, hx, hy, hw, hh)
@@ -5825,6 +6184,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_image_transform(metal_typed, dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_image_transform(dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
+            self._store_directx(directx_typed)
         else:
             emu_draw_image_transform(self.backend, dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
 
@@ -5851,6 +6214,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             emu_draw_rect_blend_mode(metal_typed, x, y, w, h, color, mode)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.draw_rect_blend_mode(x, y, w, h, color, mode)
+            self._store_directx(directx_typed)
         else:
             emu_draw_rect_blend_mode(self.backend, x, y, w, h, color, mode)
 
@@ -5878,6 +6245,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.set_mask(mask_pixels, w, h)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.set_mask(mask_pixels, w, h)
+            self._store_directx(directx_typed)
         else:
             self.backend.set_mask(mask_pixels, w, h)
 
@@ -5905,6 +6276,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.clear_mask()
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.clear_mask()
+            self._store_directx(directx_typed)
         else:
             self.backend.clear_mask()
 
@@ -5932,6 +6307,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.set_clip(x, y, w, h)
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.set_clip(x, y, w, h)
+            self._store_directx(directx_typed)
         else:
             self.backend.set_clip(x, y, w, h)
 
@@ -5959,6 +6338,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.clear_clip()
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.clear_clip()
+            self._store_directx(directx_typed)
         else:
             self.backend.clear_clip()
 
@@ -5985,6 +6368,10 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             metal_typed.present()
             self._store_metal(metal_typed)
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            directx_typed.present()
+            self._store_directx(directx_typed)
         else:
             self.backend.present()
 
@@ -6006,6 +6393,23 @@ class Engine2D with DrawIrRenderTarget:
             self._store_cuda_vulkan(cv)
             return dropped
         false
+
+    me directx_discard_stale_pending_compute() -> bool:
+        """Drop a previous frame's stale DirectX pending compute batch before reusing this engine."""
+        if val Some(directx) = self.directx_backend:
+            var directx_typed: DirectXBackend = directx
+            val dropped = directx_typed.discard_stale_pending_compute()
+            self.directx_backend = Some(directx_typed)
+            if directx_typed.initialized:
+                self.backend = directx_typed
+            return dropped
+        false
+
+    me discard_stale_pending_compute() -> bool:
+        """Drop any previous frame's stale pending compute batch across active GPU backends."""
+        if self.directx_backend.is_some():
+            return self.directx_discard_stale_pending_compute()
+        self.vulkan_discard_stale_pending_compute()
 
     fn window_present_enabled() -> bool:
         if val Some(vulkan) = self._vulkan_primitive_target():
@@ -6042,6 +6446,11 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             val ok = metal_typed.submit_batch()
             self._store_metal(metal_typed)
+            return ok
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val ok = directx_typed.submit_batch()
+            self._store_directx(directx_typed)
             return ok
         else:
             return self.backend.submit_batch()
@@ -6083,6 +6492,11 @@ class Engine2D with DrawIrRenderTarget:
             var metal_typed: MetalBackend = metal
             val pixels = metal_typed.read_pixels()
             self._store_metal(metal_typed)
+            return pixels
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val pixels = directx_typed.read_pixels()
+            self._store_directx(directx_typed)
             return pixels
         else:
             return self.backend.read_pixels()
@@ -6150,6 +6564,11 @@ class Engine2D with DrawIrRenderTarget:
             val readback = metal_typed.read_pixels_with_source()
             self._store_metal(metal_typed)
             readback
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val readback = directx_typed.read_pixels_with_source()
+            self._store_directx(directx_typed)
+            readback
         else:
             self.backend.read_pixels_with_source()
 
@@ -6197,8 +6616,57 @@ class Engine2D with DrawIrRenderTarget:
             val readback = metal_typed.read_pixels_region(x, y, width, height)
             self._store_metal(metal_typed)
             readback
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val readback = directx_typed.read_pixels_region(x, y, width, height)
+            self._store_directx(directx_typed)
+            readback
         else:
             self.backend.read_pixels_region(x, y, width, height)
+
+    me read_pixels_region_raw(x: i32, y: i32, width: i32, height: i32) -> [u32]:
+        """Region-limited pixel array without the readback checksum."""
+        if self.vulkan_font_state_unknown:
+            return self.backend.read_pixels_region_raw(x, y, width, height)
+        if self._cuda_vulkan_frame_lost():
+            return []
+        if val Some(vg) = self.virtio_gpu_backend:
+            return vg.read_pixels_region_raw(x, y, width, height)
+        elif val Some(bm) = self.baremetal_backend:
+            return bm.read_pixels_region_raw(x, y, width, height)
+        elif self.selected_backend_name == "cuda":
+            val cuda = self.cuda_backend.unwrap()
+            val pixels = cuda.read_pixels_region_raw(x, y, width, height)
+            self.cuda_backend = cuda
+            self.backend = cuda
+            return pixels
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val pixels = cv.read_pixels_region_raw(x, y, width, height)
+            self._store_cuda_vulkan(cv)
+            return pixels
+        elif val Some(vulkan) = self._vulkan_primitive_target():
+            val pending_status = vulkan._flush_pending_compute_at("engine.read_pixels_region_raw")
+            if pending_status < 0:
+                vulkan.mark_completion_unknown()
+            elif pending_status != 1:
+                vulkan.mark_cpu_fallback("primitive-batch-read-flush-ineligible")
+            val pixels = vulkan.read_pixels_region_raw(x, y, width, height)
+            self.vulkan_backend = Some(vulkan)
+            self.backend = vulkan
+            return pixels
+        elif val Some(metal) = self._metal_primitive_target():
+            var metal_typed: MetalBackend = metal
+            val pixels = metal_typed.read_pixels_region_raw(x, y, width, height)
+            self._store_metal(metal_typed)
+            return pixels
+        elif val Some(directx) = self._directx_primitive_target():
+            var directx_typed: DirectXBackend = directx
+            val pixels = directx_typed.read_pixels_region_raw(x, y, width, height)
+            self._store_directx(directx_typed)
+            return pixels
+        else:
+            return self.backend.read_pixels_region_raw(x, y, width, height)
 
     me read_pixels_damaged(max_rects: i32) -> [u32]:
         """Borrowed retained damage mirror from the active backend.
@@ -6341,6 +6809,11 @@ class Engine2D with DrawIrRenderTarget:
             if val Some(metal) = self.metal_backend:
                 metal.shutdown()
                 self.metal_backend = None
+                return
+        if self.selected_backend_name == "directx" or self.selected_backend_name == "directx-software-emulation":
+            if val Some(directx) = self.directx_backend:
+                directx.shutdown()
+                self.directx_backend = None
                 return
         if self.selected_backend_name == "opencl":
             if val Some(opencl) = self.opencl_backend:
