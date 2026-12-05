@@ -1536,3 +1536,23 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `rt_value_int_wide` unbound; probed 2026-12-04).
 - Specs: `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`
   and `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`.
+
+## 2026-12-05 — pure-Simple twin: array literal place copy + fresh array release (seed #14249 / #14275)
+
+- `lower_array_lit` (`method_calls_literals.spl`) snapshots a value struct read from a named place
+  (`Var`/`NamedVar`/`Field`/`Index`) through `maybe_copy_struct_value` (not opt-in), so `[x, x]` holds two
+  blocks. An `Index` place is NOT snapshotted: the decoded element local is `i64`-typed and the copy declines
+  (same limit as `val e = xs[0]`). The last bare mention of a by-value parameter in a returned literal MOVES
+  its entry copy (`compute_array_literal_moves_v1`, decided from HIR: one return-leaf literal, every mention
+  a direct bare element, param keeps its site-J entry copy). Spec `array_literal_place_copy_spec.spl`.
+- Release (opt-in `free_returned_structs`, `returned_struct_free_v1.spl`): `compute_fresh_array_returns_v1`
+  admits callees whose every leaf is a non-empty literal of struct literals, fresh-struct calls or
+  entry-copy parameters; `scan_array_release_let_v1` admits `val r = [..]` / `val r = fresh_array_fn(..)`
+  whose other mentions are `r.len()` or scalar field reads through an index (`rsf_array_read_exempt_count_v1`;
+  HIR fields carry no types, the element layout decides); `maybe_register_array_let_v1` confirms the binding
+  is a plain `Copy` of the `ArrayLit` aggregate / plain call result; `emit_fresh_array_release_v1` loops
+  `rt_array_len`/`rt_array_get`, guarded `rt_free` per element, then `rt_array_free`. Elements are freed only
+  when `array_lit_owned` (every element confirmed a snapshot, moved entry copy, struct literal or fresh
+  call) holds; class arrays and unconfirmed literals free the buffer only. Spec `array_literal_release_spec.spl`.
+- Traps: flat HIR has no `type_` on literals/fields (`has_type_` false), so modes come from elements and
+  params; a `Let` carries a present-but-uninformative declared type, so compare only a resolved one.

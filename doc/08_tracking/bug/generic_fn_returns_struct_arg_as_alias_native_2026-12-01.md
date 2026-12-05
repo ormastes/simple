@@ -236,6 +236,13 @@ decision of 2026-11-29; fixed, see
   `struct_param_copy_escapes` would rarely allow it anyway). Same cost as the
   concrete path (see Cost).
 - **Stage 2 not run** for this change (box busy).
+- **Pure-Simple twin: array-literal place copy landed 2026-12-05 (MIR level, Stage 2 not run).** `lower_array_lit`
+  (`src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl`) snapshots a value struct read from a named
+  local, global or field place through `maybe_copy_struct_value`; the last bare mention of a by-value parameter in
+  a returned literal moves its entry copy (`compute_array_literal_moves_v1` in `returned_struct_free_v1.spl`,
+  decided from HIR; every mention must be a direct element of the one return-leaf literal). Not copied: an
+  Index place (`[xs[0], xs[0]]`; the decoded element local is `i64`-typed and `maybe_copy_struct_value`
+  declines, as for `val e = xs[0]`). Spec: `test/01_unit/compiler/50.mir/array_literal_place_copy_spec.spl`.
 - **Pure-Simple twin: MIR-level fix landed, Stage 2 not run.** The call-site
   copy is `copy_struct_arg_for_generic_param_v1`
   (`src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`), called from

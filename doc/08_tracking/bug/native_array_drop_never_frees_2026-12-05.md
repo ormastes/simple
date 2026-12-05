@@ -176,4 +176,13 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
   elements.
 - A `break` / `continue` inside a block EXPRESSION in the array's scope (not a
   statement-list `if`) still leaks rather than frees.
-- The pure-Simple twin (`src/compiler`) has no equivalent yet.
+- **Pure-Simple twin: MIR-level port landed 2026-12-05, Stage 2 not run.** `compute_fresh_array_returns_v1`,
+  `scan_array_release_let_v1`, `maybe_register_array_let_v1`, `emit_fresh_array_release_v1` and
+  `maybe_free_discarded_array_call_v1` in `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`
+  (same opt-in, `free_returned_structs`); the literal marks its elements owned in `lower_array_lit`
+  (`array_lit_owned`), and an element whose snapshot is not confirmed frees the buffer only. Narrower than
+  the seed: a callee's elements are admitted only as struct literals, fresh-struct calls or a parameter that
+  keeps its entry copy (field / global / index place elements are not), and an Index place element is not
+  snapshotted at all (`maybe_copy_struct_value` declines a decoded `i64` element). Spec:
+  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`. The twin does not yet cover the
+  `break` / `continue` and `for` edges or inner element blocks (#14325 seed only).

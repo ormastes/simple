@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+# Array literal of a value-struct place copies each element (seed #14249 twin)
+
+`[x, x]` with a value-struct PLACE element (a local, global, field or index read) used to store
+one block twice, so `pc[0].length = 33` showed in `pc[1]`. `lower_array_lit` now snapshots every
+place element through `maybe_copy_struct_value`, as the seed's `lower_array_expr` does with
+`copy_if_value_type`; a fresh value (struct literal, call) is stored as is, class elements and
+integers are unchanged. The LAST mention of a by-value parameter in a returned literal MOVES its
+entry copy (seed `array_literal_param_moves`), so `pairc` makes one element copy, not two.
+The copy is not opt-in; only the frees are (`free_returned_structs`).
+
+Counts are struct `Aggregate` instructions (each snapshot is one) in the named MIR function.
+See doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val ARRAY_COPY_SOURCE = "struct Memo:\n    length: i64\n\nclass Node:\n    v: i64\n\nstruct Holder:\n    m: Memo\n\nval G_MEMO = Memo(length: 1)\n\nfn pairc(x: Memo) -> [Memo]:\n    [x, x]\n\nfn triple(x: Memo) -> [Memo]:\n    [x, x, x]\n\nfn read_then_pair(x: Memo) -> [Memo]:\n    val n = x.length\n    [x, Memo(length: n)]\n\nfn bound_then_returned(x: Memo) -> [Memo]:\n    val a = [x, x]\n    a\n\nfn mut_pair(mut x: Memo) -> [Memo]:\n    [x, x]\n\nfn local_pair(n: i64) -> [Memo]:\n    val a = Memo(length: n)\n    [a, a]\n\nfn global_pair() -> [Memo]:\n    [G_MEMO, G_MEMO]\n\nfn field_pair(h: Holder) -> i64:\n    val r = [h.m, h.m]\n    r.len()\n\nfn fresh_pair(n: i64) -> [Memo]:\n    [Memo(length: n), Memo(length: n + 1)]\n\nfn class_pair(b: Node) -> [Node]:\n    [b, b]\n\nfn int_pair(i: i64) -> [i64]:\n    [i, i]\n\nfn two_leaves(x: Memo, n: i64) -> [Memo]:\n    if n > 0:\n        return [x, x]\n    [x, x]\n"
+
+var _ARRAY_COPY_MIR: MirModule? = None
+
+fn array_copy_mir() -> MirModule:
+    if not _ARRAY_COPY_MIR.?:
+        val ast = parse_full_frontend(ARRAY_COPY_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, Module> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: ARRAY_COPY_SOURCE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = lowering.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var mir_lowering = MirLowering.new(hir.symbols)
+        mir_lowering.prescan_module_struct_names(providers, "app.main")
+        _ARRAY_COPY_MIR = Some(mir_lowering.lower_module(hir))
+    _ARRAY_COPY_MIR.unwrap()
+
+fn struct_aggs(mir_function_name: text) -> i64:
+    """Struct Aggregate instructions in the named function; -1 when it is missing."""
+    for function in array_copy_mir().functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            var n = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                            n = n + 1
+                        case _: ()
+            return n
+    -1
+
+describe "array literal of a value-struct place (#14249 twin)":
+    it "moves the entry copy of the last mention of a returned parameter":
+        # entry copy + one snapshot for the first `x`; the last `x` IS the entry copy
+        expect(struct_aggs("pairc")).to_equal(2)
+        expect(struct_aggs("triple")).to_equal(3)
+
+    it "copies every mention when the literal is not the only user of the parameter":
+        # entry copy + 2 snapshots: `x` is read outside the literal / the literal is bound / `mut`
+        expect(struct_aggs("bound_then_returned")).to_equal(3)
+        expect(struct_aggs("mut_pair")).to_equal(2)
+        # read_then_pair: entry copy + snapshot of `x` + the fresh literal (not copied)
+        expect(struct_aggs("read_then_pair")).to_equal(3)
+
+    it "does not move when a second return leaf also mentions the parameter":
+        expect(struct_aggs("two_leaves")).to_equal(5)
+
+    it "snapshots a local, global and field place":
+        # local: 1 literal + 2 snapshots; global: 2 snapshots; field: entry copy (Holder + Memo) + 2 snapshots
+        expect(struct_aggs("local_pair")).to_equal(3)
+        expect(struct_aggs("global_pair")).to_equal(2)
+        expect(struct_aggs("field_pair")).to_equal(4)
+
+    it "stores a fresh struct literal without a snapshot":
+        expect(struct_aggs("fresh_pair")).to_equal(2)
+
+    it "leaves class elements and integers unchanged":
+        expect(struct_aggs("class_pair")).to_equal(0)
+        expect(struct_aggs("int_pair")).to_equal(0)
