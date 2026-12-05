@@ -284,6 +284,37 @@ Limits, stated rather than closed:
   `git rev-list --count <head>..origin/main` is 0 immediately before
   `gh pr merge --admin --merge`, and re-sync the release line if it is not.
 
+## Tree-identical sync merge (0-file range, 2026-12-05)
+
+Step 1 of a promotion merges `main` into the release line. When the release
+line already carries all of main's content the merge is **tree-identical** to
+the release tip, so its range changes 0 files — and
+`push-private-import-baseline` (`check-private-import-baseline.shs --range`)
+refused it as `ERROR - nothing was checked (range changes 0 files ...)`.
+Opening the sync as `--head main` instead does not work either: the required
+check then judges main's own tip against the release tip (113 "removed" `rt_*`
+symbols and 17 "rewinds" on #14368), not the merge result.
+
+The gate now admits a 0-file range **fail closed**, on one verified condition:
+the pushed tip is a merge commit whose tree is byte-identical to one of its
+parents, and **every** parent is the tip of, or an ancestor of, `main` or a
+versioned `release/<x.y>` on the **live** remote (`git ls-remote` of
+`MUST_CHECK_PUSH_REMOTE`, else `origin`; never a local tracking ref). Requiring
+every parent, not only the identical one, stops a `-s ours` merge from
+smuggling unpublished history in behind an identical tree:
+
+```
+PASS - tree-identical merge: <new> tree == parent <p>, published on origin refs/heads/release/1.0.0 (<tip>); all 2 parents published (live ls-remote); 0 files changed, range checks do not apply
+```
+
+Every other 0-file range stays `ERROR` (exit 2): an empty non-merge commit, a
+merge with any unpublished parent (identical or side), a parent only on a
+`work/*` or non-versioned `release/<name>` branch, or one known only through a
+local `refs/remotes/...` ref. `--selftest` pins these cases (the positive one
+through an ancestor of `release/9.9` plus `main`'s tip). Push the sync merge on
+a `work/<topic>` branch with upstream `release/<x.y>`, as any other
+release-line PR.
+
 ## Pre-push guards
 
 **(2026-09-28) Merging main into a stale PR branch no longer trips the 64-commit bound:** `check-push-must-pass.shs` excludes `refs/remotes/<remote>/main` from the conflict-tree union and uses the tip's merge-base with it as the per-ref range base, so only the branch's own commits count; `check-tree-size-push.shs` bands a merge against its closest parent. Missing remote main ⇒ NOTE on stderr and the old range (fail-closed); 65 genuinely new commits still FAIL. **(2026-11-17) Release lines too:** the per-ref base is the closest unique merge-base among remote main and every `refs/remotes/<remote>/release/<x.y>` (conflict-tree union already excluded advertised release tips), so merging an advanced `release/1.0.0` into a release-based PR counts only the branch's own commits (selftest: release-line merge fixture).
