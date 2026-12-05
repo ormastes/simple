@@ -1282,12 +1282,15 @@ impl ExecCore {
             // `use lazy` must not fail the run; the guard below still reloads
             // (and reports the error) if a kept item names a name the scan
             // read or an import binds.
-            Some(Err(names)) => match reload_eagerly(std::mem::take(&mut first_parses)) {
+            // The reload is all or nothing: when a different deferred module
+            // fails it, the effect `cause` needs is lost too, so say so.
+            Some(Err((names, cause))) => match reload_eagerly(std::mem::take(&mut first_parses)) {
                 Ok(eager) => ast = eager,
                 Err(err) => {
-                    if trace {
-                        eprintln!("[rust-jit] use lazy eager reload failed, deferral kept: {err}");
-                    }
+                    eprintln!(
+                        "warning: use lazy: {cause} needs its lazy module loaded at startup, but the eager reload \
+                         failed ({err}); every unused `use lazy` stays deferred and its load-time effects do not run"
+                    );
                     deferred_lazy_names = names;
                 }
             },

@@ -2297,7 +2297,7 @@ fn lazy_scan_full() -> bool {
 fn scan_deferred_lazy_trees(
     imports: &[(UseStmt, PathBuf)],
     closure: &HashSet<PathBuf>,
-) -> Result<HashSet<String>, HashSet<String>> {
+) -> Result<HashSet<String>, (HashSet<String>, String)> {
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
     let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
@@ -2306,12 +2306,15 @@ fn scan_deferred_lazy_trees(
     LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
     let mut canonicalize_time = std::time::Duration::ZERO;
     let mut files = 0usize;
-    let mut complete = true;
+    // The first file (or import) that needs the eager load, for the caller.
+    let mut cause: Option<String> = None;
     let mut work = Vec::new();
     for (use_stmt, dir) in imports {
         match lazy_use_target_files(use_stmt, dir) {
             Some(files) => work.extend(files),
-            None => complete = false,
+            None => {
+                cause.get_or_insert_with(|| format!("an unresolved `use lazy` in {}", dir.display()));
+            }
         }
     }
     let mut names = HashSet::new();
@@ -2331,17 +2334,21 @@ fn scan_deferred_lazy_trees(
         // An unscannable file forces the reload; the walk goes on so that,
         // if the reload fails, the names of the rest still guard the prune.
         let Some(scanned) = scan_lazy_tree_file(&path) else {
-            complete = false;
+            cause.get_or_insert_with(|| format!("{} (unreadable)", path.display()));
             continue;
         };
-        complete &= !scanned.eager;
-        if scanned.eager && trace {
-            eprintln!("[rust-jit] use lazy scan eager: {}:{}", path.display(), scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
+        if scanned.eager {
+            let at = format!("{}:{}", path.display(), scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
+            if trace {
+                eprintln!("[rust-jit] use lazy scan eager: {at}");
+            }
+            cause.get_or_insert(at);
         }
         names.extend(scanned.names);
         work.extend(scanned.imports);
     }
     if trace {
+        let complete = cause.is_none();
         let counters = LAZY_SCAN_COUNTERS.with(Cell::get);
         let total = started.elapsed();
         eprintln!(
@@ -2357,10 +2364,9 @@ fn scan_deferred_lazy_trees(
             total.saturating_sub(counters.resolve_time + canonicalize_time).as_secs_f64() * 1e3,
         );
     }
-    if complete {
-        Ok(names)
-    } else {
-        Err(names)
+    match cause {
+        None => Ok(names),
+        Some(cause) => Err((names, cause)),
     }
 }
 
@@ -2628,6 +2634,10 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
         let was_in_docstring = in_docstring;
         let code = strip_comment_outside_quotes(raw_line, &mut in_docstring);
         if was_in_docstring {
+            // Brackets after the closing `"""` still count.
+            if let Some((_, after)) = raw_line.split_once("\"\"\"").filter(|_| !in_docstring) {
+                depth = (depth + bracket_delta(after)).max(0);
+            }
             continue;
         }
         let trimmed = code.trim();
@@ -2771,7 +2781,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             }
         }
         let Some((kw, after_kw)) = next_word(rest) else {
-            eager |= !saw_export;
+            if saw_export && rest.starts_with(['*', '{']) {
+                // `export * from m` / `export {A, B} from m`: an import edge.
+                in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
+            } else {
+                eager |= !saw_export;
+            }
             continue;
         };
         match kw {
@@ -2872,6 +2887,8 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             _ => eager = true,
         }
     }
+    // A bracket still open at the end: the text was not read as written.
+    eager |= depth > 0;
     if eager && eager_line.is_none() {
         eager_line = Some(last_line);
     }
@@ -3096,8 +3113,9 @@ impl DeferredLazyLoad {
     /// lacks (read as text). `Err` (with the names it could read) when that
     /// part holds an item with an effect no name shows (a foreign `impl` the
     /// guard cannot follow, a root function, ...), or one the scan cannot
-    /// read: the caller must reload eagerly.
-    pub fn deferred_names(&self) -> Result<HashSet<String>, HashSet<String>> {
+    /// read: the caller must reload eagerly. The `Err` also names the first
+    /// file (`path:line`) or import that needs it.
+    pub fn deferred_names(&self) -> Result<HashSet<String>, (HashSet<String>, String)> {
         let with_bindings = |mut names: HashSet<String>| {
             names.extend(self.binding_names.iter().cloned());
             names
@@ -3108,7 +3126,9 @@ impl DeferredLazyLoad {
             }
             return Ok(with_bindings(HashSet::new()));
         }
-        scan_deferred_lazy_trees(&self.deferred, &self.closure).map(with_bindings).map_err(with_bindings)
+        scan_deferred_lazy_trees(&self.deferred, &self.closure)
+            .map(with_bindings)
+            .map_err(|(names, cause)| (with_bindings(names), cause))
     }
 }
 
@@ -3150,7 +3170,8 @@ fn load_deferring_lazy(
     Ok(DeferredLazyLoad {
         module,
         binding_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
-        closure: if deferred.is_empty() { HashSet::new() } else { visited.clone() },
+        // Only the tree scan reads it (`SIMPLE_LAZY_SCAN=full`).
+        closure: if deferred.is_empty() || !lazy_scan_full() { HashSet::new() } else { visited.clone() },
         deferred,
         parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     })
@@ -4979,7 +5000,9 @@ mod tests {
         clear_module_source_text_cache();
 
         let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
-        let mut names: Vec<_> = load.deferred_names().expect_err("the unreadable line forces a reload").into_iter().collect();
+        let (names, cause) = load.deferred_names().expect_err("the unreadable line forces a reload");
+        assert!(cause.ends_with("broken.spl:1"), "the cause names the file and line: {cause}");
+        let mut names: Vec<_> = names.into_iter().collect();
         names.sort();
         assert_eq!(names, ["broken", "why", "y", "z"], "binding names and the tree's own `z`");
     }
@@ -4989,7 +5012,7 @@ mod tests {
     #[test]
     fn deferring_load_logs_entry_and_nested_lazy_imports() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("lazy_broken.spl"), "fn broken(:\n    nope (\n").unwrap();
+        fs::write(temp.path().join("lazy_broken.spl"), "fn broken() -> i64:\n    let = = 1\n").unwrap();
         fs::write(
             temp.path().join("mid.spl"),
             "use lazy lazy_broken.{broken}\n\npub fn mid_ok() -> i64:\n    5\n",
@@ -5161,6 +5184,18 @@ mod tests {
         let mut imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
         imported.sort();
         assert_eq!(imported, ["a.spl", "b.spl"], "both halves of `use a.X, b.Y` are followed");
+        // A re-export is an import edge too.
+        for (label, src) in [
+            ("export glob from", "export * from a\n"),
+            ("export group from", "export {a_fn} from a\n"),
+            ("multi-line export group from", "export {\n    a_fn,\n} from a\n"),
+        ] {
+            let (_, imports) = scan(&format!("{}.spl", label.replace(' ', "_")), src).expect(label);
+            let imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+            assert_eq!(imported, ["a.spl"], "{label}");
+        }
+        fs::write(temp.path().join("open.spl"), "G = [\n1,\n").unwrap();
+        assert!(scan_lazy_tree_file(&temp.path().join("open.spl")).expect("readable").eager, "bracket open at the end");
     }
 
     /// The JIT lane's eager reload after a deferring pass reuses that pass's

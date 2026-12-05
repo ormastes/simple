@@ -227,7 +227,9 @@ fn jit_lazy_foreign_impl_behind_comma_import_or_package_sibling_is_loaded() {
 fn jit_lazy_foreign_impl_nobody_calls_stays_deferred() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "pt.spl", PT);
-    write(dir.path(), "lazy_broken.spl", BROKEN);
+    // Brackets balanced, so the scan reads it as plain text; it still does
+    // not parse.
+    write(dir.path(), "lazy_broken.spl", "fn broken() -> i64:\n    let = = 1\n");
     write(
         dir.path(),
         "qx_ext.spl",
@@ -239,6 +241,11 @@ fn jit_lazy_foreign_impl_nobody_calls_stays_deferred() {
         "use pt.{pt_make}\nuse lazy qx_ext.{qx_marker}\n\nfn main() -> i64:\n    pt_make(4).x\n",
     );
     assert_eq!(run_jit(&entry), Ok(4), "an uncalled foreign impl does not force the load");
+    let (_, trace) = jit_run(&entry, None);
+    assert!(
+        trace.contains("(use lazy deferred)") && !trace.contains("use lazy scan eager:"),
+        "the scan keeps it deferred without asking for a reload: {trace}"
+    );
 }
 
 /// A trait the lazy module declares gives a foreign type its default
