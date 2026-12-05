@@ -161,7 +161,7 @@ mod tests {
     use cranelift_module::Linkage;
 
     use super::{
-        boxed_text_arg_indices, linkage_is_defined_local, sffi_alias_target, sffi_alias_target_shadowed,
+        boxed_text_arg_indices, boxed_text_copy_freed_after_call, linkage_is_defined_local, sffi_alias_target, sffi_alias_target_shadowed,
         strip_call_module_prefix, text_arg_indices,
     };
 
@@ -226,6 +226,14 @@ mod tests {
         assert_eq!(boxed_text_arg_indices("rt_string_builder_push"), Some(&[1][..]));
         assert_eq!(boxed_text_arg_indices("rt_string_builder_finish"), None);
         assert_eq!(boxed_text_arg_indices("rt_print_str"), None);
+    }
+
+    #[test]
+    fn only_the_string_builder_push_copy_is_freed_after_the_call() {
+        assert!(boxed_text_copy_freed_after_call("rt_string_builder_push"));
+        for name in ["rt_path_normalize", "rt_pty_write", "rt_file_atomic_write", "rt_string_builder_finish"] {
+            assert!(!boxed_text_copy_freed_after_call(name), "{name}");
+        }
     }
 
     #[test]
@@ -4190,6 +4198,17 @@ pub fn boxed_text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
     }
 }
 
+/// Callees whose boxed text copies (`box_text_args`) are freed right after
+/// the call. `rt_string_builder_push` copies the bytes into the builder's own
+/// buffer and keeps no reference (Rust `string_builder.rs`, C
+/// `runtime_native.c`), so its copy has no other holder; left alone it leaked
+/// one string per push of a piece of two or more bytes (todo 878). The other
+/// `boxed_text_arg_indices` callees are not listed: nothing shows they do not
+/// keep or return their argument.
+pub fn boxed_text_copy_freed_after_call(func_name: &str) -> bool {
+    func_name == "rt_string_builder_push"
+}
+
 /// Text args that need only a null-terminated C pointer (no length).
 /// These functions accept `*const c_char` and the runtime guarantees null termination.
 // UNSOUND MECHANISM — do not add new entries here.
@@ -4982,10 +5001,15 @@ pub fn compile_call<M: Module>(
 
         // Expand text RuntimeValue arguments for C-ABI SFFI calls.
         // Two modes: (ptr, len) for Rust-style APIs, or ptr-only for C-string APIs.
+        let mut freed_text_copies: Vec<Value> = Vec::new();
         let arg_vals = if let Some((cstr_indices, array_indices)) = process_c_runtime_arg_indices(sffi_name) {
             expand_process_c_runtime_args(ctx, builder, &arg_vals, cstr_indices, array_indices)
         } else if let Some(text_indices) = boxed_text_arg_indices(sffi_name) {
-            box_text_args(ctx, builder, &arg_vals, text_indices)
+            let boxed = box_text_args(ctx, builder, &arg_vals, text_indices);
+            if boxed_text_copy_freed_after_call(sffi_name) {
+                freed_text_copies = text_indices.iter().filter_map(|&i| boxed.get(i).copied()).collect();
+            }
+            boxed
         } else if let Some(text_indices) = text_arg_indices(sffi_name) {
             expand_text_args(ctx, builder, &arg_vals, text_indices)
         } else if let Some(cstr_indices) = text_cstr_arg_indices(sffi_name) {
@@ -4997,6 +5021,15 @@ pub fn compile_call<M: Module>(
         let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
         let arg_vals = adapt_args_to_signature_with_signedness(builder, runtime_ref, arg_vals, Some(&arg_signed));
         let call = adapted_call(builder, runtime_ref, &arg_vals);
+        if !freed_text_copies.is_empty() {
+            // `rt_string_free` leaves shared strings (the len <= 1 cache) alone.
+            let free_ref = ctx
+                .module
+                .declare_func_in_func(ctx.runtime_funcs["rt_string_free"], builder.func);
+            for copy in freed_text_copies {
+                adapted_call(builder, free_ref, &[copy]);
+            }
+        }
         if let Some(d) = dest {
             let results = builder.inst_results(call);
             if !results.is_empty() {

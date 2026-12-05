@@ -98,7 +98,8 @@ Still open (todo 878 stays open for these):
    has no block-end array release yet, so none of the fixes has a twin). The
    seed side is about 3.9k lines. Owned by lane `simple-twin-port-878`.
 2. The last 128 B per software `draw_image_blend` (item 3 of the update below).
-3. Text concat, in its own lane (item 4 of the update below).
+3. Text concat, in its own lane (item 4 of `seed-leak-878c` and the
+   `concat-leak-878d` update below).
 
 ## Status update (2026-12-05, lane seed-leak-878c)
 
@@ -146,3 +147,25 @@ Seeds built from release `7334e9ff9ae`, features `''`: base sha256
    `jit_block_array_release_spec.spl` fail (float arrays, `for` iterable).
    Each asserts that a release must not happen and sees one. Not triaged:
    either a wrong release landed or the tests are stale.
+
+## Status update (2026-12-05, lane concat-leak-878d)
+
+**Item 4, fixed in the cranelift lane (lane concat-leak-878d).** The old `t` was
+already freed. The loop is rewritten to a string builder
+(`mir/string_accum.rs`). Cranelift boxed every pushed piece into a fresh
+runtime string (`box_text_args`) for `rt_string_builder_push` and never
+freed that copy, so each push of a piece of two or more bytes leaked
+one string (26 B for `"é"`). `rt_string_builder_push` copies the bytes into its own buffer, so
+the copy is now freed right after the call
+(`boxed_text_copy_freed_after_call`). With 40 pushes of `"é"`, a call leaked
+41 strings / 1,144 B before the fix and 1 string / 104 B after it. Spec:
+`jit_string_accum_push_release_spec.spl`.
+
+Still open for text concat:
+- The final accumulator is not freed when it is not returned: one string
+  per call, with the builder on or off.
+- An accumulator declared in a nested block and read mid-loop still leaks
+  its old value each iteration (40 strings per call at n=40).
+  `string_overwrite_locals` admits only top-level `Let`s.
+- The two LLVM-backend boxing sites (`llvm/functions.rs`,
+  `llvm/functions/calls.rs`) still make the same unfreed copy.
