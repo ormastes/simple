@@ -2305,13 +2305,90 @@ impl ReleaseScan<'_, '_> {
             && count_mentions_expr(target, idx) == 0
     }
 
+    /// Todo 878: `x = [..]` / `x = [v; n]` overwriting a scalar-array local
+    /// at its declared type with a literal of scalars of the same element
+    /// type. Every such write leaves the slot holding a fresh buffer; lowering
+    /// frees the replaced one right after the store (`release_old_array` in
+    /// the `Assign` arm), so the local stays the only holder. Plain release
+    /// scan only: the summary modes keep their verdicts.
+    fn fresh_array_overwrite(&self, target: &HirExpr, value: &HirExpr, idx: usize) -> bool {
+        let Some(elem) = self.scalar_array_elem(self.a.local_ty(idx)) else {
+            return false;
+        };
+        let literal = match &value.kind {
+            HirExprKind::Array(items) => items.iter().all(|it| is_release_scalar(it.ty)),
+            HirExprKind::ArrayRepeat { value: item, .. } => is_release_scalar(item.ty),
+            _ => false,
+        };
+        self.object_mode()
+            && literal
+            && self.typed_as_local(target, idx)
+            && self.scalar_array_elem(value.ty) == Some(elem)
+    }
+
+    /// Todo 878: `x.push(v)` as a statement on a scalar-array local at its
+    /// declared type, with a scalar `v`. The push grows the local's own
+    /// buffer in place (or stores the relocated header back into the slot),
+    /// so the slot still holds the only handle. The statement leaves the
+    /// array itself as the list value (`last_expr_value`), which flows out of
+    /// `if` arms and loop bodies into a block value or a function's implicit
+    /// return, so `stmt_list` admits a push only where that value is dead.
+    fn statement_push(&mut self, stmt: &HirStmt) -> bool {
+        let HirStmt::Expr(e) = stmt else {
+            return false;
+        };
+        let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        else {
+            return false;
+        };
+        let HirExprKind::Local(idx) = &receiver.kind else {
+            return false;
+        };
+        let admitted = self.object_mode()
+            && method == "push"
+            && args.len() == 1
+            && is_release_scalar(args[0].ty)
+            && self.typed_as_local(receiver, *idx)
+            && self.scalar_array_elem(self.a.local_ty(*idx)).is_some();
+        if admitted {
+            self.expr(&args[0]);
+        }
+        admitted
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
-        for stmt in stmts {
-            self.stmt(stmt);
+        self.stmt_list(stmts, false, false);
+    }
+
+    /// Which statement values (`last_expr_value`) are never read. A value
+    /// reaches the next `Expr` statement of its list (every `Expr` arm of
+    /// lowering replaces it) or `return` (which leaves with its own value),
+    /// or else the list end (`end_dead`: that value is never read); a
+    /// `break` / `continue` before either carries it out of the innermost
+    /// loop (`loop_dead`: that loop statement's value is never read).
+    /// Function bodies and block expressions are read.
+    fn stmt_list(&mut self, stmts: &[HirStmt], end_dead: bool, loop_dead: bool) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            let rest = &stmts[i + 1..];
+            let reset = rest
+                .iter()
+                .position(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
+            let before_reset = &rest[..reset.unwrap_or(rest.len())];
+            let exits_loop = before_reset.iter().any(stmt_has_loop_exit);
+            let dead = (reset.is_some() || end_dead) && (!exits_loop || loop_dead);
+            if dead && self.statement_push(stmt) {
+                continue;
+            }
+            self.stmt(stmt, dead, loop_dead);
         }
     }
 
-    fn stmt(&mut self, stmt: &HirStmt) {
+    /// `dead` / `loop_dead`: see `stmt_list`. An `if` arm's end value is the
+    /// statement's value; a loop body's end value and its exits are the loop
+    /// statement's.
+    fn stmt(&mut self, stmt: &HirStmt, dead: bool, loop_dead: bool) {
         match stmt {
             HirStmt::Let { local_index, value, .. } => {
                 let Some(value) = value else {
@@ -2397,6 +2474,12 @@ impl ReleaseScan<'_, '_> {
                 self.expr(value);
             }
             HirStmt::Assign { target, value } => {
+                if let HirExprKind::Local(idx) = &target.kind {
+                    if self.fresh_array_overwrite(target, value, *idx) {
+                        self.expr(value);
+                        return;
+                    }
+                }
                 match &target.kind {
                     // `a[i] = scalar`
                     HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(_)) => {
@@ -2441,9 +2524,9 @@ impl ReleaseScan<'_, '_> {
                 ..
             } => {
                 self.expr(condition);
-                self.stmts(then_block);
+                self.stmt_list(then_block, dead, loop_dead);
                 if let Some(else_block) = else_block {
-                    self.stmts(else_block);
+                    self.stmt_list(else_block, dead, loop_dead);
                 }
             }
             HirStmt::While {
@@ -2454,9 +2537,10 @@ impl ReleaseScan<'_, '_> {
             } => {
                 self.poison_clauses(invariants);
                 self.expr(condition);
-                self.stmts(body);
+                self.stmt_list(body, dead, dead);
             }
-            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => self.stmts(body),
+            HirStmt::Loop { body, .. } => self.stmt_list(body, dead, dead),
+            HirStmt::Defer { body } => self.stmts(body),
             HirStmt::For {
                 pattern_local,
                 iterable,
@@ -2469,7 +2553,7 @@ impl ReleaseScan<'_, '_> {
                     self.bad.insert(*idx);
                 }
                 self.expr(iterable);
-                self.stmts(body);
+                self.stmt_list(body, dead, dead);
             }
             _ => {
                 for e in stmt_direct_exprs(stmt) {

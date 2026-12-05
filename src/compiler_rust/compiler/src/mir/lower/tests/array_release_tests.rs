@@ -195,6 +195,115 @@ fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        var q = [i, i]\n        val a: [i64] = q\n        acc = acc + a[0]\n");
 }
 
+/// Todo 878: a `var` overwritten only by fresh scalar literals of its
+/// element type frees the replaced buffer at each assignment, and the last
+/// one at the block end (the `sw_fill_rect_rows` `var span: [u32] = []`
+/// shape).
+#[test]
+fn releases_var_overwritten_by_fresh_literals() {
+    // Two branch assignments + the block end.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        var a: [u32] = []\n        if i > 0:\n            a = [7u32; 4]\n        else:\n            a = [7u32]\n        acc = acc + a.len()\n",
+        ),
+        3
+    );
+    // Unannotated, straight-line, the RHS reading the old buffer's scalars.
+    assert_eq!(
+        jit_frees("", "        var a = [i, 2]\n        a = [a[0], a[1], 5]\n        acc = acc + a[2]\n"),
+        2
+    );
+    // Declared outside the loop, overwritten in it: one free at the
+    // assignment site, one at the function end (the `break` leaves only the
+    // loop body, so it releases nothing).
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a = [i, i]\n        if a[0] > 5:\n            break\n        i = i + 1\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+}
+
+/// Todo 878: `a.push(v)` as a statement grows the local's own buffer, so it
+/// is an allowed mention of a released scalar-array local.
+#[test]
+fn releases_var_grown_by_statement_push() {
+    releases("", "        var a = [i]\n        a.push(i + 1)\n        acc = acc + a.len()\n");
+    releases("", "        var a: [i64] = []\n        a.push(i)\n        acc = acc + a[0]\n");
+    releases("", "        var a: [u32] = []\n        a.push(7u32)\n        a.push(a.len() as u32)\n        acc = acc + a.len()\n");
+    // A push in a branch of an `if` that is itself a statement.
+    releases("", "        var a = [i]\n        if i > 3:\n            a.push(i)\n        acc = acc + a.len()\n");
+    // A `break` carries the value out of the loop, whose value is dead here.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a.push(i)\n        if i > 2:\n            break\n        i = i + 1\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1);
+    // The last statement of a loop body is not a value position.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        i = i + 1\n        a.push(i)\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1);
+}
+
+/// Todo 878 negatives: a push whose value (the array itself) is used, a
+/// pushed boxed element, and a pushed-to local that escapes later.
+#[test]
+fn keeps_var_grown_by_push_when_the_array_escapes() {
+    keeps("", "        var a = [i]\n        val b = a.push(1)\n        acc = acc + b.len()\n");
+    keeps("", "        var a = [i]\n        a.push(1)\n        g_slot = a\n");
+    keeps("", "        var a = [i]\n        a.push(1)\n        acc = acc + keep_global(a)\n");
+    // The push value flows into the implicit return (`last_expr_value`
+    // survives a later `Let` / `Assign`, an `if` merge, a loop body end and
+    // a `break`): a function returning the array must keep it.
+    for src in [
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(n)\n    var k = 1\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    if n > 0:\n        a.push(n)\n    var x = 3\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        i = i + 1\n        a.push(i)\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        a.push(i)\n        if i > 2:\n            break\n        i = i + 1\n    var z = 0\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        i = i + 1\n        if i > 2:\n            a.push(i)\n            break\n        n + 1\n",
+    ] {
+        assert_eq!(frees_in(&lower(src, true), "f"), 0, "{src}");
+    }
+    // The push is the function's value.
+    let mir = lower("fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(n)\n", true);
+    assert_eq!(frees_in(&mir, "f"), 0);
+    let mir = lower(
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    if n > 0:\n        a.push(n)\n    else:\n        a.push(0)\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 0);
+}
+
+/// Todo 878 negatives: any write that is not a fresh scalar literal of the
+/// slot's element type, or any escaping read, keeps every buffer (no free at
+/// the assignment either).
+#[test]
+fn keeps_var_overwritten_by_non_fresh_or_escaping() {
+    // A place RHS aliases another buffer.
+    keeps("", "        var a: [i64] = []\n        a = p\n        acc = acc + a.len()\n");
+    // A call result is not admitted at an assignment.
+    keeps("", "        var a: [i64] = []\n        a = ident(p)\n        acc = acc + a.len()\n");
+    // Aliased before or after the overwrite.
+    keeps("", "        var a: [i64] = [i]\n        val b = a\n        a = [i, i]\n        acc = acc + b[0] + a[0]\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
+    // Stored into a global or a struct, or passed to a keeping callee.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        g_slot = a\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        acc = acc + keep_global(a)\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    // Captured by a lambda.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val f = \\k: k + a[0]\n        acc = acc + f(1)\n");
+    // Element type mismatch and boxed elements.
+    keeps("", "        var a: [f64] = []\n        a = [1.5]\n        acc = acc + a.len()\n");
+    // Returned: the caller owns the last buffer, so nothing is freed.
+    let mir = lower("fn f(n: i64) -> [i64]:\n    var a: [i64] = []\n    a = [n, n]\n    a\n", true);
+    assert_eq!(frees_in(&mir, "f"), 0);
+    // A parameter is never released.
+    let mir = lower("fn f(a: [i64]) -> i64:\n    var b = a\n    b = [1]\n    b.len()\n", true);
+    assert_eq!(frees_in(&mir, "f"), 2, "the copied local, not the parameter");
+}
+
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
 /// boxes, so those arrays are not on the allowlist (unified plan, S1
 /// condition 4).
@@ -445,7 +554,9 @@ fn keeps_push_into_another_array() {
 fn keeps_plain_assign_alias_and_reassigned_var() {
     // A10
     keeps("    var b = [0]\n", "        val a = [i, 1, 2]\n        b = a\n        b[0] = 9\n        acc = acc + a[0]\n");
-    keeps("", "        var a = [i]\n        a = [i, 2]\n        acc = acc + a[0]\n");
+    // Todo 878: a `var` overwritten by a fresh literal is now released
+    // (`releases_var_overwritten_by_fresh_literals`); aliasing it is not.
+    keeps("", "        var a = [i]\n        val b = a\n        a = [i, 2]\n        acc = acc + a[0] + b[0]\n");
 }
 
 #[test]
@@ -505,7 +616,8 @@ fn keeps_text_and_nested_arrays() {
 
 #[test]
 fn keeps_mutating_and_unlisted_methods() {
-    keeps("", "        var a = [i, 1]\n        a.push(2)\n        acc = acc + a[0]\n");
+    // Todo 878: a statement push is allowed (`releases_var_grown_by_statement_push`).
+    releases("", "        var a = [i, 1]\n        a.push(2)\n        acc = acc + a[0]\n");
     keeps("", "        var a = [i, 1]\n        acc = acc + a.pop()\n");
     keeps("", "        val a = [i, 1]\n        if a.contains(1):\n            acc = acc + 1\n");
 }

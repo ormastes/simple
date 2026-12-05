@@ -1588,9 +1588,22 @@ impl<'a> MirLowerer<'a> {
                         let release_old_string = self.block_array_release
                             && matches!(&target.kind, HirExprKind::Local(local_idx)
                                 if self.array_move_sites.string_overwrite_locals.contains(local_idx));
+                        // Todo 878: `x = [..]` / `x = [v; n]` into a released
+                        // scalar-array local. The proof admitted every write
+                        // to `x` only as such a fresh literal
+                        // (`ReleaseScan::fresh_array_overwrite`), and the `Let`
+                        // stored a confirmed fresh buffer (`block_release_ready`),
+                        // so the slot's current buffer has no other holder:
+                        // free it once the new one is stored.
+                        let release_old_array = self.block_array_release
+                            && matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+                            && matches!(&target.kind, HirExprKind::Local(local_idx)
+                                if self.array_move_sites.block_release_locals.contains(local_idx)
+                                    && self.block_release_ready.contains_key(local_idx));
+                        let old_ty = target.ty;
                         let addr_reg = self.lower_lvalue(target)?;
                         self.with_func(|func, current_block| {
-                            let old_val = if release_old_string {
+                            let old_val = if release_old_string || release_old_array {
                                 Some(func.new_vreg())
                             } else {
                                 None
@@ -1600,7 +1613,7 @@ impl<'a> MirLowerer<'a> {
                                 block.instructions.push(MirInst::Load {
                                     dest: old,
                                     addr: addr_reg,
-                                    ty: TypeId::STRING,
+                                    ty: if release_old_array { old_ty } else { TypeId::STRING },
                                 });
                             }
                             block.instructions.push(MirInst::Store {
@@ -1609,10 +1622,18 @@ impl<'a> MirLowerer<'a> {
                                 ty,
                             });
                             if let Some(old) = old_val {
-                                block.instructions.push(MirInst::Drop {
-                                    value: old,
-                                    ty: TypeId::STRING,
-                                });
+                                if release_old_array {
+                                    block.instructions.push(MirInst::Call {
+                                        dest: None,
+                                        target: CallTarget::from_name("rt_array_free"),
+                                        args: vec![old],
+                                    });
+                                } else {
+                                    block.instructions.push(MirInst::Drop {
+                                        value: old,
+                                        ty: TypeId::STRING,
+                                    });
+                                }
                             }
                         })?;
                     }
