@@ -1,0 +1,79 @@
+# Purpose: verify native SDN query engine (tables, schema, keys, jq-get, bounded rows, cursors, stale snapshots, corrupt input).
+# @req REQ-SUE-008 REQ-SUE-009
+
+use std.spec.*
+use std.io.{file_read}
+use std.common.sdn.query.{
+    sdn_query_tables, sdn_query_schema, sdn_query_keys, sdn_query_get,
+    sdn_query_rows, file_inspect_render
+}
+
+describe "std.common.sdn.query":
+    it "passes the worked oracle on config/check/sdn_seal_policy.sdn":
+        val content = file_read("config/check/sdn_seal_policy.sdn")
+        val tbls = sdn_query_tables(content, "config/check/sdn_seal_policy.sdn")
+        expect(tbls.status).to_equal("completed")
+        expect(tbls.returned).to_equal(1)
+        expect(tbls.rows[0][0]).to_equal("seal_policy")
+
+        val sch = sdn_query_schema(content, "config/check/sdn_seal_policy.sdn", "seal_policy")
+        expect(sch.status).to_equal("completed")
+        expect(sch.rows.len()).to_equal(2)
+        expect(sch.rows[0][1]).to_equal("glob")
+        expect(sch.rows[1][1]).to_equal("algo")
+
+        val filtered = sdn_query_rows(
+            content, "config/check/sdn_seal_policy.sdn", "seal_policy",
+            "glob", "doc/08_tracking/test/test_db.sdn", "algo", 20, "", "test"
+        )
+        expect(filtered.status).to_equal("completed")
+        expect(filtered.columns).to_equal(["algo"])
+        expect(filtered.returned).to_equal(1)
+        expect(filtered.rows[0][0]).to_equal("xxh3")
+
+        val json_out = file_inspect_render(filtered, "json")
+        expect(json_out).to_contain("\"status\":\"completed\"")
+        expect(json_out).to_contain("\"algo\"")
+        expect(json_out).to_contain("\"xxh3\"")
+
+    it "supports jq-like get paths and distinguishes explicit null from missing key":
+        val sample = "build:\n  targets: [x86_64, arm64]\n  optional_val: null\n"
+        val found = sdn_query_get(sample, "targets.sdn", ".build.targets[0]")
+        expect(found.status).to_equal("completed")
+        expect(found.rows[0][2]).to_equal("x86_64")
+
+        val exp_null = sdn_query_get(sample, "targets.sdn", ".build.optional_val")
+        expect(exp_null.status).to_equal("completed")
+        expect(exp_null.value_json).to_equal("null")
+
+        val missing = sdn_query_get(sample, "targets.sdn", ".build.no_such_key")
+        expect(missing.status).to_equal("invalid_query")
+        expect(missing.diagnostic).to_contain("key_not_found")
+
+    it "paginates with bounded cursors and detects stale snapshots mid-pagination":
+        val v1 = "items |id,state|\n    1,failed\n    2,passed\n    3,failed\n"
+        val p1 = sdn_query_rows(v1, "items.sdn", "items", "", "", "id,state", 2, "", "worker-1")
+        expect(p1.status).to_equal("completed")
+        expect(p1.returned).to_equal(2)
+        expect(p1.truncated).to_equal(true)
+        expect(p1.next_cursor).to_contain("worker-1|")
+
+        val p2 = sdn_query_rows(v1, "items.sdn", "items", "", "", "id,state", 2, p1.next_cursor, "worker-1")
+        expect(p2.status).to_equal("completed")
+        expect(p2.returned).to_equal(1)
+        expect(p2.truncated).to_equal(false)
+
+        val v2 = "items |id,state|\n    1,passed\n    2,passed\n    3,failed\n"
+        val stale = sdn_query_rows(v2, "items.sdn", "items", "", "", "id,state", 2, p1.next_cursor, "worker-1")
+        expect(stale.status).to_equal("stale_snapshot")
+        expect(stale.returned).to_equal(0)
+
+    it "emits JSONL control footer and fails closed on corrupt/binary SDN":
+        val v1 = "items |id,state|\n    1,failed\n"
+        val res = sdn_query_rows(v1, "items.sdn", "items", "", "", "", 10, "", "worker-1")
+        val jsonl = file_inspect_render(res, "jsonl")
+        expect(jsonl).to_contain("\"type\":\"control\"")
+        expect(jsonl).to_contain("\"status\":\"completed\"")
+
+        val corrupt = sdn_query_tables("ELF\x00not_sdn", "bad.sdn")
+        expect(corrupt.status).to_equal("corrupt")

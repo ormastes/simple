@@ -6,6 +6,10 @@ use app.io.mod.{process_run_timeout}
 use std.io.{file_read, file_exists}
 use std.nogc_sync_mut.spipe.codebase_ingest.{spipe_codebase_get, spipe_codebase_ingest, spipe_codebase_pack_args, spipe_codebase_profile, spipe_codebase_save_text, spipe_codebase_search, spipe_codebase_simple_ignore_profile, spipe_codebase_simple_include_profile, spipe_codebase_validate_patterns}
 use std.nogc_sync_mut.spipe.hook_event.{spipe_hook_event, spipe_hook_rules}
+use app.spipe_mcp.skill_enforce_tools.{
+    spipe_mcp_handle_hook_v2, spipe_mcp_handle_skill_enforce, spipe_mcp_handle_file_inspect,
+    spipe_mcp_handle_doctor_skills, spipe_mcp_handle_status_skills
+}
 use std.nogc_sync_mut.spipe.minimality.{spipe_minimality_check, spipe_minimality_debt, spipe_minimality_review}
 use std.nogc_sync_mut.spipe.tree_context.{ContextStore, spipe_context_get, spipe_context_put, spipe_context_raw, spipe_context_search, spipe_context_store_new, spipe_parse_source, spipe_parse_text, spipe_render_tree, spipe_match_parser, spipe_parser_names, spipe_raw_context, spipe_source_blob}
 use std.mcp_sdk.core.json.{LB, RB, jp, js, jo1, jo2, jo3, escape_json, extract_json_value}
@@ -38,6 +42,11 @@ fn print_help():
     print "  minimality-review [-f FILE]"
     print "  minimality-debt [-f FILE]"
     print "  hook-event --provider=codex --event=tool_start [--tool=NAME|--toolName=NAME|--tool-name=NAME]"
+    print "  hook-event-v2 --provider=claude --event=PreToolUse --tool=Read --run-id=R --child-id=C"
+    print "  skill-enforce --provider=claude --event=PreToolUse --tool=Read -f FILE [--mode=managed]"
+    print "  file-inspect -f FILE [--op=tables|schema|keys|get|rows|next] [--table=T] [--path=P]"
+    print "  doctor-skills --provider=claude [--exercise-child=true]"
+    print "  status-skills --run=RUN [--tree]"
     print "  hook-render --provider=codex --event=tool_start [--tool=NAME|--toolName=NAME|--tool-name=NAME]"
     print "  hook-rules --provider=codex"
     print "  codebase-profile"
@@ -157,6 +166,11 @@ fn _spipe_tools_list_payload() -> text:
     val sql_context_search_props = "{" + query_props + "," + source_id_props + ",\"source_filter\":" + text_prop + ",\"sourceFilter\":" + text_prop + ",\"db_path\":" + text_prop + ",\"db\":" + text_prop + ",\"dbPath\":" + text_prop + "}"
     val minimality_props = "{\"task\":" + text_prop + ",\"text\":" + text_prop + ",\"mode\":" + text_prop + "}"
     val hook_props = "{\"provider\":" + text_prop + ",\"event\":" + text_prop + ",\"raw_payload\":" + text_prop + ",\"rawPayload\":" + text_prop + ",\"raw\":" + text_prop + ",\"tool_name\":" + text_prop + ",\"toolName\":" + text_prop + ",\"tool\":" + text_prop + ",\"cwd\":" + text_prop + ",\"repo\":" + text_prop + ",\"files\":" + text_prop + ",\"diff\":" + text_prop + ",\"prompt_excerpt\":" + text_prop + ",\"promptExcerpt\":" + text_prop + ",\"prompt\":" + text_prop + "}"
+    val hook_v2_props = "{\"provider\":" + text_prop + ",\"event\":" + text_prop + ",\"tool_name\":" + text_prop + ",\"run_id\":" + text_prop + ",\"parent_id\":" + text_prop + ",\"child_id\":" + text_prop + ",\"generation\":" + int_prop + ",\"attempt\":" + int_prop + ",\"seq\":" + int_prop + ",\"files\":" + text_prop + ",\"alias_target\":" + text_prop + ",\"stage\":" + text_prop + ",\"module\":" + text_prop + "}"
+    val enforce_props = "{\"provider\":" + text_prop + ",\"event\":" + text_prop + ",\"tool_name\":" + text_prop + ",\"run_id\":" + text_prop + ",\"parent_id\":" + text_prop + ",\"child_id\":" + text_prop + ",\"generation\":" + int_prop + ",\"attempt\":" + int_prop + ",\"seq\":" + int_prop + ",\"path\":" + text_prop + ",\"alias_target\":" + text_prop + ",\"mode\":" + text_prop + ",\"bound_child\":" + text_prop + "}"
+    val inspect_props = "{\"path\":" + text_prop + ",\"operation\":" + text_prop + ",\"table\":" + text_prop + ",\"jq_path\":" + text_prop + ",\"eq_col\":" + text_prop + ",\"eq_val\":" + text_prop + ",\"columns\":" + text_prop + ",\"limit\":" + int_prop + ",\"cursor\":" + text_prop + ",\"scope\":" + text_prop + "}"
+    val doctor_props = "{\"provider\":" + text_prop + ",\"exercise_child\":" + text_prop + "}"
+    val status_props = "{\"run_id\":" + text_prop + ",\"current_only\":" + text_prop + "}"
     val codebase_ingest_props = "{" + source_id_props + "," + packed_text_props + ",\"include_patterns\":" + text_prop + ",\"includePatterns\":" + text_prop + ",\"ignore_patterns\":" + text_prop + ",\"ignorePatterns\":" + text_prop + ",\"exclude_patterns\":" + text_prop + ",\"excludePatterns\":" + text_prop + "}"
     val codebase_pack_props = "{" + source_id_props + ",\"root\":" + text_prop + ",\"cwd\":" + text_prop + ",\"repo\":" + text_prop + ",\"path\":" + text_prop + ",\"repository\":" + text_prop + ",\"include_patterns\":" + text_prop + ",\"includePatterns\":" + text_prop + ",\"ignore_patterns\":" + text_prop + ",\"ignorePatterns\":" + text_prop + ",\"exclude_patterns\":" + text_prop + ",\"excludePatterns\":" + text_prop + ",\"timeout_ms\":" + int_prop + ",\"timeoutMs\":" + int_prop + "}"
     val codebase_save_props = "{" + source_id_props + "," + packed_text_props + ",\"codebase\":" + text_prop + "}"
@@ -184,6 +198,11 @@ fn _spipe_tools_list_payload() -> text:
     tools.push(_tool_def("spipe_minimality_review", "Review text or diff for obvious Ponytail findings.", minimality_props, "[\"text\"]"))
     tools.push(_tool_def("spipe_minimality_debt", "List ponytail: debt markers from text.", "{\"text\":" + text_prop + "}", "[\"text\"]"))
     tools.push(_tool_def("spipe_hook_event", "Normalize a provider hook event into the SPipe hook model.", hook_props, "[\"provider\",\"event\"]"))
+    tools.push(_tool_def("spipe_hook_event_v2", "Normalize a provider hook event into SPipe HookEventV2 with child/generation identity.", hook_v2_props, "[\"provider\",\"event\"]"))
+    tools.push(_tool_def("spipe_skill_enforce", "Evaluate file-role and skill policy for a main or child tool call.", enforce_props, "[\"provider\",\"event\",\"path\"]"))
+    tools.push(_tool_def("spipe_file_inspect", "Run typed read-only SDN/file inspection matching CLI semantics.", inspect_props, "[\"path\"]"))
+    tools.push(_tool_def("spipe_doctor_skills", "Run SPipe skill qualification fixture check for a provider.", doctor_props, "[\"provider\"]"))
+    tools.push(_tool_def("spipe_status_skills", "Render SPipe skill enforcement status tree for a run.", status_props, "[\"run_id\"]"))
     tools.push(_tool_def("spipe_hook_rules", "List provider hook event-to-phase mappings.", "{\"provider\":" + text_prop + "}", "[\"provider\"]"))
     tools.push(_tool_def("spipe_hook_render", "Render a normalized hook event. Alias of spipe_hook_event.", hook_props, "[\"provider\",\"event\"]"))
     tools.push(_tool_def("spipe_codebase_profile", "Return focused Simple MCP RepoMix include/ignore profile.", "{}", "[]"))
@@ -268,6 +287,67 @@ fn _dispatch_tool(id: text, tool_name: text, args_raw: text) -> text:
         return _tool_text_result(id, spipe_minimality_debt(raw))
     if tool_name == "spipe_hook_rules":
         return _tool_text_result(id, spipe_hook_rules(_arg_str(args_raw, "provider", "generic")))
+    if tool_name == "spipe_hook_event_v2":
+        return _tool_text_result(id, spipe_mcp_handle_hook_v2(
+            _arg_str(args_raw, "provider", "generic"),
+            _arg_str(args_raw, "event", ""),
+            _arg_str(args_raw, "tool_name", _arg_str(args_raw, "tool", "")),
+            _arg_str(args_raw, "run_id", "run-1"),
+            _arg_str(args_raw, "parent_id", "main"),
+            _arg_str(args_raw, "child_id", ""),
+            _arg_i64(args_raw, "generation", 1),
+            _arg_i64(args_raw, "attempt", 1),
+            _arg_i64(args_raw, "seq", 1),
+            _arg_str(args_raw, "cwd", "."),
+            _arg_str(args_raw, "repo", "simple"),
+            _arg_str(args_raw, "files", ""),
+            _arg_str(args_raw, "windowed", "false") == "true",
+            _arg_i64(args_raw, "offset", 0),
+            _arg_i64(args_raw, "limit", 0),
+            _arg_str(args_raw, "alias_target", ""),
+            _arg_str(args_raw, "stage", ""),
+            _arg_str(args_raw, "module", "")
+        ))
+    if tool_name == "spipe_skill_enforce":
+        return _tool_text_result(id, spipe_mcp_handle_skill_enforce(
+            _arg_str(args_raw, "provider", "claude"),
+            _arg_str(args_raw, "event", "PreToolUse"),
+            _arg_str(args_raw, "tool_name", _arg_str(args_raw, "tool", "Read")),
+            _arg_str(args_raw, "run_id", "run-1"),
+            _arg_str(args_raw, "parent_id", "main"),
+            _arg_str(args_raw, "child_id", ""),
+            _arg_i64(args_raw, "generation", 1),
+            _arg_i64(args_raw, "attempt", 1),
+            _arg_i64(args_raw, "seq", 1),
+            _arg_str(args_raw, "path", _arg_str(args_raw, "files", "")),
+            _arg_str(args_raw, "windowed", "false") == "true",
+            _arg_str(args_raw, "alias_target", ""),
+            _arg_str(args_raw, "mode", ""),
+            _arg_str(args_raw, "bound_child", "")
+        ))
+    if tool_name == "spipe_file_inspect":
+        return _tool_text_result(id, spipe_mcp_handle_file_inspect(
+            _arg_str(args_raw, "path", ""),
+            _arg_str(args_raw, "operation", "tables"),
+            _arg_str(args_raw, "table", ""),
+            _arg_str(args_raw, "jq_path", "."),
+            _arg_str(args_raw, "eq_col", ""),
+            _arg_str(args_raw, "eq_val", ""),
+            _arg_str(args_raw, "columns", ""),
+            _arg_i64(args_raw, "limit", 50),
+            _arg_str(args_raw, "cursor", ""),
+            _arg_str(args_raw, "scope", "mcp")
+        ))
+    if tool_name == "spipe_doctor_skills":
+        return _tool_text_result(id, spipe_mcp_handle_doctor_skills(
+            _arg_str(args_raw, "provider", "claude"),
+            _arg_str(args_raw, "exercise_child", "true") != "false"
+        ))
+    if tool_name == "spipe_status_skills":
+        return _tool_text_result(id, spipe_mcp_handle_status_skills(
+            _arg_str(args_raw, "run_id", "run-0"),
+            _arg_str(args_raw, "current_only", "true") != "false"
+        ))
     if tool_name == "spipe_hook_event" or tool_name == "spipe_hook_render":
         val provider = _arg_str(args_raw, "provider", "generic")
         val event = _arg_str(args_raw, "event", "")
@@ -484,6 +564,66 @@ fn spipe_mcp_run(args: [text]) -> i64:
         return 0
     if cmd == "hook-rules":
         print spipe_hook_rules(_value(args, "--provider", "generic"))
+        return 0
+    if cmd == "doctor-skills":
+        print spipe_mcp_handle_doctor_skills(_value(args, "--provider", "claude"), _value(args, "--exercise-child", "true") != "false")
+        return 0
+    if cmd == "status-skills":
+        print spipe_mcp_handle_status_skills(_value(args, "--run", "run-0"), _value(args, "--current-only", "true") != "false")
+        return 0
+    if cmd == "file-inspect":
+        print spipe_mcp_handle_file_inspect(
+            _value(args, "-f", _value(args, "--path", "")),
+            _value(args, "--op", "tables"),
+            _value(args, "--table", ""),
+            _value(args, "--jq-path", "."),
+            _value(args, "--eq-col", ""),
+            _value(args, "--eq-val", ""),
+            _value(args, "--columns", ""),
+            _to_i64(_value(args, "--limit", "50"), 50),
+            _value(args, "--cursor", ""),
+            _value(args, "--scope", "cli")
+        )
+        return 0
+    if cmd == "skill-enforce":
+        print spipe_mcp_handle_skill_enforce(
+            _value(args, "--provider", "claude"),
+            _value(args, "--event", "PreToolUse"),
+            _value(args, "--tool", "Read"),
+            _value(args, "--run-id", "run-1"),
+            _value(args, "--parent-id", "main"),
+            _value(args, "--child-id", ""),
+            _to_i64(_value(args, "--generation", "1"), 1),
+            _to_i64(_value(args, "--attempt", "1"), 1),
+            _to_i64(_value(args, "--seq", "1"), 1),
+            _value(args, "-f", _value(args, "--path", "")),
+            _value(args, "--windowed", "false") == "true",
+            _value(args, "--alias", ""),
+            _value(args, "--mode", ""),
+            _value(args, "--bound-child", "")
+        )
+        return 0
+    if cmd == "hook-event-v2":
+        print spipe_mcp_handle_hook_v2(
+            _value(args, "--provider", "claude"),
+            _value(args, "--event", "PreToolUse"),
+            _value(args, "--tool", ""),
+            _value(args, "--run-id", "run-1"),
+            _value(args, "--parent-id", "main"),
+            _value(args, "--child-id", ""),
+            _to_i64(_value(args, "--generation", "1"), 1),
+            _to_i64(_value(args, "--attempt", "1"), 1),
+            _to_i64(_value(args, "--seq", "1"), 1),
+            _value(args, "--cwd", "."),
+            _value(args, "--repo", "simple"),
+            _value(args, "--files", ""),
+            _value(args, "--windowed", "false") == "true",
+            _to_i64(_value(args, "--offset", "0"), 0),
+            _to_i64(_value(args, "--limit", "0"), 0),
+            _value(args, "--alias", ""),
+            _value(args, "--stage", ""),
+            _value(args, "--module", "")
+        )
         return 0
     if cmd == "minimality-check" or cmd == "minimality-review" or cmd == "minimality-debt":
         val raw = _read_file_arg(args)

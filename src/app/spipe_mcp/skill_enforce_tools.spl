@@ -1,0 +1,115 @@
+# SPipe MCP & CLI helpers for hook v2, skill enforcement, file inspect, doctor, and status.
+
+use std.io.{file_read, file_exists}
+use std.nogc_sync_mut.spipe.file_role_registry.{spipe_default_file_role_registry}
+use std.nogc_sync_mut.spipe.hook_event.{
+    HookEventV2, HookDecisionV2, spipe_hook_normalize_v2, spipe_hook_render_v2, spipe_hook_decision_to_json
+}
+use std.nogc_sync_mut.spipe.skill_enforcement.{
+    ChildAssignmentV2, SkillOperationReceiptV2, spipe_bind_child_assignment, spipe_acknowledge_child_bind,
+    spipe_evaluate_file_access, spipe_doctor_skills, spipe_doctor_skills_render, spipe_status_skills_tree
+}
+use std.common.sdn.query.{
+    sdn_query_tables, sdn_query_schema, sdn_query_keys, sdn_query_get, sdn_query_rows, file_inspect_render
+}
+
+pub fn spipe_mcp_handle_hook_v2(
+    provider: text,
+    event: text,
+    tool_name: text,
+    run_id: text,
+    parent_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64,
+    seq: i64,
+    cwd: text,
+    repo: text,
+    files_csv: text,
+    windowed: bool,
+    offset: i64,
+    limit: i64,
+    alias_target: text,
+    stage: text,
+    module_name: text
+) -> text:
+    val ev = spipe_hook_normalize_v2(
+        provider, event, tool_name, run_id, parent_id, child_id,
+        generation, attempt, seq, cwd, repo, files_csv, windowed,
+        offset, limit, alias_target, stage, module_name
+    )
+    spipe_hook_render_v2(ev)
+
+pub fn spipe_mcp_handle_skill_enforce(
+    provider: text,
+    event: text,
+    tool_name: text,
+    run_id: text,
+    parent_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64,
+    seq: i64,
+    file_path: text,
+    windowed: bool,
+    alias_target: text,
+    enforce_mode: text,
+    bound_child: text
+) -> text:
+    val reg = spipe_default_file_role_registry()
+    val ev = spipe_hook_normalize_v2(
+        provider, event, tool_name, run_id, parent_id, child_id,
+        generation, attempt, seq, ".", "simple", file_path, windowed,
+        0, 0, alias_target, "verify", "spipe"
+    )
+    var assign: ChildAssignmentV2? = None
+    if bound_child != "":
+        var a = spipe_bind_child_assignment(
+            "assign-" + run_id, run_id, parent_id, child_id, generation, attempt,
+            "spipe", "verify", reg.policy_digest, ["testdb-readonly-query"], ["spipe_file_inspect"], true
+        )
+        a = spipe_acknowledge_child_bind(a, bound_child)
+        assign = Some(a)
+    var probe = ""
+    if file_path != "" and file_exists(file_path):
+        val raw = file_read(file_path)
+        probe = if raw.byte_len() > 512: raw.slice(0, 512) else: raw
+    val dec = spipe_evaluate_file_access(reg, ev, assign, enforce_mode, probe)
+    spipe_hook_decision_to_json(dec)
+
+pub fn spipe_mcp_handle_file_inspect(
+    path: text,
+    operation: text,
+    table_name: text,
+    jq_path: text,
+    eq_col: text,
+    eq_val: text,
+    columns_csv: text,
+    limit: i64,
+    cursor: text,
+    caller_scope: text
+) -> text:
+    if path == "" or not file_exists(path):
+        return "{\"status\":\"unavailable\",\"operation\":\"" + operation + "\",\"path\":\"" + path + "\",\"diagnostic\":\"file not found\"}"
+    val content = file_read(path)
+    val op = if operation == "": "tables" else: operation
+    if op == "tables" or op == "inspect":
+        return file_inspect_render(sdn_query_tables(content, path), "json")
+    if op == "schema":
+        return file_inspect_render(sdn_query_schema(content, path, table_name), "json")
+    if op == "keys":
+        return file_inspect_render(sdn_query_keys(content, path), "json")
+    if op == "get":
+        return file_inspect_render(sdn_query_get(content, path, jq_path), "json")
+    if op == "rows" or op == "next":
+        return file_inspect_render(sdn_query_rows(content, path, table_name, eq_col, eq_val, columns_csv, limit, cursor, caller_scope), "json")
+    "{\"status\":\"unsupported\",\"operation\":\"" + op + "\",\"path\":\"" + path + "\"}"
+
+pub fn spipe_mcp_handle_doctor_skills(provider: text, exercise_child: bool) -> text:
+    val row = spipe_doctor_skills(provider, exercise_child)
+    spipe_doctor_skills_render(row)
+
+pub fn spipe_mcp_handle_status_skills(run_id: text, current_only: bool) -> text:
+    # Default deterministic empty-run status projection; callers supply live receipts via library API.
+    val empty_rows: [SkillOperationReceiptV2] = []
+    spipe_status_skills_tree(if run_id != "": run_id else: "run-0", empty_rows, 0, current_only)

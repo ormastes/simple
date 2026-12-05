@@ -1,0 +1,89 @@
+# Pure TestDB reader bridge for SPipe & FileInspectResult parity.
+# Lives in src/lib/nogc_sync_mut/spipe so it never imports src/app/**.
+
+use std.nogc_sync_mut.spipe.skill_enforcement.{SkillOperationReceiptV2}
+
+pub struct TestDbBridgeResult:
+    status: text
+    kind: text
+    operation: text
+    snapshot: text
+    returned: i64
+    original_exit_code: i64
+    diagnostic: text
+    receipt: SkillOperationReceiptV2
+
+# Translates `simple test query` CLI exit codes:
+#   0 -> completed (rows found)
+#   1 -> empty_completed (zero matches is a completed empty page, preserving exit 1)
+#   2 -> unavailable / invalid_query (store unreadable or usage error)
+pub fn spipe_bridge_test_query_outcome(
+    exit_code: i64,
+    stdout_text: text,
+    stderr_text: text,
+    file_path: text,
+    snapshot: text,
+    invocation_id: text,
+    idempotency_key: text,
+    run_id: text,
+    parent_id: text,
+    child_id: text,
+    generation: i64,
+    attempt: i64
+) -> TestDbBridgeResult:
+    var status = "unavailable"
+    var returned: i64 = 0
+    var diag = stderr_text.trim()
+    if exit_code == 0:
+        status = "completed"
+        returned = _count_nonempty_data_lines(stdout_text)
+        if returned == 0:
+            returned = 1
+    elif exit_code == 1:
+        status = "empty_completed"
+        returned = 0
+        if diag == "":
+            diag = "no matching rows (original_exit_code=1)"
+    elif exit_code == 2:
+        if diag.contains("usage") or diag.contains("invalid") or diag.contains("missing") or diag.contains("unknown"):
+            status = "invalid_query"
+        else:
+            status = "unavailable"
+
+    val rcp = SkillOperationReceiptV2(
+        receipt_id: "tdb-" + invocation_id,
+        invocation_id: invocation_id,
+        idempotency_key: idempotency_key,
+        run_id: run_id,
+        parent_id: parent_id,
+        child_id: child_id,
+        generation: generation,
+        attempt: attempt,
+        skill: "testdb-readonly-query",
+        operation: "query_case_attempts",
+        file_path: file_path,
+        snapshot: snapshot,
+        status: status,
+        returned_count: returned,
+        evidence_source: "trusted_reader",
+        original_exit_code: exit_code
+    )
+    TestDbBridgeResult(
+        status: status,
+        kind: "sdn.testdb",
+        operation: "query_case_attempts",
+        snapshot: snapshot,
+        returned: returned,
+        original_exit_code: exit_code,
+        diagnostic: diag,
+        receipt: rcp
+    )
+
+fn _count_nonempty_data_lines(s: text) -> i64:
+    var count: i64 = 0
+    for line in s.split("\n"):
+        val t = line.trim()
+        if t == "" or t.starts_with("-") or t.starts_with("|") or t.starts_with("case"):
+            continue
+        count = count + 1
+    count

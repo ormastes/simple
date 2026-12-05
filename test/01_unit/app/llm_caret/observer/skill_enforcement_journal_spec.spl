@@ -1,0 +1,74 @@
+# Purpose: verify Caret skill enforcement journal invariants (4 axes, Restored, child credit, replay, unknowns).
+# @req REQ-SUE-011
+
+use std.spec.*
+use app.llm_caret.observer.skill_enforcement_journal.{
+    SkillDeliveryState, SkillAccessMode, SkillEvidenceVerdict,
+    SkillAssignmentEntry, SkillJournalEvent,
+    skill_journal_new, skill_journal_add_assignment, skill_journal_append_event,
+    skill_journal_inspector_rows, skill_journal_summary,
+    skill_journal_reset, skill_journal_record_assignment, skill_journal_record_event
+}
+use app.llm_caret.observer.session_status.{session_skill_enforcement_text}
+use app.llm_caret.workbench.session_contract.{SessionId, new_session_view}
+
+fn _assign(agent: text, parent: text, generation_id: i64, att: i64, skill: text, deliv: SkillDeliveryState, mode: SkillAccessMode) -> SkillAssignmentEntry:
+    SkillAssignmentEntry(
+        assignment_id: "as-" + agent + "-" + att.to_text(),
+        run_id: "r-100", parent_id: parent, agent_id: agent, generation: generation_id, attempt: att,
+        provider: "codex", module_name: "TestDB", skill: skill, required: true,
+        access_mode: mode, delivery: deliv, policy_rule: "testdb_case_lookup",
+        policy_digest: "d1", superseded: false
+    )
+
+fn _ev(seq: i64, inv: text, idem: text, agent: text, parent: text, generation_id: i64, att: i64, skill: text, status: text, src: text) -> SkillJournalEvent:
+    SkillJournalEvent(
+        seq: seq, timestamp_ms: 1000 + seq, invocation_id: inv, idempotency_key: idem,
+        run_id: "r-100", parent_id: parent, agent_id: agent, generation: generation_id, attempt: att,
+        provider: "codex", module_name: "TestDB", skill: skill, skill_revision: "v1",
+        policy_rule: "testdb_case_lookup", policy_digest: "d1", tool_or_op: "query_case_attempts",
+        file_or_symbol_id: "test_db.sdn", snapshot: "snap-18", decision_or_status: status,
+        latency_ms: 4, evidence_source: src, replacement_command: "", debug_reason: ""
+    )
+
+describe "Caret skill_enforcement_journal":
+    it "keeps Restored non-verified and never credits parent for child work":
+        var j = skill_journal_new()
+        j = skill_journal_add_assignment(j, _assign("main", "", 1, 1, "verify", SkillDeliveryState.Restored, SkillAccessMode.HookGuided))
+        j = skill_journal_add_assignment(j, _assign("codex-child", "main", 1, 2, "testdb-readonly-query", SkillDeliveryState.Bound, SkillAccessMode.Managed))
+        j = skill_journal_append_event(j, _ev(1, "inv-c1", "idem-c1", "codex-child", "main", 1, 2, "testdb-readonly-query", "completed", "trusted_reader"))
+
+        val rows = skill_journal_inspector_rows(j, "r-100", true)
+        expect(rows.len()).to_equal(2)
+        expect(rows[0].agent_id).to_equal("main")
+        expect(rows[0].delivery).to_equal(SkillDeliveryState.Restored)
+        expect(rows[0].verdict).to_equal(SkillEvidenceVerdict.Pending)
+        expect(rows[1].agent_id).to_equal("codex-child")
+        expect(rows[1].verdict).to_equal(SkillEvidenceVerdict.Verified)
+
+    it "is idempotent on duplicate/out-of-order replay and rejects pane-only spoofing":
+        var j = skill_journal_new()
+        j = skill_journal_add_assignment(j, _assign("c1", "main", 1, 1, "testdb-readonly-query", SkillDeliveryState.Bound, SkillAccessMode.Managed))
+        j = skill_journal_add_assignment(j, _assign("c2", "main", 1, 1, "markdown-outline", SkillDeliveryState.Unknown, SkillAccessMode.ObserveOnly))
+        # Out of order: seq 2 then seq 1, plus duplicate idem-2 and pane_only claim on c2.
+        j = skill_journal_append_event(j, _ev(2, "inv-2", "idem-2", "c1", "main", 1, 1, "testdb-readonly-query", "completed", "trusted_reader"))
+        j = skill_journal_append_event(j, _ev(1, "inv-1", "idem-1", "c1", "main", 1, 1, "testdb-readonly-query", "pre_tool", "diagnostic_hook"))
+        j = skill_journal_append_event(j, _ev(3, "inv-2-retry", "idem-2", "c1", "main", 1, 1, "testdb-readonly-query", "completed", "trusted_reader"))
+        j = skill_journal_append_event(j, _ev(4, "inv-pane", "idem-pane", "c2", "main", 1, 1, "markdown-outline", "completed", "pane_only"))
+
+        val sum = skill_journal_summary(j, "r-100", true)
+        expect(sum.required_count).to_equal(2)
+        expect(sum.verified_count).to_equal(1)
+        expect(sum.unknown_count).to_equal(1)
+        expect(sum.coverage_denominator).to_equal(2)
+        expect(sum.duplicate_events_ignored).to_equal(1)
+
+    it "projects live session enforcement summary for Caret session_status":
+        skill_journal_reset()
+        val view = new_session_view(SessionId(value: "builder", generation: 2), "builder", "codex")
+        skill_journal_record_assignment(_assign("builder", "main", 2, 1, "testdb-readonly-query", SkillDeliveryState.Bound, SkillAccessMode.Managed))
+        skill_journal_record_event(_ev(1, "inv-b1", "idem-b1", "builder", "main", 2, 1, "testdb-readonly-query", "completed", "trusted_reader"))
+        val summary_txt = session_skill_enforcement_text(view)
+        expect(summary_txt).to_contain("testdb-readonly-query")
+        expect(summary_txt).to_contain("Verified")
+        skill_journal_reset()
