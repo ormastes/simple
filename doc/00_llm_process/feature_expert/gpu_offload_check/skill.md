@@ -867,7 +867,6 @@ puts the window back on a software engine (`ide_native_gpu_default_spec`).
 `--gui-frame-once` stays software (a fresh engine per call would pay the
 device start every time).
 
-
 ## Trap: a one-shot vulkan frame re-uploads keyed images (2026-12-05, todo 800)
 
 `ide_render_gui_frame` builds a fresh engine per frame. The cost the ratio spec
@@ -877,7 +876,7 @@ keyed text-image uploads a frame, about 53 us each, which the previous engine
 had already uploaded. The per-surface image-source pool died at `shutdown()`.
 
 The keyed sources now park on the shared session after the frame fence, and
-the next backend on the same session and generation adopts them
+the next backend on the same shared session instance adopts them
 (`vulkan_shared_session_park_image_source` / `_adopt_image_sources` in
 `vulkan_session.spl`). Measured: ide_vulkan_jit went from 1101-1653 to
 353-389 permille, at 0 px.

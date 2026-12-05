@@ -129,8 +129,8 @@ GB10, NVIDIA ICD, JIT, host load 15-19):
   composite dispatch.
 - Fix: at `shutdown()`, after the frame fence, a backend parks its keyed
   source buffers on the shared `VulkanSession`. The next backend on the same
-  session and generation adopts them. Parking is bounded by
-  `VK_IMAGE_SOURCE_POOL_CAPACITY`. Parked buffers are freed when the session
+  shared session instance adopts them. Parking is bounded by
+  `VK_IMAGE_SOURCE_POOL_CAPACITY` buffers and 4 MiB. Parked buffers are freed when the session
   is reset or replaced. Keys name the same pixels process-wide.
 - After: the spec passes at 353 and 389 permille, with 0 px mismatches. On
   the second and later one-shot frames, 57 uploads and 57 buffer
