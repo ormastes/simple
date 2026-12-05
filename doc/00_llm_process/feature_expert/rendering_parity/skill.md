@@ -749,6 +749,52 @@ separators or `..` and equal comparisons are rejected without publishing.
   edge (thirds of 1000 px) is off for a plain left-aligned run too
   (314 / 2147 px with a centred `<p>`), unchanged; a `<p>` in a cell
   takes the cell's two column edges when they are recorded.
+- Block edge fallbacks, grid track floor, input value alignment
+  (2026-12-05, second review round of #14506;
+  item_block_own_edge_input_value_align_chrome159_spec, red 0/4 -> 4/4):
+  - The item's exact width is kept only for a flex item with a
+    fractional remainder (`frac_snapped`). Where it is not known the
+    block uses its OWN recorded edge instead of no correction: a centred
+    `<p style="padding-left:10.25px">` in a whole-px `flex:1` item had
+    lost its padding fraction (172 px at 1x).
+  - An unsnapped block child records the right edge it inherits
+    (`block_child_right_edge_err`): the parent's own right edge in an
+    auto-width in-flow block, grid item or cell; its LEFT error in any
+    box that moves as a whole (a width, abspos, float, flex item). A
+    centred `<p>` in a `left:10.5px;width:200px` box centres in
+    10.5..210.5; recording 0 there made it 468 px off.
+  - An abspos child of a flex / grid container is not an item.
+  - Whole-px margins / paddings / borders between the block and the item
+    come off the item's exact width (`margin:0 5px` in thirds).
+  - Grid tracks are FLOORED one by one (three `1fr` in 1000 px start at
+    333.328125 and 666.65625), flex thirds round the cumulative edge
+    (666.671875). One model for both left one glyph a quarter px off (43
+    px). At k > 1 the grid item's width is its two edges on the device
+    LayoutUnit grid minus its device column (`_html_draw_ir_grid_item_rest64`).
+  - A `justify-self` (fit-content) grid item records its right snap rest.
+  - Text `<input>` value, centred or right: exact width (LayoutUnit
+    ceil) in the content box, half slack floored
+    (`_html_draw_ir_input_value_align_milli`; whole px move the run, the
+    rest is its pen). At k > 1 the content box is the control's DEVICE
+    width: a default input is 719 device px at k = 4, not 4 x 185, and
+    base aligned in 740 (centred 9, right 18 device px off).
+  Probes (inlfu2), base eec00b898b6 -> fix, px at 1x / 4x: blocks 704 /
+  10391 -> 0 / 1546; input values 977 / 12294 -> 0 / 0.
+  Residuals: (1) 4x: the LAST of three `1fr` tracks ends at 3999.984
+  device px in Chrome (floored tracks do not fill 1000 px), the engine
+  at 4000: 175 / 331 px; a `justify-self` item's second line 1040 px.
+  (2) Sized flex items shrunk by the row (`width:400px` x 3 in 1000 px):
+  the line box keeps the CSS width, text centres at 200 and the third
+  item's text is lost (1135 px per row at 1x, on base too). (3) A column
+  flex container with a fractional left / width hands neither to its
+  items (502 / 3158 px, on base too). (4) Table: equal-share columns of
+  a `width:1000px` table are laid out 333 / 334 / 333 with no edge
+  fraction recorded (Chrome: 333.328 each, floored like grid tracks);
+  `td{height:30px}` text sits at the top, Chrome centres it. The paint
+  side has no cell-specific branch: a block in a cell reads the edge its
+  own placement recorded. (5) `<input style="width:100.5px">`: box
+  right edge 78 px (1x), value alignment not applied to fractional
+  widths.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
