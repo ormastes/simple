@@ -293,9 +293,35 @@ separators or `..` and equal comparisons are rejected without publishing.
   `font` clears it (`_authored_font_size_thirds`), and a size that no
   longer matches drops it (`font_size_thirds_of`). 3x on the page went
   from 109 to 0 px (`ua_control_font_exact_third_dsf3_chrome159_spec`).
-  Still open: an authored `13.333333px` (Chrome 40.0, ours 39.999,
-  51 px, `authored_font_size_sub_milli_3x_2026-12-05.md`). The `em`
-  children of a control (unmeasured) are also open.
+  Superseded 2026-12-05: thirds became `Style.font_size_nano`, Chrome's f32
+  size (see "Authored float font size" below).
+- Authored float font size at k > 1 (2026-12-05). Chrome keeps the size as
+  an f32 and multiplies it by the scale in f32. Proof, Chrome against Chrome
+  at 3x: `14.6666px` and `14.666666px` paint differently, while
+  `14.666666px`, `14.666667px` and `14.67px` paint the same. f32(14.666666)
+  x 3 is an exact f32 tie that rounds to even, giving 44.0.
+  An em or % child is f32(parent f32 x factor), with the factor a double:
+  `0.9em` of 13.333333px paints like `12px`, not like `11.999999px`.
+  `Style.font_size_nano` carries the f32 in nano-px, only when no milli
+  value equals it. `_apply_authored_font_size_nano` re-derives milli from
+  it (0.9em of the UA font is 12000, not 11999).
+  `draw_ir_font_device_size_milli` = floor(f32(size x k) x 1000), and it
+  feeds BOTH the glyph raster (`font-size-milli`) and the device advances
+  (`device-advance-widths`).
+  Trap: the raster size alone took a 44.0 px run from 39 to 624 px off.
+  Its advances were still measured at 43.998, so pen 5 crossed a half and
+  `_lcd_apply_pen_phases` dropped every phase.
+  Second fix: an unhinted (k > 1) LCD run's LAST advance absorbs
+  `_dir_anchor_device_advances`, and only the gray lane exempted it. Every
+  LCD run whose device width had been re-anchored lost all of its quarter
+  phases (UA button "Alpha Bxg" at 3x: 904 -> 4 px).
+  Results, seed 4782e31b6ea, px over tolerance 8: 8-run probe 3x 1804 -> 0,
+  2x 1258 -> 0, 4x 2278 -> 182 (the remainder is the `10.666667px` run).
+  Catalog 1x and 4x Simple PPMs are byte-identical to base
+  (`authored_font_size_float_dsf_chrome159_spec`, 4/4 red on base).
+  Probe trap: in `cells.spl` the seed's default (non-interpreter) mode
+  miscompiled `val b = if cond: f() else: g()` over decoded images
+  (garbage height). Bind in plain branches.
   Trap found on the way: the `_lcd_phase_glyphs` key (26.6 size, phase)
   lacked the atlas cell index (`-5 - phase - 4*size_milli`). Two sizes with
   one 26.6 size on a page (53332 and 53333 at 4x) shared an entry, and the
@@ -304,8 +330,12 @@ separators or `..` and equal comparisons are rejected without publishing.
   Trap: a 26.6 size key mismatch shows as ONE missing partial top row on
   some glyphs (`p` stem top), not as a shift.
   Not covered yet:
-  - The gradient-text lane, which still takes the hinted outline at 48 px
-    or less for every k (`paint_gradients_text.spl`, `sfnt_lcd_glyph_outline`).
+  - The gradient-text lane (`paint_gradients_text.spl`) is the framebuffer
+    TTF painter. It has no device scale, and the device-scale entry never
+    reaches it, so unhinting it changes nothing at k > 1. The real gap is
+    that Draw IR has no `background-clip: text`: the gradient fills the
+    whole box, 22-24 % of a probe page at 1x through 4x
+    (`background_clip_text_fills_whole_box_draw_ir_2026-12-05.md`).
   - 11 px serif at 2x and 4x (388 and 932 px): FIXED, see "LCD run last
     advance" below.
   - android and iOS hosts, which get the tag too. They draw through GPU
@@ -440,9 +470,35 @@ separators or `..` and equal comparisons are rejected without publishing.
   (d37cda24067).
 
   Gaps left, not fixed:
-  - (a) Chrome paints a LATER fixed input or select, and a fixed `<textarea>`
-    even alone, GRAYSCALE (compositing). Two fixed divs, or a fixed div then a
-    fixed input, stay LCD. The rule is not derived. Simple draws LCD.
+  - (a) Chrome paints some fixed text GRAYSCALE. The rule is still not
+    derived, and Simple draws LCD everywhere. Measured 2026-12-05 at 1x
+    (Chrome 159, `--disable-prefer-compositing-to-lcd-text`), with LCD
+    meaning colored-fringe pixels > 0. The earlier "two fixed divs stay
+    LCD" was wrong for transparent divs.
+    - Gray:
+      - a fixed div with a transparent background, alone or anywhere;
+      - a fixed shrink-to-fit div with `background:#fff` (a 60 px or
+        wider explicit width is LCD);
+      - a fixed `<textarea>` (LCD with `overflow:hidden`, or when absolute);
+      - the 2nd and 3rd fixed `<input>` stacked under the first at the same
+        x, for both UA and author backgrounds, and also at an x offset of
+        80 px.
+    - LCD:
+      - the first fixed input;
+      - a 2nd input at an x offset of 160 px, at y + 240, in the same row
+        180 px right, or wider than the first (`size=30` after `size=10`;
+        the reverse is gray);
+      - select then input, button then input, input then button;
+      - input then a shrink-to-fit `#fff` div (the same div alone is gray).
+
+    That fits Blink's PendingLayer merge (MaximumCoveredRect opaque rect,
+    a merge refused when it would lose LCD text, sparsity tolerance,
+    overlap stop) for most rows but not all (same-row input pair, input
+    then div). Layer introspection failed: CDP `LayerTree` sent no events
+    in headless, and `--show-composited-layer-borders` does not reach
+    screenshots. Do not ship a tag-order heuristic. Derive it from
+    pending_layer.cc first. Tracked in
+    `doc/08_tracking/bug/fixed_position_text_lcd_vs_gray_rule_2026-12-05.md`.
   - (b), (c), (d): FIXED, see "Fractional gap / padding / grid track / float
     width / 4x flex width" below.
   - (e) FIXED, see "Fixed / float / grid `<button>` placement" below.
