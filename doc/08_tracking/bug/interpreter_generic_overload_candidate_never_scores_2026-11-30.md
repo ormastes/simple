@@ -557,7 +557,7 @@ Both "Still open" items above are fixed.
 - Not covered: a same-named enum and an in-file `impl` of an enum declared by
   ANOTHER module still key by the bare name (as for classes). The flattened
   lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
-  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name.)
+  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name. Block scope: fixed 2026-12-03, see "Block-scoped enum statics" below.)
 - Seed evidence (`<seed> run`, multi-module probes in
   `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
   (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
@@ -573,7 +573,7 @@ Both "Still open" items above are fixed.
     cargo tests exercise the runtime-import lane, where the same shape passes.
     Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
     ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
-    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` still open.
+    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` fixed 2026-12-03 (see "Block-scoped enum statics" below).
 - p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
   genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
   36.3), RSS 1305 MB on both. Parity.
@@ -628,7 +628,7 @@ only its statics are keyed by owner.
     scoring.
   - Flattened lane: the census is complete before the second pass, so the
     position of the `impl` no longer matters.
-- Class and enum sharing one name (gap 3). The censuses stay independent and
+- Class and enum sharing one name (gap 3; NOT fully closed by #13866, see "Review defects of #13866" below). The censuses stay independent and
   neither type is renamed. Only the static keys separate:
   - Enum loaded after the class: `enum_static_key` also yields the owner key
     when another module's class holds the name.
@@ -646,7 +646,7 @@ only its statics are keyed by owner.
   - Statics of an `impl` of an enum declared by ANOTHER module (they still key
     by the bare name).
   - Statics added by an `impl` of a class whose static key moved.
-  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
+  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`; fixed 2026-12-03, see below); no probe
     reaches them.
 - Tests: `tests/interpreter_enum_static_flattened_lane.rs` (15; the first 12 existed before the fix, 3 third-module cases were added after it). Each test runs
   its case on both lanes and asserts `(flattened, runtime-import)`.
@@ -706,3 +706,434 @@ only its statics are keyed by owner.
   - enumkey: 33.8, 33.5 s.
   - enumflat: 33.7, 32.1 s.
   - `mir_hash=483848787`.
+
+### Block-scoped enum statics, and review defects of #13866 (2026-12-03, `work/enum-statics-block-scope-20261203`)
+
+#### Block-scoped enum statics
+
+- The gap was real. Probe: a module
+  `enum Opt` with `static fn make() -> 10`, and `f1`/`f2` that each declare a
+  local `enum Opt` (`make` -> 1 / 2). The output after calling `f1` and `f2`:
+  - `lazyjit` seed: `after top=1 topm=1`. The module `Opt.make()` and
+    `Opt__make()` ran the last function-local `make`.
+  - `enumblock` seed: `after top=10 topm=10`.
+- Root cause: `node_exec.rs`'s `Node::Enum` arm inserted each static into the
+  module-wide `functions` table under the bare `Opt__m`, and never removed it.
+  `block_execution.rs` (BDD `it` bodies, block closures) registered no statics
+  at all, so `Opt.make()` there resolved to the module `Opt`'s static.
+- Fix (final design, after the third review): `bind_block_enum_statics`
+  (`node_exec.rs`), shared by all three arms, binds the statics into ONE
+  hidden local of the declaring scope, `BLOCK_ENUMS`: an Arc-shared
+  `Value::Dict` from enum name to its static group. A statement-level enum
+  never enters `functions`; an enum a macro emits still does (see the second
+  review below).
+  - A static runs like a module static: `exec_function_with_captured_env`
+    over a fresh frame seeded with the table only (`block_enum_frame`, one
+    shared entry), not a closure call over a copy of the declaring scope.
+    Inside it, `Opt` and the siblings resolve from that table.
+  - The table never touches the module function table. A declaring function
+    that recurses rebinds one entry per activation; nothing grows, and no
+    `module_cache` clear is involved.
+  - Statics do not see the declaring function's locals. Base parity: base
+    ran them from the module table.
+  - An enum declared in a nested block ends with that block: the block's
+    scope-shadow capture (`interpreter/block_exec.rs`,
+    `capture_block_enum_shadows`) saves and restores the one table key.
+  - `Opt.m(..)` on an `EnumType` receiver consults the table first
+    (`interpreter_method/mod.rs`); `Opt__m(..)` before the shared-enum
+    redirect (`evaluate_identifier_user_call`, every `__` split tried);
+    `Opt__m` as a value is a function closing over the table frame only
+    (`interpreter/expr/literals.rs`). Each lookup is gated on
+    `is_local(BLOCK_ENUMS)`, so a module enum dispatch pays one set probe.
+  - Superseded versions: lexical `Opt__m` locals with a two-pass snapshot,
+    a whole-group rebind per call, a per-declaration captured scope with a
+    deep-copied `Value::Tuple` group, then an Arc-shared group. All but the
+    last cost O(group) per call; that one and its predecessor still paid a
+    closure call over the declaring scope (see the third review).
+- Tests: `tests/interpreter_enum_static_block_scope.rs`, 6 tests.
+  - Before the fix, 3 of the first 4 failed:
+    - `function_local_enum_statics_do_not_clobber_module_enum` (2).
+    - `nested_function_sees_enclosing_local_enum_statics` (2).
+    - `it_block_enum_statics_shadow_module_enum`: 1010110 instead of 101110.
+  - `two_functions_with_same_named_local_enums_keep_their_own_statics` already
+    passed before the fix; it is a guard.
+  - Two more added after the fix (sibling calls and recursion inside a
+    function-local and an `it`-local enum) also fail on the base release
+    source.
+- Not covered:
+  - An instance method of a block-local enum (`Opt.Yes.tag()`) is not found
+    (E1013). This is also true on the base. When a module-level `Opt` exists,
+    the instance method resolves to the module enum's method.
+  - Variant lookups still use the bare-name `BLOCK_SCOPED_ENUMS` /
+    `GLOBAL_ENUMS` tables, which are never scoped.
+  - Overloaded statics of a block-local enum: the last one by name wins, as
+    before. No overload scoring.
+- Pure Simple: not affected in this form.
+  - The core parser's `parse_statement` (`10.frontend/core/parser_stmts.spl`)
+    has no `enum` statement arm; `TOK_KW_ENUM` is consumed only by module-level
+    declaration parsers. A function body therefore cannot declare an enum.
+  - The `ENUM_NAME_OWNERS` / `SHARED_ENUM_STATICS` machinery that #13866 added
+    is seed-only, so the review defects below have no pure-Simple counterpart.
+  - Still open: the core interpreter keys enum statics by the bare
+    `Type__member` (`eval_access.spl` `func_table_lookup`). Structs use the
+    owner-keyed `struct_member_decl`; enums do not. That is the broader
+    same-named-enum gap, not changed here. This was checked by reading the
+    code; no pure-Simple full-CLI binary is available on this host to run it.
+
+#### Review defects of #13866 (gap 3 was not fully closed)
+
+- P1, entry enum beside an imported class.
+  - Symptom: `Opt.make(5)` ran the class static (30) while `Opt__make(5)`
+    ran the enum's (1).
+  - Cause: `record_flattened_owner_enum` skips untagged (entry) enums, so
+    `owner_module_enum` missed `<entry>`. The enum census does record
+    `<entry>`.
+  - Fix: a new `record_entry_owner_enum` records them under `<entry>` in
+    `FLATTEN_OWNER_ENUMS`, matching the census.
+  - That exposed a second miss on the runtime-import lane. Its fix:
+    `mangled_static_name` now scopes when the bare name is in
+    `SHARED_ENUM_STATICS`.
+  - Test: `entry_declared_enum_beside_imported_class_runs_its_own_static`,
+    `(Ok(2), Ok(2))` before the fix.
+- P1, `Opt.Yes` on an imported enum beside a class failed with "class `Opt` not
+  found in this scope".
+  - Cause: `resolve_class_in_scope` correctly answers `None` when the caller's
+    `Opt` is an enum. The `Value::Constructor` field-access arm
+    (`interpreter/expr/calls.rs`) then went straight to E1014, and only its
+    class-found branch tried the enum variant.
+  - Fix: both branches now use one helper, `enum_variant_of_name`.
+  - Test: `imported_enum_variant_beside_class_loaded_first`, which errors on
+    both lanes before the fix.
+  - Guards added after the fix: a payload variant (`Opt.Some(3)`), and an entry
+    enum with an `impl` static and an instance method.
+- P2, owner state across entries.
+  - Cause: `clear_module_cache_selective` kept `ENUM_NAME_OWNERS` and
+    `SHARED_ENUM_STATICS`, and `FLATTEN_OWNER_ENUMS` was never cleared.
+  - Fix: `retain_enum_owners`, applied with the class-owner predicate (stdlib
+    kept on a selective clear, `<entry>` dropped on an entry clear). It also
+    drops shared static names whose type no longer has two declarers.
+    `clear_module_cache` clears `FLATTEN_OWNER_ENUMS`.
+  - Lib tests `selective_clear_drops_non_stdlib_enum_owner_state` and
+    `entry_clear_drops_shared_statics_the_entry_made_shared` both fail before
+    the fix.
+  - Still open: a non-entry module that a previous entry loaded is retained in
+    the owner census until a selective or full clear, exactly as class owners
+    are.
+
+#### Verification (after rebase onto `origin/release/1.0.0`)
+
+- Green with `--test-threads=1`:
+  - `interpreter_enum_static_block_scope` 6/6.
+  - `interpreter_enum_static_flattened_lane` 19/19.
+  - `interpreter_enum_static_owner_key` 6/6.
+  - Filtered lib tests (`census enum_static module_cache owner_enum
+    untagged_enum` plus the 2 new tests): 35/35.
+- Green before the final rebase:
+  - `interpreter_imported_enum_static_overload` 3/3.
+  - `interpreter_dup_class_static_mangled_call` 7/7.
+  - `interpreter_generic_fn_class_arg` 31/31.
+  - `same_name_class_owner_identity` 16/16.
+  - `class_identity_kind_propagation` 32/32.
+  - `enum_variant_arity` 11/11.
+  - `flatten_facade_reexport_owner_binding` 4/4.
+  - `interpreter_same_name_type_regressions` 2/2.
+  - `bdd_block_local_shadows_module_global` 2/2.
+  - `call_arg_single_evaluation` 13/13.
+  - `interpreter_private_fn_cross_module_collision` 6/6.
+  - `same_name_fn_binding` 3/3.
+- `interpreter_flattened_module_globals` has the same 4 pre-existing failures
+  recorded above.
+- `simple-compiler` warning count is unchanged (9).
+- Seed: `C:/dev/keep/seeds/simple-local-20261203-enumblock.exe`, bootstrap
+  profile, built at `d492c5c40e2`, sha256 prefix 9613a7ec9bded23b.
+- No HIR/MIR file is touched.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs, CPU):
+  - lazyjit: 57.95, 57.83, 59.53 s (mean 58.4).
+  - enumblock: 57.91, 59.75, 60.00 s (mean 59.2, +1.3 %).
+  - `mir_hash=483848787` on all runs; RSS about 1353 MB on both.
+  - Parity within noise. The absolute time is about 1.8x the usual 31-33 s
+    because the host was heavily loaded (concurrent cargo builds); base and
+    new were interleaved under the same load.
+
+#### Fable review fixes (2026-12-04, same branch)
+
+The Fable review blocked the first version. These are its findings and what
+changed.
+
+- P1, sibling chain. Inside a function-local `Opt`, `cnt(n) = Opt.cnt(n-1) +
+  Opt.c()` failed with "function `Opt__c` not found". The `a -> b -> c` chain
+  failed the same way. With a module-level `Opt` that also declares `c`, the
+  chain ran the module's `c`.
+  - Cause: the two-pass snapshot left siblings unbound from the second hop on.
+  - Fix: the scope carries the whole static group (see the mechanism above).
+  - Probe with a module `Opt` (`chain`, expected 3111), comparing lazyjit (base), enumblock (first fix) and enumblock2:
+    - lazyjit: `3111 top=1`.
+    - enumblock: `18010110 top=9000`.
+    - enumblock2: `3111 top=9000`.
+    - The base gets the chain right only by clobbering the module `Opt` (`top=1`).
+  - The same probe without a module `Opt`:
+    - lazyjit: "variable `Opt` not found".
+    - enumblock: "function `Opt__c` not found".
+    - enumblock2: `3111`.
+- The "falls through to the module table" note is gone. Two-hop calls now
+  resolve to the block group.
+- Tests added to `interpreter_enum_static_block_scope.rs`:
+  - Recursion with a sibling call, plus a 3-link chain, for a function-local
+    enum and an `it`-local enum, each with and without a module namesake.
+  - On the base release source, 3 of the 4 fail: `it_block_recursion_and_chain`
+    with 0, `it_block_recursion_and_chain_beside_module_namesake` with 5007000,
+    and `function_local_recursion_calls_sibling_at_every_level` with an error.
+  - `function_local_recursion_and_chain_beside_module_namesake` passes on the
+    base, because the base clobbers the module `Opt`.
+  - On the first fix, the probes above show both function-local shapes failing.
+- P3, macro-emitted enums. Verified as a regression of the first fix: a
+  macro's `emit` block runs its nodes in an expansion-local env, so the
+  statics died with it (`Opt__make()` -> E1002; base `make=7`).
+  - Fix: `publish_emitted_enum_statics` (`macro/expansion.rs`) puts them in the
+    module table, as the base did, for both `emit` blocks and bare macro
+    statements.
+  - Test: `macro_emitted_enum_statics_stay_module_visible`.
+- P3, no-class variant fallback. That branch now answers only from
+  `owner_module_enum`, never a bare-name `GLOBAL_ENUMS` hit. (The claim made
+  here first, that no test reaches a miss on this path, was wrong; see the
+  second review.)
+- P3, the `Enum.m` dispatch builds `Enum__m` once. `mangled_static_name_from`
+  takes the prebuilt name.
+- P3, a stdlib enum's statics after a selective clear.
+  - Flattened lane: still reachable. Pinned by
+    `tests/interpreter_enum_static_selective_clear.rs`.
+  - Runtime-import lane: NOT reachable. On the second entry run, the cached
+    `bval` resolves `Opt__make` from `<entry>` and gets the other enum's
+    static (`(Ok(0), Ok(1))`). The base release source gives the identical
+    result, so this branch did not cause it. It stays open, and no failing
+    test was added.
+- Seed after the review fixes: `C:/dev/keep/seeds/simple-local-20261204-enumblock2.exe`
+  (bootstrap profile, built at `54909ad11b5`, sha256 prefix `977694ce4cdb13b1`).
+- Perf, `p7_mir_off.spl` via `measure.ps1`, 3 interleaved runs, CPU ms
+  (lazyjit base / enumblock2): 37109 / 36516, 34656 / 34969, 35547 / 34312.
+  Means 35771 / 35266. `mir_hash=483848787` on every run, peak RSS ~1364 MB
+  on both. No regression on p7, which calls no block-local enum static, so it
+  does not measure the block-static call path; the second review found that
+  path regressed (below). The host was loaded (wall time varies 37-53 s).
+
+#### Second review fixes (2026-12-04, same branch)
+
+The Fable re-review blocked again. Findings and what changed:
+
+- P1, block-static call cost. The first fix rebound the whole group on every
+  call (group of 2: 1.9x lazyjit, group of 18: 4.0x on 600k calls).
+  - Step 1 (`5fcfe9a0e46` before rebase): one captured scope per declaration
+    holds the group; a call records one anchor entry. Measured 1.8x / 2.3x:
+    the group was still a `Value::Tuple`, deep-copied with every callee frame.
+    That commit's message calls the call O(1); it was not.
+  - Step 2: the group is an Arc-shared `Value::Dict` keyed by static name,
+    and the scope drops its inherited dirty set.
+  - Step 3: the scope drops the declaring block's per-member block-local
+    tracking (N entries copied into every frame).
+  - Perf after step 3 (seed `enumblock4`), `measure.ps1`, 3 interleaved
+    runs, CPU ms, lazyjit / enumblock4.
+    Probes are the reviewer's: 300k calls of `Opt.add` that calls a sibling,
+    with 2 and 18 statics.
+    - group of 2: 7156 / 9875, 6969 / 9734, 7281 / 10375. Means 7135 / 9995
+      (1.40x).
+    - group of 18: 8562 / 10375, 9062 / 10297, 8984 / 10688. Means 8869 /
+      10453 (1.18x).
+    - p7 (`p7_mir_off.spl`, no block static): 35844 / 36297, 40453 / 40109,
+      41078 / 39469. Means 39125 / 38625. `mir_hash=483848787` on all six.
+  - The target (within noise) was not met by these steps: a block static was
+    still a closure call over a copy of the declaring scope (a module-enum
+    static loop 5.8 s against 8.4 s through a nested `fn` closure, both
+    seeds). Fixed in the third review, below.
+- P2, `use pkg.k.{kval}` (class `Opt`) plus `use pkg.b.{Opt}` (enum):
+  `Opt.Bogus` now fails with "unknown variant or method 'Bogus' on enum Opt"
+  (base: "method `Bogus` not found on type `Opt`"). Test
+  `unknown_variant_of_imported_enum_beside_class_names_the_enum`
+  (`interpreter_enum_static_flattened_lane.rs`), failing before the fix.
+- P2, doc honesty: "no regression" is now qualified to p7; the
+  "never enter functions" claim is corrected for macro-emitted enums.
+  - Macro gap filed (not fixed): `mk!()` inside a function still publishes
+    `Opt__make` to the module table (same as base). Bug shard
+    `macro_emit_enum_in_function_clobbers_module_statics_2026-12-04`.
+  - Improvement over base: a nested `fn` inside an `emit` block that calls the
+    emitted enum's static gets `r=7 top=7000` (base: `top=7`, clobbered).
+- P3, `enum My__E`: the dispatch carries the enum name and member separately;
+  a mangled name tries every `__` split. Test
+  `enum_name_containing_double_underscore`, failing before the fix.
+- P3 tests: the namesake chain test also asserts the module `Opt` (top 9000);
+  new tests for closure capture plus an escaped static, an escaped recursive
+  static run in another scope with its own `Opt`, and mutual recursion across
+  two functions' local enums (these three fail on the base seed).
+- P3, an inner-block enum ended with its function instead of its block
+  (112222). Fixed by `capture_block_enum_shadows`; test
+  `inner_block_enum_ends_with_its_block`, failing before the fix.
+- Guards added after the advisor review (pass on this head, not run on the
+  pre-fix head): a block static that calls another scope's same-named static
+  passed as a value and then its own sibling (511), and an inner-block enum
+  inside an `it` body (121).
+- JIT lane: block-local enums are ignored there (`b` probe: JIT 70707000,
+  interpreter 112211, both seeds). Filed, not fixed:
+  `jit_lane_ignores_block_local_enum_statics_2026-12-04`.
+- Tests: `interpreter_enum_static_block_scope` 18/18,
+  `interpreter_enum_static_flattened_lane` 20/20, 16 other related suites
+  green, lib filter 58/58. `interpreter_flattened_module_globals` keeps its 4
+  pre-existing failures.
+- Seed: `C:/dev/keep/seeds/simple-local-20261204-enumblock4.exe`
+  (bootstrap profile, built at `0a7e05cdc94`, sha256 prefix
+  `682fe7ca31ec98f5`).
+
+#### Third review fixes (2026-12-04, same branch)
+
+The owner rule: a perf regression is fixed, not documented. Block statics now
+run through the module-static path (final design in the Fix section above).
+
+- Tests: `block_enum_static_cost_tests` (`node_exec.rs`):
+  - `callee_frame_is_independent_of_group_and_scope_size`: the callee frame is
+    one shared entry (`Arc::ptr_eq`) for 2 or 18 statics and a declaring
+    scope with 0 or 50 other locals.
+  - `recursing_declaration_does_not_grow_the_table`: 100 nested activations
+    re-running one declaration leave one table entry of 4 statics.
+  - All 18 block-scope tests and 20 flattened-lane tests pass unchanged
+    (recursion, chains, mutual recursion, namesake top=9000, escaped static,
+    closure capture, inner block 112211, `My__E`, `it` block).
+- Perf, seed `enumblock5` (`2e9cce2d61d`, sha256 prefix `9c1714f837f74314`),
+  `measure.ps1`, 3 interleaved runs, CPU ms, lazyjit / enumblock5:
+  - group of 2: 6766 / 6500, 7438 / 6734, 6938 / 6406. Means 7047 / 6547
+    (0.93x).
+  - group of 18: 8562 / 6562, 9188 / 6734, 8281 / 6484. Means 8677 / 6593
+    (0.76x; lazyjit pays for the clobbered module table it dispatches
+    through).
+  - p7: 39125 / 39594, 36266 / 37969, 34875 / 37047. Means 36755 / 38203
+    (+3.9%, every pair slower). Cause: every module enum dispatch probed the
+    hidden key with `env.get`, which walks every shared layer on a miss.
+- Fix for the p7 cost (`94defad89f9`): each lookup is gated on
+  `is_local(BLOCK_ENUMS)` first, as the `enumblock4` seed did (p7 equal
+  there).
+- Final seed `C:/dev/keep/seeds/simple-local-20261204-enumblock6.exe`
+  (bootstrap profile, built at `4d4f303efb7`, sha256 prefix
+  `f308a9db201874e5`). A first run on it was stopped by the host under memory
+  pressure; the rerun (2 cargo jobs, 1 test thread, one seed at a time)
+  completed. 3 interleaved runs, CPU ms, lazyjit / enumblock6:
+  - group of 2: 6766 / 6312, 6984 / 6469, 7312 / 6734. Means 7021 / 6505
+    (0.93x).
+  - group of 18: 8547 / 6531, 8734 / 6500, 8984 / 6766. Means 8755 / 6599
+    (0.75x).
+  - p7: 37094 / 36125, 36344 / 38297, 37109 / 37578. Means 36849 / 37333
+    (+1.3%, pair deltas -969, +1953, +469: mixed signs, within noise).
+    `mir_hash=483848787` on all six.
+  - On this seed: 17 suites plus the lib filter green,
+    `interpreter_flattened_module_globals` keeps its 4 pre-existing
+    failures, and every reviewer probe matches (interpreter mode).
+- Interleaved suites and probes on `enumblock5`: 16 related suites plus lib
+  filter green; `interpreter_flattened_module_globals` keeps its 4
+  pre-existing failures; all reviewer probes match (interpreter mode).
+
+#### Round-3 review fixes (2026-12-05, same branch)
+
+- P1, a lambda with parameters dropped the block enum (`\x: x + Opt.c()` ran
+  the module `Opt`: 9000; also `map`, `filter` and an inner-block lambda).
+  Selective lambda capture (`interpreter/expr/control.rs`) copies only free
+  variables, and the hidden table is not one. It now keeps `BLOCK_ENUMS`
+  whenever the scope has it (one `is_local` per lambda creation).
+  Test `lambda_with_parameter_keeps_block_enum` (111511; 1000809300 on the
+  `enumblock6` seed).
+- P2, a nested `fn` declared BEFORE the enum statement captured the scope
+  without the table (9000; base 1). A block's enums are now bound when the
+  block starts (`capture_block_enum_shadows`, the scope-shadow pre-scan), so
+  every closure created in the block sees them. Consequence: a call to
+  `Opt.m()` earlier in the same block than the `enum` statement also reaches
+  the block enum, as for a hoisted declaration. Test
+  `nested_fn_declared_before_the_enum_sees_it` (11; 90001 on `enumblock6`).
+- P3, a static resolves OTHER block enums through its call site's table, not
+  its declaration's (a static's own group is always its declaration's).
+  Making it lexical needs a table that refers to itself; not done. Pinned by
+  `static_resolves_other_block_enums_by_call_site` (1221; lexical would be
+  1131).
+- P3, `exec_block` and `exec_block_fn_with_target` skipped restoring block
+  shadows when a statement failed. Both now capture, run, and restore on
+  every exit (`exec_block_statements`, `exec_block_fn_statements`). Unit test
+  `failing_block_restores_the_outer_table` (`node_exec.rs`) fails on the old
+  `block_exec.rs` ("the inner enum outlived its failing block").
+- rustfmt applied to the changed hunks; the new test file is fully formatted.
+- Verified before the final rebase (code `687b569f567` minus the rebase onto
+  newer `origin/release/1.0.0`): `interpreter_enum_static_block_scope`
+  21/21, `interpreter_enum_static_flattened_lane` 20/20, lib
+  `block_enum_static_cost` 3/3.
+- Seed `C:/dev/keep/seeds/simple-local-20261204-enumblock7.exe` (bootstrap
+  profile, built at `e7d67f26033`, sha256 prefix `17a45997f6a4ac63`). A first
+  run was stopped by the host under memory pressure during the seed build;
+  the rerun (2 cargo jobs, 1 test thread, one seed at a time, aborting if
+  cargo fails) completed.
+  - Suites: block scope 21/21, flattened lane 20/20, lib filter 60/60, 17
+    of the 18 suites green. `interpreter_flattened_module_globals` keeps its
+    4 pre-existing failures. `class_identity_kind_propagation` has 1 new
+    failure, `array_element_struct_param_copy_not_freed` (MIR free count 1,
+    want 0): it checks MIR free placement, this branch changes no MIR code,
+    and it appeared with upstream `dc86104b29a` (MIR: free a fresh `[S]`
+    local/discarded call result), brought in by the rebase.
+  - Round-3 probes (interpreter mode): q1 `f0=1 f1=1 f2=1 apply=1 loop s=22
+    ifblock h1=1 map=[2, 3] filter=[1]`; p1 `nestedfn=11 top=9000`; q5
+    `1231` (call-site, as pinned). All round-2 probes unchanged.
+  - Perf, 3 interleaved runs, CPU ms, lazyjit / enumblock7:
+    - group of 2: 7078 / 7141, 7219 / 6672, 7172 / 7094. Means 7156 / 6969
+      (0.97x).
+    - group of 18: 9016 / 6750, 8984 / 6672, 9062 / 7062. Means 9021 / 6828
+      (0.76x).
+    - p7: 39281 / 39266, 42375 / 40359, 40438 / 40641. Means 40698 / 40089
+      (-1.5%; pair deltas -15, -2016, +203: within noise).
+      `mir_hash=483848787` on all six.
+
+#### Round-4 review fixes (2026-12-05, same branch)
+
+- `it` bodies: `exec_block_closure_into` had no pre-scan, so a nested `fn`
+  declared before a block enum could not see it (the enumblock7 seed gives
+  `captured=90001`). It now binds the block's enums before running the body,
+  as `exec_block` does. Test `it_block_nested_fn_declared_before_the_enum_sees_it`
+  (want 11).
+- Bind once: `bind_block_enum_statics` returns early when the table already
+  holds this declaration (same span), so the pre-scan and the statement no
+  longer each clone the table. Unit test
+  `rebinding_the_same_declaration_keeps_the_table` (`Arc::ptr_eq`).
+- `capture_block_enum_shadows` skips enums that have no statics.
+- The doc comment of `recursing_declaration_does_not_grow_the_table` is back
+  on that test.
+- Early `Opt.X` variant use before the declaration stays half-hoisted; filed
+  as `block_enum_use_before_declaration_half_hoisted_2026-12-05` (P3, proposes
+  making use-before-declaration an error) rather than hoisting variants.
+- Seed `C:/dev/keep/seeds/simple-local-20261205-enumblock8.exe` (bootstrap
+  profile, built at `8654b160c71`, sha256 prefix `59468157d1597bb1`). The first
+  run was stopped by the host for low memory after the seed build; the rerun
+  completed.
+  - Suites: block scope 22/22, flattened lane 20/20, lib filter 61/61.
+  - r4 probe `it_hoist`: `captured=11`.
+  - Perf, 1 round, CPU ms, lazyjit / enumblock8: group of 2 10625 / 9000
+    (0.85x); p7 60125 / 59391 (-1.2%; wall 81603 / 84088, host loaded).
+
+#### Round-5 review fixes (2026-12-05, same branch)
+
+- A value-position `match` arm ran its statements on a cloned env with no
+  scope-shadow capture, so its block enum reached the enclosing scope through
+  the dirty write-back (`interpreter/expr/control.rs`). The arm now captures
+  and restores its block-scope shadows, as the statement form does. Probe on
+  enumblock8: `arm=22` (want 21). Tests
+  `match_arm_enum_does_not_replace_the_enclosing_same_named_enum`,
+  `match_arm_enum_ends_with_the_arm`. The other expression-bodied blocks were
+  checked: the if-expression `DoBlock` branch and `unsafe` blocks run through
+  `exec_block_fn` (scoped), lambda bodies run in their own frame, and an `it`
+  body's writes are dropped (`clear_dirty`) before the after-hook write-back.
+- An inner block enum without statics now removes an outer same-named group
+  from the table for the block, so its `Opt.make()` no longer runs the outer
+  static (enumblock8 `hide=1`, now an unknown-method error). Tests
+  `inner_enum_without_statics_hides_the_outer_statics`,
+  `outer_enum_statics_come_back_after_an_inner_enum_without_statics`.
+- `recursing_declaration_does_not_grow_the_table` alternates two declarations
+  of `Opt`, so every activation rebuilds the table (asserted).
+- `macro/expansion.rs` calls `is_enum_static`.
+- Bug row `block_enum_use_before_declaration_half_hoisted_2026-12-05`: `file`
+  now points at `block_exec.rs`, `reproducible_by` is NONE with the
+  reproducer in its description; resealed.
+- Seed `C:/dev/keep/seeds/simple-local-20261205-enumblock9.exe` (built at
+  `b35d62fbe2a`, sha256 prefix `2e9f98e85738a55c`). Block scope 26/26,
+  flattened lane 20/20, lib filter 62/62, `it_hoist` `captured=11`.
+  Perf, 1 round, CPU ms, lazyjit / enumblock9: group of 2 11000 / 9891
+  (0.90x); p7 56438 / 52109 (-7.7%, host load varied), `mir_hash=483848787`
+  on both.

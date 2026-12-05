@@ -414,6 +414,13 @@ pub(super) fn exec_block_closure_into(
     }
 
     let mut local_env = out_env;
+    // A block's enums are bound before its first statement runs, as in
+    // `exec_block`, so a nested `fn` declared earlier sees them.
+    for node in nodes {
+        if let Node::Enum(e) = node {
+            crate::interpreter::bind_block_enum_statics(e, local_env);
+        }
+    }
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();
@@ -1109,6 +1116,8 @@ pub(super) fn exec_block_closure_into(
                 BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
                 // Also register in GLOBAL_ENUMS for cross-function enum visibility
                 GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+                // Statics as lexical locals of this block (never the module-wide table).
+                crate::interpreter::bind_block_enum_statics(e, local_env);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {
@@ -2009,6 +2018,8 @@ fn exec_block_closure_mut_inner(
                 BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
                 // Also register in GLOBAL_ENUMS for cross-function enum visibility
                 GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+                // Statics as lexical locals of this block (never the module-wide table).
+                crate::interpreter::bind_block_enum_statics(e, local_env);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {

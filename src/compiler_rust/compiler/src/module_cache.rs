@@ -620,6 +620,7 @@ pub fn clear_module_cache() {
     CLASS_NAME_OWNERS.with(|t| t.borrow_mut().clear());
     ENUM_NAME_OWNERS.with(|t| t.borrow_mut().clear());
     SHARED_ENUM_STATICS.with(|names| names.borrow_mut().clear());
+    FLATTEN_OWNER_ENUMS.with(|t| t.borrow_mut().clear());
     FLATTEN_OWNER_CLASSES.with(|t| t.borrow_mut().clear());
     MODULE_FUNCTIONS_CACHE.with(|cache| cache.borrow_mut().clear());
     MODULE_ENUMS_CACHE.with(|cache| cache.borrow_mut().clear());
@@ -680,6 +681,7 @@ pub fn clear_module_cache_selective() {
     // look shared -- and therefore ambiguous -- for the next one.
     FLATTEN_OWNER_CLASSES.with(|t| t.borrow_mut().retain(|owner, _| is_stdlib(Path::new(&**owner))));
     retain_class_owners(|owner| is_stdlib(Path::new(owner)));
+    retain_enum_owners(|owner| is_stdlib(Path::new(owner)));
     MODULE_FUNCTIONS_CACHE.with(|cache| cache.borrow_mut().retain(|k, _| is_stdlib(k)));
     MODULE_ENUMS_CACHE.with(|cache| cache.borrow_mut().retain(|k, _| is_stdlib(k)));
     MODULE_GLOBALS.with(|cache| cache.borrow_mut().clear());
@@ -2056,6 +2058,26 @@ pub fn record_entry_owner_class(class_def: &Arc<ClassDef>) {
     record_owner_class(Arc::from(ENTRY_OWNER), class_def);
 }
 
+/// Record an enum the entry/root script declares (no flattened owner
+/// attribute) under [`ENTRY_OWNER`], the owner the enum census records it
+/// under, so `owner_module_enum` answers it at top level. A tagged enum is
+/// recorded by [`record_flattened_owner_enum`].
+pub fn record_entry_owner_enum(enum_def: &Arc<EnumDef>) {
+    let tagged = enum_def
+        .attributes
+        .iter()
+        .any(|a| a.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX));
+    if tagged {
+        return;
+    }
+    FLATTEN_OWNER_ENUMS.with(|t| {
+        t.borrow_mut()
+            .entry(Arc::from(ENTRY_OWNER))
+            .or_default()
+            .insert(enum_def.name.clone(), Arc::clone(enum_def));
+    });
+}
+
 /// Forget the entry script's recorded classes (a new entry is about to be
 /// evaluated in this process, e.g. the next spec file).
 pub fn clear_entry_owner_classes() {
@@ -2065,12 +2087,29 @@ pub fn clear_entry_owner_classes() {
     });
     retain_class_owners(|owner| owner != ENTRY_OWNER);
     // The entry's enums too: the next entry records its own.
+    retain_enum_owners(|owner| owner != ENTRY_OWNER);
+}
+
+/// Drop every enum owner for which `keep` is false, with its owner-keyed enum
+/// table, then every shared static name whose type no longer has two
+/// declarers (two enums, or an enum and a class). Run after
+/// `retain_class_owners` with the same predicate.
+fn retain_enum_owners(keep: impl Fn(&str) -> bool) {
     ENUM_NAME_OWNERS.with(|t| {
         let mut t = t.borrow_mut();
         for owners in t.values_mut() {
-            owners.retain(|o| **o != *ENTRY_OWNER);
+            owners.retain(|o| keep(o));
         }
         t.retain(|_, owners| !owners.is_empty());
+    });
+    FLATTEN_OWNER_ENUMS.with(|t| t.borrow_mut().retain(|owner, _| keep(owner)));
+    SHARED_ENUM_STATICS.with(|names| {
+        names.borrow_mut().retain(|name| {
+            name.match_indices("__").any(|(at, _)| {
+                let ty = &name[..at];
+                enum_name_is_shared(ty) || (enum_name_declared(ty) && CLASS_NAME_OWNERS.with(|c| c.borrow().contains_key(ty)))
+            })
+        })
     });
 }
 
@@ -2675,6 +2714,35 @@ mod class_collision_tests {
         assert!(enum_name_owned_elsewhere("CensusColor", "/census/class.spl"));
         clear_module_cache();
         assert!(!enum_name_owned_elsewhere("CensusColor", "/census/class.spl"));
+    }
+
+    #[test]
+    fn selective_clear_drops_non_stdlib_enum_owner_state() {
+        clear_module_cache();
+        note_enum_owner("SelOpt", "/sel/a.spl");
+        note_enum_owner("SelOpt", "/sel/b.spl");
+        note_shared_enum_static("SelOpt__make".to_string());
+        note_enum_owner("SelLib", "/r/src/lib/x.spl");
+        note_enum_owner("SelLib", "/r/src/lib/y.spl");
+        note_shared_enum_static("SelLib__make".to_string());
+        clear_module_cache_selective();
+        assert!(!enum_name_declared("SelOpt"));
+        assert!(!is_shared_enum_static("SelOpt__make"));
+        assert!(enum_name_is_shared("SelLib"));
+        assert!(is_shared_enum_static("SelLib__make"));
+        clear_module_cache();
+    }
+
+    #[test]
+    fn entry_clear_drops_shared_statics_the_entry_made_shared() {
+        clear_module_cache();
+        note_enum_owner("EntOpt", "/ent/a.spl");
+        note_enum_owner("EntOpt", ENTRY_OWNER);
+        note_shared_enum_static("EntOpt__make".to_string());
+        clear_entry_owner_classes();
+        assert!(enum_declared_by("EntOpt", "/ent/a.spl"));
+        assert!(!is_shared_enum_static("EntOpt__make"));
+        clear_module_cache();
     }
 
     #[test]

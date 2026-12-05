@@ -14,6 +14,37 @@ use super::super::{
     MODULE_GLOBALS,
 };
 
+/// `Name.Variant` for an enum `Name` reached through a flat `Name` that is a
+/// class constructor whose class declares no member `variant`. Scopes, in
+/// order: the enum the calling module sees, the module-local `enums`,
+/// `BLOCK_SCOPED_ENUMS`, then the cross-module `GLOBAL_ENUMS` registry.
+/// `None` when no such enum declares `variant`.
+fn enum_variant_of_name(name: &str, variant: &str, enums: &Enums) -> Option<Value> {
+    let enum_def = crate::interpreter::owner_module_enum(name)
+        .or_else(|| enums.get(name).cloned())
+        .or_else(|| BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(name).cloned()))
+        .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(name).cloned()))?;
+    enum_variant_value(&enum_def, name, variant)
+}
+
+/// The value `Name.variant` denotes for `enum_def`: the unit variant, or the
+/// constructor of a payload variant. `None` when it declares no `variant`.
+fn enum_variant_value(enum_def: &simple_parser::ast::EnumDef, name: &str, variant: &str) -> Option<Value> {
+    let declared = enum_def.variants.iter().find(|v| v.name == variant)?;
+    if declared.fields.as_ref().is_some_and(|f| !f.is_empty()) {
+        Some(Value::EnumVariantConstructor {
+            enum_name: name.to_owned(),
+            variant_name: variant.to_owned(),
+        })
+    } else {
+        Some(Value::Enum {
+            enum_name: name.to_owned(),
+            variant: variant.to_owned(),
+            payload: None,
+        })
+    }
+}
+
 /// The variable at the root of a receiver chain: `g` for `g`, `g.a`, `g[i]`,
 /// `g.a[i].b`. Method calls on any of those shapes read and write back `g`.
 pub(crate) fn receiver_root_identifier(receiver: &Expr) -> Option<&str> {
@@ -1066,27 +1097,8 @@ pub(super) fn eval_call_expr(
                         //   1. module-local `enums` (direct import)
                         //   2. `BLOCK_SCOPED_ENUMS` (block-local definitions)
                         //   3. `GLOBAL_ENUMS` (cross-module enum registry)
-                        {
-                            let enum_def = crate::interpreter::owner_module_enum(class_name).or_else(|| enums.get(class_name).cloned())
-                                .or_else(|| BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(class_name).cloned()))
-                                .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(class_name).cloned()));
-                            if let Some(enum_def) = enum_def {
-                                if let Some(variant) = enum_def.variants.iter().find(|v| v.name == *field) {
-                                    let has_fields = variant.fields.as_ref().is_some_and(|f| !f.is_empty());
-                                    if !has_fields {
-                                        return Ok(Some(Value::Enum {
-                                            enum_name: class_name.clone(),
-                                            variant: field.clone(),
-                                            payload: None,
-                                        }));
-                                    } else {
-                                        return Ok(Some(Value::EnumVariantConstructor {
-                                            enum_name: class_name.clone(),
-                                            variant_name: field.clone(),
-                                        }));
-                                    }
-                                }
-                            }
+                        if let Some(variant) = enum_variant_of_name(class_name, field, enums) {
+                            return Ok(Some(variant));
                         }
                         {
                             // E1013 - Unknown Method (static method on class)
@@ -1121,6 +1133,25 @@ pub(super) fn eval_call_expr(
                             ))
                         }
                     } else {
+                        // No class in scope: the flat `Name` is another module's
+                        // class while the caller sees an enum `Name`
+                        // (`resolve_class_in_scope` answers `None` for exactly
+                        // that), so `Name.Variant` is that enum's variant. Only the
+                        // enum the caller sees answers: a bare-name registry hit
+                        // could be any module's enum. A name it does not declare is
+                        // an unknown variant of that enum; no such enum is E1014.
+                        if let Some(scoped) = crate::interpreter::owner_module_enum(class_name) {
+                            if let Some(variant) = enum_variant_value(&scoped, class_name, field) {
+                                return Ok(Some(variant));
+                            }
+                            let ctx = ErrorContext::new()
+                                .with_code(codes::METHOD_NOT_FOUND)
+                                .with_help("check that this variant or method is defined on this enum");
+                            return Err(CompileError::semantic_with_context(
+                                format!("unknown variant or method '{}' on enum {}", field, class_name),
+                                ctx,
+                            ));
+                        }
                         // E1014 - Unknown Class
                         let available_classes: Vec<&str> = classes.keys().map(|s| s.as_str()).collect();
                         let suggestion = if !available_classes.is_empty() {

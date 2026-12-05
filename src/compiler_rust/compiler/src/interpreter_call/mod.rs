@@ -399,8 +399,21 @@ fn scoped_static_name(class: &str, method: &str, functions: &HashMap<String, Arc
 /// that name through `evaluate_identifier_user_call` scores every overload, as
 /// `Type__m(..)` does. `None` when no such function is registered.
 pub(crate) fn mangled_static_name(type_name: &str, method_name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<String> {
-    let plain = format!("{type_name}__{method_name}");
-    let mangled = if crate::interpreter::enum_name_is_shared(type_name) || crate::interpreter::class_name_is_shared(type_name) {
+    mangled_static_name_from(format!("{type_name}__{method_name}"), type_name, method_name, functions)
+}
+
+/// [`mangled_static_name`] for a caller that already built `plain`
+/// (`<type_name>__<method_name>`).
+pub(crate) fn mangled_static_name_from(
+    plain: String,
+    type_name: &str,
+    method_name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<String> {
+    let mangled = if crate::interpreter::enum_name_is_shared(type_name)
+        || crate::interpreter::class_name_is_shared(type_name)
+        || crate::interpreter::is_shared_enum_static(&plain)
+    {
         scoped_static_name(type_name, method_name, functions).unwrap_or(plain)
     } else {
         plain
@@ -1754,6 +1767,24 @@ pub(crate) fn evaluate_identifier_user_call(
     // A pending `use lazy` of the calling module that binds `name` loads
     // before lookup, so a same-named function cannot answer for it.
     crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
+
+    // `Opt__m(..)` where a block-local enum `Opt` is visible names its static
+    // (`bind_block_enum_statics`), never a module `Opt`.
+    if name.contains("__") {
+        if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
+            let mut frame = crate::interpreter::block_enum_frame(&table);
+            return core::exec_function_with_captured_env(
+                &def,
+                args,
+                env,
+                &mut frame,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            );
+        }
+    }
 
     // `Opt__make(..)` where another module also declares an enum `Opt` and the
     // bare entry belongs to the first one loaded: follow the `Opt` the calling

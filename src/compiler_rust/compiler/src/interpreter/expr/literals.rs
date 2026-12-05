@@ -391,6 +391,22 @@ pub(super) fn eval_literal_expr(
                 }
                 return Ok(Some(val.clone()));
             }
+            // A block-local enum seen from one of its statics' frames, which
+            // carry only the block-enum table.
+            if crate::interpreter::block_enum_visible(env, name) {
+                return Ok(Some(Value::EnumType {
+                    enum_name: name.clone(),
+                }));
+            }
+            // `Opt__m` of a visible block-local enum `Opt`, as a value: it closes
+            // over the block-enum table only, as its calls do.
+            if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
+                return Ok(Some(Value::Function {
+                    name: name.clone(),
+                    def,
+                    captured_env: Arc::new(crate::interpreter::block_enum_frame(&table)),
+                }));
+            }
             // Then check functions for top-level function definitions
             // Return as Value::Function for first-class function usage
             if let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(name, functions) {
