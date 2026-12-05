@@ -82,6 +82,18 @@ fn p_returned(n: i64) -> text:
         i = i + 1
     t
 
+# The pushed piece is a heap string the caller keeps: freeing it instead of
+# the boxed copy would show up as wrong bytes after churn.
+fn p_kept_piece(n: i64) -> text:
+    var t = ""
+    var i = 0
+    while i < n:
+        val piece = i.to_text() + "é"
+        g_rows.push(piece)
+        t = t + piece
+        i = i + 1
+    t
+
 # Live strings left by `calls` calls of `which` with `n` pushes each.
 fn leak_of(which: i64, n: i64, calls: i64) -> i64:
     val before = live_strings()
@@ -160,7 +172,7 @@ describe "seed JIT frees the boxed piece of a string-builder push":
         expect(p_literal(40)).to_equal(40)
 
     it "fresh pieces: live strings do not grow with the push count":
-        step("Verify: the fresh piece and its boxed copy are both released")
+        step("Verify: no string per push is left behind for a fresh piece")
         val short = leak_of(1, 10, 200)
         val long = leak_of(1, 40, 200)
         expect(long - short <= 20).to_equal(true)
@@ -190,6 +202,28 @@ describe "seed JIT frees the boxed piece of a string-builder push":
             if built[j] != repeat_e(j % 7 + 2):
                 bad = bad + 1
             j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: a pushed heap piece the caller keeps is not freed":
+        step("Verify: every kept piece and the built text keep their bytes")
+        g_rows = []
+        var built: [text] = []
+        var i = 0
+        while i < 50:
+            built.push(p_kept_piece(12))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 600:
+            if g_rows[j] != (j % 12).to_text() + "é":
+                bad = bad + 1
+            j = j + 1
+        var k = 0
+        while k < 50:
+            if built[k] != "0é1é2é3é4é5é6é7é8é9é10é11é":
+                bad = bad + 1
+            k = k + 1
         expect(bad).to_equal(0)
 
     it "negative: the old value is aliased before the loop":
