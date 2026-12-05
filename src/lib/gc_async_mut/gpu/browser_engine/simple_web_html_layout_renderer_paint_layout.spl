@@ -793,7 +793,7 @@ fn _html_draw_ir_visible(
         return false
     if styles[i].visibility_hidden:
         return false
-    if html_text_paint_fully_transparent(nodes[i], styles[i]):
+    if _html_draw_ir_text_paint_invisible(nodes, styles, i):
         return false
     val ancestor_hidden = content_paint_hidden_by_ancestor(nodes, styles, i)
     if ancestor_hidden:
@@ -873,7 +873,7 @@ fn _html_draw_ir_is_node_visible_local(
     val box_h = boxes.bh[i]
     if box_w <= 0 or box_h <= 0:
         return false
-    if html_text_paint_fully_transparent(nd, st):
+    if _html_draw_ir_text_paint_invisible(nodes, styles, i):
         return false
     val def = clip_cache.default_clip
     val clip = if not clip_cache.has_node_clips:
@@ -1378,6 +1378,60 @@ fn _html_draw_ir_k1_snapped_boxes(nodes: [HNode], boxes: LayoutResult) -> Layout
     out.bw = bw
     out
 
+val _HTML_DRAW_IR_NO_CLIP_KEYS: [text] = []
+
+# A #text node that paints nothing: a transparent glyph fill
+# (`-webkit-text-fill-color`, else `color`), no shadow and no
+# `background-clip: text` ancestor whose background its glyphs carry.
+fn _html_draw_ir_text_paint_invisible(nodes: [HNode], styles: [Style], i: i32) -> bool:
+    val st = styles[i]
+    if nodes[i].tag != "#text":
+        return false
+    val fill = if st.text_fill_color_set: st.text_fill_color else: st.fg
+    if (fill >> 24) != 0u32 or st.text_shadow_color != 0u32:
+        return false
+    _html_draw_ir_text_clip_keys(nodes, styles, i).len() == 0
+
+# `text-clip-key` of every `background-clip: text` ancestor of #text node
+# `i`, outermost first: Blink paints each such ancestor's background
+# (BackgroundClip::kText) through the glyphs of all of its descendant text.
+fn _html_draw_ir_text_clip_keys(nodes: [HNode], styles: [Style], i: i32) -> [text]:
+    var inner_first: [text] = []
+    var p = nodes[i].parent
+    # cpu-lane-loop-ok: walks the ancestors of one #text node; bound is its tree depth
+    while p >= 0 and p < nodes.len().to_i64():
+        val pi = p as i32
+        if styles[pi].background_clip == "text":
+            inner_first.push("n{pi}")
+        p = nodes[pi].parent
+    var keys: [text] = []
+    var k = inner_first.len() - 1
+    while k >= 0:
+        keys.push(inner_first[k])
+        k = k - 1
+    keys
+
+# The mask runs of text run `run`, one per clip key: the same glyphs in opaque
+# black (Blink's PaintPhase::kTextClip paints the text black into the
+# DstIn mask layer) tagged with the owner's `text-clip-key`. The engine
+# draws each as A8 coverage and paints the owner's background through it.
+fn _html_draw_ir_text_clip_masks(run: DrawIrCommand, keys: [text], parent_id: text) -> [DrawIrCommand]:
+    var out: [DrawIrCommand] = []
+    if run.kind != "text":
+        return out
+    for key in keys:
+        var props: [DrawIrStyleProp] = []
+        for prop in run.computed_style:
+            props.push(prop)
+        props.push(draw_ir_style_prop("text-clip-key", key))
+        var mask = run
+        mask.component_id = run.component_id + "::clip-" + key
+        mask.color = 0xFF000000u32
+        mask.computed_style = props
+        mask.parent_id = parent_id
+        out.push(mask)
+    out
+
 fn _html_draw_ir_emit_node_commands(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
     width: i32, height: i32, vector_fonts: bool,
@@ -1404,6 +1458,12 @@ fn _html_draw_ir_emit_node_commands(
             nodes, styles, boxes, i, node_clip, vector_fonts
         )
         node_command.parent_id = parent_id
+        # `background-clip: text`: the box paints no background of its own;
+        # the mask runs of its descendant text paint it through their glyphs
+        # (engine2d draw_ir_adv `text-clip-key`).
+        if styles[i].background_clip == "text" and nodes[i].tag != "#text":
+            node_command.computed_style.push(draw_ir_style_prop("text-clip-key", "n{i}"))
+        val text_clip_keys = if nodes[i].tag == "#text": _html_draw_ir_text_clip_keys(nodes, styles, i) else: _HTML_DRAW_IR_NO_CLIP_KEYS
         # Device scale k > 1: a form control's box is its DEVICE height
         # (Chrome 159 at k=4: text input 133, select 139, where 4 x the
         # CSS box is 132 / 140).
@@ -1493,6 +1553,10 @@ fn _html_draw_ir_emit_node_commands(
             pending_outline_owners.push(i)
             out_pending_context = node_contexts[i]
             node_command = _html_draw_ir_without_outline(node_command)
+        # cpu-lane-loop-ok: one mask run per background-clip:text ancestor of this #text run; bound is its ancestor depth
+        for clip_mask in _html_draw_ir_text_clip_masks(node_command, text_clip_keys, parent_id):
+            commands.push(clip_mask)
+            owner_nodes.push(i)
         if nodes[i].tag == "#text" and styles[i].text_shadow_raw != "":
             # cpu-lane-loop-ok: shadow copies of this #text run; bound is its text-shadow layer list
             for shadow_command in _html_draw_ir_text_shadow_commands(nodes[i], styles[i], node_command):
@@ -1537,6 +1601,10 @@ fn _html_draw_ir_emit_node_commands(
                 for extra_line_command in _html_draw_ir_wrap_extra_line_commands(
                     nodes, styles, boxes, i, node_clip, vector_fonts
                 ):
+                    # cpu-lane-loop-ok: one mask run per background-clip:text ancestor of this wrapped line; bound is its ancestor depth
+                    for clip_mask in _html_draw_ir_text_clip_masks(extra_line_command, text_clip_keys, parent_id):
+                        commands.push(clip_mask)
+                        owner_nodes.push(i)
                     if styles[i].text_shadow_raw != "":
                         # cpu-lane-loop-ok: shadow copies of this wrapped line; bound is its text-shadow layer list
                         for shadow_command in _html_draw_ir_text_shadow_commands(nodes[i], styles[i], extra_line_command):
@@ -1613,6 +1681,8 @@ fn _html_draw_ir_emit_node_commands(
                 ):
                     var background = background_command
                     background.parent_id = component_id
+                    if styles[i].background_clip == "text":
+                        background.computed_style.push(draw_ir_style_prop("text-clip-key", "n{i}"))
                     lowered_backgrounds.push(background)
                 else:
                     # A declared pair is atomic: no command survives if either

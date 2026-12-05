@@ -20,6 +20,8 @@ name: Platform-Wide Cross-Compile RC
 # `platform-wide-tools-rc.yml` to build and publish all Simple tool & MCP
 # binaries from the newly published `simple` RC binaries.
 on:
+  schedule:
+    - cron: '30 20 * * *' # 05:30 Asia/Seoul nightly whole-platform RC + Tools/MCP run
   workflow_dispatch:
     inputs:
       commit:
@@ -111,6 +113,8 @@ jobs:
           set -euo pipefail
           if [ -n "$INPUT_COMMIT" ]; then
             TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
+          elif [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && git rev-parse --verify "origin/release/1.0.0^{commit}" >/dev/null 2>&1; then
+            TARGET_COMMIT=$(git rev-parse --verify "origin/release/1.0.0^{commit}")
           else
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
@@ -282,6 +286,11 @@ jobs:
           echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Build fresh host compiler from target commit
         if: inputs.build_host_from_commit != false
+        env:
+          # Pre-26393ba3b19 rc.74 producer aborts the HIR shard pool on intermittent
+          # io-write (~0.3%); disable HIR sharding only for bootstrapping the fresh
+          # host compiler (all downstream cross-compile jobs run the fixed host binary).
+          SIMPLE_HIR_SHARDING: "0"
         run: |
           set -euo pipefail
           sh scripts/release/cross-compile-platform-rc.shs \
@@ -869,6 +878,7 @@ jobs:
       - name: Build and deploy admitted pure-Simple host CLI
         env:
           SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: "1"
+          SIMPLE_BOOTSTRAP_LIVE_TREE: "1"
           BOOTSTRAP_STAGE2_TEST_DELEGATE: "1"
           SIMPLE_MCDC_OFF_WAIVER_REASON: "interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
           SIMPLE_MCDC_OFF_WAIVER_REVIEWER: "ormastes"
@@ -1138,7 +1148,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
           TOOLS_PLATFORMS_CSV: ${{ needs.resolve.outputs.tools_platforms_csv }}
-          DISPATCH_REF: ${{ github.ref_name }}
+          DISPATCH_REF: ${{ github.event_name == 'schedule' && 'release/1.0.0' || github.ref_name }}
         run: |
           set -euo pipefail
           echo "Triggering Platform-Wide Tools & MCP RC for simple RC $TAG (commit $TARGET_COMMIT; platforms=$TOOLS_PLATFORMS_CSV)"

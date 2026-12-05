@@ -100,4 +100,144 @@ fn draw_ir_delta_replay(prev: [DrawIrCommand], delta: DrawIrDeltaResult) -> [Dra
         k = k + 1
     out
 
+val DRAW_IR_STABLE_OP_UPSERT: i64 = 1
+val DRAW_IR_STABLE_OP_REMOVE: i64 = 2
+
+struct DrawIrStableOp:
+    kind: i64
+    component_id: text
+    command: DrawIrCommand
+
+struct DrawIrStableTransaction:
+    from_revision: text
+    to_revision: text
+    target_order: [text]
+    ops: [DrawIrStableOp]
+
+struct DrawIrStableApplyResult:
+    valid: bool
+    reason: text
+    revision: text
+    commands: [DrawIrCommand]
+
+fn draw_ir_stable_upsert(component_id: text, command: DrawIrCommand) -> DrawIrStableOp:
+    DrawIrStableOp(
+        kind: DRAW_IR_STABLE_OP_UPSERT,
+        component_id: component_id,
+        command: command
+    )
+
+fn draw_ir_stable_remove(component_id: text) -> DrawIrStableOp:
+    DrawIrStableOp(
+        kind: DRAW_IR_STABLE_OP_REMOVE,
+        component_id: component_id,
+        command: draw_ir_rect(component_id, 0, 0, 0, 0, 0u32)
+    )
+
+fn draw_ir_stable_transaction(
+    from_revision: text,
+    to_revision: text,
+    target_order: [text],
+    ops: [DrawIrStableOp]
+) -> DrawIrStableTransaction:
+    DrawIrStableTransaction(
+        from_revision: from_revision,
+        to_revision: to_revision,
+        target_order: target_order,
+        ops: ops
+    )
+
+fn _stable_has_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn _stable_find_prev_index(previous: [DrawIrCommand], id: text) -> i64:
+    var i: i64 = 0
+    while i < previous.len():
+        if previous[i].component_id == id:
+            return i
+        i = i + 1
+    -1
+
+fn _stable_find_op_index(ids: [text], id: text) -> i64:
+    var i: i64 = 0
+    while i < ids.len():
+        if ids[i] == id:
+            return i
+        i = i + 1
+    -1
+
+fn _stable_reject(previous: [DrawIrCommand], current_revision: text, reason: text) -> DrawIrStableApplyResult:
+    DrawIrStableApplyResult(
+        valid: false,
+        reason: reason,
+        revision: current_revision,
+        commands: previous
+    )
+
+fn draw_ir_stable_apply(
+    previous: [DrawIrCommand],
+    current_revision: text,
+    transaction: DrawIrStableTransaction
+) -> DrawIrStableApplyResult:
+    if current_revision != transaction.from_revision or transaction.to_revision == "" or transaction.to_revision == current_revision:
+        return _stable_reject(previous, current_revision, "draw-ir-stable-revision-mismatch")
+
+    var seen_targets: [text] = []
+    for tid in transaction.target_order:
+        if tid == "" or _stable_has_text(seen_targets, tid):
+            return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+        seen_targets.push(tid)
+
+    var removed_ids: [text] = []
+    var upserted_ids: [text] = []
+    var upserted_cmds: [DrawIrCommand] = []
+    for op in transaction.ops:
+        if op.component_id == "":
+            return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+        if _stable_has_text(removed_ids, op.component_id) or _stable_has_text(upserted_ids, op.component_id):
+            return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+        if op.kind == DRAW_IR_STABLE_OP_REMOVE:
+            if _stable_has_text(seen_targets, op.component_id):
+                return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+            if _stable_find_prev_index(previous, op.component_id) < 0:
+                return _stable_reject(previous, current_revision, "draw-ir-stable-incomplete-remove-set")
+            removed_ids.push(op.component_id)
+        elif op.kind == DRAW_IR_STABLE_OP_UPSERT:
+            if op.command.component_id != op.component_id or not _stable_has_text(seen_targets, op.component_id):
+                return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+            upserted_ids.push(op.component_id)
+            upserted_cmds.push(op.command)
+        else:
+            return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+
+    for prev_cmd in previous:
+        if prev_cmd.component_id == "":
+            return _stable_reject(previous, current_revision, "draw-ir-stable-invalid-target-identity")
+        if not _stable_has_text(seen_targets, prev_cmd.component_id) and not _stable_has_text(removed_ids, prev_cmd.component_id):
+            return _stable_reject(previous, current_revision, "draw-ir-stable-incomplete-remove-set")
+
+    var next_commands: [DrawIrCommand] = []
+    for tid in transaction.target_order:
+        val u_idx = _stable_find_op_index(upserted_ids, tid)
+        if u_idx >= 0:
+            next_commands.push(upserted_cmds[u_idx])
+        else:
+            val p_idx = _stable_find_prev_index(previous, tid)
+            if p_idx < 0:
+                return _stable_reject(previous, current_revision, "draw-ir-stable-incomplete-remove-set")
+            next_commands.push(previous[p_idx])
+
+    DrawIrStableApplyResult(
+        valid: true,
+        reason: "",
+        revision: transaction.to_revision,
+        commands: next_commands
+    )
+
 export DrawIrDeltaResult, draw_ir_delta_build, draw_ir_delta_replay
+export DrawIrStableOp, DrawIrStableTransaction, DrawIrStableApplyResult
+export draw_ir_stable_upsert, draw_ir_stable_remove
+export draw_ir_stable_transaction, draw_ir_stable_apply

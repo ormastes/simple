@@ -191,10 +191,11 @@ python3 - \
   "$ROOT/config/ci_platform_tiers.sdn" \
   "$ROOT/.github/workflows/platform-wide-rc.yml" \
   "$ROOT/.github/workflows/platform-wide-tools-rc.yml" \
-  "$ROOT/.github/workflows/release.yml" <<'PY'
+  "$ROOT/.github/workflows/release.yml" \
+  "$ROOT/.github/workflows/phase-ladder-rung.yml" <<'PY'
 import sys, yaml
 
-tiers_path, rc_path, tools_path, rel_path = sys.argv[1:5]
+tiers_path, rc_path, tools_path, rel_path, rung_path = sys.argv[1:6]
 with open(tiers_path, 'r', encoding='utf-8') as f:
     tiers = yaml.safe_load(f)
 assert tiers.get('schema') == 'simple-ci-platform-tiers/1', 'bad tiers schema'
@@ -207,6 +208,8 @@ assert not (stable & experimental), 'overlap between stable and experimental'
 with open(rc_path, 'r', encoding='utf-8') as f:
     rc = yaml.safe_load(f)
 assert isinstance(rc, dict) and 'jobs' in rc
+rc_on = rc.get('on') or rc.get(True) or {}
+assert 'schedule' in rc_on, 'platform-wide-rc missing nightly schedule trigger'
 assert 'simpleos-build' in rc['jobs'], 'platform-wide-rc missing simpleos-build'
 assert rc['jobs']['simpleos-build'].get('continue-on-error') is True, 'simpleos-build must be experimental (continue-on-error: true)'
 assert 'continue-on-error' in rc['jobs']['cross-build'], 'cross-build missing experimental continue-on-error'
@@ -233,6 +236,12 @@ for ep in ('darwin-x86_64', 'windows-aarch64', 'freebsd-x86'):
 assert 'startsWith(matrix.os' not in str(bb.get('continue-on-error', '')), 'release.yml must not mark darwin-arm64 non-blocking'
 assert rel['jobs']['simpleos-build'].get('continue-on-error') is True, 'release.yml simpleos-build must be experimental'
 assert 'simpleos-build.result' not in str(rel['jobs']['create-release'].get('if', '')), 'release.yml create-release must not block on experimental simpleos-build'
+
+with open(rung_path, 'r', encoding='utf-8') as f:
+    rung = yaml.safe_load(f)
+assert isinstance(rung, dict) and 'jobs' in rung
+assert 'continue-on-error' in rung['jobs']['native'], 'phase-ladder-rung native missing experimental continue-on-error'
+assert rung['jobs']['freebsd'].get('continue-on-error') is True, 'phase-ladder-rung freebsd must be experimental (continue-on-error: true)'
 PY
 grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder.yml" || fail "phase-ladder.yml missing commit checkout pin"
 grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder-rung.yml" || fail "phase-ladder-rung.yml missing commit checkout pin"
@@ -241,5 +250,34 @@ grep -Fq '.peak_kib' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "pla
 grep -Fq 'gh workflow run platform-wide-tools-rc.yml' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing tools RC auto-dispatch"
 grep -Fq 'ref: ${{ needs.resolve.outputs.target_commit }}' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "platform-wide-tools-rc.yml missing target_commit pin"
 grep -Fq -- '--target "$TARGET_COMMIT"' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "platform-wide-tools-rc.yml missing gh release --target pin"
+
+# 11. Verify core-host-slim composition and closure-budget dry-run contracts on both RC scripts
+_dry_cross_main=$(sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --platform linux-x86_64 --compiler /bin/true --out "$TMP/slim-c1" --entry src/app/cli/main.spl --closure-budget 1200 --dry-run)
+printf '%s\n' "$_dry_cross_main" | grep -Fq 'COMPOSITION=core-host-slim' || fail "cross-rc main.spl missing COMPOSITION=core-host-slim"
+printf '%s\n' "$_dry_cross_main" | grep -Fq 'CLOSURE_BUDGET=1200' || fail "cross-rc main.spl missing CLOSURE_BUDGET=1200"
+printf '%s\n' "$_dry_cross_main" | grep -Fq -- '--source src/compositions/core_host_slim' || fail "cross-rc main.spl missing core_host_slim root"
+if printf '%s\n' "$_dry_cross_main" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os'; then
+  fail "cross-rc core-host-slim main.spl must omit --source src/os"
+fi
+_dry_cross_boot=$(sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --platform linux-x86_64 --compiler /bin/true --out "$TMP/slim-c2" --entry src/app/cli/bootstrap_main.spl --dry-run)
+printf '%s\n' "$_dry_cross_boot" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os' || fail "cross-rc bootstrap_main.spl must keep --source src/os"
+_dry_native_main=$(sh "$ROOT/scripts/release/native-platform-rc.shs" --platform darwin-arm64 --compiler /bin/true --out "$TMP/slim-n1" --entry src/app/cli/main.spl --closure-budget 1000 --dry-run)
+printf '%s\n' "$_dry_native_main" | grep -Fq 'COMPOSITION=core-host-slim' || fail "native-rc main.spl missing COMPOSITION=core-host-slim"
+printf '%s\n' "$_dry_native_main" | grep -Fq 'CLOSURE_BUDGET=1000' || fail "native-rc main.spl missing CLOSURE_BUDGET=1000"
+printf '%s\n' "$_dry_native_main" | grep -Fq -- '--source src/compositions/core_host_slim' || fail "native-rc main.spl missing core_host_slim root"
+if printf '%s\n' "$_dry_native_main" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os'; then
+  fail "native-rc core-host-slim main.spl must omit --source src/os"
+fi
+_dry_native_def=$(sh "$ROOT/scripts/release/native-platform-rc.shs" --platform darwin-arm64 --compiler /bin/true --out "$TMP/slim-n2" --composition default --entry src/app/cli/main.spl --dry-run)
+printf '%s\n' "$_dry_native_def" | grep -Fq 'COMPOSITION=default' || fail "native-rc default composition failed"
+printf '%s\n' "$_dry_native_def" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os' || fail "native-rc default composition must keep --source src/os"
+
+# 12. Verify Windows MSVC disables POSIX-only wait4 HIR sharding while keeping MIR sharding,
+#     and host-compiler disables HIR sharding only for the pre-fix rc.74 producer bootstrap.
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-0}"' "$ROOT/scripts/release/native-platform-rc.shs" || fail "native-platform-rc.shs must default Windows MSVC SIMPLE_HIR_SHARDING to 0"
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}"' "$ROOT/scripts/release/native-platform-rc.shs" || fail "native-platform-rc.shs must keep macOS SIMPLE_HIR_SHARDING default 1"
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-0}"' "$ROOT/scripts/release/cross-compile-platform-tools.shs" || fail "cross-compile-platform-tools.shs must default Windows MSVC SIMPLE_HIR_SHARDING to 0"
+grep -Fq 'SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}"' "$ROOT/scripts/release/cross-compile-platform-rc.shs" || fail "cross-compile-platform-rc.shs must forward SIMPLE_HIR_SHARDING with default 1"
+grep -Fq 'SIMPLE_HIR_SHARDING: "0"' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml must set SIMPLE_HIR_SHARDING=0 for host-compiler rc.74 bootstrap"
 
 echo "PASS — platform_wide_rc_test (12 platforms: 5 stable + 7 experimental incl. simpleos-x86_64 + tools/MCP + release.yml tier contracts)"

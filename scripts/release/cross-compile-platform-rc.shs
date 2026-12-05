@@ -39,6 +39,8 @@ Options:
   --source-root <dir>        Repository root (default: script repo root)
   --phase <N>                Phase number to record in PHASE (default: 4)
   --entry <path>             Simple binary entrypoint (default: src/app/cli/bootstrap_main.spl)
+  --composition <mode>       Composition overlay: auto (default: core-host-slim if present) | core-host-slim | default
+  --closure-budget <N>       Max compiled source files for binary (0 = report-only, default: 0)
   --variant <mode>           Binary variant: release (default) | debug | both
   --backends <spec>          Backend dynlibs: auto|all|none|csv (default: auto)
   --skip-bin                 Do not build the simple binary (dynlibs only)
@@ -484,6 +486,8 @@ OUT_DIR=""
 SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
 PHASE="4"
 ENTRY="src/app/cli/bootstrap_main.spl"
+COMPOSITION="${SIMPLE_RC_COMPOSITION:-auto}"
+CLOSURE_BUDGET="${SIMPLE_RC_CLOSURE_BUDGET:-0}"
 VARIANT="release"
 BACKENDS="auto"
 BUILD_BIN=1
@@ -517,6 +521,10 @@ while [ "$#" -gt 0 ]; do
     --phase=*) PHASE=${1#*=}; shift ;;
     --entry) ENTRY=${2:?}; shift 2 ;;
     --entry=*) ENTRY=${1#*=}; shift ;;
+    --composition) COMPOSITION=${2:?}; shift 2 ;;
+    --composition=*) COMPOSITION=${1#*=}; shift ;;
+    --closure-budget) CLOSURE_BUDGET=${2:?}; shift 2 ;;
+    --closure-budget=*) CLOSURE_BUDGET=${1#*=}; shift ;;
     --variant) VARIANT=${2:?}; shift 2 ;;
     --variant=*) VARIANT=${1#*=}; shift ;;
     --backends) BACKENDS=${2:?}; shift 2 ;;
@@ -578,6 +586,55 @@ case "$VARIANT" in
 esac
 resolve_platform "$PLATFORM" || exit $?
 
+case "$COMPOSITION" in
+  auto|core-host-slim|default) ;;
+  *) echo "cross-compile-platform-rc: unsupported --composition '$COMPOSITION' (expected auto|core-host-slim|default)" >&2; exit 2 ;;
+esac
+if [ "$COMPOSITION" = "auto" ]; then
+  if [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    COMPOSITION="core-host-slim"
+  else
+    COMPOSITION="default"
+  fi
+fi
+case "$CLOSURE_BUDGET" in
+  ""|*[!0-9]*) echo "cross-compile-platform-rc: invalid --closure-budget '$CLOSURE_BUDGET'" >&2; exit 2 ;;
+esac
+rc_one_binary_sources() {
+  _obs="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled"
+  if [ "$COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    _obs="$_obs --source src/compositions/core_host_slim"
+  fi
+  _obs="$_obs --source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib"
+  case "$COMPOSITION:$ENTRY" in
+    core-host-slim:*bootstrap_main.spl) _obs="$_obs --source src/os" ;;
+    core-host-slim:*) ;;
+    *) _obs="$_obs --source src/os" ;;
+  esac
+  printf '%s\n' "$_obs"
+}
+measure_rc_closure_files() {
+  _mcf_log=$1
+  _mcf_val=$(sed -n 's/.*phase=source_closure.*total=\([0-9][0-9]*\).*current=complete.*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  [ -n "$_mcf_val" ] || _mcf_val=$(sed -n 's/.*selected_source[=:] *\([0-9][0-9]*\).*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  [ -n "$_mcf_val" ] || _mcf_val=$(sed -n 's/.*phase=load_sources.*total=\([0-9][0-9]*\).*current=complete.*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  [ -n "$_mcf_val" ] || _mcf_val=$(sed -n 's/.*closure progress.*queued=\([0-9][0-9]*\).*/\1/p' "$_mcf_log" 2>/dev/null | tail -n 1)
+  printf '%s\n' "${_mcf_val:-unknown}"
+}
+check_rc_closure_budget() {
+  _ccb_label=$1
+  _ccb_measured=$2
+  _ccb_status="REPORT"
+  if [ "$CLOSURE_BUDGET" -gt 0 ]; then
+    case "$_ccb_measured" in
+      ""|*[!0-9]*) _ccb_status="FAIL" ;;
+      *) if [ "$_ccb_measured" -gt "$CLOSURE_BUDGET" ]; then _ccb_status="FAIL"; else _ccb_status="PASS"; fi ;;
+    esac
+  fi
+  echo "=== [rc-closure:$_ccb_label] composition=$COMPOSITION closure=$_ccb_measured budget=$CLOSURE_BUDGET status=$_ccb_status ==="
+  [ "$_ccb_status" != "FAIL" ]
+}
+ONE_BINARY_SOURCES=$(rc_one_binary_sources)
 BACKENDS_CSV=$(resolve_backends_csv "$BACKENDS")
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "PLATFORM=$T_PLATFORM"
@@ -585,6 +642,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "CLANG_TRIPLE=$T_CLANG_TRIPLE"
   echo "FAMILY=$T_FAMILY"
   echo "VARIANT=$VARIANT"
+  echo "COMPOSITION=$COMPOSITION"
+  echo "CLOSURE_BUDGET=$CLOSURE_BUDGET"
+  echo "ONE_BINARY_SOURCES=$ONE_BINARY_SOURCES"
   if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ]; then
     echo "BIN_ARTIFACT=simple$T_EXE"
   fi
@@ -626,9 +686,11 @@ SOURCE_REV=$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 COMPILER_SHA=$(sha256_of "$COMPILER")
 BIN_STATUS="skipped"
 BIN_SHA="none"
+BIN_CLOSURE_FILES="unknown"
 BIN_PATH="$OUT_DIR/bin/simple$T_EXE"
 DEBUG_BIN_STATUS="skipped"
 DEBUG_BIN_SHA="none"
+DEBUG_BIN_CLOSURE_FILES="unknown"
 DEBUG_BIN_PATH="$OUT_DIR/bin/simple-debug$T_EXE"
 DYNLIB_OK=0
 DYNLIB_FAIL=0
@@ -688,7 +750,7 @@ run_clean_native_build() {
         SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
         SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
         SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
-        SIMPLE_HIR_SHARDING="1" \
+        SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}" \
         SIMPLE_MIR_SHARDING="1" \
         SIMPLE_MIR_SHARD_COUNT="64" \
         SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
@@ -731,7 +793,7 @@ run_clean_native_build() {
         SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
         SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
         SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
-        SIMPLE_HIR_SHARDING="1" \
+        SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}" \
         SIMPLE_MIR_SHARDING="1" \
         SIMPLE_MIR_SHARD_COUNT="64" \
         SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
@@ -767,17 +829,12 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
   elif [ "$BUILD_BIN" -eq 1 ]; then
     echo "=== [cross-rc:$T_PLATFORM] Building simple release binary ($T_TRIPLE) ==="
     _bin_rc=0
+    # shellcheck disable=SC2086
     run_clean_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "cross-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
       --target "$T_TRIPLE" \
       --backend llvm \
       --runtime-bundle core-c-bootstrap \
-      --source src/compositions/kernel_llvm_cranelift \
-      --source src/compositions/cuda_disabled \
-      --source src/compositions/backends_host_only \
-      --source src/compiler \
-      --source src/app \
-      --source src/lib \
-      --source src/os \
+      $ONE_BINARY_SOURCES \
       --entry-closure \
       --mode one-binary \
       --profile=prod --release --strip \
@@ -785,9 +842,12 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
       --cache-dir "$CACHE_DIR/bin" \
       --entry "$ENTRY" \
       -o "$BIN_PATH" || _bin_rc=$?
+    BIN_CLOSURE_FILES=$(measure_rc_closure_files "$OUT_DIR/logs/simple-bin.log")
     if [ "$_bin_rc" -eq 0 ] && [ -s "$BIN_PATH" ]; then
       chmod +x "$BIN_PATH" 2>/dev/null || true
-      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
+      if ! check_rc_closure_budget "$T_PLATFORM-release" "$BIN_CLOSURE_FILES"; then
+        BIN_STATUS="failed_closure_budget"
+      elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
         BIN_STATUS="failed_verify"
       else
         BIN_STATUS="ok"
@@ -847,17 +907,12 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
         --entry "$ENTRY" \
         -o "$DEBUG_BIN_PATH" || _dbin_rc=$?
     else
+      # shellcheck disable=SC2086
       run_clean_native_build "bin-debug" "$OUT_DIR/logs/simple-debug-bin.log" "cross-rc-debug-bin-$T_PLATFORM" "$CACHE_DIR/bin-debug" \
         --target "$T_TRIPLE" \
         --backend llvm \
         --runtime-bundle core-c-bootstrap \
-        --source src/compositions/kernel_llvm_cranelift \
-        --source src/compositions/cuda_disabled \
-        --source src/compositions/backends_host_only \
-        --source src/compiler \
-        --source src/app \
-        --source src/lib \
-        --source src/os \
+        $ONE_BINARY_SOURCES \
         --entry-closure \
         --mode one-binary \
         --profile=dev \
@@ -866,9 +921,12 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
         --entry "$ENTRY" \
         -o "$DEBUG_BIN_PATH" || _dbin_rc=$?
     fi
+    DEBUG_BIN_CLOSURE_FILES=$(measure_rc_closure_files "$OUT_DIR/logs/simple-debug-bin.log")
     if [ "$_dbin_rc" -eq 0 ] && [ -s "$DEBUG_BIN_PATH" ]; then
       chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
-      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
+      if ! check_rc_closure_budget "$T_PLATFORM-debug" "$DEBUG_BIN_CLOSURE_FILES"; then
+        DEBUG_BIN_STATUS="failed_closure_budget"
+      elif [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
         DEBUG_BIN_STATUS="failed_verify"
       else
         DEBUG_BIN_STATUS="ok"
@@ -969,15 +1027,19 @@ fi
   echo "target_triple: $T_TRIPLE"
   echo "phase: $PHASE"
   echo "variant: $VARIANT"
+  echo "composition: $COMPOSITION"
+  echo "closure_budget: $CLOSURE_BUDGET"
   echo "host_platform: $(host_linux_platform)"
   echo "compiler_sha256: $COMPILER_SHA"
   echo "overall_status: $OVERALL_STATUS"
   echo "bin_status: $BIN_STATUS"
   echo "bin_artifact: simple$T_EXE"
   echo "bin_sha256: $BIN_SHA"
+  echo "bin_closure_files: $BIN_CLOSURE_FILES"
   echo "debug_bin_status: $DEBUG_BIN_STATUS"
   echo "debug_bin_artifact: simple-debug$T_EXE"
   echo "debug_bin_sha256: $DEBUG_BIN_SHA"
+  echo "debug_bin_closure_files: $DEBUG_BIN_CLOSURE_FILES"
   echo "dynlib_ok_count: $DYNLIB_OK"
   echo "dynlib_fail_count: $DYNLIB_FAIL"
   echo "dynlib_total_count: $DYNLIB_TOTAL"

@@ -6,7 +6,7 @@
 
 use common.ui.widget.{UIState, UIEvent, WidgetNode, get_widget_record}
 use nogc_sync_mut.ui.session.{UISession}
-use common.ui.access.{UiAccessSnapshot, UiAccessNode, UiAccessSurface, ui_access_snapshot_from_state, ui_access_snapshot_to_json, ui_access_surface_to_json, ui_access_events_to_json, ui_access_surface_id_from_canonical, ui_access_widget_id_from_canonical, ui_access_find_node, ui_access_find_nodes_filtered, ui_access_node_value, ui_access_node_action_name, ui_access_snapshot_to_text, ui_access_supports_value, access_validate_snapshot_action}
+use common.ui.access.{UiAccessSnapshot, UiAccessNode, UiAccessSurface, ui_access_snapshot_from_state, ui_access_snapshot_to_json, ui_access_surface_to_json, ui_access_surface_scope_to_json, ui_access_events_to_json, ui_access_surface_id_from_canonical, ui_access_widget_id_from_canonical, ui_access_find_node, ui_access_find_nodes_filtered, ui_access_node_value, ui_access_node_action_name, ui_access_snapshot_to_text, ui_access_supports_value, access_validate_snapshot_action}
 use common.ui.access_source.{ui_access_snapshot_envelope_to_json}
 use common.ui.access_adapter.{ui_access_default_adapter_registry}
 use common.ui.access_vision.{ui_access_vision_capture_to_json}
@@ -27,7 +27,7 @@ use common.ui.draw_ir_sdn.{draw_ir_to_sdn}
 use common.ui.draw_ir_sdn.{sdn_to_draw_ir}
 use common.ui.draw_ir_diff.{draw_ir_diff_compositions, draw_ir_diff_report_to_json}
 use os.services.llm.ui_access_resolver.{ui_access_resolve_adapter, ui_access_resolve_visual_probe}
-use app.ui.test_api.json.{element_to_json, elements_to_json, extract_json_field, escape_json, state_to_json}
+use app.ui.test_api.json.{element_to_json, elements_to_json, extract_json_field, extract_json_int_text, escape_json, state_to_json}
 use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 
 val PROTOCOL_VERSION = 1
@@ -256,7 +256,7 @@ fn _handle_ui_act(body: text, inject_action: fn(UIEvent) -> UiTestActionResult, 
     val action = extract_json_field(body, "action")
     val value = extract_json_field(body, "value")
     var request_id = extract_json_field(body, "request_id")
-    val expected_revision_text = extract_json_field(body, "expected_revision")
+    val expected_revision_text = extract_json_int_text(body, "expected_revision")
     val widget_id = ui_access_widget_id_from_canonical(canonical_id)
     if action == "":
         return (400, "application/json", "{\"error\":\"missing_field\",\"message\":\"Missing required field: action\"}")
@@ -276,13 +276,18 @@ fn _handle_ui_act(body: text, inject_action: fn(UIEvent) -> UiTestActionResult, 
         if request_id == "":
             request_id = "ui-act-" + (current_snapshot.snapshot_revision + 1).to_text()
         session.record_access_correlation(resolved_surface_id, widget_id, request_id, "request", action)
-        val expected_revision = expected_revision_text.to_int() ?? 0
-        if expected_revision_text != "" and (expected_revision == nil or expected_revision < 0):
-            session.record_access_correlation(resolved_surface_id, widget_id, request_id, "result", "invalid_argument")
-            return (400, "application/json", "{\"error\":\"invalid_field\",\"message\":\"expected_revision must be a non-negative integer\",\"request_id\":\"{escape_json(request_id)}\"}")
-        if expected_revision != nil and expected_revision != current_snapshot.snapshot_revision:
-            session.record_access_correlation(resolved_surface_id, widget_id, request_id, "result", "stale_target")
-            return (409, "application/json", "{\"error\":\"stale_target\",\"message\":\"UI snapshot revision changed; inspect the target again\",\"expected_revision\":{expected_revision_text},\"actual_revision\":{current_snapshot.snapshot_revision},\"request_id\":\"{escape_json(request_id)}\"}")
+        if expected_revision_text != "":
+            val expected_revision_opt = expected_revision_text.to_int()
+            if expected_revision_opt == nil:
+                session.record_access_correlation(resolved_surface_id, widget_id, request_id, "result", "invalid_argument")
+                return (400, "application/json", "{\"error\":\"invalid_field\",\"message\":\"expected_revision must be a non-negative integer\",\"request_id\":\"{escape_json(request_id)}\"}")
+            val expected_revision = expected_revision_opt.unwrap()
+            if expected_revision < 0:
+                session.record_access_correlation(resolved_surface_id, widget_id, request_id, "result", "invalid_argument")
+                return (400, "application/json", "{\"error\":\"invalid_field\",\"message\":\"expected_revision must be a non-negative integer\",\"request_id\":\"{escape_json(request_id)}\"}")
+            if expected_revision != current_snapshot.snapshot_revision:
+                session.record_access_correlation(resolved_surface_id, widget_id, request_id, "result", "stale_target")
+                return (409, "application/json", "{\"error\":\"stale_target\",\"message\":\"UI snapshot revision changed; inspect the target again\",\"expected_revision\":{expected_revision_text},\"actual_revision\":{current_snapshot.snapshot_revision},\"request_id\":\"{escape_json(request_id)}\"}")
         match access_validate_snapshot_action(current_snapshot, canonical_id, action):
             Ok(_):
                 extract_json_field(body, "action")
@@ -564,7 +569,7 @@ fn _handle_ui_surface(surface_id: text, state: UIState, session: UISession?) -> 
     val surface = _find_surface(snapshot, surface_id)
     if surface.is_none():
         return (404, "application/json", "{\"error\":\"element_not_found\",\"message\":\"Surface not found: {surface_id}\"}")
-    val json = ui_access_surface_to_json(surface)
+    val json = ui_access_surface_scope_to_json(snapshot, surface_id)
     return (200, "application/json", json)
 
 fn _handle_ui_history(surface_id: text, count_str: text, session: UISession?) -> (i32, text, text):

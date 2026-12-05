@@ -1,0 +1,59 @@
+#!/bin/sh
+# Sourced library. Defines identical_merge_admission only; sourcing runs
+# nothing, installs no trap in the caller, and never exits the caller (the
+# function body is a subshell). Used by the range gates that would otherwise
+# refuse or mis-scan a tree-identical sync merge (main -> release/<x.y> before a
+# promotion): check-private-import-baseline.shs (0-file range) and
+# check-no-stale-snapshot-rewind.shs (main's interior commits via parent 2).
+#
+# identical_merge_admission ROOT NEW: admitted ONLY when NEW is a merge commit
+# whose tree is byte-identical to its FIRST parent, and EVERY parent is
+# published on the LIVE remote (git ls-remote, never a local tracking ref) as,
+# or as an ancestor of, `main` or a versioned `release/<x.y>`. Such a push
+# (e.g. syncing main into a release line whose content already carries main)
+# adds no content to the line it lands on. First parent only: a merge whose
+# tree equals parent 2 (e.g. `commit-tree main^{tree} -p rel -p main`) drops
+# everything only parent 1 carried -- a stale-snapshot rewind -- and is refused.
+# Prints the admitting condition and returns 0; returns non-zero, printing
+# nothing, for every other case, so the caller keeps its fail-closed verdict.
+# Remote: MUST_CHECK_PUSH_REMOTE (set by the push dispatcher), else origin.
+identical_merge_admission() (
+    iroot=$1; inew=$2; iremote=${MUST_CHECK_PUSH_REMOTE:-origin}
+    ntree=$(git -C "$iroot" rev-parse --verify --quiet "$inew^{tree}") || exit 1
+    iparents=$(git -C "$iroot" rev-list --parents -n 1 "$inew^{commit}" 2>/dev/null) || exit 1
+    set -- $iparents; shift
+    [ $# -ge 2 ] || exit 1
+    irefs=$(mktemp) || exit 1
+    trap 'rm -f "$irefs"' EXIT
+    trap 'rm -f "$irefs"; exit 1' INT TERM HUP
+    if command -v timeout >/dev/null 2>&1; then itimeout="timeout 60"; else itimeout=; fi
+    GIT_TERMINAL_PROMPT=0 $itimeout git -C "$iroot" ls-remote "$iremote" refs/heads/main 'refs/heads/release/*' > "$irefs" 2>/dev/null || exit 1
+    # published P: prints the admitting live ref of P (tip or ancestor of
+    # main / release/<x.y>); non-zero when none admits it.
+    published() {
+        while read -r tsha tref; do
+            case $tref in
+                refs/heads/main) ;;
+                refs/heads/release/*)
+                    tver=${tref#refs/heads/release/}
+                    case $tver in *.*) ;; *) continue ;; esac
+                    case $tver in .*|*.|*..*|*[!0-9.]*) continue ;; esac ;;
+                *) continue ;;
+            esac
+            if [ "$tsha" = "$1" ] || GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$tsha" 2>/dev/null; then
+                echo "$tref ($tsha)"; return 0
+            fi
+        done < "$irefs"
+        return 1
+    }
+    # The tree must equal parent 1; EVERY parent must be published: an
+    # unpublished extra parent would smuggle unreviewed history in behind the
+    # identical tree.
+    [ "$(git -C "$iroot" rev-parse --verify --quiet "$1^{tree}")" = "$ntree" ] || exit 1
+    ifirst=$1; iref=
+    for ip in "$@"; do
+        ipub=$(published "$ip") || exit 1
+        [ "$ip" != "$ifirst" ] || [ -n "$iref" ] || iref=$ipub
+    done
+    echo "tree-identical merge: $inew tree == first parent $ifirst, published on $iremote $iref; all $# parents published (live ls-remote)"
+)

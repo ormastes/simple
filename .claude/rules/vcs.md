@@ -296,15 +296,17 @@ check then judges main's own tip against the release tip (113 "removed" `rt_*`
 symbols and 17 "rewinds" on #14368), not the merge result.
 
 The gate now admits a 0-file range **fail closed**, on one verified condition:
-the pushed tip is a merge commit whose tree is byte-identical to one of its
-parents, and **every** parent is the tip of, or an ancestor of, `main` or a
+the pushed tip is a merge commit whose tree is byte-identical to its **first**
+parent, and **every** parent is the tip of, or an ancestor of, `main` or a
 versioned `release/<x.y>` on the **live** remote (`git ls-remote` of
 `MUST_CHECK_PUSH_REMOTE`, else `origin`; never a local tracking ref). Requiring
 every parent, not only the identical one, stops a `-s ours` merge from
-smuggling unpublished history in behind an identical tree:
+smuggling unpublished history in behind an identical tree. First parent only:
+a merge whose tree equals parent 2 (`commit-tree main^{tree} -p rel -p main`)
+drops what only the release line carried -- a stale-snapshot rewind:
 
 ```
-PASS - tree-identical merge: <new> tree == parent <p>, published on origin refs/heads/release/1.0.0 (<tip>); all 2 parents published (live ls-remote); 0 files changed, range checks do not apply
+PASS - tree-identical merge: <new> tree == first parent <p>, published on origin refs/heads/release/1.0.0 (<tip>); all 2 parents published (live ls-remote); 0 files changed, range checks do not apply
 ```
 
 Every other 0-file range stays `ERROR` (exit 2): an empty non-merge commit, a
@@ -314,6 +316,17 @@ local `refs/remotes/...` ref. `--selftest` pins these cases (the positive one
 through an ancestor of `release/9.9` plus `main`'s tip). Push the sync merge on
 a `work/<topic>` branch with upstream `release/<x.y>`, as any other
 release-line PR.
+
+The same predicate (shared: `scripts/check/lib/tree-identical-merge-admission.shs`)
+also admits such a tip in `check-no-stale-snapshot-rewind.shs`, which otherwise
+scans main's interior commits arriving through parent 2 (#14421 failed on 17
+"rewinds" in `e4ce64e689f`), for two-dot ranges only (a three-dot range's left
+side is never checked). Every commit below an admitted tip is already
+published history and the tip adds no content, so nothing can be rewound:
+`PASS — 0 commit(s) checked: tree-identical merge: ...`. Any other range is
+scanned as before. Note the required CI job runs the **base's**
+`scripts/check` (`run-trusted-base-gate.shs`), so a gate fix only takes effect
+on PRs opened after it lands on the base.
 
 ## Pre-push guards
 

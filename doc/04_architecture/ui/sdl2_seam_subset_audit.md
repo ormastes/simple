@@ -25,7 +25,7 @@ this measurement. The compositor's actual extras problem is different from
 what was predicted: roughly half of `hosted_backend_sdl2.spl`'s SDL2 externs
 (7 of 14) and half of `hosted_input_sdl2.spl`'s (3 of 6, matching lane A4's
 independent finding) are **dangling** — they name functions that do not exist
-anywhere in the registered 66-entry-point surface — rather than legitimate
+anywhere in the registered 65-entry-point surface — rather than legitimate
 extras. See "Dangling externs" below.
 
 ## Method
@@ -38,10 +38,10 @@ cross-checked against the interpreter dispatch table in
 ```
 /usr/bin/grep -E "^[A-Za-z].*rt_sdl2_[A-Za-z0-9_]+\(" src/runtime/runtime_sdl2.c \
   | /usr/bin/grep -v "^static" | wc -l
-# => 66
+# => 65
 ```
 
-The internal helper `rt_sdl2_event_code` (`runtime_sdl2.c:745`, `static`) is
+The internal helper `rt_sdl2_event_code` (`runtime_sdl2.c:900`, `static`) is
 excluded — `sdl2.rs` deliberately asserts it has no dispatch signature
 (`signature_of("rt_sdl2_event_code").is_none()`, line 446), confirming it is
 not part of the callable surface. The dispatch table's own string set matches
@@ -54,7 +54,9 @@ The 14 `.spl` callers were enumerated by:
 /usr/bin/grep -rl "rt_sdl2_" --include=*.spl src/
 ```
 
-## Registered surface: 66 entries, categorized
+## Registered surface: 65 entries, categorized
+
+(Updated after commit `2939f2f754d` removed the unchecked `rt_sdl2_set_window_fullscreen` entry point, bringing the surface from 66 to 65.)
 
 | Category | Count | Members |
 |---|---:|---|
@@ -62,10 +64,10 @@ The 14 `.spl` callers were enumerated by:
 | `seam:event` | 13 | `poll_event`, `event_key_code`, `event_key_mod`, `event_key_sym`, `event_mouse_button`, `event_mouse_x`, `event_mouse_y`, `event_text`, `event_wheel_x`, `event_wheel_y`, `event_window_data1`, `event_window_data2`, `event_window_event_id` |
 | `extra:timer` | 2 | `get_ticks_ms`, `get_ticks_ns` |
 | `extra:display` | 11 | `get_num_displays`, `get_display_name`, `get_display_bounds_{x,y,w,h}`, `get_display_dpi`, `get_display_usable_{x,y,w,h}` |
-| `extra:window-mgmt` | 23 | `get_window_width`, `get_window_height`, `set_window_title`, `set_window_resizable`, `set_window_fullscreen`, `set_window_fullscreen_checked`, `set_window_size`, `set_window_position`, `get_window_position_{x,y}`, `show_window`, `hide_window`, `set_window_minimum_size`, `set_window_maximum_size`, `minimize_window`, `maximize_window`, `restore_window`, `set_window_bordered`, `set_window_always_on_top`, `focus_window`, `window_flags`, `window_should_close`, `clear_quit` |
+| `extra:window-mgmt` | 22 | `get_window_width`, `get_window_height`, `set_window_title`, `set_window_resizable`, `set_window_fullscreen_checked`, `set_window_size`, `set_window_position`, `get_window_position_{x,y}`, `show_window`, `hide_window`, `set_window_minimum_size`, `set_window_maximum_size`, `minimize_window`, `maximize_window`, `restore_window`, `set_window_bordered`, `set_window_always_on_top`, `focus_window`, `window_flags`, `window_should_close`, `clear_quit` |
 | `extra:cursor` | 3 | `set_cursor_visible`, `set_cursor_grab`, `warp_mouse` |
 | `extra:other` | 11 | `init`, `quit`, `wait_event`, `is_key_pressed`, `get_mouse_x`, `get_mouse_y`, `is_mouse_button_pressed`, `last_error`, `clipboard_get`, `clipboard_set`, `clipboard_has_text` |
-| **Total** | **66** | |
+| **Total** | **65** | |
 
 The **seam allowlist** (16 symbols = `seam:surface` ∪ `seam:event`) is the
 literal set enforced by
@@ -99,7 +101,7 @@ by `grep -rn "rt_sdl2_" src/lib/nogc_async_mut/wm/`).
 
 ### `hosted_backend_sdl2.spl` (14 externs declared, lines 3–16)
 
-| Symbol | In registered 66? | Seam? | Baseline tag |
+| Symbol | In registered 65? | Seam? | Baseline tag |
 |---|---|---|---|
 | `rt_sdl2_init` | yes | no | `extra:other` |
 | `rt_sdl2_quit` | yes | no | `extra:other` |

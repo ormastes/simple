@@ -373,17 +373,30 @@ fn dx_font_pack_words(
             glyph_table.push(table_index)
     val trailer = lcd_colors.len() > 0
     val gray = gray_preblend and batch.render_config_identity != DX_BITMAP_FONT_CONFIG_IDENTITY
+    var gray_words: [u32] = []
+    if gray:
+        gray_words = _dx_font_gray_preblend_words()
+        if gray_words.len().to_i64() != DX_FONT_GRAY_PREBLEND_WORDS:
+            return []
 
-    var words: [u32] = []
-    words.push(batch.atlas_width as u32)
-    words.push(batch.atlas_height as u32)
-    words.push(atlas_count as u32)
-    words.push(dst_width as u32)
-    words.push(dst_height as u32)
-    words.push(dst_count as u32)
-    words.push(glyph_count as u32)
-    words.push(0u32)
+    val total_words = (
+        DX_FONT_PACKED_HEADER_WORDS +
+        glyph_count * DX_FONT_PACKED_GLYPH_WORDS +
+        (if trailer: glyph_count else: 0) +
+        (if gray: DX_FONT_GRAY_PREBLEND_WORDS else: 0) +
+        (if trailer: lcd_colors.len().to_i64() * DX_FONT_LCD_TABLE_WORDS else: 0)
+    )
+    var words: [u32] = [0u32; total_words.to_i32()]
+    words[0] = batch.atlas_width as u32
+    words[1] = batch.atlas_height as u32
+    words[2] = atlas_count as u32
+    words[3] = dst_width as u32
+    words[4] = dst_height as u32
+    words[5] = dst_count as u32
+    words[6] = glyph_count as u32
+    words[7] = 0u32
 
+    var off: i64 = DX_FONT_PACKED_HEADER_WORDS
     var max_pixels: i64 = 0
     for q in batch.quads:
         val pixels = q.width.to_i64() * q.height.to_i64()
@@ -397,13 +410,14 @@ fn dx_font_pack_words(
         val dy_val = match dy_opt:
             Some(v): v
             None: return []
-        words.push(q.atlas_x as u32)
-        words.push(q.atlas_y as u32)
-        words.push(q.width as u32)
-        words.push(q.height as u32)
-        words.push((dx_val.to_i64() & 0xFFFFFFFF) as u32)
-        words.push((dy_val.to_i64() & 0xFFFFFFFF) as u32)
-        words.push(q.color)
+        words[off] = q.atlas_x as u32
+        words[off + 1] = q.atlas_y as u32
+        words[off + 2] = q.width as u32
+        words[off + 3] = q.height as u32
+        words[off + 4] = (dx_val.to_i64() & 0xFFFFFFFF) as u32
+        words[off + 5] = (dy_val.to_i64() & 0xFFFFFFFF) as u32
+        words[off + 6] = q.color
+        off = off + DX_FONT_PACKED_GLYPH_WORDS
 
     if max_pixels >= 1073741824:
         return []
@@ -420,21 +434,19 @@ fn dx_font_pack_words(
         for t in glyph_table:
             val chain_len = if chained: chain_lens[slot] else: 1
             val idx = if t < 0: DX_FONT_LCD_NO_TABLE else: t
-            words.push(((chain_len * 65536 + idx) & 0xFFFFFFFF) as u32)
+            words[off] = ((chain_len * 65536 + idx) & 0xFFFFFFFF) as u32
+            off = off + 1
             slot = slot + 1
     if gray:
-        val gray_words = _dx_font_gray_preblend_words()
-        if gray_words.len().to_i64() != DX_FONT_GRAY_PREBLEND_WORDS:
-            return []
-        for gw in gray_words:
-            words.push(gw)
+        words.write_span(gray_words, off, 0, DX_FONT_GRAY_PREBLEND_WORDS)
+        off = off + DX_FONT_GRAY_PREBLEND_WORDS
     if trailer:
         for key in lcd_colors:
             val table_words = _dx_font_lcd_table_words(key)
             if table_words.len().to_i64() != DX_FONT_LCD_TABLE_WORDS:
                 return []
-            for tw in table_words:
-                words.push(tw)
+            words.write_span(table_words, off, 0, DX_FONT_LCD_TABLE_WORDS)
+            off = off + DX_FONT_LCD_TABLE_WORDS
     words
 
 class DxFontPackedChunk:
@@ -655,6 +667,16 @@ class DirectXFontBackendState:
                     break
 
         var chunks: [DxFontPackedChunk] = []
+        if active_quads.len() == 1:
+            val single_batch = _dx_font_sub_batch(batch, active_quads)
+            val single_chains: [i64] = if has_lcd: [1] else: []
+            val packed = self._pack_chunk(
+                single_batch, origin_x, origin_y, dst_width, dst_height,
+                has_lcd, gray_preblend, single_chains)
+            if not packed.?:
+                return []
+            chunks.push(packed.unwrap())
+            return chunks
         if has_lcd:
             # Build overlap chains so touching/overlapping LCD glyphs execute sequentially inside one dispatch.
             val ids = dx_font_chain_ids(active_quads)

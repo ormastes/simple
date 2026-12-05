@@ -332,14 +332,44 @@ separators or `..` and equal comparisons are rejected without publishing.
   Not covered yet:
   - The gradient-text lane (`paint_gradients_text.spl`) is the framebuffer
     TTF painter. It has no device scale, and the device-scale entry never
-    reaches it, so unhinting it changes nothing at k > 1. The real gap is
-    that Draw IR has no `background-clip: text`: the gradient fills the
-    whole box, 22-24 % of a probe page at 1x through 4x
-    (`background_clip_text_fills_whole_box_draw_ir_2026-12-05.md`).
+    reaches it, so unhinting it changes nothing at k > 1. The real gap,
+    Draw IR's missing `background-clip: text`, is FIXED: see
+    "background-clip: text" below.
   - 11 px serif at 2x and 4x (388 and 932 px): FIXED, see "LCD run last
     advance" below.
   - android and iOS hosts, which get the tag too. They draw through GPU
     font kernels, where LCD (and so the hinting mode) is inactive.
+- background-clip: text (2026-12-05): Blink paints the background masked
+  by the text drawn black (PaintPhase::kTextClip). Measured on Chrome 159:
+  the mask is gray A8 (0 non-gray px at 1x, 2x and 4x), and on a `#ffe000`
+  box its blue channel equals plain BLACK A8 text byte for byte. So the
+  mask is black-text coverage, never coverage of text in the background
+  colour. A8 recipe = canvas fillText: hinted outline at 1x, unhinted at
+  k > 1, `sfnt_gray_outline_raster` at quarter phases, level-0 preblend.
+  Implementation: the producer (`paint_layout.spl`) tags the owner box and
+  its CSS background images `text-clip-key=n<i>` and emits a black mask
+  clone of each descendant text run before the real run. The engine
+  (`draw_ir_adv.spl` `render_text_clip`) paints the owner with
+  `ENGINE2D_BOX_PAINT_NO_BACKGROUND`. Per mask run it reads D, draws the
+  run black on white with `FontRenderer.lcd_a8` (m = 255 - blue), restores
+  D, paints the owner `BACKGROUND_ONLY` plus its images (B), and writes
+  (D*(255-m) + B*m + 127)/255. It is tile-safe because the owners live in
+  the loop state. `-webkit-text-fill-color` is a new inherited Style field
+  (`text_fill_color_set`/`text_fill_color`). `color` still feeds
+  currentColor, and `transparent` text under a clip ancestor is no longer
+  culled as invisible. Probes, px over 8 (base -> fix): gradient 5668 ->
+  1 at 1x, 84986 -> 0 at 4x; solid 4538 -> 0, 70066 -> 0; image clip rows
+  1586 -> 0 at 1x. Vulkan is byte-identical to cpu_simd at 1x and 4x.
+  Other GPU backends skip with `text-clip-background`, so the route falls
+  back. Spec: `background_clip_text_chrome159_spec` (5/5 red on base),
+  `background_clip_text_vulkan_chrome159_spec`.
+  Gaps found on the way, not fixed:
+  - The `text-lcd: 0` fixed-position gray lane is not Chrome A8: 1602 px
+    on a black "Light Bxg" probe at 1x. It could reuse `lcd_a8`.
+  - `web_render_page_ppm.spl` loads no `url()` backgrounds (file or data
+    URI). Test images through `..._with_images` and `image://` resources.
+  - A plain repeated `url()` image is about 8400 px off at 4x (image
+    scaling), so the clipped image is not asserted at 4x.
 - LCD run last advance (2026-12-05): the anchor grew it, and the run lost
   its phases. The 11 px serif residual was not a pen model error. Chrome's
   glyph lefts at 2x (Range rects of single chars, device px) are exact
@@ -555,9 +585,9 @@ separators or `..` and equal comparisons are rejected without publishing.
   normal-flow `width:80px;margin-left:99.25px` button is 230 px off. A grid
   or flex item centred in an odd free space keeps whole px (Chrome puts a
   21 px button in a 50 px row at 14.5, painted from 15). A fixed `<button>`
-  placed by `right` alone keeps UNSET (snapping trimmed the edge `right`
-  pins: +46 px each); abs has the same defect on base, owned by the
-  right-anchored controls work. A right-FLOATED button is still 51 px, and
+  placed by `right` alone kept UNSET (snapping trimmed the edge `right`
+  pins: +46 px each), as abs did; closed by the `<button>` placed by
+  `right` alone entry below. A right-FLOATED button is still 51 px, and
   what follows a left float button starts from its 51 px edge. A grid sized
   by `min-height` or a percent height does not stretch its rows. Select,
   input and textarea ignore `justify-*`. The GPU layout lane does not admit
@@ -728,6 +758,46 @@ separators or `..` and equal comparisons are rejected without publishing.
   `type=submit` label sits in the right column but 37 px of glyph phase
   differ; the mixed probe (input / textarea / submit) is still ~29900 px
   off at 4x and 2603 at 1x (same at 1x on base), undiagnosed.
+- Right-anchored control in a positioned PARENT, flex parent or the
+  viewport (fixed) (2026-12-05, closes the mixed-probe residual above;
+  right_anchor_mixed_controls_chrome159_spec, red 0/5 -> 5/5): when the
+  parent is the containing block the main pass places the box from
+  `absolute_outer_width`, whose shrink-to-fit arm measured the control's TEXT
+  max-content (an input's is 0, a select's its label), not its intrinsic
+  width, so the box sat that difference right of Chrome (input 177 px,
+  textarea 135, select 21 at 1x). An auto-width input / textarea now uses
+  `text_control_auto_outer_w`, a select widest option + arrow + frame (a
+  control's min = max content). The containing-block pass skips such a box
+  (and only restores a viewport-fixed one), so the four main-pass sites
+  (block, flex, two wrap paths) call `abs_parent_cb_right_anchor_device_dx`
+  after the control's layout. The "select in a relative div already
+  matched" note above was wrong (21 px off). Submit label at k > 1: Chrome
+  pens it from the EXACT left (right edge minus k x (label + frame)); the
+  box paints from right minus its ROUNDED device width, so the label sits
+  (device_w - exact)/k off the box column
+  (`_html_draw_ir_right_anchored_label_pen_milli`; `right:40px` `Go`:
+  0.31 device px). Probe `rt2` on f0c5de073d0 (with #14302): 29863 -> 0 px
+  at 4x, 2607 -> 102 at 1x (the 102 is the `Go` label, as on base).
+  Left at 1x (any placement, so not right-anchoring): value / label glyph
+  phase depends on the text -- `Delta` input 187 px in flow, left- and
+  right-anchored alike, `Beta` 0; the same `Go` submit 102 px in one page
+  and 158 in another. At 4x the right-anchored text pens in a positioned
+  parent are 0 once #14302 records them in the main pass; a LEFT-anchored
+  fractional input / submit there is still 252 / 365 px off (submit right
+  edge 1 px short), unchanged by this fix.
+- `<button>` placed by `right` alone (2026-12-05, closes the fixed / abs
+  button residual above; right_anchor_mixed_controls AC-6/7): Chrome keeps
+  the edge `right` sets and starts the box at right minus its EXACT width
+  (`Alpha`, 1 px border: 48.094 px, 152..199 under `right:100px`). The
+  engine placed it the whole 49 px back and snapped the exact width from
+  the left, trimming the right edge (151..198). `abs_right_button_w_frac`
+  moves the left by -(exact - whole) in `absolute_box_snap` and in the
+  containing-block pass (`abs_right_button_x_snap`), and the button's own
+  layout keeps that device width (`abs_right_anchored_button`). At k > 1
+  the exact width is the DEVICE-shaped one (48.102): the 0.008 px moves
+  the label pen across a quarter-device-px glyph phase (Skia rounds the
+  pen to 1/4 device px; 635.625 sits on the boundary). Probe 1x 1603 -> 0,
+  4x 19102 -> 0; default-border twin 1683 -> 0, 20097 -> 1.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
