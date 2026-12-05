@@ -2917,6 +2917,7 @@ impl LlvmBackend {
         // Expand text RuntimeValue arguments to (ptr, len) pairs for SFFI calls.
         // This handles the ABI mismatch between Simple (text = RuntimeValue i64)
         // and Rust SFFI (text = *const u8 + u64 len).
+        let mut freed_text_copies: Vec<inkwell::values::BasicValueEnum<'static>> = Vec::new();
         let arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> =
             if let Some(text_indices) = crate::codegen::instr::calls::boxed_text_arg_indices(sffi_name) {
                 let rt_string_data = self.declare_rt_string_data(module);
@@ -2946,6 +2947,9 @@ impl LlvmBackend {
                             .try_as_basic_value()
                             .basic()
                             .unwrap();
+                        if crate::codegen::instr::calls::boxed_text_copy_freed_after_call(sffi_name) {
+                            freed_text_copies.push(value);
+                        }
                         boxed.push(value.into());
                     } else {
                         boxed.push((*val).into());
@@ -3027,6 +3031,7 @@ impl LlvmBackend {
         // A call-site convention that differs from the callee's miscompiles
         // silently (stdcall `@abi("system")` externs declare cc 64).
         call_site.set_call_convention(called_func.get_call_conventions());
+        self.free_boxed_text_copies(module, builder, &freed_text_copies)?;
 
         // Store result if there's a destination
         if let Some(d) = dest {
@@ -3622,6 +3627,48 @@ mod tests {
         let ir = backend.get_ir().unwrap();
         assert!(ir.contains("call i64 @rt_string_new(ptr %"), "{ir}");
         backend.verify().unwrap();
+    }
+
+    /// todo 878: `rt_string_builder_push` copies the pushed bytes, so the boxed
+    /// text copy made for it is freed right after the call, as in the
+    /// cranelift lane. Other boxed callees keep their copy.
+    #[test]
+    fn boxed_text_copy_freed_after_builder_push_only() {
+        use crate::codegen::backend_trait::NativeBackend;
+        use crate::mir::CallTarget;
+        let lines_after = |callee: &str| -> Vec<String> {
+            let mut backend = LlvmBackend::new(Target::parse("x86_64-unknown-linux-gnu").unwrap()).unwrap();
+            let mut func = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+            let b = &mut func.blocks[0].instructions;
+            b.push(MirInst::ConstInt { dest: VReg(0), value: 0 });
+            b.push(MirInst::ConstString { dest: VReg(1), value: "éé".to_string() });
+            b.push(MirInst::Call { dest: None, target: CallTarget::from_name(callee), args: vec![VReg(0), VReg(1)] });
+            b.push(MirInst::ConstInt { dest: VReg(2), value: 0 });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+            let mut mir_module = MirModule::new();
+            mir_module.name = Some("boxed_free".to_string());
+            mir_module.functions.push(func);
+            backend.compile(&mir_module).unwrap();
+            let ir = backend.get_ir().unwrap();
+            let main = ir
+                .split("define")
+                .find(|d| d.contains("@main("))
+                .unwrap_or_else(|| panic!("{ir}"))
+                .to_string();
+            let at = main
+                .find(&format!("@{callee}("))
+                .unwrap_or_else(|| panic!("no {callee} call: {main}"));
+            main[at..].lines().map(str::to_string).collect()
+        };
+        let push = lines_after("rt_string_builder_push");
+        // The freed value is the `rt_string_new` copy (named `boxed_text_value`),
+        // never the caller's own string.
+        let freed = push
+            .iter()
+            .any(|l| l.contains("call") && l.contains("@rt_string_free(i64 %boxed_text_value"));
+        assert!(freed, "{push:?}");
+        let pty = lines_after("rt_pty_write");
+        assert!(!pty.iter().any(|l| l.contains("@rt_string_free(")), "{pty:?}");
     }
 
     #[test]
