@@ -2,7 +2,7 @@
 
 - **Status:** fixed in the Rust seed (JIT + native) 2026-12-01, branch
   `work/fix-generic-struct-arg-alias-20261201`; callee-internal `pair<T>` fixed
-  2026-12-05 (per-struct instantiation); pure-Simple twin and the unregistered
+  2026-12-05 (per-struct instantiation); pure-Simple twin (design note only, not ported) and the unregistered
   nothing else
   open (see "Remaining")
 - **Found:** 2026-12-01, while working on
@@ -257,6 +257,24 @@ decision of 2026-11-29; fixed, see
   Spec: `test/01_unit/compiler/50.mir/generic_struct_arg_call_site_copy_spec.spl`
   (MIR Aggregate count; red 6/7 before, 7/7 after). Native execution of
   `gen(a)` is unverified until a Stage 2 build.
+- **Pure-Simple twin: per-struct instantiation (seed #14298) NOT ported -- design note 2026-12-05.** Stopped
+  before implementing, per the >~600-line / no-instantiation-machinery rule. Findings: (1) the twin has no
+  per-instantiation lowering at all; `module_lowering.spl` (function loop, "Generics = ONE ERASED BODY per generic
+  fn", owner decision 2026-10-31) emits each template once, `T` lowers to the tagged word via the `lower_type`
+  TypeParam arm, and the comment states "No specialization, no substitution". Porting #14298 reverses that
+  decision for value-struct `T`, so it needs an owner call first. (2) Missing pieces, none existing in 50.mir:
+  a call-site static-type inference of `T` from a plain-call argument (seed `infer_value_struct_targets`), a
+  `(fn, struct T) -> name$__spec_N` registry plus pending queue drained after the module loop, a HIR-function
+  clone with a `T` -> struct substitution over params, `Local(i)` reads, bound locals, `[elem]` literals and the
+  return type (seed `generic_type_subst.rs`, ~300 lines), a caller clone that types `val r = g(a)` as `[Struct]`
+  for the fresh-array release (`generic_instantiate.rs`), registration of `[S]` in the type registry (seed
+  `ensure_struct_array_types`), and skipping `copy_struct_arg_for_generic_param_v1` for specialization callees.
+  (3) Reusable as-is once a specialized HIR function exists: `copy_param_if_value_type`-equivalent entry copy, the
+  `array_literal_dup_place` rule + last-use move (`compute_array_literal_moves_v1`), the fresh-array release.
+  Estimated 900-1400 lines plus Stage 2 verification (the `[self.builder]` aliasing rule must stay intact, so the
+  specialization must be gated to free fns with a value-struct `T` only). Suggested slicing: (a) owner decision to
+  allow value-struct specialization, (b) HIR clone + subst module with a spec over its pure function, (c) call-site
+  inference + registry, (d) caller-side `[Struct]` typing.
 
 ## Not the fix
 
