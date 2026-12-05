@@ -238,6 +238,55 @@ cases fail. With this change 17/17 pass. `if_val_payload_interp_type_spec`
 is 4/4 and `string_temp_drop_spec` is 12/12. These are seed MIR-shape checks
 and are diagnostic only.
 
+## Follow-up (2026-12-05): owner decision, every Optional bare; `{x:?}` debug form
+
+Second owner ruling, which supersedes the `d.get`-only rule above:
+`"{x}"` prints EVERY Optional bare. That covers `d.get(k)`, `.ok()` /
+`.err()` and typed `T?` such as `val v: i64? = Some(3)`. A present value
+prints its payload and an absent one prints `nil`. The new debug form
+`"{x:?}"` prints `Option::Some(v)` / `Option::None`. A non-Optional prints
+the same under both forms.
+
+- Parser: `parse_interpolation_fragment_formatted_at`
+  (`10.frontend/core/string_interpolation_expand.spl`) first parses a region
+  as written. Only when that fails, and the trimmed region ends in `:?` with
+  a non-empty operand not ending in `:`, does it reparse the operand.
+  `flat_bridge_build_string_regions` sets `Interpolation.has_format = true,
+  format = "?"`. The core `expand_string_interpolations` path promotes to
+  `EXPR_INTERPOLATED_STRING`, and its bridge arm re-derives the flags from
+  the verbatim region text (`interpolation_region_debug_flags`). Other
+  format specs (`{x:.2}`) stay literal text with W-STR-BRACE-001. The
+  bootstrap HIR path (`module_declarations_bootstrap.spl`) still hard-codes
+  `has_format: false`.
+- Native: `lower_string_interpolation` passes `debug` into
+  `render_optional_interp_operand`, and every int/text arm uses
+  `bare = not debug`. The boxed `text?` handle now decides presence with
+  `rt_is_none` FIRST and renders the `rt_unwrap_or_self` payload. It no
+  longer calls `rt_opt_value_to_string`, which inferred absence from the
+  payload word.
+- Pure-Simple interpreter: `eval_interpolated_string` uses
+  `interp_value_to_string(value, debug)`. `value_to_string` and its other
+  callers are unchanged. `Result.ok()` / `.err()` were unresolved methods
+  there; they now return `Value.Option`.
+- Open: native `bool?`, `f64?` and struct payloads keep the old lowering
+  under both forms. The Rust seed literalizes `{x:?}` (W-STR-BRACE-001) and
+  still prints a typed `T?` in the Option form. The seed-lane specs
+  (`jit_erased_option_text_form_spec`, `f64_option_some_print_sink_spec`,
+  the `t_parse_int` row of `primitive_method_parity_spec`) pin that seed
+  output and are unchanged.
+
+Specs: `optional_interpolation_render_spec.spl`,
+`frontend/interp_debug_format_spec.spl` and
+`test/feature/usage/string_interpolation_optional_debug_spec.spl`.
+Before the change, with the new specs: the parser spec passed 0/3 and the
+MIR/interpreter spec passed 15/34. After it they pass 3/3 and 34/34, and the
+feature spec passes 6/6. `if_val_payload_interp_type_spec` is 4/4.
+`interp_brace_literal_fragment` is 3/3, `interp_fragment_span` 3/3 and
+`placeholder_lambda_interpolated_arg` 13/13. `flat_bridge_string_scan_spec`
+is 7/8, and the same with the base `convert_nodes.spl`, so that failure
+predates this change. The runs used the Rust seed, so the evidence is
+diagnostic only.
+
 ## 2026-12-05 — `for v in opt` and generic-class `T` arguments
 
 Causes:

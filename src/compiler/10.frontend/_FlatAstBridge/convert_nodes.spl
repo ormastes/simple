@@ -21,7 +21,7 @@ use compiler.frontend.core.lexer.{lex_init_with_path, lex_source_byte_offset, le
 use compiler.core.tokens.{TOK_EOF}
 use compiler.core.parser_decls.{parse_module_body, parser_unsafe_annotation_present, parser_unsafe_annotation_caps, parser_unsafe_annotation_reason}
 use compiler.frontend.core.string_interpolation_expand.{
-    parse_interpolation_fragment, parse_interpolation_fragment_at, interpolation_literalize_region, interpolation_note_malformed_region
+    parse_interpolation_fragment, parse_interpolation_fragment_at, parse_interpolation_fragment_formatted_at, interpolation_region_debug_flags, interpolation_literalize_region, interpolation_note_malformed_region
 }
 use compiler.core.ast.*
 use compiler.core.ast.{decl_get_body, decl_get_field_bits, decl_get_field_defaults, decl_get_field_types, decl_get_fields}
@@ -994,7 +994,8 @@ fn flat_bridge_build_string_regions(value: text, span: Span) -> (text, [Interpol
                 # Code-point indices, so code-point `[a:b]` cuts: byte-offset
                 # `substring` split a preceding multibyte character
                 # (nonascii_interpolation_byte_char_slice_cache_store_2026-11-13).
-                val part_idx = parse_interpolation_fragment_at(value[region_start + 1:i], region_offset, region_line, region_col)
+                # `{x:?}` marks the debug form (owner decision 2026-12-05).
+                val (part_idx, is_debug) = parse_interpolation_fragment_formatted_at(value[region_start + 1:i], region_offset, region_line, region_col)
                 if part_idx < 0:
                     interpolation_note_malformed_region(value[region_start:i + 1])
                     chunks.push(value[copied_until:region_start])
@@ -1004,8 +1005,8 @@ fn flat_bridge_build_string_regions(value: text, span: Span) -> (text, [Interpol
                 else:
                     interps.push(Interpolation(
                         expr: convert_flat_expr(part_idx),
-                        has_format: false,
-                        format: "",
+                        has_format: is_debug,
+                        format: if is_debug: "?" else: "",
                         span: span
                     ))
         i = i + 1
@@ -1268,13 +1269,18 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         return Expr(kind: ExprKind.ArrayRepeat(rep_value, rep_count), span: span)
     if tag == EXPR_INTERPOLATED_STRING:
         val parts = expr_get_args(idx)
+        # `{x:?}` debug regions (owner decision 2026-12-05), re-derived from
+        # the verbatim promoted value; empty when no region carries `:?`.
+        val debug_flags = interpolation_region_debug_flags(expr_get_str(idx))
+        val use_flags = debug_flags.len() == parts.len()
         var interpolations: [Interpolation] = []
         var ii = 0
         while ii < parts.len():
+            val is_debug = use_flags and debug_flags[ii]
             interpolations.push(Interpolation(
                 expr: convert_flat_expr(parts[ii]),
-                has_format: false,
-                format: "",
+                has_format: is_debug,
+                format: if is_debug: "?" else: "",
                 span: span
             ))
             ii = ii + 1

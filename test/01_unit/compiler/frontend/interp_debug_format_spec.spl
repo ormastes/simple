@@ -1,0 +1,97 @@
+"""
+# `{x:?}` marks an interpolation region as the debug form
+
+Owner decision 2026-12-05: `"{x}"` prints an Optional bare (payload or
+`nil`), and `"{x:?}"` prints `Option::Some(v)` / `Option::None`. The parser
+(flat_bridge_build_string_regions) recognizes a trailing `:?` in a region and
+records it on the Interpolation as `has_format: true, format: "?"`.
+
+The region is parsed as written first. Only when that fails and the trimmed
+region ends in `:?` with a non-empty operand that does not itself end in `:`
+is the suffix stripped and the operand reparsed. Any region that parsed
+before still parses identically: ternaries, `::` paths, slices, the `?`
+postfix, dict literals. Other format specs (`{x:.2}`) stay literal text.
+
+See doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, frontend
+
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.flat_ast_bridge.{flat_bridge_build_string_regions, parse_and_build_module}
+use compiler.frontend.parser_types_expr.{ExprKind}
+use std.spec.step
+
+val L = "{"
+val R = "}"
+
+fn region(inner: text) -> text:
+    L + inner + R
+
+fn warm():
+    val warm_module = parse_and_build_module("fn warm() -> i64:\n    1\n", "warm.spl")
+    expect(warm_module.functions.contains("warm")).to_equal(true)
+
+fn formats_of(value: text) -> text:
+    """`<count>:<f0>,<f1>..` where each f is `?` for a debug region and `-`
+    for a plain one; `0:` when no region interpolates."""
+    val (_rewritten, interps) = flat_bridge_build_string_regions(value, Span.empty())
+    var marks: [text] = []
+    for item in interps:
+        if item.has_format:
+            marks.push(item.format)
+        else:
+            marks.push("-")
+    interps.len().to_text() + ":" + marks.join(",")
+
+fn rewritten_of(value: text) -> text:
+    val (rewritten, _interps) = flat_bridge_build_string_regions(value, Span.empty())
+    rewritten
+
+fn first_is_ident(value: text, want: text) -> bool:
+    val (_rewritten, interps) = flat_bridge_build_string_regions(value, Span.empty())
+    if interps.len() == 0:
+        return false
+    match interps[0].expr.kind:
+        case Ident(name): name == want
+        case _: false
+
+describe "interpolation debug format `:?`":
+    it "marks a trailing :? region as the debug form over the bare operand":
+        step("Warm the fragment parser")
+        warm()
+        step("A plain region has no format; a :? region has format ?")
+        expect(formats_of("x=" + region("x"))).to_equal("1:-")
+        expect(formats_of("x=" + region("x:?"))).to_equal("1:?")
+        expect(first_is_ident("x=" + region("x:?"), "x")).to_equal(true)
+        step("Whitespace before :? and around the region is accepted")
+        expect(formats_of(region("x :?"))).to_equal("1:?")
+        expect(formats_of(region(" x:? "))).to_equal("1:?")
+        step("Mixed plain and debug regions keep their order")
+        expect(formats_of(region("a") + " " + region("b:?") + " " + region("c"))).to_equal("3:-,?,-")
+        step("Call, method and index operands take :? too")
+        expect(formats_of(region("d.get(k):?"))).to_equal("1:?")
+        expect(formats_of(region("r.ok:?"))).to_equal("1:?")
+        expect(formats_of(region("xs[0]:?"))).to_equal("1:?")
+
+    it "keeps existing interpolation expressions unchanged":
+        warm()
+        step("Ternary, :: path, slices, coalesce and ? postfix keep their parse")
+        val cases = [region("if c: a else: b"), region("Color::Red"), region("xs[1:]"), region("xs[i:j]"), region("x ?? 0"), region("x?")]
+        var got: [text] = []
+        for c in cases:
+            got.push(formats_of(c))
+        expect(got.join(" ")).to_equal("1:- 1:- 1:- 1:- 1:- 1:-")
+        step("A brace literal region stays literal text")
+        expect(formats_of(region(region("a: 1")))).to_equal("0:")
+
+    it "leaves malformed and other format specs as literal text":
+        warm()
+        step("Other format specs are not supported and stay literal")
+        expect(formats_of(region("x:.2"))).to_equal("0:")
+        expect(rewritten_of("v=" + region("x:.2"))).to_equal("v=" + L + L + "x:.2" + R + R)
+        step("An empty operand or a doubled colon is not the debug form")
+        expect(formats_of(region(":?"))).to_equal("0:")
+        expect(formats_of(region("x::?"))).to_equal("0:")
+        step("A debug region beside a literalized region still interpolates")
+        expect(formats_of(region("a:?") + " " + region(" color: red; "))).to_equal("1:?")

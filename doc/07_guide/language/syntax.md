@@ -275,6 +275,26 @@ print "Hello, {name}!"               # Default: interpolated
 print r"raw: \d+"                     # Raw string (no interpolation)
 ```
 
+An Optional interpolates **bare**: `{x}` prints the payload when present and
+`nil` when absent. This covers `d.get(k)`, `.ok()` / `.err()` and typed `T?`.
+The debug form `{x:?}` prints the Option itself: `Option::Some(v)` /
+`Option::None`. For a non-Optional, `{x:?}` prints the same as `{x}`.
+(Owner decision 2026-12-05.)
+
+```text
+val v: i64? = Some(3)
+print "{v} {v:?}"                     # 3 Option::Some(3)
+print "{d.get(\"missing\")}"          # nil
+```
+
+`:?` is recognized only when the region does not already parse as an
+expression, so `{a ?? b}`, `{Color::Red}` and `{xs[1:]}` are unchanged. It is
+the only format spec. Others (`{x:.2}`) stay literal text with warning
+W-STR-BRACE-001. The parser records it as `Interpolation.has_format` /
+`format: "?"`. Native lowering reads it in `lower_string_interpolation`
+(`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`), and the
+interpreter reads it in `eval_interpolated_string`.
+
 System path variables are a separate deferred template domain, not ordinary
 string interpolation. The current shared API is:
 

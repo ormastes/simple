@@ -1634,25 +1634,39 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 
 ## 2026-12-05 — string interpolation of an Optional
 
-- Form: `Option::Some(<payload>)` / `Option::None`, with a text payload bare.
-  Sources: `rt_opt_value_to_string` (owner rule 2026-11-06), the seed
-  interpreter, and the f64 print-sink guide. The pure-Simple interpreter's
-  `value_to_string` now has the matching `Value.Option` arm.
+- Owner decision (2026-12-05, second ruling): `"{x}"` prints EVERY Optional
+  bare, as the payload or `nil`. That covers `d.get(k)`, `.ok()` / `.err()`
+  and typed `T?`. The debug form `"{x:?}"` prints `Option::Some(<payload>)` /
+  `Option::None`, the text of `rt_opt_value_to_string` (owner rule
+  2026-11-06). A non-Optional lowers identically under both forms.
+- `:?` reaches MIR as `HirInterpolation.has_format` / `format == "?"`.
+  `lower_string_interpolation` passes `debug` into
+  `render_optional_interp_operand`, and `render_option_by_presence` takes
+  `bare = not debug`. The parser sets the flag in
+  `flat_bridge_build_string_regions` through
+  `parse_interpolation_fragment_formatted_at` (`core/string_interpolation_expand.spl`).
+  It strips `:?` only when the region fails to parse as written.
 - `render_optional_interp_operand` (`expr_dispatch.spl`) handles only
   operands whose HIR type is `Optional` with an int or text payload:
   - int: branch on presence (the bit, else `rt_is_none`), then render the
     payload with `rt_raw_i64_to_string` in the `interp_opt_some` arm;
   - decoded text word: the same branch;
-  - boxed text handle: `rt_unwrap_or_self` + `rt_opt_value_to_string`.
-- Owner decision (2026-12-05): a `d.get(k)` presence word (int or decoded
-  text) renders BARE, as the payload or `nil` (`render_option_by_presence`
-  `bare`). The pure-Simple interpreter cannot tell a `d.get` result from
-  `Some(..)` and keeps the Option form.
+  - boxed text handle (`render_boxed_option_text`): `rt_is_none` decides
+    presence FIRST, and the `rt_unwrap_or_self` payload is the Some-arm
+    text. It no longer calls `rt_opt_value_to_string`, which had decided
+    absence by comparing the payload word with nil.
+- Pure-Simple interpreter: `eval_interpolated_string` renders through
+  `interp_value_to_string(value, debug)`. `value_to_string` (9 other
+  callers) keeps the Option form.
 - Trap: a scalar Option handle stores its payload RAW. Never send an
   unwrapped int payload to `rt_opt_value_to_string`: a present 3 is the nil
   word and would print `Option::None`.
 - Do not render an Optional through `coerce_concat_operand`. Its MIR type is
   the nominal `(bool, T)` tuple, but the value is one handle word.
-- Open: `bool?`, `f64?` and struct payloads. The k1 Cranelift lane binds no
-  `rt_enum_new` or `rt_unwrap_or_self`.
-- Spec: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`.
+- Open: `bool?`, `f64?` and struct payloads keep the old lowering under
+  both forms. The k1 Cranelift lane binds no `rt_enum_new` or
+  `rt_unwrap_or_self`. The Rust seed literalizes `{x:?}` and prints a typed
+  `T?` in the Option form.
+- Specs: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`,
+  `test/01_unit/compiler/frontend/interp_debug_format_spec.spl`,
+  `test/feature/usage/string_interpolation_optional_debug_spec.spl`.
