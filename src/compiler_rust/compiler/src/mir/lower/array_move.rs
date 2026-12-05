@@ -2305,6 +2305,27 @@ impl ReleaseScan<'_, '_> {
             && count_mentions_expr(target, idx) == 0
     }
 
+    /// Todo 878: `x = [..]` / `x = [v; n]` overwriting a scalar-array local
+    /// at its declared type with a literal of scalars of the same element
+    /// type. Every such write leaves the slot holding a fresh buffer; lowering
+    /// frees the replaced one right after the store (`release_old_array` in
+    /// the `Assign` arm), so the local stays the only holder. Plain release
+    /// scan only: the summary modes keep their verdicts.
+    fn fresh_array_overwrite(&self, target: &HirExpr, value: &HirExpr, idx: usize) -> bool {
+        let Some(elem) = self.scalar_array_elem(self.a.local_ty(idx)) else {
+            return false;
+        };
+        let literal = match &value.kind {
+            HirExprKind::Array(items) => items.iter().all(|it| is_release_scalar(it.ty)),
+            HirExprKind::ArrayRepeat { value: item, .. } => is_release_scalar(item.ty),
+            _ => false,
+        };
+        self.object_mode()
+            && literal
+            && self.typed_as_local(target, idx)
+            && self.scalar_array_elem(value.ty) == Some(elem)
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
         for stmt in stmts {
             self.stmt(stmt);
@@ -2397,6 +2418,12 @@ impl ReleaseScan<'_, '_> {
                 self.expr(value);
             }
             HirStmt::Assign { target, value } => {
+                if let HirExprKind::Local(idx) = &target.kind {
+                    if self.fresh_array_overwrite(target, value, *idx) {
+                        self.expr(value);
+                        return;
+                    }
+                }
                 match &target.kind {
                     // `a[i] = scalar`
                     HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(_)) => {

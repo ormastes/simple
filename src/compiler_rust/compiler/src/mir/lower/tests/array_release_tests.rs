@@ -195,6 +195,63 @@ fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        var q = [i, i]\n        val a: [i64] = q\n        acc = acc + a[0]\n");
 }
 
+/// Todo 878: a `var` overwritten only by fresh scalar literals of its
+/// element type frees the replaced buffer at each assignment, and the last
+/// one at the block end (the `sw_fill_rect_rows` `var span: [u32] = []`
+/// shape).
+#[test]
+fn releases_var_overwritten_by_fresh_literals() {
+    // Two branch assignments + the block end.
+    assert_eq!(
+        jit_frees(
+            "",
+            "        var a: [u32] = []\n        if i > 0:\n            a = [7u32; 4]\n        else:\n            a = [7u32]\n        acc = acc + a.len()\n",
+        ),
+        3
+    );
+    // Unannotated, straight-line, the RHS reading the old buffer's scalars.
+    assert_eq!(
+        jit_frees("", "        var a = [i, 2]\n        a = [a[0], a[1], 5]\n        acc = acc + a[2]\n"),
+        2
+    );
+    // Declared outside the loop, overwritten in it: one free at the
+    // assignment site, one at the function end (the `break` leaves only the
+    // loop body, so it releases nothing).
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a = [i, i]\n        if a[0] > 5:\n            break\n        i = i + 1\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+}
+
+/// Todo 878 negatives: any write that is not a fresh scalar literal of the
+/// slot's element type, or any escaping read, keeps every buffer (no free at
+/// the assignment either).
+#[test]
+fn keeps_var_overwritten_by_non_fresh_or_escaping() {
+    // A place RHS aliases another buffer.
+    keeps("", "        var a: [i64] = []\n        a = p\n        acc = acc + a.len()\n");
+    // A call result is not admitted at an assignment.
+    keeps("", "        var a: [i64] = []\n        a = ident(p)\n        acc = acc + a.len()\n");
+    // Aliased before or after the overwrite.
+    keeps("", "        var a: [i64] = [i]\n        val b = a\n        a = [i, i]\n        acc = acc + b[0] + a[0]\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
+    // Stored into a global or a struct, or passed to a keeping callee.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        g_slot = a\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        acc = acc + keep_global(a)\n");
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    // Captured by a lambda.
+    keeps("", "        var a: [i64] = [i]\n        a = [i, i]\n        val f = \\k: k + a[0]\n        acc = acc + f(1)\n");
+    // Element type mismatch and boxed elements.
+    keeps("", "        var a: [f64] = []\n        a = [1.5]\n        acc = acc + a.len()\n");
+    // Returned: the caller owns the last buffer, so nothing is freed.
+    let mir = lower("fn f(n: i64) -> [i64]:\n    var a: [i64] = []\n    a = [n, n]\n    a\n", true);
+    assert_eq!(frees_in(&mir, "f"), 0);
+    // A parameter is never released.
+    let mir = lower("fn f(a: [i64]) -> i64:\n    var b = a\n    b = [1]\n    b.len()\n", true);
+    assert_eq!(frees_in(&mir, "f"), 2, "the copied local, not the parameter");
+}
+
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
 /// boxes, so those arrays are not on the allowlist (unified plan, S1
 /// condition 4).
@@ -445,7 +502,9 @@ fn keeps_push_into_another_array() {
 fn keeps_plain_assign_alias_and_reassigned_var() {
     // A10
     keeps("    var b = [0]\n", "        val a = [i, 1, 2]\n        b = a\n        b[0] = 9\n        acc = acc + a[0]\n");
-    keeps("", "        var a = [i]\n        a = [i, 2]\n        acc = acc + a[0]\n");
+    // Todo 878: a `var` overwritten by a fresh literal is now released
+    // (`releases_var_overwritten_by_fresh_literals`); aliasing it is not.
+    keeps("", "        var a = [i]\n        val b = a\n        a = [i, 2]\n        acc = acc + a[0] + b[0]\n");
 }
 
 #[test]
