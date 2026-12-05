@@ -168,4 +168,9 @@ Still open for text concat:
   its old value each iteration (40 strings per call at n=40).
   `string_overwrite_locals` admits only top-level `Let`s.
 - The two LLVM-backend boxing sites (`llvm/functions.rs`,
-  `llvm/functions/calls.rs`) still make the same unfreed copy.
+  `llvm/functions/calls.rs`) made the same unfreed copy. Fixed in lane
+  leak878b: both free the copy after `rt_string_builder_push`
+  (`free_boxed_text_copies`, IR test
+  `boxed_text_copy_freed_after_builder_push_only`), and the pure-Simple twin
+  (`box_text_abi_args` / `emit_boxed_text_copy_frees`, spec
+  `boxed_text_push_copy_free_spec.spl`) does the same.

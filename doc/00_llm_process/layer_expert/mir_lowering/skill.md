@@ -1716,3 +1716,16 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Specs: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`,
   `test/01_unit/compiler/frontend/interp_debug_format_spec.spl`,
   `test/feature/usage/string_interpolation_optional_debug_spec.spl`.
+
+## 2026-12-06 — boxed text copy freed after `rt_string_builder_push` (seed #14486 twin, todo 878)
+
+- `box_text_abi_args` (`_MirLoweringExpr/switch_operators_calls.spl`) copies each text argument of a
+  `boxed_text_arg_indices` extern with `rt_string_new(ptr, len)`. It now also returns the copies to
+  free; `emit_resolved_direct_call` frees them right after the call (`emit_boxed_text_copy_frees`)
+  when `boxed_text_copy_freed_after_call(name)` (`text_extern_abi.spl`) holds. Only
+  `rt_string_builder_push` qualifies: the runtime copies the bytes into the builder buffer. The other
+  boxed callees keep their copy (nothing shows they do not retain it).
+- The seed's LLVM backend has the same rule at both boxing sites (`free_boxed_text_copies`,
+  `codegen/llvm/backend_core.rs`); cranelift had it since #14486.
+- Spec `test/01_unit/compiler/50.mir/boxed_text_push_copy_free_spec.spl` (MIR level, red 0 frees on the
+  base, green 1 and 2 frees; `rt_text_to_bytes` keeps its copy).
