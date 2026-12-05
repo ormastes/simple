@@ -2,7 +2,7 @@ use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_reques
 use app.io.time_ops.{sleep_ms}
 use std.common.string_core.{str_split}
 use app.cli.worker_hir_profile_v1.{WorkerHirProfileV1, worker_hir_profile_admit_v1, worker_hir_profile_for_owner_v1,
-    worker_hir_pool_skip_without_closure_v1}
+    worker_hir_pool_skip_without_closure_v1, worker_hir_pool_skip_unpublished_positional_v1}
 use app.cli.worker_hir_owner_v1.{WorkerHirOwnerV1, WorkerHirSharedExecPinV1,
     worker_hir_shared_exec_pin_open_v1, worker_hir_owner_start_borrowed_v1,
     worker_hir_shared_exec_pin_close_stopped_v1, worker_hir_shared_exec_pin_retain_unstopped_v1,
@@ -2461,7 +2461,15 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
     val mir_flag = env_get("SIMPLE_MIR_SHARDING") ?? ""
     val mir_interface = allow_mir and mir_flag != "0" and (env_get("SIMPLE_MIR_SHARD_INTERFACE_HIR") ?? "") == "1"
     val hir_sharding = env_get("SIMPLE_HIR_SHARDING") ?? ""
-    if native_build_capsule_hir_warmup_selected_v1(hir_count, hir_sharding, mir_interface):
+    val hir_warmup_selected = native_build_capsule_hir_warmup_selected_v1(hir_count, hir_sharding, mir_interface)
+    # todo 894: a positional entry with no --entry-closure publishes no closure
+    # request, so the pool's profile admission can only refuse it. Skip the
+    # cache-only warm-up instead; real refusals stay fatal below.
+    val hir_skip_unpublished = hir_warmup_selected and worker_hir_pool_skip_unpublished_positional_v1(
+        native_build_capsule_user_args_v1(args), env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "")
+    if hir_skip_unpublished:
+        print "[capsule-shard] no closure requested (--entry-closure absent) and none published; HIR warm-up skipped, HIR lowered in process"
+    if hir_warmup_selected and not hir_skip_unpublished:
         val scv_err = native_build_hir_only_scv_error_v1(env_get("SIMPLE_PARSE_SHARDING") ?? "", hir_sharding)
         if scv_err != "":
             return native_build_capsule_abort_v1(
@@ -3365,6 +3373,12 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # on whether free memory admitted a worker at all.
     if hir_shard_count > 0 and worker_hir_pool_skip_without_closure_v1(args, env_get("SIMPLE_HIR_SHARDING") ?? ""):
         print "[hir-shard] no frozen entry closure (--entry-closure absent); HIR pool skipped, coordinator lowers HIR in process"
+        hir_shard_count = 0
+    # todo 894: the positional form passes the argument check above but the
+    # coordinator publishes no request for it; skip rather than refuse.
+    if hir_shard_count > 0 and worker_hir_pool_skip_unpublished_positional_v1(args,
+            env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""):
+        print "[hir-shard] no closure requested (--entry-closure absent) and none published; HIR pool skipped, coordinator lowers HIR in process"
         hir_shard_count = 0
     log_build_trace("coordinator:shards hir={hir_shard_count}")
     if shard_count > 0:
