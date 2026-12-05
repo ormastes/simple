@@ -399,11 +399,13 @@ separators or `..` and equal comparisons are rejected without publishing.
   - float: `g_float_frac_err` counts the float's own `width_milli`; a
     control float records its pen.
   - 4x width: `_decl_width_frac_milli` takes the device LayoutUnit
-    (99.12px -> 99.1171875 at k = 4). `_css_length_layout_unit_milli` now
-    ROUNDS the LayoutUnit to the nearest milli: truncation lost up to 1 milli
-    per length and three `33.3px` siblings summed 2.6 milli short, which
-    flipped a 1/64 device px glyph phase (one 99.890625 sibling, or three
-    33.25, were fine).
+    (99.12px -> 99.1171875 at k = 4), ROUNDED to the nearest milli
+    (`_css_length_layout_unit_milli(.., round_milli = true)`): truncation lost
+    up to 1 milli per width and three `33.3px` siblings summed 2.6 milli
+    short, which flipped a 1/64 device px glyph phase (one 99.890625 sibling,
+    or three 33.25, were fine). Margins keep the truncated milli:
+    fractional_horizontal_margin_chrome159_spec pins 0.4em -> 6390, and a
+    global rounding failed its AC-8/9.
 
   Probes (fracfg), base 641bce43537 -> fix, px at 1x / 4x:
 
