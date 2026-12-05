@@ -1015,6 +1015,67 @@ separators or `..` and equal comparisons are rejected without publishing.
     AUTO-height item taller than its estimated line shares the free space
     from the estimate (line 2 at 29.75, Chrome 31.25): 180 / 3600; it
     needs the items measured before the share.
+  - Round 3 review (gridres/gx, 3300 / 50800 -> 0 / 0, ACs 21-22):
+    - `flex-basis` over `height` never goes under the item's automatic
+      minimum (Flexbox 4.5): with visible overflow and no min-height the
+      used size is max(basis, min(height, content)). The content height
+      comes from one trial layout at `height:auto` (floats rolled back).
+      `flex:0 0 20px;height:30px` around a 54 px child is 30 px; clipped,
+      or around a 10 px child, 20 px.
+    - The exact shrink is the Flexbox 9.7 loop over EVERY item with a
+      flex-shrink (not only growers): weight = flex-shrink x inner base
+      (outer base minus padding and border), frozen at the floor
+      (`col_flex_shrink_floor_h` plus `authored_min_height_frac_milli`).
+      In 21 px: `height:10.75px;flex-grow:1` beside a plain
+      `height:10.75px` are 10.5 each; two with `min-height:10.75px` stay
+      10.75. It runs only in the grow branch (whole-px bases under the
+      main size AND a grower present, `grow_total > 0`) when the
+      fractions do not fit. It does NOT run when the whole-px bases equal
+      the main size (`main == sum` returns early) or when nothing grows;
+      a whole-px deficit takes the older whole-px loop. Only an item the
+      loop really shrank gets an exact target: an item left at its base is
+      not a flexed item (an empty sibling stays 0 px, a `flex:0 0 N` one
+      keeps its automatic minimum; ACs 23-24, 3480 / 56000 -> 0 / 0).
+    - The automatic minimum is one helper (`col_flex_basis_auto_min_milli`)
+      and NEVER changes the flex base. A column line that holds an item
+      with one is resolved by `col_flex_resolve_auto_min`, the Flexbox 9.7
+      loop in milli px for grow and shrink alike: hypothetical size =
+      max(base, minimum); grow or shrink chosen from the sum of the
+      hypothetical sizes; items with no factor for that direction, or
+      (shrinking) a base under their hypothetical size, frozen there;
+      then share, clamp, freeze the min violators, repeat. Every other
+      line keeps the older paths. Patching the minimum into the older
+      paths was wrong three times (raised base: 55 / 45 for two
+      `flex:1 1 20px`; a freeze pre-pass that stopped after one freeze; a
+      shrink floor that is -1 for items with element children), because
+      the caller renders an untargeted item at its minimum while the sums
+      counted its base. Measured, with A = `flex:1 1 20px;height:30px`
+      around a 54 px child and B = an empty `flex:1 1 20px`: A,B in
+      100 px 50 / 50, in 50 px 30 / 20, in 45 px 30 / 15, in 40 px
+      30 / 10, in 35 px 30 / 5; A,A,B in 70 px 30 / 30 / 10; `flex:0 1`
+      beside B in 100 px 30 / 70; `flex:1 0` beside B in 40 px 30 / 10
+      (ACs 27-30). An item gets an exact target when its used size differs
+      from its hypothetical size or when it is a grower; an inflexible
+      item at its hypothetical size is left to its own layout. An authored
+      `min-height` or `min-block-size` switches the minimum off, an
+      explicit 0 included; `auto`, `inherit` and the CSS-wide keywords do
+      not (read from the raw geometry tokens, `!important` stripped; the
+      style value alone cannot tell 0 from auto). Not covered: max-height
+      clamps inside the loop, and the container's own min- / max-height
+      still picks the main size from the base sum. The trial rolls back
+      floats and the inline-entry state.
+    - A bottom-anchored absolute box with a fractional height starts that
+      fraction higher (`bottom:0;height:50%` in 61 px spans 30.5..61):
+      `absolute_box_snap` takes the RESOLVED style's height fraction
+      (`h_frac`; `cst` there still holds the percent sentinel).
+    - The GPU adapter fences `align-self` centre / end on grid items too
+      (the CPU grid honours it, the CUDA grid port does not read it).
+    Found while probing, NOT fixed: Chrome paints a flex item like an
+    inline-block (atomic, after the block backgrounds of its stacking
+    context), so an item overflowing its container shows OVER a later
+    block sibling's background; the engine paints in tree order (100 px on
+    one probe row at 1x). Probes of overflowing flex items must not put a
+    block sibling under the overflow.
   Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
   1x / 4x:
 
