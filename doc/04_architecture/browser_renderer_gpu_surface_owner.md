@@ -27,7 +27,8 @@ and all embedded content were GPU-resident end to end.
 
 `session/session_api.spl` and `graphics_session.spl` are policy/bookkeeping
 surfaces: IDs are caller arithmetic and `retain` sets `session_id + 1000`.
-`backend_vulkan_adapter.spl` explicitly refuses unbacked init/submit/present.
+(The session-level Vulkan adapter was deleted in PR #14581: it only refused the
+unbacked `rt_vk_create_device`/`submit`/`present` externs.)
 They cannot be used as device lease authorities. The actual `VulkanSession`
 owns retained pipelines/device selection, but does not supply the requested
 bounded command-retirement API.
