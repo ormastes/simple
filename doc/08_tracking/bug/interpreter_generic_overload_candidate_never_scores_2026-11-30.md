@@ -1107,3 +1107,33 @@ run through the module-static path (final design in the Fix section above).
   - r4 probe `it_hoist`: `captured=11`.
   - Perf, 1 round, CPU ms, lazyjit / enumblock8: group of 2 10625 / 9000
     (0.85x); p7 60125 / 59391 (-1.2%; wall 81603 / 84088, host loaded).
+
+#### Round-5 review fixes (2026-12-05, same branch)
+
+- A value-position `match` arm ran its statements on a cloned env with no
+  scope-shadow capture, so its block enum reached the enclosing scope through
+  the dirty write-back (`interpreter/expr/control.rs`). The arm now captures
+  and restores its block-scope shadows, as the statement form does. Probe on
+  enumblock8: `arm=22` (want 21). Tests
+  `match_arm_enum_does_not_replace_the_enclosing_same_named_enum`,
+  `match_arm_enum_ends_with_the_arm`. The other expression-bodied blocks were
+  checked: the if-expression `DoBlock` branch and `unsafe` blocks run through
+  `exec_block_fn` (scoped), lambda bodies run in their own frame, and an `it`
+  body's writes are dropped (`clear_dirty`) before the after-hook write-back.
+- An inner block enum without statics now removes an outer same-named group
+  from the table for the block, so its `Opt.make()` no longer runs the outer
+  static (enumblock8 `hide=1`, now an unknown-method error). Tests
+  `inner_enum_without_statics_hides_the_outer_statics`,
+  `outer_enum_statics_come_back_after_an_inner_enum_without_statics`.
+- `recursing_declaration_does_not_grow_the_table` alternates two declarations
+  of `Opt`, so every activation rebuilds the table (asserted).
+- `macro/expansion.rs` calls `is_enum_static`.
+- Bug row `block_enum_use_before_declaration_half_hoisted_2026-12-05`: `file`
+  now points at `block_exec.rs`, `reproducible_by` is NONE with the
+  reproducer in its description; resealed.
+- Seed `C:/dev/keep/seeds/simple-local-20261205-enumblock9.exe` (built at
+  `b35d62fbe2a`, sha256 prefix `2e9f98e85738a55c`). Block scope 26/26,
+  flattened lane 20/20, lib filter 62/62, `it_hoist` `captured=11`.
+  Perf, 1 round, CPU ms, lazyjit / enumblock9: group of 2 11000 / 9891
+  (0.90x); p7 56438 / 52109 (-7.7%, host load varied), `mir_hash=483848787`
+  on both.
