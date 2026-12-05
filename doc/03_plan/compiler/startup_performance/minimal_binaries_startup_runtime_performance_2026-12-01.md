@@ -1050,6 +1050,175 @@ The emitted object retains rt_array_len, rt_array_get, a conditional slow bounds
 Checksums at these timed sizes are 2904684650, 2909609443 and 1526250606 respectively. The emitted checksum loop retains rt_array_len and rt_bytes_u8_at; construction retains rt_array_set, length and bounds dispatch. The task/prepare separation isolates additional fill/storage costs without interpreting their difference as a precise causal fraction, because allocation, cache state and representation interact. This is the same packed-byte and verified-access problem observed in §8.9 and §8.11, not evidence for a different unchecked specialization or a claim that language semantics require the observed overhead.
 
 Raw evidence retained host-local: C:/dev/wt-perf/a05-latest-p1-20261205/{provenance.txt,provenance.json,build.log,summary.txt,raw.tsv,checks.json,kernel.disasm.txt,measure.py} and C:/dev/wt-perf/a09-latest-p1-20261205/{timing.c,timing-tmpfs.sh,tmpfs-evidence/provenance.txt,tmpfs-evidence/result.sdn,tmpfs-evidence/results.tsv,tmpfs-evidence/oracle.tsv,tmpfs-evidence/kernel.disasm}. No rerun of the successful controls or product admission claim is required for this report.
+### 8.15 Recorded A03 sieve and packed-byte storage diagnostics (2026-12-05)
+
+**Historical native component only.** The retained Linux P1 and genuine
+three-unit runtime composition from §8.8 compiled the exact A03 source
+from `880dd45d91250eeda29a1de8088854350033256e` in 3.31 s;
+source SHA-256
+`0639f2ba7738fb15bc74672745d8041039c1465c6e5f0c8fbdd6aa53860ed1f7`,
+object SHA-256
+`3ef9f59f502f008a7e0b851a50e93081bf0a33c66108f3b63df5181081214701`.
+The matched inclusive byte-array Eratosthenes algorithm is unchanged.
+The construct/mark boundary includes bitmap allocation and initialization;
+the prepared summary scans existing flags; task includes both.
+Release and validation are outside timing; Simple returns a heap
+summary tuple whereas C/Rust O3 return a value struct. Dense byte
+references and generic Simple word-backed flags have equivalent values,
+not identical physical representation.
+
+All 243 timed observations (nine rotated samples for each
+language/phase/size, one warmup, guest CPU46, one process per phase/size)
+passed the independent Python slice-marked bitmap oracle. Every
+constructed bitmap was checked byte-for-byte and all summary results
+checked count, largest prime and digest. Untimed n=0/1/2/3/16/31/100
+and Simple invalid-limit -1/10,000,001 controls passed.
+For n=10,000,000 the exact oracle is 664,579 primes, last 9,999,991,
+digest 790,830,398. Median ms:
+
+| Inclusive limit | Phase | Simple | C | Rust |
+|---:|---|---:|---:|---:|
+| 10,000 | Allocate/mark | 0.1619 | 0.0059 | 0.0059 |
+| | Prepared summary | 0.0867 | 0.0460 | 0.0407 |
+| | Task | 0.2812 | 0.0634 | 0.0555 |
+| 1,000,000 | Allocate/mark | 37.4452 | 3.2358 | 3.0249 |
+| | Prepared summary | 9.7863 | 5.2346 | 4.7228 |
+| | Task | 55.0074 | 9.2553 | 8.0389 |
+| 10,000,000 | Allocate/mark | 1504.4282 | 39.4253 | 38.9342 |
+| | Prepared summary | 98.4549 | 55.6034 | 46.7240 |
+| | Task | 1574.2031 | 90.7772 | 82.6715 |
+
+The largest marking phase is approximately 38× C, while the
+sequential prepared summary is 1.77× C. Marking emits generic repeat,
+array lengths, conditional bounds, checked byte reads and generic
+stores. The representation and strided writes are candidates; the
+individual causal cost of each call is not established.
+
+**Separate hosted packed-byte diagnostic (not registered fixture).**
+An external variant uses the existing packed-byte allocator
+`rt_byte_array_new_len` plus raw-value `rt_array_fill_span` for
+initial ones; the original marking loop and summary are unchanged.
+Both Simple versions in one emitted object
+(SHA-256 `251a05e529643d4fb73521b192867ce869130c5a667156fb63123a62063aecf8`)
+were compared with the same C/Rust peers. All 324 timed observations
+(nine rotated per four lanes/phase/size on CPU47; same controls and
+full bitmap/summary oracle) verified actual packed versus generic flags.
+Same-run medians in ms:
+
+| Limit | Phase | Simple generic | Simple packed | C | Rust |
+|---:|---|---:|---:|---:|---:|
+| 10,000 | Allocate/mark | 0.1604 | 0.1627 | 0.0062 | 0.0062 |
+| | Prepared summary | 0.0978 | 0.0976 | 0.0474 | 0.0408 |
+| | Task | 0.2565 | 0.2856 | 0.0520 | 0.0473 |
+| 1,000,000 | Allocate/mark | 35.5320 | 26.4355 | 2.9672 | 2.9936 |
+| | Prepared summary | 12.3374 | 12.0005 | 5.9925 | 5.1477 |
+| | Task | 45.4067 | 35.4002 | 7.9563 | 7.4253 |
+| 10,000,000 | Allocate/mark | 1479.7215 | 313.7992 | 38.5026 | 36.6853 |
+| | Prepared summary | 111.7480 | 108.0166 | 53.1799 | 47.4089 |
+| | Task | 1569.0764 | 424.5732 | 92.3484 | 82.9697 |
+
+The largest marking median is 78.8% lower and the task 72.9% lower;
+the summary is close, supporting (not proving sole causality of)
+the storage/strided-write locality hypothesis. The allocation and
+initialization method also changed.
+
+A separate memory observation used the same diagnostic object, three
+independent fresh processes per layout, only one n=10,000,000 bitmap
+per process, after marking and verified summary, no input oracle
+buffer in the measured process. Linux `/proc/self/smaps_rollup`
+current medians (KiB):
+
+| Representation | RSS | PSS | Private clean + dirty |
+|---|---:|---:|---:|
+| Generic | 80,004 | 78,425 | 78,304 |
+| Explicit packed | 11,680 | 10,064 | 9,944 |
+
+Packed basis length is 10,000,001 bytes, generic byte-basis query -1.
+These are process-current resident observations at the named state,
+not lifetime peak, allocation capacity or exact component attribution.
+The packed lane's process RSS is about one seventh of generic in
+this control. Do not compare these with untouched short-lived M00.
+
+**Separate ordinary checked-fill diagnostic.** Replacing the volatile
+fill with explicit ordinary checked assignments of one after the same
+packed allocator also passed 324 full-oracle timed observations,
+CPU48, object SHA-256
+`635d137b16f88bd9406f4efeeb3ef2b3854d208a34bc83d512d2029fdffd0d06`. Same-run n=10,000,000 medians in ms:
+
+| Phase | Simple generic | Simple packed checked-fill | C | Rust |
+|---|---:|---:|---:|---:|
+| Allocate/mark | 1375.0903 | 435.1428 | 38.9807 | 37.1126 |
+| Prepared summary | 100.2346 | 97.0099 | 51.9112 | 44.5484 |
+| Task | 1443.8829 | 464.3406 | 87.3454 | 82.4674 |
+
+At 1,000,000 marking is near tie (32.3159 vs 32.3287 ms);
+at 10,000 packed checked-fill is slower (0.2589 vs 0.1639 ms).
+This is size-dependent and not a universal improvement. No memory
+measurement was repeated for this checked-fill version.
+
+**Admission gap:** the measured bulk `rt_array_fill_span` is
+deliberately volatile-store plus full fence and is used by
+`std.common.crypto.secure_memory`. It also has raw-word compact/
+packed semantics, invalid-handle, nonpositive count, out-of-range
+termination and f64 mismatch contracts. The pure core has ordinary
+`rt_array_fill`, not the hosted volatile/fenced span provider.
+Do not emulate a secure wipe with nonvolatile stores. The packed
+constructor has hosted/pure/interpreter source definitions and
+ordinary indexed stores are supported, but a portable public typed
+allocation facade and actual pure-provider native parity have not
+been established. The existing
+`scripts/check/check-simple-core-runtime-smoke.shs` builds and
+validates the full pure runtime archive; no admitted retained archive
+or bounded isolated provider route was found in this diagnostic.
+No packed companion was registered or runtime/compiler source changed.
+Keep generic A03 baseline; require separate provider/ABI proof and
+secure-memory controls before any automatic selection.
+
+Raw evidence: `C:/dev/wt-perf/a03-latest-p1-20261205/`, including
+`tmpfs-evidence/`, `packed/`, `ordinary-packed/`, timing controllers,
+bitmap oracle, actual objects, disassembly and memory snapshot raw
+rows. Build and measurement used tmpfs; only small receipts were
+persisted to the constrained host disk. Current release qualification
+remains open.
+
+### 8.16 Recorded A06 map and prepared slot-lookup diagnostic (2026-12-05)
+
+**Historical native component.** The exact source
+`4eddfc50ac8dc12daabab4545ee1b2f868bb2c9e`, SHA-256
+`5199909f702ae30211ad90c1a32ad87d088a59d8bff17bd40297be0cac3bbdfe`,
+compiled with the retained Linux P1 in 3.48 s to kernel SHA-256
+`3a7c5c0b665db46631d1917d03fe86b1089a28eddf511dabbb8e77c18968888f`.
+Genuine runtime composition as §8.8. C/Rust O3 use dense arrays
+and Simple uses runtime-backed words, same matched probing algorithm.
+
+The prepared companion invokes the exact emitted slot symbol against
+a prepared table, stores all slot outputs and excludes table
+construction and value digest; it is not the complete map task.
+Complete original function includes allocation, fill/update/query
+and final digest. Independent bitmask oracle verified 56,376,120
+query slot indices, 1,998,072 insertion slot indices, 5,345,556
+table cells and 177 complete-task tuples; 270 timed observations,
+three processes × five samples per cell, WSL CPU45.
+Median ms:
+
+| Entries / Queries | Phase | Simple | C | Rust |
+|---:|---|---:|---:|---:|
+| 1,000 / 4,000 | Prepared slots | 0.1313 | 0.0326 | 0.0342 |
+| | Complete task | 0.3756 | 0.0618 | 0.0474 |
+| 10,000 / 40,000 | Prepared slots | 1.1701 | 0.2391 | 0.2639 |
+| | Complete task | 4.3737 | 0.7453 | 0.6979 |
+| 100,000 / 1,000,000 | Prepared slots | 46.8968 | 16.9920 | 12.6482 |
+| | Complete task | 99.6456 | 20.0186 | 19.0005 |
+
+Peers also emit dynamic division. Simple emits repeated lengths,
+checked gets and tag extraction for sentinel/key short circuit,
+including length used in modulo. A safe alias/effect and dense-storage
+proof remains relevant; no unique division defect or blanket CSE
+change is justified from this comparison. Current release qualification
+remains open. Evidence:
+`C:/dev/wt-perf/a06-latest-p1-20261205/` (summary/raw/checks,
+independent oracle, provenance and emitted disassembly).
+
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property
@@ -1704,6 +1873,32 @@ Merged #14405 adds a bounded field-category detail to the existing mismatch rece
 **M10 companion and argv closure.** The actual hosted P1 Linux M10 leaf-output companion compared against ordinary M10 retains exact Hello World LF bytes and successful exit; writing to /dev/full fails with exit 1. Ordinary executable 84,032 B (SHA-256 483f9a9b0542933aac47eca6a1ed334d4a116ed2012a94b48e29377ec5cbef59); leaf executable 83,192 B (SHA-256 eba9c27e29d7eb5a9d170a99c2ee9e2dfdb3c81750660683705130369f055c38), 840 B smaller, including 112 B less .text. Both retain identical loader imports (libc.so.6, ld-linux-x86-64.so.2, libm.so.6), .bss 533,505 B, allocator guard, enum table and renderer startup check. Current ordinary output is already routed through the leaf owner, so this historical companion does not establish a remaining current formatter defect. A borrowed-argv M30 companion was not available: the public API materializes owned strings and the runtime getter copies the argument, so a new lifetime-aware borrowed contract is required instead of an unsafe cast. These are diagnostic artifacts, not current-release size qualification.
 
 Retained raw evidence (host-local, not release artifacts): C:/dev/wt-perf/linux-warm-library-p1-diagnostic-20261205/{compare.py,provenance.json,receipts.json,prime.build.log,fresh.build.log,shared/runtime}, C:/dev/wt-perf/linux-warm-library-same-project-p1-20261205/{compare.py,receipts.json,retained-cache,retained-storage-cache,prime.build.log,fresh.build.log}, C:/dev/wt-perf/native-witness-mismatch-diagnostics-20261205/{result.json,inputs.json,build.log}, and C:/dev/wt-perf/linux-marker-leaf-1205/{check.log,check.py}. The historical artifacts and actual receipts are retained; no same-source rerun is required for this report.
+### 19.5 Recorded portable native build reference (2026-12-05)
+
+Historical Linux x86-64 WSL reference only, separate from the current
+Simple compiler admission. The controller extracted pinned Go 1.22.2
+Ubuntu packages verified against trusted index SHA-256 and sizes into
+tmpfs; `go version` reported go1.22.2 linux/amd64. All competitors
+built independent Hello World apps (unique source content/paths).
+Go uses `go build -trimpath`, Clang 18 O2 with section GC/strip,
+Rust O2 and stripped symbols. After one priming build per language,
+six fresh applications per language were built in rotating order,
+warm toolchain/standard-library cache; elapsed compile+link only,
+exact stdout `Hello World\n`, empty stderr and successful exit
+verified separately. Median build times:
+
+| Compiler | Six fresh-app builds (warm toolchain) p50 |
+|---|---:|
+| Clang 18 | 311.934 ms |
+| Go 1.22.2 | 535.287 ms |
+| Rust | 577.600 ms |
+
+Go's initial priming build was 5274.690 ms, excluded from these
+warm medians. A 500 ms Simple target would be below this particular
+Go sample median; no same-run current Simple pair, universal speed
+claim or current compiler qualification is established.
+Evidence: `C:/dev/wt-perf/linux-go-isolated-1205/{run.log,run.py}`.
+
 ## 20. Packaging, documentation and traceability
 
 ### 20.1 Composition and release artifacts
