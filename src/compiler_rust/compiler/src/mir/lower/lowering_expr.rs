@@ -267,10 +267,17 @@ impl<'a> MirLowerer<'a> {
                     .filter_map(|(pos, e)| self.lent_object_local(e).map(|_| (pos, e.ty)))
                     .collect();
                 let lent = (!lent.is_empty()).then_some(lent);
+                // Todo 878: a released scalar-array local passed as an
+                // argument was admitted only as a lend to a borrowing `T.m`.
+                let array_lent: Vec<(usize, TypeId)> = args
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, e)| self.released_array_local_elem(e).map(|elem| (pos + 1, elem)))
+                    .collect();
                 let temps = self.consumes_temp_objects(expr);
                 // A method-factory `Let` confirms its register through
                 // `last_method_result` (JIT release lane only).
-                let track = lent.is_some() || temps || self.block_array_release;
+                let track = lent.is_some() || temps || self.block_array_release || !array_lent.is_empty();
                 if track {
                     self.last_plain_method = None;
                 }
@@ -294,6 +301,9 @@ impl<'a> MirLowerer<'a> {
                         args.len() + 1,
                         &lent,
                     )?;
+                }
+                if !array_lent.is_empty() {
+                    self.check_array_method_lend(method, plain.as_ref(), reg, args.len() + 1, &array_lent)?;
                 }
                 if temps {
                     self.release_temp_objects(expr, reg, plain.as_ref())?;

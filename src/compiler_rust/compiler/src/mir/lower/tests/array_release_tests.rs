@@ -890,3 +890,116 @@ fn s3_field_store_is_unchanged_off_the_jit_lane() {
     assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), 1);
     assert_eq!(frees_in(&mir, "Sx.f"), 0);
 }
+
+// ---- todo 878: an array local lent to a borrowing method ----------------
+
+const METHOD_PRELUDE: &str = "var g_keep: [u32] = [0u32]
+
+trait Writer:
+    fn put(span: [u32]) -> i64
+
+trait Reader:
+    fn peek(span: [u32]) -> i64
+
+class Sw:
+    memo: [u32]
+    buf: [u32]
+
+    me write_rows(span: [u32], n: i64):
+        var i = 0
+        while i < n:
+            self.buf[i] = span[i]
+            i = i + 1
+
+    fn read_len(span: [u32]) -> i64:
+        span.len()
+
+    me keep_rows(span: [u32]):
+        self.buf = span
+
+    fn keep_global(span: [u32]) -> i64:
+        g_keep = span
+        1
+
+    fn pass_on(span: [u32]) -> i64:
+        self.read_len(span)
+
+    fn hand_back(span: [u32]) -> [u32]:
+        span
+
+class Tw:
+    n: i64
+
+impl Writer for Tw:
+    fn put(span: [u32]) -> i64:
+        g_keep = span
+        1
+
+impl Reader for Tw:
+    fn peek(span: [u32]) -> i64:
+        span.len()
+
+";
+
+/// `rt_array_free` count of the method or function whose MIR name ends
+/// with `suffix`, on the JIT lane.
+fn jit_method_frees(body: &str, suffix: &str) -> usize {
+    let source = format!("{METHOD_PRELUDE}{body}");
+    let mut parser = Parser::new(&source);
+    let ast = parser.parse().expect("parse failed");
+    let hir_module = hir::lower(&ast).expect("hir lower failed");
+    let mir = lower_to_mir_jit(&hir_module).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with(suffix))
+        .unwrap_or_else(|| panic!("function *{suffix} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_free")))
+        .count()
+}
+
+#[test]
+fn releases_field_copy_lent_to_borrowing_me_method() {
+    let src = "fn fill(sw: Sw, n: i64):\n    val memo = sw.memo\n    sw.write_rows(memo, n)\n";
+    assert_eq!(jit_method_frees(src, "fill"), 1);
+    // Inside the class, through `self`, with a return after the call.
+    let src = "impl Sw:\n    me fill_self(n: i64) -> i64:\n        val memo = self.memo\n        if n > 0:\n            self.write_rows(memo, n)\n            return 1\n        0\n";
+    assert_eq!(jit_method_frees(src, "fill_self"), 2);
+}
+
+#[test]
+fn releases_literal_lent_to_borrowing_methods() {
+    let src = "fn f(sw: Sw, i: i64) -> i64:\n    val a: [u32] = [i as u32, 2u32]\n    sw.read_len(a) + sw.read_len(a)\n";
+    assert_eq!(jit_method_frees(src, "f"), 1);
+}
+
+#[test]
+fn keeps_array_lent_to_a_keeping_method() {
+    for call in [
+        "sw.keep_rows(memo)\n    0",
+        "sw.keep_global(memo)",
+        "sw.hand_back(memo).len()",
+        "tw.put(memo)",
+        "sw.read_len(memo) + sw.keep_global(memo)",
+        // A summarized body never passes a parameter on to a method.
+        "sw.pass_on(memo)",
+        // A direct `T.m(recv, ..)` call is not a confirmed method lend.
+        "Sw.read_len(sw, memo)",
+    ] {
+        let src = format!("fn f(sw: Sw, tw: Tw) -> i64:\n    val memo = sw.memo\n    {call}\n");
+        assert_eq!(jit_method_frees(&src, "f"), 0, "must not release: {call}");
+    }
+}
+
+/// A concrete receiver binds a trait impl's method statically (lowering
+/// confirms the `MethodCallStatic`); a trait-typed receiver does not.
+#[test]
+fn trait_impl_method_lend_follows_its_dispatch() {
+    let concrete = "fn f(sw: Sw, tw: Tw) -> i64:\n    val memo = sw.memo\n    tw.peek(memo)\n";
+    assert_eq!(jit_method_frees(concrete, "f"), 1);
+    let dynamic = "fn f(sw: Sw, rd: Reader) -> i64:\n    val memo = sw.memo\n    rd.peek(memo)\n";
+    assert_eq!(jit_method_frees(dynamic, "f"), 0);
+}

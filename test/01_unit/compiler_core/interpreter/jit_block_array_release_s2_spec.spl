@@ -328,6 +328,7 @@ fn n_function_value() -> i64:
         i = i + 1
     acc
 
+# Todo 878: `Sink.take` only borrows `x`; since then the local is released.
 fn n_method_arg() -> i64:
     var sink = Sink(seen: 0)
     var i = 0
@@ -346,6 +347,70 @@ fn n_generic_callee() -> i64:
         acc = acc + glen(a)
         i = i + 1
     acc
+
+# ---- todo 878: an array local lent to a borrowing method ------------------------
+
+var g_kept_u32: [u32] = [0u32]
+
+class Rows:
+    memo: [u32]
+    buf: [u32]
+
+    me write_rows(span: [u32], n: i64):
+        var i = 0
+        while i < n:
+            self.buf[i] = span[i]
+            i = i + 1
+
+    fn read_len(span: [u32]) -> i64:
+        span.len()
+
+    me keep_rows(span: [u32]):
+        self.buf = span
+
+    fn keep_global(span: [u32]) -> i64:
+        g_kept_u32 = span
+        1
+
+    me fill(n: i64) -> i64:
+        val memo = self.memo
+        if n > 0:
+            self.write_rows(memo, n)
+            return 1
+        0
+
+    me fill_keep() -> i64:
+        val memo = self.memo
+        self.keep_rows(memo)
+        1
+
+fn rows_fill_loop(r: Rows) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        acc = acc + r.fill(4)
+        i = i + 1
+    acc
+
+fn rows_literal_loop(r: Rows) -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a: [u32] = [i as u32, 2u32, 3u32]
+        acc = acc + r.read_len(a)
+        i = i + 1
+    acc
+
+fn rows_keep_global_loop(r: Rows) -> i64:
+    var i = 0
+    var acc = 0
+    var keep: [[u32]] = []
+    while i < 1000:
+        val a: [u32] = [i as u32, 9u32]
+        acc = acc + r.keep_global(a)
+        keep.push(g_kept_u32)
+        i = i + 1
+    acc + (keep[999][0] as i64) + (keep[0][1] as i64)
 
 describe "seed JIT releases an array local passed to a borrowing callee":
     it "fresh literal argument: take_len(a)":
@@ -513,14 +578,49 @@ describe "seed JIT does not release an array its callee may keep":
         expect(n_function_value()).to_equal(3000)
         expect(live_arrays() - before >= 1000).to_equal(true)
 
-    it "method argument":
-        step("Verify: a method callee is never assumed to borrow")
-        val before = live_arrays()
-        expect(n_method_arg()).to_equal(502500)
-        expect(live_arrays() - before >= 1000).to_equal(true)
-
     it "generic callee":
         step("Verify: a generic callee is never assumed to borrow")
         val before = live_arrays()
         expect(n_generic_callee()).to_equal(3000)
         expect(live_arrays() - before >= 1000).to_equal(true)
+
+describe "seed JIT releases an array local lent to a borrowing method (todo 878)":
+    it "field copy lent to a me method, return after the call":
+        step("Verify: 1,000 calls leave the live-array count flat and the field unchanged")
+        var r = Rows(memo: [7u32, 8u32, 9u32, 10u32], buf: [0u32, 0u32, 0u32, 0u32])
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(rows_fill_loop(r)).to_equal(1000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+        expect(r.memo[0] as i64).to_equal(7)
+        expect(r.buf[3] as i64).to_equal(10)
+
+    it "annotated literal lent to a borrowing fn method":
+        step("Verify: 1,000 calls leave the live-array count flat")
+        var r = Rows(memo: [1u32], buf: [0u32])
+        val before = live_arrays()
+        expect(rows_literal_loop(r)).to_equal(3000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "a method that stores its argument in a field keeps it":
+        step("Verify: the field holds the copy after the call")
+        var r = Rows(memo: [5u32, 6u32], buf: [0u32])
+        expect(r.fill_keep()).to_equal(1)
+        expect(r.buf.len()).to_equal(2)
+        expect(r.buf[1] as i64).to_equal(6)
+        r.memo[1] = 60u32
+        expect(r.buf[1] as i64).to_equal(6)
+
+    it "a method that stores its argument in a global keeps it":
+        step("Verify: every kept array still reads its own value")
+        var r = Rows(memo: [1u32], buf: [0u32])
+        val before = live_arrays()
+        expect(rows_keep_global_loop(r)).to_equal(2008)
+        expect(live_arrays() - before >= 1000).to_equal(true)
+
+    it "method argument of a borrowing me method":
+        step("Verify: Sink.take only borrows its argument, so the local is released")
+        val before = live_arrays()
+        expect(n_method_arg()).to_equal(502500)
+        expect(live_arrays() - before <= 2).to_equal(true)
