@@ -106,6 +106,18 @@ fn float_ctx_left_edge_err(edge: i32) -> i32:
     val i = g_float_frac_i
     if i >= g_float_base and i < float_ctx_count() and g_float_side[i] == 1 and g_float_x1[i] == edge: g_float_frac_err else: 0
 
+# The line-start error of a line opening at `start_x` (whole px): a line
+# shortened by the last-placed left float opens at that float's exact
+# right edge (Chrome 159: after a float `<button>` 50.09375 wide the line
+# starts at 50.09375, not 50); any other line keeps the block's `err`.
+# reason: whole-px line edges and a milli-px error are layout scalars.
+# @allow(primitive_api)
+fn float_line_start_err(start_x: i32, base_x: i32, err: i64) -> i64:
+    if start_x == base_x:
+        return err
+    val i = g_float_frac_i
+    if i >= g_float_base and i < float_ctx_count() and g_float_side[i] == 1 and g_float_x1[i] == start_x: g_float_frac_err as i64 else: err
+
 fn float_ctx_reset():
     g_float_side = []
     g_float_x0 = []
@@ -6526,7 +6538,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # Collapsed into the space just put in the pen:
                     # the run's box still drops its lead, the pen does not move.
                     if not after_space or cst.white_space_spaces_kept:
-                        val lead_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, (if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
+                        val lead_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, float_line_start_err(ix + inline_start_x, ix + inline_base_x, if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
                         val lead_space = resolved_space_advance(
                             cst, text_codepoints(nodes[c].text_trimmed)
                         )
@@ -6710,8 +6722,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # content before it: `<span>ll</span> l` puts the `l` at
                 # 12.5547, this loop at 13). Left-aligned LTR lines only: an
                 # aligned line moves by a whole-pixel free space.
-                val run_pen_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, (if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
-                g_text_first_line_err_pending = if text_first_dx > 0 and nodes[c].tag == "#text" and run_pen_err != INLINE_PEN_ERR_UNKNOWN: (if cy == summary_line0_y: line_start_err + summary_err else: line_start_err) - run_pen_err else: INLINE_PEN_ERR_UNKNOWN
+                val run_pen_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, float_line_start_err(ix + inline_start_x, ix + inline_base_x, if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
+                g_text_first_line_err_pending = if text_first_dx > 0 and nodes[c].tag == "#text" and run_pen_err != INLINE_PEN_ERR_UNKNOWN: float_line_start_err(ix + inline_start_x, ix + inline_base_x, if cy == summary_line0_y: line_start_err + summary_err else: line_start_err) - run_pen_err else: INLINE_PEN_ERR_UNKNOWN
                 val run_pen_origin = if (
                     run_pen_err != INLINE_PEN_ERR_UNKNOWN and
                     ((text_run_aligns_line_left(st) and text_run_aligns_line_left(cst)) or flex_row_button_label_at_edge(nodes, styles, i, st))
@@ -6730,16 +6742,29 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     g_inline_enter_after_space = false
                     g_inline_enter_at_line_start = true
                     g_inline_enter_err_milli = 0
+                # An atomic inline box starts at its exact pen plus its own
+                # margin-left fraction, snapped to whole (device) px (Chrome
+                # 159: `margin-left:10.5px` paints from 11, an inline-block
+                # after `padding-left:99.5px` from 100). What the snap leaves
+                # is its content's line-start error: a `width:80px;
+                # margin-left:99.25px` button pens its label from 99.25 + 8 +
+                # 14.953, not 99 + 8 + 14.953.
+                val atomic_box = nodes[c].tag != "#text" and (cst.display != "inline" or grid_item_is_replaced(nodes[c]) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea")
+                val atomic_known = atomic_box and run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st)
+                val atomic_ml_err: i64 = if atomic_known and inline_takes_margin: margin_l_err_milli(cst, iw) as i64 else: 0
+                val atomic_origin: i64 = if atomic_known: run_pen_err + atomic_ml_err else: 0
+                val atomic_k = layout_device_scale() as i64
+                val atomic_dx = inline_pen_err_carry_px(atomic_origin * atomic_k)
+                val atomic_resid = ((atomic_origin * atomic_k - (atomic_dx as i64) * 1000) / atomic_k) as i32
+                # A box this loop moves by `atomic_dx` at k = 1 (form controls
+                # snap in their own branch below, an input button by its width).
+                val atomic_moves = atomic_box and nodes[c].tag != "input" and nodes[c].tag != "select" and nodes[c].tag != "textarea"
                 if nodes[c].tag == "button" and (cst.width_px > 0 or (cst.width_px <= 0 and not cst.width_zero and cst.flex_grow <= 0 and cst.min_width_px <= 0 and cst.min_width_milli <= 0)):
                     box_line_start_err_record(nodes.len() as i32, c, 0)
-                    if run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st):
-                        val btn_k = layout_device_scale()
-                        val btn_err: i32 = if btn_k > 1:
-                            val btn_dx = inline_pen_err_carry_px(run_pen_err * (btn_k as i64))
-                            ((run_pen_err * (btn_k as i64) - (btn_dx as i64) * 1000) / (btn_k as i64)) as i32
-                        else:
-                            run_pen_err as i32
-                        box_line_start_err_record(nodes.len() as i32, c, btn_err)
+                    if atomic_known:
+                        box_line_start_err_record(nodes.len() as i32, c, atomic_resid)
+                elif atomic_moves and nodes[c].tag != "button":
+                    box_line_start_err_record(nodes.len() as i32, c, atomic_resid)
                 val child = layout_with_style(nodes, styles, child_index, c, inline_box_x, inline_y, inline_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_inline_style)
                 val child_exit_after_space = if cst.display == "inline": g_inline_exit_after_space else: false
                 val child_exit_nowrap_collapsed = if cst.display == "inline": g_inline_exit_nowrap_collapsed else: false
@@ -6773,7 +6798,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # Only the LINE's alignment gates it: a box's own
                     # text-align (a `<button>` centres its label) says nothing
                     # about where the box starts.
-                    val box_pen_err: i64 = if run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st): run_pen_err else: 0
+                    val box_pen_err: i64 = if run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st): run_pen_err + atomic_ml_err else: 0
                     val box_dx = inline_pen_err_carry_px(box_pen_err * (layout_device_scale() as i64))
                     box_device_dx_record(nodes.len() as i32, c, box_dx)
                     # An auto-width button's right edge is round(k x its exact
@@ -6787,8 +6812,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # opens a 1 px gap (centred / rtl lines, after an inline-block).
                     if (run_pen_err == INLINE_PEN_ERR_UNKNOWN or not text_run_aligns_line_left(st)) and nodes[c].tag == "button" and box_device_extra_w_at(c) != 0 and button_has_inline_follower(nodes, child_index, c):
                         box_device_extra_w_record(nodes.len() as i32, c, 0)
+                if layout_device_scale() == 1 and atomic_moves and atomic_dx != 0:
+                    val atomic_moved = offset_layout_subtree(child_index, c, atomic_dx, 0, [], [])
                 val ctrl_k = layout_device_scale()
-                if ctrl_k == 1 and (nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea") and run_pen_origin != 0:
+                val ctrl_origin = run_pen_origin + (atomic_ml_err as i32)
+                if ctrl_k == 1 and (nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea") and ctrl_origin != 0:
                     # A form control's box starts at the line's exact pen, and
                     # so does its text (`Name <input value=Simple>`: Chrome
                     # paints `Simple` 9 px past a box at 57.12, not 57).
@@ -6993,7 +7021,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # The lead space this run charged is part of its inline item:
                 # the item width snaps up to a LayoutUnit only now, after the
                 # run took its own pen origin from the exact advance.
-                val item_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, (if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
+                val item_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, float_line_start_err(ix + inline_start_x, ix + inline_base_x, if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
                 val item_delta = inline_item_width_err_milli_with_lead(nodes, styles, child_index, c, [], [], lead_item_exact_milli)
                 if layout_device_scale() == 1 and (nodes[c].tag == "button" or (nodes[c].tag == "input" and input_button_label_text(nodes[c]) != "")):
                     # Chrome paints an auto-width button between its two
