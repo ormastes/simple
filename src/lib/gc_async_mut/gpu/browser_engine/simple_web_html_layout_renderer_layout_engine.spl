@@ -857,11 +857,24 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             var exact: [i32] = [-1; n]
             var used_m: i64 = 0
             var assigned_m: i64 = 0
+            # When the base fractions push the bases past the main size the
+            # items SHRINK by flex-shrink x base (Chrome 159: two
+            # `height:10.75px;flex-grow:1` items in 21 px are 10.5 each).
+            var shrink_w_total: i64 = 0
+            if free_exact < 0:
+                k = 0
+                while k < n:
+                    if base[k] >= 0 and grow[k] > 0:
+                        shrink_w_total = shrink_w_total + (shrink[k] as i64) * ((base[k] * 1000 + base_frac[k]) as i64)
+                    k = k + 1
             k = 0
             while k < n:
                 if base[k] >= 0 and grow[k] > 0:
                     val after_m = free_milli * (used_m + (grow[k] as i64)) / (grow_total as i64)
                     exact[k] = base[k] * 1000 + base_frac[k] + (after_m - assigned_m) as i32
+                    if shrink_w_total > 0:
+                        val shrunk = ((base[k] * 1000 + base_frac[k]) as i64) + free_exact * (shrink[k] as i64) * ((base[k] * 1000 + base_frac[k]) as i64) / shrink_w_total
+                        exact[k] = if shrunk > 0: shrunk as i32 else: 0
                     used_m = used_m + (grow[k] as i64)
                     assigned_m = after_m
                 k = k + 1
@@ -4927,7 +4940,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # at 20.5).
             var wrap_exact_end = false
             var wrap_exact_frac = 0
-            if st.height_px <= 0 and not reverse_wrap and line_count > 0 and st.min_height_px <= 0 and st.max_height_px <= 0 and wrap_any_frac_item:
+            if st.height_px <= 0 and not reverse_wrap and line_count > 0 and st.min_height_px <= 0 and st.max_height_px <= 0 and wrap_any_frac_item and line_exact[line_count - 1] > 0:
                 val wrap_tail = line_exact[line_count - 1] + st.pad_b_milli
                 flex_h_wrap = line_top[line_count - 1] + cursor_advance_px(line_frac[line_count - 1], wrap_tail) - y + st.pad_b + st.border_b
                 wrap_exact_frac = cursor_advance_frac(line_frac[line_count - 1], wrap_tail)
@@ -5977,6 +5990,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     item_cst = style_with_height(resolved_cst, col_tc)
                     val clips_or_scrolls_y = resolved_cst.overflow_hidden or resolved_cst.overflow_auto_y or resolved_cst.overflow_scroll_y
                     natural_first = resolved_cst.height_px == 0 and child_index.first_child[flex_c] >= 0 and not clips_or_scrolls_y
+                # An item that is not flexed is its flex base size high: a
+                # definite `flex-basis` wins over `height` (Chrome 159:
+                # `flex:0 0 20px;height:30px` is 20 px).
+                if col_t < 0 and resolved_cst.flex_basis_px > 0 and resolved_cst.height_px > 0 and resolved_cst.flex_basis_px != resolved_cst.height_px and not flex_item_zero_basis(resolved_cst):
+                    item_cst = style_with_height(resolved_cst, resolved_cst.flex_basis_px)
                 val col_float_n = float_ctx_count()
                 val col_float_max = g_float_max_y1
                 g_origin_frac_milli = col_item_frac
@@ -5993,18 +6011,22 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # A definite fractional height ends past its whole-px box (at
                 # k > 1 the box stays whole): from half a px up the cursor
                 # takes the px and keeps the rest, as in block flow.
-                # Not for an exact flex target: the block below ends it.
-                if col_tm < 0 and child.end_frac_valid and child.end_frac_milli >= 500 and child.end_frac_milli < 1500 and resolved_cst.height_px > 0 and not resolved_cst.margin_b_auto:
-                    cy_flex = cy_flex + 1
-                    col_frac = child.end_frac_milli - 1000
-                # k = 1: a content-box target's own padding fraction can round
-                # the box 1 px past its exact target; the target wins.
+                # k = 1: a DEFINITE-height content-box target's own padding
+                # fraction can round the box 1 px past its exact target; the
+                # target wins. An auto-height item keeps its content height.
                 var col_child_h = child.height
-                if col_tm >= 0 and col_child_h == col_t + 1 and layout_device_scale() <= 1 and not resolved_cst.border_box and resolved_cst.pad_t_milli + resolved_cst.pad_b_milli > 0:
+                if col_tm >= 0 and col_child_h == col_t + 1 and layout_device_scale() <= 1 and resolved_cst.height_px > 0 and not resolved_cst.border_box and resolved_cst.pad_t_milli + resolved_cst.pad_b_milli > 0:
                     lay_set_bh(flex_c, col_t)
                     cy_flex = cy_flex - 1
                     col_child_h = col_t
-                if col_tm >= 0 and col_child_h == col_t and not resolved_cst.margin_b_auto:
+                # The exact-target block below ends an item that took its
+                # target; any other one (no target, or a box that could not
+                # take it) carries its own half px.
+                val col_exact_end = col_tm >= 0 and col_child_h == col_t and not resolved_cst.margin_b_auto
+                if not col_exact_end and child.end_frac_valid and child.end_frac_milli >= 500 and child.end_frac_milli < 1500 and resolved_cst.height_px > 0 and not resolved_cst.margin_b_auto:
+                    cy_flex = cy_flex + 1
+                    col_frac = child.end_frac_milli - 1000
+                if col_exact_end:
                     col_frac = cursor_advance_frac(col_item_frac, col_tm)
                     val col_tk = layout_device_scale()
                     if col_tk > 1:
