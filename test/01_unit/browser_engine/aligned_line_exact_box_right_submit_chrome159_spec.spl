@@ -1,0 +1,118 @@
+"""
+## Purpose and audience
+Purpose: Pin three places where Chrome 159 pens an aligned line or a
+control label from an exact (LayoutUnit) edge that the engine replaced by
+a whole-px one:
+- An auto-width button-type `<input>` placed by `right` alone at 1x. Its
+  exact left is the right edge minus the exact width (`Go`: 33.79 px), so
+  under `right:40px` in 300 px the label pens from 226.21 + 8 while the box
+  paints 226..259. The engine did this at k > 1 only.
+- A centred line in a sized inline-block after a fractional pen (`ll `,
+  9.63 px): the box snaps to 10 and the line centres from 9.63.
+- A right / centre line in an auto-width block whose left is fractional at
+  k = 4 (`margin-left:99.25px`, a parent's `padding-left:10.25px`,
+  `margin-left:0.5px`): the block spans its device columns (397..1600), so
+  its content is 1203 device px, not 4 x 301, and a right line ends at
+  1600 (the engine ended it at 1601).
+- A right / centre line in an auto-width block whose RIGHT edge is
+  fractional (`margin-right:10.5px`, a parent's or its own
+  `padding-right:10.5px`): the line ends at 389.5, not at the snapped 390.
+Audience: web renderer Draw IR text pen (aligned lines, control labels).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Probes are the first and
+last pixel of each row where base 10d046f4555 differed from Chrome; the
+expected (r,g,b) is Chrome's at that device pixel. Tolerance 8 per channel
+(the catalog's mismatch threshold).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1 | `Go` submit, `right:40px`, abs in the viewport and in a relative div | 204 / 0 |
+| 2 | `Go` / `Send` submit, `right:7.3px` / `12.6px` | 208 / 0 |
+| 3-4 | `ll ` + inline-block `width:80px;text-align:center` | 242 / 893 |
+| 5 | right / centre lines in auto-width blocks at a fractional left | 0 / 5659 |
+| 6-7 | the same with a fractional right edge (margin-right / padding-right) | 1775 / 1854 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-005 — an aligned line and a right-anchored control label pen from the exact content box: right minus the exact width for a button-type input at 1x, the atomic box's exact left for a sized inline-block, and the device-column width of an auto-width block at k > 1.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_SUBMIT: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><input class=\"a\" type=\"submit\" value=\"Go\" style=\"right:40px;top:10px\"><input class=\"a\" type=\"submit\" value=\"Go\" style=\"left:226px;top:50px\"><div style=\"position:relative;width:300px;height:40px;top:90px\"><input class=\"a\" type=\"submit\" value=\"Go\" style=\"right:40px;top:0\"></div><input type=\"submit\" value=\"Go\" style=\"margin-left:226px;margin-top:100px;display:block\"></body></html>"
+
+val PAGE_SUBMIT_FRAC: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .a{{position:absolute}}</style></head><body><input class=\"a\" value=\"Beta\" style=\"right:7.3px;top:5px\"><input class=\"a\" value=\"Gamma\" style=\"right:12.6px;top:40px\"><textarea class=\"a\" style=\"right:0.45px;top:75px\">Alpha</textarea><input class=\"a\" type=\"submit\" value=\"Go\" style=\"right:7.3px;top:140px\"><input class=\"a\" type=\"submit\" value=\"Send\" style=\"right:12.6px;top:180px\"><input class=\"a\" value=\"Delta\" style=\"right:30px;top:220px\"></body></html>"
+
+val PAGE_INLINE_BLOCK: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r>ll <span style=\"display:inline-block;width:80px;text-align:center\">Alpha</span></div><div class=r>ll <span style=\"display:inline-block;margin-left:10.5px\">Alpha</span></div></body></html>"
+
+val PAGE_ALIGNED: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r style=\"margin-left:99.25px;text-align:right\">Alpha</div><div class=r style=\"padding-left:10.25px;text-align:center\">Alpha</div><div style=\"padding-left:10.25px\"><p style=\"margin:0;height:30px;text-align:right\">Alpha</p><p style=\"margin:0;height:30px;text-align:center\">Alpha</p></div><div class=r style=\"margin-left:0.5px;text-align:center\">Bravo</div><div class=r style=\"margin-left:99.25px;text-align:center\">Alpha</div><div class=r style=\"padding-left:10.25px;text-align:right\">Alpha</div></body></html>"
+
+val PAGE_RIGHT_EDGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r style=\"margin-left:99.25px;margin-right:10.5px;text-align:right\">Alpha</div><div class=r style=\"margin-right:10.5px;text-align:center\">Alpha</div><div class=r style=\"margin-right:10.25px;text-align:right\">Alpha</div><div style=\"padding-right:10.5px\"><p style=\"margin:0;height:30px;text-align:right\">Alpha</p><p style=\"margin:0;height:30px;text-align:center\">Alpha</p></div><div class=r style=\"padding-right:10.5px;text-align:right\">Alpha</div><div class=r style=\"margin-right:10.75px;text-align:right\">Wi Delta</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "A right-anchored submit label pens from right minus its exact width at 1x (Chrome 159)":
+    it "AC-1: `right:40px` `Go`, abs in the viewport and in a relative div":
+        _check(PAGE_SUBMIT, 300, 320, 1, [[236, 16], [250, 24], [236, 96], [250, 104]], [[231, 209, 164], [104, 171, 209], [231, 209, 164], [104, 171, 209]])
+
+    it "AC-2: `right:7.3px` `Go` and `right:12.6px` `Send`":
+        _check(PAGE_SUBMIT_FRAC, 300, 320, 1, [[269, 146], [283, 154], [249, 186], [271, 194]], [[216, 179, 134], [156, 201, 231], [231, 216, 179], [149, 209, 231]])
+
+describe "A centred line in a sized inline-block centres from the box's exact left (Chrome 159)":
+    it "AC-3: 1x, `ll ` then `width:80px;text-align:center`":
+        _check(PAGE_INLINE_BLOCK, 400, 240, 1, [[35, 3], [47, 14]], [[255, 231, 183], [239, 255, 255]])
+
+    it "AC-4: 4x, the same line on the 1/256 grid":
+        _check(PAGE_INLINE_BLOCK, 400, 240, 4, [[169, 9], [186, 58]], [[189, 189, 189], [247, 247, 247]])
+
+describe "An aligned line in an auto-width block uses the block's device columns (Chrome 159)":
+    it "AC-5: 4x, right / centre under margin-left 99.25 / 0.5 and a parent's padding-left 10.25":
+        _check(PAGE_ALIGNED, 400, 300, 4, [[1502, 9], [1520, 58], [1502, 249], [1520, 298], [791, 369], [808, 418], [734, 491], [859, 528], [969, 609], [986, 658]], [[230, 230, 230], [255, 255, 255], [230, 230, 230], [255, 255, 255], [150, 150, 150], [247, 247, 247], [255, 255, 255], [193, 193, 193], [150, 150, 150], [247, 247, 247]])
+
+describe "An aligned line in an auto-width block ends at the block's exact right edge (Chrome 159)":
+    it "AC-6: 1x, margin-right 10.5 / 10.25 / 10.75 and a parent's or own padding-right 10.5":
+        _check(PAGE_RIGHT_EDGE, 400, 240, 1, [[358, 3], [370, 14], [180, 33], [192, 44], [358, 63], [370, 74], [358, 93], [370, 104], [180, 123], [192, 134], [358, 153], [370, 164], [338, 183], [389, 191]], [[255, 231, 183], [255, 255, 255], [255, 247, 223], [239, 255, 255], [255, 247, 223], [239, 255, 255], [255, 231, 183], [255, 255, 255], [255, 247, 223], [239, 255, 255], [255, 231, 183], [255, 255, 255], [255, 247, 207], [175, 223, 247]])
+
+    it "AC-7: 4x, own padding-right 10.5":
+        _check(PAGE_RIGHT_EDGE, 400, 240, 4, [[1460, 609], [1479, 658]], [[230, 230, 230], [255, 255, 255]])
