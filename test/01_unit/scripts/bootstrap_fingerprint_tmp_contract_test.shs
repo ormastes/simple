@@ -9,6 +9,7 @@ output="$tmp/output"
 scratch="$output/rust-authority-fingerprint-tmp"
 manifest="$output/fingerprint-error.manifest"
 error_log="$output/fingerprint-error.log"
+public_log="$output/public-stderr"
 trace="$output/trace"
 mkdir -p "$output" "$tmp/unwritable-default-tmp"
 chmod 500 "$tmp/unwritable-default-tmp"
@@ -17,6 +18,7 @@ bootstrap_stage3_seed_inputs_fingerprint() {
   printf '%s|%s\n' "${TMPDIR}" \
     "${BOOTSTRAP_STAGE3_FINGERPRINT_TRACE:-missing}" >>"$trace"
   if [ -e "$output/fail-helper" ]; then
+    cat "$output/fail-helper" >&2
     echo 'mktemp: No space left on device' >&2
     return 73
   fi
@@ -26,7 +28,8 @@ bootstrap_stage3_seed_inputs_fingerprint() {
 for phase in pre post commit; do
   value=$(TMPDIR="$tmp/unwritable-default-tmp" \
     bootstrap_authority_seed_inputs_fingerprint "$phase" "$scratch" \
-      "$manifest" "$error_log" root cranelift none /bin platform)
+      "$manifest" "$error_log" root cranelift none /bin platform 2>"$public_log")
+  [ ! -s "$public_log" ]
   [ "$value" = \
     aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]
 done
@@ -36,15 +39,26 @@ while IFS= read -r observed; do
 done <"$trace"
 [ ! -e "$manifest" ] && [ ! -e "$error_log" ]
 
-: >"$output/fail-helper"
+cat >"$output/fail-helper" <<'TRACE'
+fingerprint-step=validate-arguments
+rust-toolchain-check=resolver=entered
+fingerprint-step=resolve-rust-toolchain
+rust-toolchain-check=resolver-channel=parse-fail
+fingerprint-step=resolve-rust-toolchain/private/path
+rust-toolchain-check=resolver-channel=parse-fail private-config-value
+TRACE
 if TMPDIR="$tmp/unwritable-default-tmp" \
   bootstrap_authority_seed_inputs_fingerprint post "$scratch" "$manifest" \
-    "$error_log" root cranelift none /bin platform >/dev/null; then
+    "$error_log" root cranelift none /bin platform >"$output/stdout" 2>"$public_log"; then
   echo 'FAIL: simulated ENOSPC fingerprint unexpectedly succeeded' >&2
   exit 1
 else
   [ "$?" -eq 73 ] || exit 1
 fi
+[ ! -s "$output/stdout" ]
+printf '%s\n' 'Rust seed fingerprint failure: phase=post status=73 fingerprint-step=resolve-rust-toolchain rust-toolchain-check=resolver-channel=parse-fail' \
+  >"$output/expected"
+cmp "$output/expected" "$public_log"
 grep -Fqx 'phase=post' "$manifest"
 grep -Fqx 'status=73' "$manifest"
 grep -Fqx "tmpdir=$scratch" "$manifest"
@@ -60,6 +74,17 @@ fi
 [ "$(wc -c <"$manifest" | tr -d ' ')" -lt 4096 ]
 grep -Fqx 'phase=post' "$error_log"
 grep -Fqx 'mktemp: No space left on device' "$error_log"
+
+: >"$output/fail-helper"
+if bootstrap_authority_seed_inputs_fingerprint pre "$scratch" "$manifest" \
+    "$error_log" root cranelift none /bin platform >"$output/stdout" 2>"$public_log"; then
+  exit 1
+else
+  [ "$?" -eq 73 ] || exit 1
+fi
+printf '%s\n' 'Rust seed fingerprint failure: phase=pre status=73 fingerprint-step=unknown rust-toolchain-check=unknown' \
+  >"$output/expected"
+cmp "$output/expected" "$public_log"
 
 rm -f "$output/fail-helper"
 value=$(bootstrap_authority_seed_inputs_fingerprint commit "$scratch" \
