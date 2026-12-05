@@ -6235,11 +6235,40 @@ impl MirLowering:
         val binder_ref = HirExpr(kind: HirExprKind.Var(var_), has_type_: true, type_: payload, span: source_span)
         val nil_ref = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: source_span), span: source_span)
         val cond = HirExpr(kind: HirExprKind.Binary(HirBinOp.NotEq, binder_ref, nil_ref), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: source_span), span: source_span)
+        val cond_local = self.lower_mcdc_decision(cond)
         var b = self.builder
+        val body_block = b.new_block(Some("for_opt_body"))
         val exit_block = b.new_block(Some("for_opt_exit"))
+        b.terminate_if(mir_operand_copy(cond_local), body_block, exit_block)
+        b.switch_to_block(body_block)
         self.builder = b
         self.loop_stack = self.loop_stack.push((exit_block, exit_block))
-        self.lower_if(cond, body, None, None)
+        # A float/bool payload stays in the raw i64 binding until the
+        # presence test has run; it becomes the typed scalar only on the
+        # present edge (the same rule as lower_if's if-val binder).
+        val binder_id = mir_stmt_symbol_id_value(var_)
+        val raw_binder = self.find_local(binder_id)
+        var binder_decoded = false
+        if raw_binder.id >= 0:
+            if val raw_binder_mt = self.local_mir_type_of(raw_binder):
+                match raw_binder_mt.kind:
+                    case MirTypeKind.I64:
+                        if val binder_sem = self.find_local_hir_type(raw_binder.id):
+                            match binder_sem.kind:
+                                case HirTypeKind.Float(_) | HirTypeKind.Bool:
+                                    self.bind_local(binder_id, self.enum_payload_value(raw_binder, self.lower_type(binder_sem)))
+                                    binder_decoded = true
+                                case _: ()
+                    case _: ()
+        val pre_loop_local_limit = self.builder.next_local_id
+        val pre_loop_tagged = self.snapshot_tagged_text_locals()
+        val pre_loop_rv = self.snapshot_runtime_value_local_ids()
+        val pre_loop_decoded_text_opt = self.snapshot_decoded_text_option_locals()
+        val for_opt_body_val = self.lower_block(body)
+        self.maybe_free_discarded_block_value_v1(body, for_opt_body_val)
+        self.intersect_pre_branch_representation_marks(pre_loop_local_limit, pre_loop_tagged, pre_loop_rv, pre_loop_decoded_text_opt)
+        if binder_decoded:
+            self.bind_local(binder_id, raw_binder)
         var b2 = self.builder
         if not b2.current_block_has_explicit_terminator():
             b2.terminate_goto(exit_block)

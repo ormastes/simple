@@ -253,22 +253,45 @@ Causes:
 Fixes:
 - `lower_for` now detects a scalar Optional iterable
   (`for_optional_scalar_payload_v1`: a local's own HIR type, the expression
-  type, or an inline `d.get(k)` on a declared `Dict<K, V>`) and lowers it as
-  the parser's `if val` desugar (`val v = opt.?` + `v != nil`) through
-  `lower_if`, inside a one-shot loop frame (`for_opt_exit` block) so
-  `break` / `continue` leave it. HIR `for` now types the binder by the
-  payload and stamps an untyped call iterable with its settled `T?` type.
-- `adapt_class_erased_raw_operands_v1` first calls
-  `presence_optional_value_handle`: a presence word typed `i64?` passes the
-  handle its bit describes; an `if val` binder and an `i64?` param are
-  unchanged.
+  type, or an inline `d.get(k)` on a declared `Dict<K, V>`). It lowers the
+  iterable as the parser's `if val` desugar (`val v = opt.?` + `v != nil`)
+  and branches into a one-shot loop frame (`for_opt_body` / `for_opt_exit`),
+  so `break` / `continue` leave it. The body is lowered directly, not through
+  `lower_if`. `lower_if` returns the unit join slot, so freeing its result
+  would target the wrong local. Lowering the body directly lets the
+  discarded body tail go through `maybe_free_discarded_block_value_v1`, as
+  in `lower_while`. A float/bool binder is decoded on the present edge, the
+  same rule `lower_if` uses. HIR `for` now types the binder by the payload
+  and stamps an untyped call iterable with its settled `T?` type.
+- `adapt_class_erased_raw_operands_v1` builds the Option handle
+  (`presence_optional_value_handle`) only when the receiver instantiates
+  that `T` as Optional (`class_erased_slot_is_optional_v1`).
+  - Review fix: an ungated first version handed `Bx<i64>.put(hit)`, after a
+    nil check, an Option handle in a raw i64 slot.
+  - The receiver's DECLARED symbol type is read first. For
+    `var b: Bx<i64?> = Bx(v: nil)`, the local carries the constructor's
+    inferred `Bx` with no type arguments, and only the annotation names
+    `i64?`.
+  - Unknown type arguments and static calls keep the raw word, as on base.
+  - `if val` binders and `i64?` params are unchanged.
 
 Spec: `test/01_unit/compiler/50.mir/optional_for_and_generic_class_arg_spec.spl`
-(10 cases). The for-loop cases (`i64?`, `f64?`, `bool?` params, a call, a
-`val`/`var` presence word, an inline `d.get(k)`) check that `for v in X` makes
-exactly the calls `if val v = X` makes and the same number of blocks plus
-`for_opt_exit`, with no lowering error. The presence-word loop makes no
-runtime classifier call. Red: 7 of 9 failed on base. The 2 that passed were
-the param/binder guard and a classifier count that passed vacuously on a
-lowering error (now hardened to -1 on error). Green: 10/10. 21 related 50.mir specs: verdicts identical before and after; the 3 pre-existing failures (`dotq_bool_slot_presence`, `for_in_runtime_tuple_decode`, `try_struct_payload_field_for_in`) fail on the same cases. MIR-shape checks on
-the seed only (DIAGNOSTIC). There is no native run of a stored-3 loop yet.
+(12 cases).
+- The for-loop cases cover `i64?`, `f64?` and `bool?` params, a call, a
+  `val`/`var` presence word, and an inline `d.get(k)`. Each checks that
+  `for v in X` makes exactly the calls `if val v = X` makes, with the same
+  presence test blocks and one `for_opt_body` / `for_opt_exit`.
+- The generic-arg cases cover `Bx<i64?>` (local and param receiver) and the
+  `Bx<i64>` negatives (local and param, after `if hit != nil`).
+
+Results:
+- Base: 7 of 9 original cases failed.
+- Ungated version: 10/11. The new `Bx<i64>` negative was red.
+- Final: 12/12.
+- 21 related 50.mir specs give identical verdicts before and after. The 3
+  pre-existing failures (`dotq_bool_slot_presence`,
+  `for_in_runtime_tuple_decode`, `try_struct_payload_field_for_in`) fail on
+  the same cases.
+
+All checks are MIR shapes on the seed (DIAGNOSTIC). There is no native run of
+a stored-3 loop yet.

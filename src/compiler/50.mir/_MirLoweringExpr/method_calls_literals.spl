@@ -5825,7 +5825,7 @@ impl MirLowering:
                     self.build_args_from_receiver_with_writebacks_v1(prelowered_method_receiver, args, effective_method_param_types, method_id)
                 else:
                     self.lower_receiver_and_args_with_writebacks_v1(receiver, args, effective_method_param_types, method_id)
-                val adapted_arg_operands = self.adapt_class_erased_raw_operands_v1(instance_pack.operands, raw_generic_flags)
+                val adapted_arg_operands = self.adapt_class_erased_raw_operands_v1(instance_pack.operands, raw_generic_flags, method_param_types, Some(receiver))
                 val method_operand = self.symbol_to_operand(method_id)
                 val return_type = self.resolved_call_return_type(method_id)
                 # Pad omitted trailing defaulted params -- this arm calls
@@ -6343,7 +6343,7 @@ impl MirLowering:
                                 self.method_receiver_erased_hir_bindings_v1(unresolved_receiver_local, Some(receiver), effective_im_param_types))
                             val im_pack = self.lower_explicit_call_args_with_writebacks_v1(im_initial_operands, args, effective_im_param_types, 1, resolved_method_id)
                             val _restored_im_hir_bindings = erased_callback_hir_bindings_swap_v1(prev_im_hir_bindings)
-                            val im_arg_operands = self.adapt_class_erased_raw_operands_v1(im_pack.operands, raw_im_flags)
+                            val im_arg_operands = self.adapt_class_erased_raw_operands_v1(im_pack.operands, raw_im_flags, im_param_types, Some(receiver))
                             val im_method_operand = self.symbol_to_operand(resolved_method_id)
                             val im_return_type = self.resolved_call_return_type(resolved_method_id)
                             # Full-array pad, receiver included -- same alignment
@@ -9003,13 +9003,62 @@ impl MirLowering:
             return []
         flags
 
-    me adapt_class_erased_raw_operands_v1(operands: [MirOperand], raw_flags: [bool]) -> [MirOperand]:
+    me class_erased_slot_is_optional_v1(receiver_local: LocalId, receiver_expr: HirExpr?, param_type: HirType) -> bool:
+        """The receiver's instantiated type argument for the class `T` named by
+        `param_type` is Optional (`Bx<i64?>`). False for `Bx<i64>`, a static
+        call (no receiver) and any receiver whose type arguments are unknown."""
+        var slot_name = ""
+        match param_type.kind:
+            case HirTypeKind.TypeParam(found_name, _): slot_name = found_name
+            case _: return false
+        # The declaration wins: `var b: Bx<i64?> = Bx(v: nil)` records the
+        # annotation on the symbol, while the local carries the type the
+        # constructor inferred (`Bx` with no arguments for a nil field).
+        var candidate_hirs: [HirType] = []
+        if val rx_decl = receiver_expr:
+            match rx_decl.kind:
+                case HirExprKind.Var(decl_sym) | HirExprKind.NamedVar(decl_sym, _):
+                    if val decl_row = self.symbols.get_symbol_raw(decl_sym.id):
+                        if decl_row.type_.?:
+                            val decl_ty: HirType = decl_row.type_ ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
+                            candidate_hirs.push(decl_ty)
+                case _: ()
+        if receiver_local.id >= 0:
+            if val local_hir = self.find_local_hir_type(receiver_local.id):
+                candidate_hirs.push(local_hir)
+        if val rx = receiver_expr:
+            if rx.has_type_ and rx.type_ != None:
+                candidate_hirs.push(rx.type_)
+        for rh in candidate_hirs:
+            match rh.kind:
+                case HirTypeKind.Named(_, actual_args):
+                    val type_param_names = self.struct_type_param_names_for_receiver_v1(receiver_local, rh)
+                    var idx = 0
+                    while idx < type_param_names.len() and idx < actual_args.len():
+                        if type_param_names[idx] == slot_name:
+                            val actual_arg: HirType = actual_args[idx]
+                            match actual_arg.kind:
+                                case HirTypeKind.Optional(_): return true
+                                case _: return false
+                        idx = idx + 1
+                case _: ()
+        false
+
+    me adapt_class_erased_raw_operands_v1(operands: [MirOperand], raw_flags: [bool], param_types: [HirType] = [], receiver_expr: HirExpr? = None) -> [MirOperand]:
         """Normalize class-erased TypeParam call operands to the erased i64 carrier
         without rt_value_int_wide / rt_value_float boxing: bitcast floats so
         IEEE-754 bits survive the i64 param ABI, box nil/text handles, and keep
-        integers/bools/records raw."""
+        integers/bools/records raw. With `param_types` (instance calls: slot 0
+        is the receiver), a presence-bit word passed for a `T` the receiver
+        instantiates as Optional becomes its Option handle."""
         if raw_flags.len() == 0:
             return operands
+        var receiver_local = LocalId(id: -1)
+        if param_types.len() > 0 and operands.len() > 0:
+            match operands[0].kind:
+                case MirOperandKind.Copy(rl) | MirOperandKind.Move(rl):
+                    receiver_local = rl
+                case _: ()
         var out: [MirOperand] = []
         var i = 0
         while i < operands.len():
@@ -9022,8 +9071,13 @@ impl MirLowering:
                     case _: ()
                 # A presence-bit int word (`Bx<i64?>.put(d.get(k))`) passes
                 # the Option handle its bit describes, as an `i64?` local
-                # does; a present 3 is the nil word. Binders stay raw.
-                val presence_handle = if local.id >= 0: self.presence_optional_value_handle(local) else: local
+                # does; a present 3 is the nil word. Only when the receiver
+                # instantiates this `T` as Optional: `Bx<i64>.put(hit)` after
+                # a nil check keeps the raw payload word. Binders stay raw.
+                var presence_handle = local
+                if local.id >= 0 and receiver_local.id >= 0 and i < param_types.len():
+                    if self.class_erased_slot_is_optional_v1(receiver_local, receiver_expr, param_types[i]):
+                        presence_handle = self.presence_optional_value_handle(local)
                 if local.id >= 0 and presence_handle.id != local.id:
                     adapted = mir_operand_copy(presence_handle)
                 elif local.id >= 0:

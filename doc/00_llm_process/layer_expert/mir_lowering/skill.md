@@ -1567,8 +1567,16 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
     `d.get(k)` is typed from the receiver's declared Dict.
   - (fixed 2026-12-05) Generic-class `T` arguments: the slot is masked raw,
     so the handle is built in `adapt_class_erased_raw_operands_v1` via
-    `presence_optional_value_handle`. Spec:
-    `optional_for_and_generic_class_arg_spec.spl`.
+    `presence_optional_value_handle`. This happens ONLY when the receiver
+    instantiates `T` as Optional (`class_erased_slot_is_optional_v1`).
+    `Bx<i64>.put(hit)` must stay raw.
+    - Trap: the receiver local's HIR type is the constructor's inference.
+      `Bx(v: nil)` gives `Bx` with no type arguments, and `Bx(v: 0)` gives
+      `[i64]` from the literal. Read the symbol's declared type first.
+    - Spec: `optional_for_and_generic_class_arg_spec.spl`.
+  - The for-opt body is lowered directly rather than through `lower_if`.
+    `lower_if` returns the unit join slot, so the discarded body tail could
+    not be freed through it.
   - Measure consumer changes with a control: lower the same body with
     `hit: i64?` as a parameter and diff the MIR call and label lists against
     base. Binder and control lines must stay byte-identical.

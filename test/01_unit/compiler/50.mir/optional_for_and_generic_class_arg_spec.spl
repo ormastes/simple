@@ -79,24 +79,19 @@ fn classifier_calls(shape: OptShape) -> i64:
         return -1
     count_of(shape.callees, "rt_is_some") + count_of(shape.callees, "rt_is_none") + count_of(shape.callees, "rt_unwrap_or_self")
 
-fn without_label(labels: [text], drop: text) -> [text]:
-    var out: [text] = []
-    for l in labels:
-        if l != drop:
-            out = out.push(l)
-    out
+fn exists_check_blocks(labels: [text]) -> i64:
+    count_of(labels, "exists_check_some") + count_of(labels, "exists_check_none") + count_of(labels, "exists_check_merge")
 
 fn for_matches_if_val_body(head: text, source: text, line: text) -> bool:
-    """`for v in SOURCE: LINE` lowers without error and makes exactly the
-    calls and as many blocks as `if val v = SOURCE: LINE` makes, plus the one
-    `for_opt_exit` block of the loop frame. The statement `if val` lowers
-    through the if-chain path (then/next/merge), the loop through `lower_if`
-    (then/else/merge): same shape, different label names."""
+    """`for v in SOURCE: LINE` lowers without error, makes exactly the calls
+    `if val v = SOURCE: LINE` makes, builds the same presence test blocks,
+    and branches once into `for_opt_body` / out to `for_opt_exit`."""
     val loop_shape = shape_of(head + "    var s = 0\n    for v in " + source + ":\n        " + line + "\n    s\n")
     val if_shape = shape_of(head + "    var s = 0\n    if val v = " + source + ":\n        " + line + "\n    s\n")
     val same_calls = loop_shape.callees == if_shape.callees
-    val same_blocks = without_label(loop_shape.labels, "for_opt_exit").len() == if_shape.labels.len()
-    loop_shape.errors == 0 and if_shape.errors == 0 and same_calls and same_blocks and count_of(loop_shape.labels, "for_opt_exit") == 1
+    val same_test = exists_check_blocks(loop_shape.labels) == exists_check_blocks(if_shape.labels)
+    val one_frame = count_of(loop_shape.labels, "for_opt_body") == 1 and count_of(loop_shape.labels, "for_opt_exit") == 1
+    loop_shape.errors == 0 and if_shape.errors == 0 and same_calls and same_test and one_frame
 
 fn for_matches_if_val(head: text, source: text) -> bool:
     for_matches_if_val_body(head, source, "s = s + v")
@@ -148,6 +143,24 @@ describe "A generic-class T argument of a presence word passes its Option handle
             val shape = shape_of(word_src(binding, BX_PRE, "i64", body))
             expect(shape.errors).to_equal(0)
             expect(count_of(shape.labels, "presence_handle_some")).to_equal(1)
+
+    it "Bx<i64>.put(hit) after a nil check passes the raw payload word":
+        # The receiver instantiates T as i64, not i64?: the handle would be
+        # an Option word in a raw i64 slot.
+        for binding in ["val", "var"]:
+            val shape = shape_of(word_src(binding, BX_PRE, "i64", "    var b: Bx<i64> = Bx(v: 0)\n    if hit != nil:\n        b.put(hit)\n    0\n"))
+            expect(shape.errors).to_equal(0)
+            expect(count_of(shape.labels, "presence_handle_some")).to_equal(0)
+
+    it "a Bx<i64?> parameter receiver gets the handle; a Bx<i64> one keeps the word":
+        val head_opt = BX_PRE + "fn f(a: text, b: Bx<i64?>) -> i64:\n" + DICT + "    val hit = tags.get(a)\n"
+        val opt_shape = shape_of(head_opt + "    b.put(hit)\n    0\n")
+        expect(opt_shape.errors).to_equal(0)
+        expect(count_of(opt_shape.labels, "presence_handle_some")).to_equal(1)
+        val head_int = BX_PRE + "fn f(a: text, b: Bx<i64>) -> i64:\n" + DICT + "    val hit = tags.get(a)\n"
+        val int_shape = shape_of(head_int + "    if hit != nil:\n        b.put(hit)\n    0\n")
+        expect(int_shape.errors).to_equal(0)
+        expect(count_of(int_shape.labels, "presence_handle_some")).to_equal(0)
 
     it "an if-val binder and an i64? parameter stay as they were":
         val binder = shape_of(word_src("val", BX_PRE, "i64", "    var b: Bx<i64> = Bx(v: 0)\n    if val v = hit:\n        b.put(v)\n    0\n"))
