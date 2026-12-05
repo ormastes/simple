@@ -238,7 +238,11 @@ fn keep_tail_value(n: i64) -> [Memo]?:
 /// (`rt_array_free` calls, element-release loops, `rt_enum_release_fresh`
 /// calls, `rt_enum_check_variant` calls) in the named function.
 fn counts_in(func_name: &str) -> (usize, usize, usize, usize) {
-    let hir = parse_and_lower(SOURCE);
+    counts_in_source(SOURCE, func_name)
+}
+
+fn counts_in_source(source: &str, func_name: &str) -> (usize, usize, usize, usize) {
+    let hir = parse_and_lower(source);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
     let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
     assert_eq!(funcs.len(), 1, "fixture must lower exactly one {func_name}");
@@ -368,5 +372,73 @@ fn callee_that_is_not_a_fresh_wrapped_array_is_kept() {
     ] {
         let (af, loops, rel, _) = counts_in(name);
         assert_eq!((af, loops, rel), (0, 0, 0), "{name}");
+    }
+}
+
+// ---- a user top-level `fn is_some` / `is_none` / `is_ok` -----------------------------
+//
+// On a `[S]?` receiver HIR keeps `r.is_some()` a `MethodCall`. Lowered as a bare
+// `MethodCallStatic`, cranelift binds it to a user top-level fn of that name first,
+// which can retain the box the caller then frees (use-after-free). The interpreter
+// answers `is_some` / `is_none` on an optional with the builtin, so lowering must
+// too; `is_ok` / `is_err` are not optional tests and stay an escape.
+
+const USER_VARIANT_FN_PREFIX: &str = r#"
+struct Memo:
+    length: i64
+
+var KEEP: [Memo]? = nil
+
+fn find(n: i64) -> [Memo]?:
+    if n > 0:
+        return Some([Memo(length: n), Memo(length: n + 1)])
+    nil
+"#;
+
+fn user_variant_fn_source(method: &str, result: &str) -> String {
+    format!(
+        "{USER_VARIANT_FN_PREFIX}\nfn {method}(o: [Memo]?) -> bool:\n    KEEP = o\n    {result}\n\nfn probe(n: i64) -> bool:\n    val r = find(n)\n    r.{method}()\n"
+    )
+}
+
+fn probe_method_calls(source: &str, method: &str) -> (usize, usize) {
+    let hir = parse_and_lower(source);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let f = mir.functions.iter().find(|f| f.name == "probe").unwrap();
+    let insts = || f.blocks.iter().flat_map(|b| b.instructions.iter());
+    let user = insts()
+        .filter(|i| {
+            matches!(i, MirInst::MethodCallStatic { func_name, .. } if func_name == method)
+                || matches!(i, MirInst::Call { target, .. } if target.name() == method)
+        })
+        .count();
+    let builtin_name = format!("rt_{method}");
+    let builtin = insts()
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == builtin_name))
+        .count();
+    (user, builtin)
+}
+
+#[test]
+fn optional_variant_test_uses_the_builtin_over_a_user_fn() {
+    for (method, result) in [("is_some", "true"), ("is_none", "false")] {
+        let source = user_variant_fn_source(method, result);
+        let (user, builtin) = probe_method_calls(&source, method);
+        assert_eq!(
+            (user, builtin),
+            (0, 1),
+            "{method}: must lower to rt_{method}, never the user fn"
+        );
+        let (af, loops, rel, _) = counts_in_source(&source, "probe");
+        assert_eq!((af, loops, rel), (1, 1, 1), "{method}");
+    }
+}
+
+#[test]
+fn result_style_test_on_an_optional_is_an_escape() {
+    for method in ["is_ok", "is_err"] {
+        let source = user_variant_fn_source(method, "true");
+        let (af, loops, rel, _) = counts_in_source(&source, "probe");
+        assert_eq!((af, loops, rel), (0, 0, 0), "{method}: a user fn may retain the box");
     }
 }
