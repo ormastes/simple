@@ -155,8 +155,21 @@ pin_archive() {
             return 2
         }
         case "$(git -C "$pa_repo" ls-files -s -- .spipe/spipe 2>/dev/null)" in
-            160000*) git -C "$pa_dir" submodule update --init -- .spipe/spipe >/dev/null 2>&1 || {
-                echo "ERROR — cannot initialize .spipe/spipe gitlink in pinned worktree" >&2; return 2; } ;;
+            160000*)
+                # Bounded and visible: a first-time Windows clone of the gitlink
+                # takes minutes (measured 5m38s); never hang, never swallow git's error.
+                pa_log="$pa_dir.gitlink.log"
+                GIT_TERMINAL_PROMPT=0 timeout "${SIMPLE_PIN_GITLINK_TIMEOUT:-900}" \
+                    git -C "$pa_dir" submodule update --init -- .spipe/spipe >"$pa_log" 2>&1
+                pa_rc=$?
+                if [ "$pa_rc" -ne 0 ]; then
+                    tail -n 20 "$pa_log" >&2
+                    echo "ERROR — cannot initialize .spipe/spipe gitlink in pinned worktree (rc=$pa_rc; 124 = timed out; log $pa_log)" >&2
+                    git -C "$pa_repo" worktree remove --force "$pa_dir" >/dev/null 2>&1 || rm -rf "$pa_dir"
+                    git -C "$pa_repo" worktree prune
+                    return 2
+                fi
+                rm -f "$pa_log" ;;
         esac
         pa_n=$(find "$pa_dir" -type f -not -path "$pa_dir/.git/*" | wc -l)
         [ "$pa_n" -gt 0 ] || { echo "ERROR — empty worktree for ${pa_sha}" >&2; return 2; }
