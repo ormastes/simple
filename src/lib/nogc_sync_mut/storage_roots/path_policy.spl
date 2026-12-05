@@ -2,6 +2,7 @@
 
 use std.common.storage_roots.*
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present, path_final_existing}
 
 @unsafe(reason: "resolves existing path components so storage containment cannot cross a symlink", capabilities: [ffi])
 # Nil when a relative path cannot be resolved (cwd unreadable); never the input.
@@ -81,6 +82,11 @@ pub fn validate_storage_segment(segment: text) -> Result<text, StoragePathError>
         return Err(StoragePathError.InvalidSegment)
     Ok(segment)
 
+fn _same_path_lexical(left: text, right: text) -> bool:
+    if _windows_absolute(left) and _windows_absolute(right):
+        return left.lower() == right.lower()
+    left == right
+
 pub fn is_strict_storage_descendant(root: CanonicalPath, candidate: CanonicalPath) -> bool:
     val canonical_root = _canonical_lexical(root.value)
     val canonical_candidate = _canonical_lexical(candidate.value)
@@ -89,6 +95,8 @@ pub fn is_strict_storage_descendant(root: CanonicalPath, candidate: CanonicalPat
     val root_value = canonical_root!
     val candidate_value = canonical_candidate!
     val prefix = if root_value.ends_with("/"): root_value else: root_value + "/"
+    if _windows_absolute(root_value) and _windows_absolute(candidate_value):
+        return candidate_value.lower().starts_with(prefix.lower())
     candidate_value.starts_with(prefix)
 
 pub fn validate_storage_containment(root: CanonicalPath, candidate: CanonicalPath) -> Result<CanonicalPath, StoragePathError>:
@@ -107,14 +115,17 @@ pub fn validate_storage_containment(root: CanonicalPath, candidate: CanonicalPat
 
     val resolved_root = unsafe(capabilities: [ffi]):
         rt_path_absolute(normalized_root.value)
+    val canonical_resolved_root = if resolved_root != nil: _canonical_lexical(resolved_root.unwrap()) else: None
     # An unresolvable root cannot be proven symlink-free: fail closed.
-    if resolved_root == nil or _canonical_lexical(resolved_root.unwrap()) != Some(normalized_root.value):
+    if canonical_resolved_root == nil or not _same_path_lexical(canonical_resolved_root!, normalized_root.value):
         return Err(StoragePathError.SymlinkEscape)
 
-    val relative = normalized_candidate.value.substring(normalized_root.value.len() + 1)
+    val prefix_len = if normalized_root.value.ends_with("/"): normalized_root.value.len() else: normalized_root.value.len() + 1
+    val relative = normalized_candidate.value.substring(prefix_len)
     var prefix = normalized_root.value
     for segment in relative.split("/"):
         validate_storage_segment(segment)?
+        val parent_prefix = prefix
         prefix = _join(prefix, segment)
         val exists = unsafe(capabilities: [ffi]):
             rt_file_exists(prefix)
@@ -127,8 +138,23 @@ pub fn validate_storage_containment(root: CanonicalPath, candidate: CanonicalPat
             if canonical_resolved == nil:
                 return Err(StoragePathError.SymlinkEscape)
             val resolved_path = CanonicalPath(value: canonical_resolved!)
-            if resolved_path.value != normalized_root.value and not is_strict_storage_descendant(normalized_root, resolved_path):
+            if not _same_path_lexical(resolved_path.value, normalized_root.value) and not is_strict_storage_descendant(normalized_root, resolved_path):
                 return Err(StoragePathError.SymlinkEscape)
+        else:
+            val parent_exists = unsafe(capabilities: [ffi]):
+                rt_file_exists(parent_prefix)
+            if parent_exists:
+                val present = path_entry_present(prefix)
+                if present.is_err() or present.unwrap():
+                    val final_entry = path_final_existing(prefix)
+                    if final_entry.is_err():
+                        return Err(StoragePathError.SymlinkEscape)
+                    val canonical_final = _canonical_lexical(final_entry.unwrap().path)
+                    if canonical_final == nil:
+                        return Err(StoragePathError.SymlinkEscape)
+                    val resolved_path = CanonicalPath(value: canonical_final!)
+                    if not _same_path_lexical(resolved_path.value, normalized_root.value) and not is_strict_storage_descendant(normalized_root, resolved_path):
+                        return Err(StoragePathError.SymlinkEscape)
     Ok(normalized_candidate)
 
 fn _derive(root: CanonicalPath, segments: [text]) -> Result<CanonicalPath, StoragePathError>:

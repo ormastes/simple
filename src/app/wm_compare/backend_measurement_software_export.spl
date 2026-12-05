@@ -4,12 +4,14 @@
 # and CUDA/OpenCL/ROCm measurement modules so the pure software profile row does
 # not pay GPU probe/import costs before the render loop starts.
 
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_software_pixels, simple_web_layout_render_html_software_pixels_traced}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_software_pixels, simple_web_layout_render_html_software_pixels_traced, simple_web_layout_render_html_draw_ir_result}
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_cpu.{simple_web_render_html_to_pixels_with_cpu_draw_ir_backend}
 use std.nogc_sync_mut.gpu.engine2d.simd_provider.{reset_simd_hits, simd_hit_counts}
 use std.nogc_sync_mut.gpu.engine2d.simd_native_rows.{engine2d_simd_native_hits, engine2d_simd_native_reset}
 use app.wm_compare_host.io_runtime.{get_args}
 use app.wm_compare_host.sffi_io.{file_write_text}
+use common.ui.draw_ir.{DrawIrComposition, draw_ir_composition_content_equal}
+use std.common.crypto.sha256.{sha256_text}
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 
@@ -368,6 +370,88 @@ pub fn software_only_render_loop_export_values(backend: text, width: i32, height
         "gui_perf_benchmark_native_simd_hits=" + native_simd_hits.to_string() + "\n" +
         "gui_perf_benchmark_native_simd_executed=" + _native_simd_executed_text(native_simd_hits) + "\n" +
         "gui_perf_benchmark_screen_size_reduced=false"
+
+fn _draw_ir_composition_digest(composition: DrawIrComposition) -> text:
+    var parts: [text] = [
+        composition.schema,
+        composition.composition_id,
+        composition.scene_key,
+        composition.backend_target
+    ]
+    for batch in composition.batches:
+        parts.push(batch.schema + "|" + batch.batch_id + "|" + batch.backend_target)
+        for cmd in batch.commands:
+            var line = (cmd.kind + "|" + cmd.component_id + "|" +
+                cmd.x.to_string() + "," + cmd.y.to_string() + "," +
+                cmd.width.to_string() + "," + cmd.height.to_string() + "|" +
+                cmd.color.to_string() + "|" + cmd.text_value + "|" +
+                cmd.parent_id + "|" + cmd.image_uri)
+            for prop in cmd.computed_style:
+                line = line + ";" + prop.key + "=" + prop.value
+            parts.push(line)
+    sha256_text(parts.join("\n"))
+
+pub fn software_only_retained_switch_export_values(
+    width: i32,
+    height: i32,
+    reuse_count: i32,
+    fixture_id: text,
+    clock: FrameClock? = nil
+) -> text:
+    val ck: FrameClock = if clock.is_none(): default_frame_clock() else: clock
+    if width <= 0 or height <= 0 or reuse_count < 0:
+        return "gui_perf_retained_switch_mode=retained-exact-web-draw-ir\n" +
+            "gui_perf_retained_switch_resolution=" + width.to_string() + "x" + height.to_string() + "\n" +
+            "gui_perf_retained_switch_fixture=" + fixture_id + "\n" +
+            "gui_perf_retained_switch_raster_count=0\n" +
+            "gui_perf_retained_switch_reuse_count=0\n" +
+            "gui_perf_retained_switch_damage_mode=none\n" +
+            "gui_perf_retained_switch_readback_scope=none\n" +
+            "gui_perf_retained_switch_present_scope=none\n" +
+            "gui_perf_retained_switch_checksum_kind=draw-ir-composition-sha256\n" +
+            "gui_perf_retained_switch_checksum=none\n" +
+            "gui_perf_retained_switch_p50_us=0\n" +
+            "gui_perf_retained_switch_p95_us=0\n" +
+            "gui_perf_retained_switch_status=rejected"
+    val html = _sample_html(fixture_id)
+    val base_result = simple_web_layout_render_html_draw_ir_result(html, width, height)
+    val base_comp = base_result.composition
+    val base_pixels = _render_software_pixels(html, width, height, "software")
+    val base_pixel_nonzero = _nonzero_pixels(base_pixels)
+    val raster_count: i32 = 1
+    val base_digest = _draw_ir_composition_digest(base_comp)
+    var samples: [i64] = []
+    var reused: i32 = 0
+    var i: i32 = 0
+    while i < reuse_count:
+        val start_us = ck.now_micros()
+        val exact = draw_ir_composition_content_equal(base_comp, base_comp) and
+            _draw_ir_composition_digest(base_comp) == base_digest
+        if exact:
+            reused = reused + 1
+        samples.push(_positive_elapsed_us(start_us, ck))
+        i = i + 1
+    val sorted = _sort_i64(samples)
+    val p50 = _percentile_nearest_rank(sorted, 50)
+    val p95 = _percentile_nearest_rank(sorted, 95)
+    val status = if base_result.render_degraded or reused != reuse_count:
+        "degraded"
+    else:
+        "completed"
+    "gui_perf_retained_switch_mode=retained-exact-web-draw-ir\n" +
+        "gui_perf_retained_switch_resolution=" + width.to_string() + "x" + height.to_string() + "\n" +
+        "gui_perf_retained_switch_fixture=" + fixture_id + "\n" +
+        "gui_perf_retained_switch_raster_count=" + raster_count.to_string() + "\n" +
+        "gui_perf_retained_switch_reuse_count=" + reused.to_string() + "\n" +
+        "gui_perf_retained_switch_raster_nonzero_pixels=" + base_pixel_nonzero.to_string() + "\n" +
+        "gui_perf_retained_switch_damage_mode=none\n" +
+        "gui_perf_retained_switch_readback_scope=none\n" +
+        "gui_perf_retained_switch_present_scope=none\n" +
+        "gui_perf_retained_switch_checksum_kind=draw-ir-composition-sha256\n" +
+        "gui_perf_retained_switch_checksum=sha256:" + base_digest + "\n" +
+        "gui_perf_retained_switch_p50_us=" + p50.to_string() + "\n" +
+        "gui_perf_retained_switch_p95_us=" + p95.to_string() + "\n" +
+        "gui_perf_retained_switch_status=" + status
 
 fn main() -> i64:
     val args = get_args()

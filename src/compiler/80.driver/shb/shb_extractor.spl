@@ -12,8 +12,10 @@ use compiler.driver.shb.shb_types.{
     SHB_FLAG_MUTABLE, SHB_FLAG_COMPTIME
 }
 use compiler.driver.shb.shb_hash.{shb_source_hash, shb_interface_hash}
+use compiler.driver.shb.shb_writer.{shb_write_with_source_mtime}
 
 use compiler.core.ast.{
+    ast_reset,
     decl_count, decl_get_tag, decl_get_name, decl_get_is_pub,
     decl_get_param_names, decl_get_param_types, decl_get_ret_type,
     decl_get_fields, decl_get_field_types, decl_get_is_async,
@@ -22,8 +24,43 @@ use compiler.core.ast.{
     DECL_FN, DECL_EXTERN_FN, DECL_STRUCT, DECL_ENUM,
     DECL_CLASS, DECL_USE, DECL_EXPORT, DECL_IMPL
 }
+use compiler.core.types.{reset_all_pools}
+use compiler.core.parser.{parse_module_silent_checked, parser_get_errors}
 use compiler.common.visibility.{effective_visibility}
 use std.common.text_advanced.{split_whitespace}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
+
+pub struct ShbPersistResult:
+    ok: bool
+    source_hash: i64
+    interface_hash: i64
+    error: text
+
+pub fn parse_extract_write_shb(source: text, source_path: text, shb_path: text) -> ShbPersistResult:
+    """Parse source, extract its public SHB interface, and write the .shb file."""
+    reset_all_pools()
+    ast_reset()
+    val parse_failed = parse_module_silent_checked(source, source_path)
+    if parse_failed:
+        val errors = parser_get_errors()
+        val msg = if errors.len() > 0: errors.join("; ") else: "parse error"
+        return ShbPersistResult(ok: false, source_hash: 0, interface_hash: 0, error: msg)
+    val iface = shb_extract(source, source_path)
+    val mtime = file_modified_time(source_path)
+    val wrote = shb_write_with_source_mtime(iface, shb_path, mtime)
+    if not wrote:
+        return ShbPersistResult(
+            ok: false,
+            source_hash: iface.header.source_hash,
+            interface_hash: iface.header.interface_hash,
+            error: "writer failure: could not write {shb_path}"
+        )
+    ShbPersistResult(
+        ok: true,
+        source_hash: iface.header.source_hash,
+        interface_hash: iface.header.interface_hash,
+        error: ""
+    )
 
 # --- Main extraction function ---
 

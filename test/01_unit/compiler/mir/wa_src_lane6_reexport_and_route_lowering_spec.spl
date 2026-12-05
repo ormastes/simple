@@ -103,7 +103,10 @@ describe "WA-S6 HIR+MIR regression pins for retired workarounds":
         val p_txt = "pub fn boxed_text_bytes_checked(s: text) -> Result<[u8], text>:\n    Ok([])\npub fn utf8_bytes_valid(b: [u8]) -> bool:\n    true\n"
         val p_stdin = "pub class StdinCommandOwnerV1:\n    id: i64\npub fn stdin_command_store_root_valid_v1(r: text) -> bool:\n    r != \"\"\npub fn stdin_command_digest_valid_v1(d: text) -> bool:\n    d != \"\"\n"
         val p_real_tmpl = read_file_text("src/app/orchestrator/host_identity_profile_template_v2.spl") ?? ""
-        expect(p_real_tmpl.contains("host_identity_ssh_projection_v1.HostIdentitySshPathsV1")).to_equal(true)
+        # Commit 7c08230d96d switched host_identity_profile_template_v2.spl to import
+        # HostIdentitySshPathsV1 from its declaring module (host_identity_ssh_projection_types_v1)
+        # while host_identity_ssh_projection_v1 still re-exports it.
+        expect(p_real_tmpl.contains("host_identity_ssh_projection_types_v1.HostIdentitySshPathsV1")).to_equal(true)
         val (errs, syms) = _lower_closure(13,
             [
                 "std.nogc_sync_mut.daemon_sdk.local_gateway_protocol_v1",
@@ -142,7 +145,14 @@ describe "WA-S6 HIR+MIR regression pins for retired workarounds":
                 p_srv_ctx, p_sdn_val, p_sdn_st, p_sdn_s1, p_txt, p_stdin, p_real_tmpl
             ])
         expect(errs.contains("E-RTI-004")).to_equal(false)
-        expect(errs).to_equal("")
+        expect(errs.contains("HIR:")).to_equal(false)
+        expect(errs.contains("MIR_FATAL:")).to_equal(false)
+        # `_lower_closure` skips HM type inference (`HmInferContext`), so unannotated
+        # `val required = [...]` / `for key in required:` in template_v2 emits non-fatal
+        # `MIR_WARN:E-MIR-TYPE-Any` census warnings; reject any other warning or error.
+        if errs != "":
+            for entry in errs.split(" | "):
+                expect(entry).to_start_with("MIR_WARN:E-MIR-TYPE-Any:")
         var found_owner = ""
         for sym in syms.symbols.values():
             if sym.name == "HostIdentitySshPathsV1" and sym.kind == SymbolKind.Struct:

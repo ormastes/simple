@@ -6,9 +6,9 @@
 #   events.bin          — concatenated 60-byte ProcessReplayEvent records
 #   strace_raw.log      — original strace output (optional)
 #
-# Uses shell + xxd for binary I/O (same pattern as event_log.spl).
+# Uses pure-Simple binary file I/O (no shell/xxd).
 
-use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_write_text, replay_write_bytes_i32, replay_read_bytes_i32}
 use std.nogc_sync_mut.replay.process.event_types.{ProcessReplayEvent, ProcessEventKind}
 
 # ============================================================================
@@ -146,63 +146,12 @@ fn decode_process_event(bytes: [i32], offset: i64) -> Result<ProcessReplayEvent,
     ))
 
 # ============================================================================
-# Hex Helpers
-# ============================================================================
-
-fn hex_digit(v: i32) -> text:
-    match v:
-        0: "0"
-        1: "1"
-        2: "2"
-        3: "3"
-        4: "4"
-        5: "5"
-        6: "6"
-        7: "7"
-        8: "8"
-        9: "9"
-        10: "a"
-        11: "b"
-        12: "c"
-        13: "d"
-        14: "e"
-        15: "f"
-        _: "0"
-
-fn hex_value(ch: text) -> i32:
-    match ch:
-        "0": 0
-        "1": 1
-        "2": 2
-        "3": 3
-        "4": 4
-        "5": 5
-        "6": 6
-        "7": 7
-        "8": 8
-        "9": 9
-        "a": 10
-        "A": 10
-        "b": 11
-        "B": 11
-        "c": 12
-        "C": 12
-        "d": 13
-        "D": 13
-        "e": 14
-        "E": 14
-        "f": 15
-        "F": 15
-        _: 0
-
-# ============================================================================
 # File I/O
 # ============================================================================
 
 fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: ProcessTraceMetadata) -> Result<Nil, text>:
     # Create trace directory
-    val mkdir_res = shell("mkdir -p '{dir_path}'")
-    if mkdir_res.exit_code != 0:
+    if not replay_ensure_dir(dir_path):
         return Err("failed to create trace directory: {dir_path}")
 
     # Update event count and write manifest
@@ -210,8 +159,7 @@ fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: P
     meta.event_count = events.len()
     val manifest_path = "{dir_path}/manifest.sdn"
     val sdn_content = meta.to_sdn()
-    val write_manifest = shell("cat > '{manifest_path}' << 'SREPLAY_EOF'\n{sdn_content}\nSREPLAY_EOF")
-    if write_manifest.exit_code != 0:
+    if not replay_write_text(manifest_path, sdn_content):
         return Err("failed to write manifest: {manifest_path}")
 
     # Encode events to binary
@@ -222,20 +170,9 @@ fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: P
         for b in encoded:
             all_bytes.push(b)
 
-    # Write via xxd
-    if all_bytes.len() > 0:
-        var hex_parts: [text] = []
-        for b in all_bytes:
-            val hi = hex_digit(b / 16)
-            val lo = hex_digit(b % 16)
-            hex_parts.push(hi)
-            hex_parts.push(lo)
-        val hex_str = hex_parts.join("")
-        val write_events = shell("echo -n '{hex_str}' | xxd -r -p > '{events_path}'")
-        if write_events.exit_code != 0:
-            return Err("failed to write events: {events_path}")
-    else:
-        shell("touch '{events_path}'")
+    # Write binary events (empty writes truncate/create empty file)
+    if not replay_write_bytes_i32(events_path, all_bytes):
+        return Err("failed to write events: {events_path}")
 
     print "[sreplay] Wrote {events.len()} process events to {dir_path}/"
     Ok(nil)
@@ -243,19 +180,11 @@ fn write_process_trace(dir_path: text, events: [ProcessReplayEvent], metadata: P
 fn read_process_trace(dir_path: text) -> Result<[ProcessReplayEvent], text>:
     val events_path = "{dir_path}/events.bin"
 
-    # Read events.bin as hex
-    val hex_result = shell("xxd -p '{events_path}' 2>/dev/null | tr -d '\\n'")
-    if hex_result.exit_code != 0 or hex_result.stdout.trim().len() == 0:
+    val bytes = match replay_read_bytes_i32(events_path):
+        case Ok(b): b
+        case Err(_): return Ok([])
+    if bytes.len() == 0:
         return Ok([])
-
-    val hex_str = hex_result.stdout.trim()
-    var bytes: [i32] = []
-    var i = 0
-    while i + 1 < hex_str.len():
-        val hi = hex_value(hex_str[i])
-        val lo = hex_value(hex_str[i + 1])
-        bytes.push(hi * 16 + lo)
-        i = i + 2
 
     # Decode events
     var events: [ProcessReplayEvent] = []

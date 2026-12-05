@@ -1,7 +1,7 @@
 # SFFI - I/O Operations
 # Centralized file, directory, and path SFFI wrappers
 
-use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_native}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native}
 
 # ============================================================================
@@ -161,13 +161,13 @@ extern fn rt_file_delete(path: text) -> bool
 @always_inline
 pub fn file_delete(path: text) -> bool:
     unsafe(capabilities: [ffi]):
-        rt_file_delete(path)
+        rt_file_delete(host_path_native(path))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_remove", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
 fn file_remove(path: text) -> bool:
     unsafe(capabilities: [ffi]):
-        rt_file_delete(path)
+        rt_file_delete(host_path_native(path))
 
 # --- File Hashing ---
 
@@ -418,13 +418,37 @@ extern fn rt_path_basename(path: text) -> text
 pub fn path_basename(path: text) -> text:
     rt_path_basename(path)
 
-@unsafe(reason: "raw path text and runtime-owned parent-path ABI", capabilities: [ffi])
-extern fn rt_path_parent(path: text) -> text
+fn _is_path_sep_byte(b: i64) -> bool:
+    b == 47 or b == 92
 
-@unsafe(reason: "raw runtime-owned text or array result has no represented failure/ownership state", capabilities: [ffi])
-@always_inline
+fn _is_ascii_alpha_byte(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
 pub fn path_parent(path: text) -> text:
-    rt_path_parent(path)
+    val n = path.byte_len()
+    if n == 0:
+        return ""
+    var root_len = 0
+    if n >= 3 and _is_ascii_alpha_byte(path.byte_at(0)) and path.byte_at(1) == 58 and _is_path_sep_byte(path.byte_at(2)):
+        root_len = 3
+    elif n >= 1 and _is_path_sep_byte(path.byte_at(0)):
+        root_len = 1
+    val min_end = if root_len > 1: root_len else: 1
+    var end = n
+    while end > min_end and _is_path_sep_byte(path.byte_at(end - 1)):
+        end = end - 1
+    if end <= root_len:
+        return ""
+    var slash = end - 1
+    while slash >= 0 and not _is_path_sep_byte(path.byte_at(slash)):
+        slash = slash - 1
+    if slash < 0:
+        return "."
+    if root_len > 0 and slash < root_len:
+        return path.substring(0, root_len)
+    if slash == 0:
+        return path.substring(0, 1)
+    path.substring(0, slash)
 
 @unsafe(reason: "raw path text and runtime-owned filename ABI", capabilities: [ffi])
 extern fn rt_path_filename(path: text) -> text
