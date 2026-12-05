@@ -756,6 +756,196 @@ fn pp_build_returned_alias(n: i64) -> [i64]:
     r.push(n)
     KEEP_INTS.push(r)
     r
+
+# ---- the VALUE of `r.push(x)` is the array itself (lowering returns the receiver) -------
+# Any push whose value is used hands the array out: never released, never fresh.
+
+fn pv_returned(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    return r.push(n + 1)
+
+fn pv_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    r.push(n + 1)
+
+fn pv_bound(n: i64) -> [i64]:
+    var r: [i64] = []
+    val q = r.push(n)
+    q
+
+fn pv_stored(n: i64) -> i64:
+    var r: [i64] = []
+    KEEP_INTS.push(r.push(n))
+    0
+
+fn pv_struct_stored(n: i64) -> i64:
+    var r: [Memo] = []
+    KEEP_ALL.push(r.push(make(n)))
+    0
+
+fn pv_if_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    if n > 0:
+        r.push(n)
+    else:
+        r.push(0)
+
+fn pv_if_bound(n: i64) -> i64:
+    var r: [i64] = []
+    val q = if n > 0: r.push(n) else: r.push(0)
+    KEEP_INTS.push(q)
+    0
+
+fn pv_match_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    match n:
+        case 0:
+            r.push(0)
+        case _:
+            r.push(n)
+
+fn pv_inf_returned(n: i64) -> [Memo]:
+    var r = []
+    r.push(make(n))
+    return r.push(make(n + 1))
+
+fn pv_inf_stored(n: i64) -> i64:
+    var r = []
+    KEEP_ALL.push(r.push(make(n)))
+    0
+
+fn pv_inf_bound(n: i64) -> [Memo]:
+    var r = []
+    val q = r.push(make(n))
+    q
+
+fn build_leaky(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    KEEP_ALL.push(r.push(Memo(length: n)))
+    r
+
+fn drop_build_leaky(n: i64) -> i64:
+    val a = build_leaky(n)
+    a.len()
+
+fn pp_build_leaky(n: i64) -> [i64]:
+    var r: [i64] = []
+    KEEP_INTS.push(r.push(n))
+    r
+
+fn drop_pp_build_leaky(n: i64) -> i64:
+    val a = pp_build_leaky(n)
+    a.len()
+
+fn build_leaky_inf(n: i64) -> [Memo]:
+    var r = []
+    KEEP_ALL.push(r.push(make(n)))
+    r
+
+fn drop_build_leaky_inf(n: i64) -> i64:
+    val a = build_leaky_inf(n)
+    a.len()
+
+
+# The list value survives a trailing non-`Expr` statement and a loop: still returned.
+
+fn pv_trailing_let(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    val k = 1
+
+fn pv_loop_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    var i = 0
+    while i < n:
+        i = i + 1
+        r.push(i)
+
+fn pv_lit_tail(n: i64) -> [i64]:
+    var r: [i64] = [n]
+    r.push(n + 1)
+
+fn pv_struct_trailing_let(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(make(n))
+    val k = 1
+
+# A push ending a loop body or a non-tail `if` branch: its value is discarded.
+
+fn pv_loop_last(n: i64) -> i64:
+    var r: [Memo] = []
+    var i = 0
+    while i < n:
+        i = i + 1
+        r.push(make(i))
+    r.len()
+
+fn pv_for_last(n: i64) -> i64:
+    var r: [Memo] = []
+    for i in 0..n:
+        r.push(make(i))
+    r.len()
+
+fn pv_if_mid(n: i64) -> i64:
+    var r: [Memo] = []
+    if n > 0:
+        r.push(make(n))
+    else:
+        r.push(Memo(length: 0))
+    r.len()
+
+fn pv_pp_loop_last(n: i64) -> i64:
+    var r: [i64] = []
+    var i = 0
+    while i < n:
+        i = i + 1
+        r.push(i)
+    r.len()
+
+fn pv_pp_if_mid(n: i64) -> i64:
+    var r: [i64] = []
+    if n > 0:
+        r.push(n)
+    r.len()
+
+# KNOWN LEAK: the push value is dead, but the only thing ending the list value is a
+# tail `if`/`else`, a tail `match`, or the push is the receiver of a chained push.
+
+fn lk_tail_if(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    val k = r.len()
+    if n > 0:
+        k
+    else:
+        0
+
+fn lk_loop_tail_if(n: i64) -> i64:
+    var r: [Memo] = []
+    for i in 0..n:
+        r.push(make(i))
+    val k = r.len()
+    if k > 2:
+        1
+    else:
+        0
+
+fn lk_tail_match(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    val k = r.len()
+    match k:
+        case 0:
+            0
+        case _:
+            1
+
+fn rv_chain(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n).push(n + 1)
+    r.len()
 "#;
 
 fn counts_in(func_name: &str) -> (usize, usize) {
@@ -1080,4 +1270,75 @@ fn pushed_primitive_array_that_escapes_is_kept() {
     ] {
         assert_eq!(counts_in(name), (0, 0), "{name}");
     }
+}
+
+// ---- the value of `r.push(x)` is the array ---------------------------------------------------
+
+/// Every `(name, counts)` whose counts differ from `want`, so one run reports
+/// each shape rather than stopping at the first.
+fn mismatches(names: &[&str], want: (usize, usize)) -> Vec<(String, (usize, usize))> {
+    names
+        .iter()
+        .map(|n| (n.to_string(), counts_in(n)))
+        .filter(|(_, c)| *c != want)
+        .collect()
+}
+
+/// `r.push(x)` evaluates to `r` (lowering returns the receiver register), so a
+/// push whose value is returned, bound, stored or is a branch/tail value hands
+/// the array out: the array is kept, and a callee that leaks it is not fresh.
+/// Only a push whose value is discarded is the plain mutation #14411/#14443 free.
+#[test]
+fn push_whose_value_is_used_keeps_the_array() {
+    let bad = mismatches(
+        &[
+            "pv_returned",
+            "pv_tail",
+            "pv_bound",
+            "pv_stored",
+            "pv_struct_stored",
+            "pv_if_tail",
+            "pv_if_bound",
+            "pv_match_tail",
+            "pv_inf_returned",
+            "pv_inf_stored",
+            "pv_inf_bound",
+            "build_leaky",
+            "pp_build_leaky",
+            "build_leaky_inf",
+            "pv_trailing_let",
+            "pv_loop_tail",
+            "pv_lit_tail",
+            "pv_struct_trailing_let",
+        ],
+        (0, 0),
+    );
+    assert!(bad.is_empty(), "released although the push value escapes: {bad:?}");
+}
+
+#[test]
+fn callee_that_leaks_its_array_through_a_push_value_is_not_fresh() {
+    let bad = mismatches(&["drop_build_leaky", "drop_pp_build_leaky", "drop_build_leaky_inf"], (0, 0));
+    assert!(bad.is_empty(), "fresh callee although its push value escapes: {bad:?}");
+}
+
+/// A push that ends a loop body or a non-tail `if` branch followed by another
+/// expression is still discarded.
+#[test]
+fn push_ending_a_loop_body_or_non_tail_branch_is_still_freed() {
+    let bad = mismatches(&["pv_loop_last", "pv_for_last", "pv_if_mid"], (1, 1));
+    assert!(bad.is_empty(), "{bad:?}");
+    let bad = mismatches(&["pv_pp_loop_last", "pv_pp_if_mid"], (1, 0));
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// KNOWN LEAK, pinned at the current (0,0) so it stays visible: a dead push
+/// followed by a tail `if`/`else`, a tail `match`, or a chained push
+/// (`r.push(a).push(b)` as a statement) keeps the array although nothing reads
+/// the push value (base freed these: lk_tail_if/lk_loop_tail_if (1,1),
+/// lk_tail_match/rv_chain (1,0)). When fixed, move them to the freed pins.
+#[test]
+fn known_leak_dead_push_before_tail_if_match_or_chain_is_kept() {
+    let bad = mismatches(&["lk_tail_if", "lk_loop_tail_if", "lk_tail_match", "rv_chain"], (0, 0));
+    assert!(bad.is_empty(), "known-leak pin changed (update the test and the bug doc): {bad:?}");
 }

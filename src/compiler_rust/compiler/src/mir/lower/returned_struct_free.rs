@@ -311,12 +311,19 @@ fn array_literal_inner(
 /// alone holds: a struct literal of `elem_ty` or a fresh-struct call. `push`
 /// stores its argument as-is, so a place (even one pushed twice) aliases and is
 /// never owned. A push whose argument mentions `l` is not recognised.
+///
+/// Only a push whose value is discarded ([`discarded_pushes`]) is recognised:
+/// `l.push(x)` evaluates to `l` itself (lowering returns the receiver), so a
+/// push that is returned, bound, stored, passed or a tail value hands the
+/// array out and its receiver stays an escaping mention.
 fn push_receivers(
     body: &[HirStmt],
+    void: bool,
     l: usize,
     elem_ty: TypeId,
     fresh_structs: &HashMap<String, TypeId>,
 ) -> (HashSet<*const HirExpr>, bool) {
+    let discarded = discarded_pushes(body, void);
     let mut receivers = HashSet::new();
     let mut owned = true;
     visit_exprs(body, &mut |e| {
@@ -327,6 +334,7 @@ fn push_receivers(
             return;
         };
         if method != "push"
+            || !discarded.contains(&(e as *const HirExpr))
             || args.len() != 1
             || !matches!(receiver.kind, HirExprKind::Local(i) if i == l)
             || super::array_move::expr_mentions_local(&args[0], l)
@@ -343,6 +351,31 @@ fn push_receivers(
             };
     });
     (receivers, owned)
+}
+
+/// The `push` calls of `body` whose value is discarded: an expression
+/// statement whose list value (`last_expr_value`) nothing reads, by the same
+/// rule as the discarded fresh calls ([`collect_discarded_calls`]). `void`:
+/// the function returns nothing, so its body's value is dead at the end.
+fn discarded_pushes(body: &[HirStmt], void: bool) -> HashSet<*const HirExpr> {
+    let mut stmts = HashSet::new();
+    collect_discarded_calls(
+        body,
+        void,
+        &|e| matches!(&e.kind, HirExprKind::MethodCall { method, .. } if method == "push"),
+        &mut stmts,
+    );
+    let mut out = HashSet::new();
+    visit_lists(body, &mut |list| {
+        for s in list {
+            if let HirStmt::Expr(e) = s {
+                if stmts.contains(&(s as *const HirStmt as usize)) {
+                    out.insert(e as *const HirExpr);
+                }
+            }
+        }
+    });
+    out
 }
 
 /// A result leaf `Local(l)` of `def` is a fresh array built by `push`: `l` is
@@ -377,7 +410,7 @@ fn pushed_leaf_local(
     if !matches!(&v.kind, HirExprKind::Array(e) if e.is_empty()) {
         return false;
     }
-    let (mut exprs, owned) = push_receivers(&def.body, l, elem_ty, fresh_structs);
+    let (mut exprs, owned) = push_receivers(&def.body, def.return_type == TypeId::VOID, l, elem_ty, fresh_structs);
     let prim = release_primitive_elem(elem_ty);
     if !owned && !prim {
         return false;
@@ -1483,7 +1516,7 @@ pub(crate) fn compute_struct_return_releases(
                         // `var r: [S] = []` filled by `push`: owned only when every
                         // push is a fresh block; otherwise the buffer alone.
                         (HirExprKind::Array(elems), Some((le, value))) if elems.is_empty() => {
-                            let (recv, all_fresh) = push_receivers(&func.body, l, le, fresh);
+                            let (recv, all_fresh) = push_receivers(&func.body, func.return_type == TypeId::VOID, l, le, fresh);
                             push_exempt = recv;
                             Some(value && all_fresh)
                         }
