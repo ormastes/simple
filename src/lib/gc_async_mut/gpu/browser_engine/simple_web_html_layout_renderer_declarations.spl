@@ -235,12 +235,17 @@ fn _padding_integer_px_values(raw: text, maximum: i32, font_px: i32 = 16) -> [i3
         values.push(value)
     values
 
-# The sub-pixel rest (milli-px, 0..999) of the authored `padding-left` on
+# The sub-pixel rest (milli-px, 0..999) of one authored padding side on
 # Chrome's LayoutUnit grid (`99.25px` -> 250; whole px or a percentage -> 0),
 # from the same declarations `_resolve_authored_padding` reads; `initial` when
-# none sets the left side.
-fn _resolve_authored_padding_left_milli(decl_tbl: [text], initial: i32, font_px: i32 = 16) -> i32:
-    var left = initial
+# none sets that side. `side`: 0 top, 1 right, 2 bottom, 3 left.
+fn _resolve_authored_padding_side_milli(decl_tbl: [text], side: i32, initial: i32, font_px: i32 = 16) -> i32:
+    var out = initial
+    val horizontal = side == 1 or side == 3
+    val start = side == 0 or side == 3
+    val side_name = if side == 0: "padding-top" elif side == 1: "padding-right" elif side == 2: "padding-bottom" else: "padding-left"
+    val logical_name = if horizontal: (if start: "padding-inline-start" else: "padding-inline-end") else: (if start: "padding-block-start" else: "padding-block-end")
+    val pair_name = if horizontal: "padding-inline" else: "padding-block"
     var index = 0
     while index < decl_tbl.len():
         val name = decl_tbl[index]
@@ -250,20 +255,25 @@ fn _resolve_authored_padding_left_milli(decl_tbl: [text], initial: i32, font_px:
             val values = _padding_integer_px_values(raw, 4, font_px)
             if values.len() > 0:
                 val tokens = css_value_tokens(raw)
-                tok = if tokens.len() == 4: tokens[3] elif tokens.len() >= 2: tokens[1] else: tokens[0]
-        elif name == "padding-left" or name == "padding-inline-start":
+                val n = tokens.len()
+                # CSS box shorthand: 1 = all, 2 = block inline, 3 = top inline
+                # bottom, 4 = top right bottom left.
+                val slot = if n == 4: side elif n == 3: (if side == 3: 1 else: side) elif n == 2: (if horizontal: 1 else: 0) else: 0
+                tok = tokens[slot]
+        elif name == side_name or name == logical_name:
             if _padding_integer_px_values(raw, 1, font_px).len() == 1:
                 tok = raw
-        elif name == "padding-inline":
+        elif name == pair_name:
             if _padding_integer_px_values(raw, 2, font_px).len() > 0:
-                tok = css_value_tokens(raw)[0]
+                val tokens = css_value_tokens(raw)
+                tok = if not start and tokens.len() >= 2: tokens[1] else: tokens[0]
         if tok != "":
             val whole = _padding_length_px(tok, font_px)
             val exact = _decl_gap_exact_milli(tok, font_px)
             val frac = if whole >= 0 and exact >= 0: exact - (whole as i64) * 1000 else: 0
-            left = if frac > 0 and frac < 1000: frac as i32 else: 0
+            out = if frac > 0 and frac < 1000: frac as i32 else: 0
         index = index + 2
-    left
+    out
 
 fn _resolve_authored_padding(
     decl_tbl: [text], initial_top: i32, initial_right: i32,
@@ -652,6 +662,7 @@ fn decl_tbl_get_last_valid_nonnegative_px(
             if (
                 parse_supported_nonnegative_px(value) >= 0 or
                 _decl_gap_exact_milli(value, 16) >= 0 or
+                _decl_gap_pair_exact_milli(value, 16).len() == 2 or
                 value == "initial" or value == "unset" or
                 value == "inherit"
             ):
@@ -874,13 +885,22 @@ fn _apply_decls_dispatch(
             st.row_gap_px = 0
             st.column_gap_px = 0
             st.column_gap_milli = 0
+            st.row_gap_milli = 0
         else:
             val gap_exact = _decl_gap_exact_milli(gap_value, st.font_size)
             val gv = if gap_exact >= 0: (gap_exact / 1000) as i32 else: parse_supported_nonnegative_px(gap_value)
             st.column_gap_milli = if gap_exact >= 0: (gap_exact % 1000) as i32 else: 0
+            st.row_gap_milli = st.column_gap_milli
             st.gap_px = gv
             st.row_gap_px = gv
             st.column_gap_px = gv
+            val gap_pair = _decl_gap_pair_exact_milli(gap_value, st.font_size)
+            if gap_pair.len() == 2:
+                st.gap_px = (gap_pair[0] / 1000) as i32
+                st.row_gap_px = st.gap_px
+                st.row_gap_milli = (gap_pair[0] % 1000) as i32
+                st.column_gap_px = (gap_pair[1] / 1000) as i32
+                st.column_gap_milli = (gap_pair[1] % 1000) as i32
     if css_prop_mask_has(mask, CSS_PROP_FLEX_BASIS):
         css_probe_note()
         val flex_basis_decl = decl_tbl_get(decl_tbl, "flex-basis")
@@ -975,7 +995,10 @@ fn _apply_decls_dispatch(
         st.pad_r = padding_slot_px(resolved_pad_r)
         st.pad_b = padding_slot_px(resolved_pad_b)
         st.pad_l = padding_slot_px(resolved_pad_l)
-        st.pad_l_milli = _resolve_authored_padding_left_milli(decl_tbl, st.pad_l_milli, st.font_size)
+        st.pad_l_milli = _resolve_authored_padding_side_milli(decl_tbl, 3, st.pad_l_milli, st.font_size)
+        st.pad_t_milli = _resolve_authored_padding_side_milli(decl_tbl, 0, st.pad_t_milli, st.font_size)
+        st.pad_r_milli = _resolve_authored_padding_side_milli(decl_tbl, 1, st.pad_r_milli, st.font_size)
+        st.pad_b_milli = _resolve_authored_padding_side_milli(decl_tbl, 2, st.pad_b_milli, st.font_size)
         st.pad_t_pct = padding_slot_pct_milli(resolved_pad_t)
         st.pad_r_pct = padding_slot_pct_milli(resolved_pad_r)
         st.pad_b_pct = padding_slot_pct_milli(resolved_pad_b)
@@ -1020,6 +1043,9 @@ fn _apply_decls_dispatch(
         st.height_px = 0
         st.pad_l = 0
         st.pad_l_milli = 0
+        st.pad_t_milli = 0
+        st.pad_r_milli = 0
+        st.pad_b_milli = 0
         st.pad_t = 0
         st.pad_r = 0
         st.pad_b = 0
