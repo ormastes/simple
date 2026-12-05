@@ -2387,6 +2387,13 @@ impl MirLowering:
                                         if rsf_bare_symbol_v1(indexed) == sid and rsf_count_symbol_mentions_expr_v1(index_expr, sid) == 0:
                                             count = count + 1
                                     case _: ()
+                        case HirExprKind.For(loop_var, iterable, loop_body, _):
+                            # `for e in r:` where `e` only reads scalars through the element (`e.f`, never bare, bound,
+                            # passed, returned or captured): the array is read in place, nothing is handed out
+                            # (seed #14325 `array_read_exempt`).
+                            if elem_layout != "" and rsf_bare_symbol_v1(iterable) == sid and loop_var.id != sid:
+                                if rsf_escape_scan_v1(loop_body, loop_var.id, loop_var.id) == 0 and self.rsf_field_chains_all_scalar_v1(loop_body, loop_var.id, elem_layout):
+                                    count = count + 1
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
@@ -2422,6 +2429,9 @@ impl MirLowering:
         val ctor = self.rsf_fresh_ctor_layout_key_v1(el)
         if ctor != "":
             return ctor
+        val call_link = self.rsf_expr_fresh_call_link_v1(el)
+        if call_link != "":
+            return self.fresh_struct_returns[call_link]
         if el.has_type_:
             val placed = self.rsf_value_struct_layout_key_v1(el.type_)
             if placed != "":
@@ -2441,6 +2451,8 @@ impl MirLowering:
             if self.rsf_fresh_ctor_layout_key_v1(el) != "":
                 em = 1
             else:
+                if self.rsf_expr_fresh_call_link_v1(el) != "":
+                    em = 1
                 val csym = self.rsf_object_literal_symbol_v1(el)
                 if csym >= 0 and self.rsf_symbol_is_class_v1(csym):
                     em = 0
@@ -2453,6 +2465,31 @@ impl MirLowering:
                 return -1
             mode = em
         mode
+
+    me rsf_array_literal_inner_v1(init_expr: HirExpr) -> [i64]:
+        """Inner value-struct blocks every element of the array literal holds alone: the intersection over the
+        elements of what each lists (seed `array_literal_inner`). A struct literal lists its inline struct-literal
+        fields; a fresh-struct call lists its callee summary; any other element (a place snapshot, whose inner
+        blocks are not proven private) lists none, which empties the intersection. Sound because the scan admits
+        the array only when every mention is `.len()` or a scalar field chain, so no inner block is read out."""
+        var acc: [i64] = []
+        var first = true
+        match init_expr.kind:
+            case HirExprKind.ArrayLit(elems, _):
+                for el in elems:
+                    var mine: [i64] = []
+                    val layout = self.rsf_fresh_ctor_layout_key_v1(el)
+                    if layout != "":
+                        mine = self.rsf_leaf_inner_indices_v1(el, layout)
+                    else:
+                        mine = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(el)) ?? []
+                    if first:
+                        acc = mine
+                        first = false
+                    else:
+                        acc = rsf_intersect_indices_v1(acc, mine)
+            case _: ()
+        acc
 
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr):
         """Admit `val r = [..]` / `val r = fresh_array_fn(..)` for release at list fall-through and before
@@ -2498,6 +2535,10 @@ impl MirLowering:
         val later = rsf_count_symbol_mentions_tail_v1(blk.stmts, stmt_index + 1, blk.has, blk.value, sid)
         if total != 1 + later:
             return
+        if mode == 1:
+            val inner_tree = self.rsf_array_literal_inner_v1(init_expr)
+            if inner_tree.len() > 0:
+                self.array_release_inner_syms[sid] = inner_tree
         self.array_release_syms[sid] = mode
 
     fn array_binding_is_word_copy_v1(bound_local: LocalId, init_local: LocalId) -> bool:
@@ -2540,7 +2581,7 @@ impl MirLowering:
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
 
-    me emit_fresh_array_release_v1(array: LocalId, elements: bool):
+    me emit_fresh_array_release_v1(array: LocalId, elements: bool, inner: [i64] = []):
         """Free the fresh array held in `array` when it dies: with `elements`, first each element's outer block
         (guarded; the array alone holds them), then the buffer through `rt_array_free`.
             i = 0; head: if i < rt_array_len(array): e = rt_array_get(array, i); guarded rt_free(e); i += 1; goto head
@@ -2568,7 +2609,7 @@ impl MirLowering:
             val elem_opt = b.emit_call(self.rt_array_get_operand(), [mir_operand_copy(array), mir_operand_copy(counter)], MirType.i64())
             val elem_word = elem_opt ?? b.emit_const_int(0)
             self.builder = b
-            self.emit_guarded_struct_free_with_inner_v1(elem_word, [])
+            self.emit_guarded_struct_free_with_inner_v1(elem_word, inner)
             b = self.builder
             val next = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
             b.emit_copy(counter, next)
@@ -2699,6 +2740,7 @@ impl MirLowering:
         self.array_release_syms = {}
         self.array_release_owned = {}
         self.array_lit_owned = {}
+        self.array_release_inner_syms = {}
         self.literal_object_release_syms = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
@@ -3825,7 +3867,7 @@ impl MirLowering:
         val lid = self.returned_struct_bound_locals[sid]
         self.object_release_emitted_syms[sid] = true
         if self.array_release_owned.has(sid):
-            self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
+            self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid], self.array_release_inner_syms.get(sid) ?? [])
             return
         if self.returned_struct_wrapped_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
@@ -3836,7 +3878,8 @@ impl MirLowering:
     me emit_pending_struct_releases_for_loop_exit_v1():
         """`break` / `continue`: release every frame opened inside the innermost
         loop. Frames stay on the stack; sibling paths lowered later still own them."""
-        if not self.free_literal_object_locals or self.returned_struct_release_frames.len() == 0:
+        # Under `free_returned_structs` alone only fresh arrays are released here (seed #14325 `collect_loop_exits`).
+        if (not self.free_literal_object_locals and not self.free_returned_structs) or self.returned_struct_release_frames.len() == 0:
             return
         if self.returned_struct_release_frame_loops.len() != self.returned_struct_release_frames.len():
             return
@@ -3846,7 +3889,8 @@ impl MirLowering:
             if self.returned_struct_release_frame_loops[fi] >= loop_depth:
                 val frame: [i64] = self.returned_struct_release_frames[fi]
                 for sid in frame:
-                    self.emit_object_release_for_sym_v1(sid)
+                    if self.free_literal_object_locals or self.array_release_owned.has(sid):
+                        self.emit_object_release_for_sym_v1(sid)
             fi = fi + 1
 
     me confirm_object_lends_after_call_v1(callee: HirExpr, args: [HirCallArg], call_result: LocalId):
