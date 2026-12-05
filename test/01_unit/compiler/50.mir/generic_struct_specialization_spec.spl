@@ -1,0 +1,92 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/generic_struct_spec_v1.spl
+"""
+# Generic free fn specialized per value-struct T (seed #14298 twin, owner decision 2026-12-05)
+
+`fn pair<T>(x: T) -> [T]: [x, x]` keeps ONE erased body for every T except a value struct: a plain call
+whose argument's static type is a value struct bound to a non-`mut` parameter declared `T` calls a
+`name$__spec_N` clone keyed (fn, struct). The clone types the parameter, its reads, the `[x]` literals and
+the return type with the struct, so the entry copy and the array-literal snapshot apply (two element
+blocks for `[x, x]`), and the call site skips its own copy so the entry copy is the only one.
+`i64`, class and other T keep the erased body; the same struct twice shares one specialization.
+
+Counts are struct `Aggregate` instructions in a `pair$__spec_` MIR function.
+See doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val SPEC_HEAD = "struct Memo:\n    length: i64\n\nstruct Other:\n    n: i64\n\nclass Node:\n    v: i64\n\nfn pair<T>(x: T) -> [T]:\n    [x, x]\n\n"
+val SPEC_ONE_STRUCT = SPEC_HEAD + "fn use_a(m: Memo) -> i64:\n    val r = pair(m)\n    r.len()\n\nfn use_b(m: Memo) -> i64:\n    val r = pair(m)\n    r.len()\n"
+val SPEC_TWO_STRUCTS = SPEC_HEAD + "fn use_a(m: Memo) -> i64:\n    val r = pair(m)\n    r.len()\n\nfn use_o(o: Other) -> i64:\n    val r = pair(o)\n    r.len()\n"
+val SPEC_ERASED = SPEC_HEAD + "fn use_i(i: i64) -> i64:\n    val r = pair(i)\n    r.len()\n\nfn use_n(n: Node) -> i64:\n    val r = pair(n)\n    r.len()\n"
+
+fn spec_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn spec_functions(mir: MirModule) -> [MirFunction]:
+    var out: [MirFunction] = []
+    for function in mir.functions.values():
+        if function.name.contains("pair$__spec_"):
+            out = out.push(function)
+    out
+
+fn struct_aggs_of(function: MirFunction) -> i64:
+    var n = 0
+    for block in function.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                    n = n + 1
+                case _: ()
+    n
+
+describe "generic free fn specialized per value-struct T (#14298 twin)":
+    it "emits one $__spec_ function for a struct passed twice":
+        expect(spec_functions(spec_mir(SPEC_ONE_STRUCT)).len()).to_equal(1)
+
+    it "emits one $__spec_ function per distinct struct":
+        expect(spec_functions(spec_mir(SPEC_TWO_STRUCTS)).len()).to_equal(2)
+
+    it "gives the specialization two element blocks for [x, x]":
+        # entry copy + one snapshot (the last mention moves the entry copy)
+        val specs = spec_functions(spec_mir(SPEC_ONE_STRUCT))
+        expect(specs.len()).to_equal(1)
+        for function in specs:
+            expect(struct_aggs_of(function)).to_equal(2)
+
+    it "keeps i64 and class T on the erased body":
+        expect(spec_functions(spec_mir(SPEC_ERASED)).len()).to_equal(0)
+
+    it "leaves the entry copy as the only copy: the caller makes no argument copy of its own":
+        # use_a: its own entry copy of `m` only; the erased call used to add a call-site copy of the argument
+        val mir = spec_mir(SPEC_ONE_STRUCT)
+        var caller_aggs = -1
+        for function in mir.functions.values():
+            if function.name.ends_with(".use_a"):
+                caller_aggs = struct_aggs_of(function)
+        expect(caller_aggs).to_equal(1)
