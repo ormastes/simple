@@ -323,30 +323,64 @@ separators or `..` and equal comparisons are rejected without publishing.
   6k x 6k proxy box with the real box's blitter flags. Disabled buttons and
   text fields keep the old path (unmeasured / aliased). Not modelled: a
   corner straddling a raster tile edge.
-- Form-control text in FIXED and FLEX placements (2026-12-05). Same pen rule
-  as abs. Two sites never recorded it: the post-pass branch that keeps a
-  viewport-fixed box's main-pass x (`g_abs_fixed_x`), and the flex item
-  placement (`exact_left_milli - draw_x` went only to `box_line_start_err`).
-  Both now call `abs_control_pen_origin_record`
-  (form_control_text_fixed_flex_left_chrome159_spec, red 0/5 -> 5/5).
-  Probe at 1x: one fixed select 229 -> 0 px; flex select/input/textarea after
-  a 99.5 / 99.12 item or with margin-left 99.25 1872 -> 0. Gaps left, with
-  evidence, not fixed:
-  (a) Chrome paints a LATER fixed input/select, and a fixed `<textarea>`
-  even alone, GRAYSCALE (compositing). Two fixed divs, or a fixed div then a
-  fixed input, stay LCD. The rule is not derived. Simple draws LCD.
-  (b) flex `gap:0.5px`, container `padding-left:99.5px`, and a float after
-  a `width:99.5px` float drop the whole fraction, for plain divs too. Box at
-  x 99, not 100, at 1x; 396 not 398 device px at 4x.
-  (c) `grid-template-columns: 99.25px auto` is rejected outright, because
-  `normalized_grid_track_list` takes whole-px tracks only. The grid then
-  falls back and the item sits at x 0.
-  (d) at 4x, a flex item after a `99.12px` sibling pens from 99.12, not
-  Chrome's device LayoutUnit 99.1171875. Widths are not on the 1/(64 k) grid.
-  (e) a grid `<button>` ignores `justify-items:start` and does not stretch
-  to the row height. That is button sizing, the fenced button lane.
-  The ppm driver's gray-label trap (residual (a) above) also hits a page
-  whose only text is inside abs controls: keep a plain `x` node on probes.
+- Form-control text in FIXED, FLEX and POSITIONED-PARENT placements
+  (2026-12-05). The pen rule is the same as for abs. Three sites never
+  recorded it:
+  - the post-pass branch that keeps a viewport-fixed box's main-pass x
+    (`g_abs_fixed_x`);
+  - `absolute_box_snap`, the main pass, for an abs box whose containing block
+    IS its parent (`position:relative` wrapper), which the post-pass skips;
+  - the flex item placement, where `exact_left_milli - draw_x` went only to
+    `box_line_start_err`.
+
+  All three now call `abs_control_pen_origin_record`; the flex one runs after
+  the fractional branch, so a whole-px item re-records 0. Spec:
+  form_control_text_fixed_flex_left_chrome159_spec, base 0/7 -> 7/7.
+
+  Probes, base -> fix:
+
+  | probe | 1x px | 4x px |
+  |---|---|---|
+  | fixed select / input at 99.12 | 59 -> 0 | 958 / 960 -> 0 |
+  | fixed input right:100.5 | 244 -> 0 | 0 -> 0 |
+  | flex select / input / textarea (99.5 or 99.12 item, margin 99.25) | 1872 -> 0 | 958/960/975 -> 180/182/146, see (d) |
+  | flex input margin-left 99.12 | 59 -> 0 | 960 -> 0 |
+  | abs select / input / textarea in a relative parent (99.12 / 99.5) | 1130 -> 0 | 2893 -> 0 |
+
+  Verified scope: the FIRST fixed select or input (Chrome draws later ones
+  and textareas gray, see (a)) and nowrap row flex. Flex `<button>` items
+  (99.5 spacer, margin 99.25) are 0 at 1x and 4x on top of the button lane
+  (d37cda24067).
+
+  Gaps left, not fixed:
+  - (a) Chrome paints a LATER fixed input or select, and a fixed `<textarea>`
+    even alone, GRAYSCALE (compositing). Two fixed divs, or a fixed div then a
+    fixed input, stay LCD. The rule is not derived. Simple draws LCD.
+  - (b) The whole fraction is dropped for plain divs too. The box lands at x
+    99, not 100, at 1x, and at device px 396, not 398, at 4x. Causes:
+    - `gap` / `column-gap` are parsed whole px (`parse_supported_nonnegative_px`
+      / `parse_int`, `column_gap_px` only).
+    - Padding has no milli field.
+    - `g_float_frac_err` carries only margin fractions; the float's own width
+      enters as whole `out_bw`.
+  - (c) `grid-template-columns: 99.25px auto` is rejected outright, because
+    `normalized_grid_track_list` takes whole-px tracks only. The grid then
+    falls back and the item sits at x 0. Grid tracks are i32 throughout.
+  - (d) At 4x, a flex item after a `99.12px` sibling pens from 99.12, not
+    Chrome's device LayoutUnit 99.1171875. Widths are not on the 1/(64 k)
+    grid; margins already are.
+  - (e) A grid `<button>` ignores `justify-items:start` and does not stretch
+    to the row height. That is button sizing, the fenced button lane.
+  - (f) A fixed select at `right:100.25px` is off by the whole box: 1917 px
+    at 1x and 27119 at 4x, the same on base. That is the right-inset
+    residual (c) above.
+  - (g) A plain 10px Arial `x` at 4x is 142 px off, unexplained.
+  - (h) A FIXED `<button>` at 99.25 / 99.5 is still 46 px off at 1x, one right
+    border column per button. The button lane fixed the abs button width
+    (abs probe now 0), but the fixed path still paints one column wide.
+
+  The ppm driver's gray-label trap (residual (a) above) also hits a page whose
+  only text is inside abs controls: keep a plain `x` node on probes.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
