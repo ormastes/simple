@@ -17,7 +17,7 @@ use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, box_device_dx_total, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, summary_marker_inline_milli_k1, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
@@ -3064,26 +3064,74 @@ fn abs_control_pen_origin_record(nodes: [HNode], n: i32, c: i32):
     if tag == "select" or tag == "textarea" or (tag == "input" and any_input):
         text_pen_origin_record(n, c, box_line_start_err_at(c) as i32)
 
-# Milli-px from the whole-px right edge of an unsnapped block child of box
-# `i` (`st`) to its exact one; the child's left error is `line_start_err`.
-# In an auto-width in-flow block, a grid item or a table cell the child ends
-# where that box does (its own recorded right edge). Any other parent (a
-# width, abspos, float, inline-block, flex item) moves as a whole with its
-# left: the child's width is exact and its right edge carries the same
-# error (Chrome 159: a centred `<p>` in a `left:10.5px;width:200px` box
-# centres in 10.5..210.5), plus the flex item's kept width remainder.
-fn block_child_right_edge_err(nodes: [HNode], styles: [Style], i: i32, st: Style, line_start_err: i32) -> i32:
+# True when a block child that fills box `i` (`st`) ends where that box
+# does, at the right edge the box's own placement recorded: an auto-width
+# in-flow block, list item or flex / grid container, a stretched column-flex
+# item, a grid item, a table cell. Any other parent (a width, abspos, float,
+# inline-block, row-flex item) moves as a whole with its left.
+fn block_child_inherits_right_edge(nodes: [HNode], styles: [Style], i: i32, st: Style) -> bool:
+    if st.position_absolute or st.position_fixed:
+        return false
     val p = nodes[i].parent as i32
     val pd = if p >= 0 and p < styles.len(): styles[p].display else: ""
-    val in_flow = not st.position_absolute and not st.position_fixed
-    if in_flow and (pd == "grid" or pd == "inline-grid" or st.display == "table-cell"):
+    if pd == "grid" or pd == "inline-grid" or st.display == "table-cell":
+        return true
+    val auto_w = st.width_px <= 0 and not st.width_zero
+    if pd == "flex" or pd == "inline-flex":
+        # A stretched column-flex item spans its container like a block child.
+        val pfd = styles[p].flex_direction
+        return (pfd == "column" or pfd == "column-reverse") and auto_w
+    (st.display == "block" or st.display == "list-item" or st.display == "flex" or st.display == "grid") and auto_w and st.float_mode == 0
+
+# Milli-px from the whole-px right edge of an unsnapped block child of box
+# `i` (`st`) to its exact one. The child's left error is `line_start_err`
+# and its margin box is `child_outer_w` px wide.
+# - A child that does not fill the box (`narrow`: a width, max-width, auto
+#   margins) keeps its own width: its right edge carries its left error
+#   (Chrome 159: `max-width:200px` in a `margin-right:10.5px` parent ends
+#   at 200, not at 199.5).
+# - A filling child ends where the box does when the box recorded that edge
+#   (`block_child_inherits_right_edge`).
+# - In a box that moves as a whole the right edge carries the left error,
+#   plus the flex item's kept width remainder, plus what a fractional CSS
+#   width holds past the whole-px line (`left:10.5px;width:200.5px`: a
+#   200 px line in 10.5..211).
+fn block_child_right_edge_err(nodes: [HNode], styles: [Style], i: i32, st: Style, line_start_err: i32, narrow: bool, child_outer_w: i32) -> i32:
+    if narrow:
+        return line_start_err
+    if block_child_inherits_right_edge(nodes, styles, i, st):
         return box_right_edge_err_at(i) as i32
-    if in_flow and (pd == "flex" or pd == "inline-flex"):
+    val p = nodes[i].parent as i32
+    val pd = if p >= 0 and p < styles.len(): styles[p].display else: ""
+    if (pd == "flex" or pd == "inline-flex") and not st.position_absolute and not st.position_fixed:
         val fw = box_frac_w_at(i)
         return if fw == BOX_FRAC_W_UNSET: line_start_err else: line_start_err + fw
-    if in_flow and st.display == "block" and st.width_px <= 0 and not st.width_zero and st.float_mode == 0:
-        return box_right_edge_err_at(i) as i32
+    if st.width_milli > 0:
+        val content_milli = if st.border_box:
+            st.width_px * 1000 + st.width_milli - (st.pad_l + st.pad_r + st.border_l + st.border_r) * 1000 - st.pad_l_milli - st.pad_r_milli
+        else:
+            st.width_px * 1000 + st.width_milli
+        val rest = content_milli - child_outer_w * 1000
+        if rest > -1000 and rest < 1000:
+            return line_start_err + rest
     line_start_err
+
+# Device scale k > 1: records the device width (minus k x its whole-px
+# width) of unsnapped block child `c` of box `i` (`st`), whose left error is
+# `line_start_err` and whose right edge error `block_child_right_edge_err`
+# gave as `right_err`. A child that ends where its parent does takes the
+# parent's device right column, measured from its own device left (the
+# ancestors' device shifts); in a box that moves as a whole both edges round
+# from the exact left.
+fn block_child_device_extra_w_record(nodes: [HNode], styles: [Style], i: i32, st: Style, c: i32, line_start_err: i32, right_err: i32):
+    val k = layout_device_scale()
+    if k <= 1:
+        return
+    val extra = if block_child_inherits_right_edge(nodes, styles, i, st):
+        box_device_top_px(right_err * k) - box_device_dx_total(nodes, c)
+    else:
+        box_device_top_px(right_err * k) - box_device_top_px(line_start_err * k)
+    box_device_extra_w_record(nodes.len() as i32, c, extra)
 
 # A box placed at whole px: clears what `box_x_snap` and its width record may
 # have left from an earlier layout pass of the same box (lazy tables: free
@@ -3871,12 +3919,34 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         row_h
                     lay_set_bh(cell, target_cell_h)
                     val cell_va = styles[cell].vertical_align
-                    if target_cell_h > prev_cell_h and (cell_va == "middle" or cell_va == "baseline" or cell_va == ""):
-                        val cell_dy = (target_cell_h - prev_cell_h) / 2
+                    # A cell with its own `height` centres its CONTENT in it:
+                    # the box it laid out is already that tall (Chrome 159:
+                    # `td{height:30px}` puts a 15 px line at y 7.5, not 0).
+                    var cell_content_h = prev_cell_h
+                    if styles[cell].height_px > 0:
+                        var cell_content_bottom = 0
+                        var cell_probe = child_index.first_child[cell]
+                        # cpu-lane-loop-ok: the direct children of one table cell
+                        while cell_probe >= 0:
+                            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe)
+                            if lay_bh_at(cell_probe) > 0 and probe_bottom > cell_content_bottom:
+                                cell_content_bottom = probe_bottom
+                            cell_probe = child_index.next_sibling[cell_probe]
+                        val cell_natural_h = cell_content_bottom - lay_by_at(cell) + styles[cell].pad_b + styles[cell].border_b
+                        if cell_content_bottom > 0 and cell_natural_h > 0 and cell_natural_h < prev_cell_h:
+                            cell_content_h = cell_natural_h
+                    if target_cell_h > cell_content_h and (cell_va == "middle" or cell_va == "baseline" or cell_va == ""):
+                        # Half a px of slack rounds down the page there at k = 1
+                        # (7.5 -> 8); at k > 1 it is k / 2 device px past the floor.
+                        val cell_own_h = cell_content_h != prev_cell_h
+                        val cell_half = cell_own_h and (target_cell_h - cell_content_h) % 2 == 1
+                        val cell_dy = if cell_half and layout_device_scale() == 1: (target_cell_h - cell_content_h + 1) / 2 else: (target_cell_h - cell_content_h) / 2
                         if cell_dy > 0:
                             var cell_child = child_index.first_child[cell]
                             while cell_child >= 0:
                                 val moved_cell_child = offset_layout_subtree(child_index, cell_child, 0, cell_dy, [], [])
+                                if cell_half:
+                                    box_device_top_record(nodes.len() as i32, cell_child, 500)
                                 cell_child = child_index.next_sibling[cell_child]
                 cell = child_index.next_sibling[cell]
             lay_set_bh(table_row, row_h)
@@ -5664,7 +5734,15 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val rev_err0 = box_line_start_err_at(i) as i32
                     rev_left = 2 * rev_err0 - frac_adj_milli - item_frac_delta_milli + margin_l_err_milli(cst, iw) - margin_r_err_milli(cst, iw)
                     rev_sx = box_x_snap(nodes.len() as i32, fc, rev_left)
-                val child = layout_with_style(nodes, styles, child_index, fc, draw_x, child_y, draw_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_cst)
+                # An item the row shrank below its CSS width lays its content
+                # out in the USED width (Chrome 159: `width:400px` x 3 in
+                # 900 px are 300 px each and centre their text at 150, 450,
+                # 750; laid out at 400 the third item's text left the row).
+                val item_css_outer = if resolved_cst.width_px > 0: css_outer_width(nodes[fc], resolved_cst, resolved_cst.width_px) else: 0
+                val item_frame = resolved_cst.pad_l + resolved_cst.pad_r + resolved_cst.border_l + resolved_cst.border_r
+                val item_shrunk = force_used_w and item_css_outer > draw_w and draw_w > item_frame and nodes[fc].tag != "button" and not form_control_tag(nodes[fc].tag) and not grid_item_is_replaced(nodes[fc]) and not nodes[fc].has_widget_class and not nodes[fc].has_icon_image_class
+                val item_layout_cst = if item_shrunk: style_with_width(resolved_cst, if resolved_cst.border_box: draw_w else: draw_w - item_frame) else: resolved_cst
+                val child = layout_with_style(nodes, styles, child_index, fc, draw_x, child_y, draw_w, viewport_w, viewport_h, [], [], [], [], [], [], [], item_layout_cst)
                 if force_used_w:
                     lay_set_bw(fc, remaining_w)
                 if force_used_w or frac_snapped:
@@ -5947,6 +6025,27 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # edge, as an in-flow block child does; a stretched auto-width
                 # item also snaps its right edge.
                 box_x_snap_clear(nodes.len() as i32, flex_c)
+                # A stretched item starts at the container's exact content
+                # edge and ends at its exact right one (Chrome 159: a column
+                # flex box at 10.25 px, 333.5 px wide: its items span
+                # 10.25..343.75).
+                val col_edge_err = content_edge_err_at(i, st)
+                if not col_aligned and col_ml_err == 0 and col_mr_err == 0 and resolved_cst.width_px == 0 and not resolved_cst.width_zero and resolved_cst.max_width_px <= 0:
+                    # Both edges snap, as a block child's do: milli-px past
+                    # the item's whole-px left.
+                    val col_fill_right = child_w * 1000 + block_child_right_edge_err(nodes, styles, i, st, col_edge_err, false, cml + child_w + cmr)
+                    val col_fill_sx = box_x_snap(nodes.len() as i32, flex_c, col_edge_err)
+                    child_x = child_x + col_fill_sx
+                    child_w = snap_milli_px(col_fill_right) - col_fill_sx
+                    if child_w < 1:
+                        child_w = 1
+                    box_right_edge_err_record(nodes.len() as i32, flex_c, col_fill_right - snap_milli_px(col_fill_right) * 1000)
+                    val col_fill_k = layout_device_scale()
+                    if col_fill_k > 1:
+                        # An inherited right edge is the container's device column:
+                        # the item's left carries the ancestors' device shift.
+                        val col_fill_dx = if block_child_inherits_right_edge(nodes, styles, i, st): box_device_dx_total(nodes, i) else: 0
+                        box_device_extra_w_record(nodes.len() as i32, flex_c, box_device_top_px(col_fill_right * col_fill_k) - box_device_top_px(col_edge_err * col_fill_k) - col_fill_k * child_w - col_fill_dx)
                 if col_ml_err != 0 or col_mr_err != 0:
                     val col_err0 = box_line_start_err_at(i) as i32
                     val col_left = col_err0 + col_exact_x - (child_x - ix) * 1000
@@ -7554,6 +7653,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # left/right margins are auto, the free space is distributed: both
             # auto -> centered, one auto -> pushed to that side.
             var auto_offset = 0
+            var auto_free = 0
             if cst.margin_l_auto or cst.margin_r_auto:
                 # A px or % width is clamped by max-width BEFORE the free space
                 # is measured: `width: min(1100px, 100%)` is `width: 100%` plus
@@ -7588,6 +7688,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     0
                 if child_outer > 0 and child_outer < child_w:
                     val free = child_w - child_outer
+                    auto_free = free
                     if cst.margin_l_auto and cst.margin_r_auto:
                         auto_offset = free / 2
                     elif cst.margin_l_auto:
@@ -7644,8 +7745,23 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # fraction (`<p>` in an abspos box at 200.5 px paints from 200.5).
                 # Clear first: an earlier pass may have snapped this box.
                 box_x_snap_clear(nodes.len() as i32, c)
-                box_right_edge_err_record(nodes.len() as i32, c, block_child_right_edge_err(nodes, styles, i, st, line_start_err as i32))
-                box_line_start_err_record(nodes.len() as i32, c, line_start_err as i32)
+                val child_narrow = cst.width_px > 0 or cst.width_zero or cst.max_width_px > 0 or auto_offset != 0
+                val fill_right_err = block_child_right_edge_err(nodes, styles, i, st, line_start_err as i32, false, cml + child_w + cmr)
+                if auto_offset != 0 and not beside_floats:
+                    # Auto margins share the EXACT free space: the box starts
+                    # at its exact left (both auto: half of it), snapped, and
+                    # keeps its own width (Chrome 159: `max-width:200px;
+                    # margin:0 auto` in 0..389.5 starts at 94.75).
+                    val auto_exact = if cst.margin_l_auto and cst.margin_r_auto: ((line_start_err as i32) + fill_right_err + auto_free * 1000) / 2 - auto_offset * 1000 else: fill_right_err
+                    val auto_sx = box_x_snap(nodes.len() as i32, c, auto_exact)
+                    child_x = child_x + auto_sx
+                    box_right_edge_err_record(nodes.len() as i32, c, box_line_start_err_at(c) as i32)
+                else:
+                    box_right_edge_err_record(nodes.len() as i32, c, if child_narrow: line_start_err as i32 else: fill_right_err)
+                    box_line_start_err_record(nodes.len() as i32, c, line_start_err as i32)
+                    # A filling child spans its parent's device columns too.
+                    if not child_narrow:
+                        block_child_device_extra_w_record(nodes, styles, i, st, c, line_start_err as i32, fill_right_err)
             if beside_floats:
                 val beside_x0 = child_x
                 val beside_w0 = child_w

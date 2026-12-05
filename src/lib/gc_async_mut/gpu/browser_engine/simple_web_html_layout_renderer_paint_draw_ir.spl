@@ -1588,7 +1588,8 @@ fn _html_draw_ir_aligned_pen_milli(
             val exact_dev = md.width_milli + spaced_extra_milli(text_codepoints(txt.slice(start, endv)), st.letter_spacing_milli * k, st.word_spacing_milli * k)
             val w64_dev = (exact_dev * 64 + 961) / 1000
             val ind64_dev = if line_i == 0: (indent_exact * k64 * 64 + 500) / 1000 else: 0
-            val box64_dev = ((box_w + ind_px) as i64) * k64 * 64 - ind64_dev + button_frac64 * k64
+            val grid_dev64: i64 = if _html_draw_ir_plain_block_owner(nodes, styles, bw, i): _html_draw_ir_block_grid_dev_rest64(nodes, styles, bw, nodes[i].parent as i32) else: 0
+            val box64_dev = ((box_w + ind_px) as i64) * k64 * 64 - ind64_dev + button_frac64 * k64 + grid_dev64
             if exact_dev > 0 and box64_dev >= w64_dev:
                 val slack64_dev = if align == "right": box64_dev - w64_dev else: (box64_dev - w64_dev) / 2
                 var chrome_dev = slack64_dev * 1000 / 64
@@ -2476,7 +2477,9 @@ fn _html_draw_ir_input_value_align_milli(node: HNode, st: Style, plan: InputText
     val m = resolve_font_metrics_with_language_milli(family, plan.text_value, font_milli_of(st.font_size, st.font_size_milli) * (k as i32), "")
     if not m.valid or m.width_milli <= 0:
         return 0
-    val w64 = (m.width_milli * 64 + 961) / 1000
+    # Letter- and word-spacing are part of the aligned width.
+    val exact_milli = m.width_milli + spaced_extra_milli(text_codepoints(plan.text_value), st.letter_spacing_milli * (k as i32), st.word_spacing_milli * (k as i32))
+    val w64 = (exact_milli * 64 + 961) / 1000
     val free64 = ((content_w as i64) * k + (if k > 1: extra_w else: 0)) * 64 - w64
     val slack64 = if right: free64 else: free64 / 2
     val d_dev = slack64 * 1000 / 64 - (engine_dx as i64) * k * 1000
@@ -2997,10 +3000,16 @@ fn _html_draw_ir_lu_floor64(m: i64) -> i64:
 # @allow(primitive_api)
 fn _html_draw_ir_grid_item_rest64(a: i32) -> i64:
     val k = layout_device_scale() as i64
-    if k <= 1:
-        return _html_draw_ir_lu_floor64(box_right_edge_err_at(a)) - _html_draw_ir_lu_floor64(box_line_start_err_at(a))
-    val dev = _html_draw_ir_lu_floor64(box_right_edge_err_at(a) * k) - _html_draw_ir_lu_floor64(box_line_start_err_at(a) * k) - (box_device_dx_at(a) as i64) * 64
+    val dev = _html_draw_ir_grid_item_rest64_dev(a)
     if dev >= 0: (dev + k / 2) / k else: 0 - ((0 - dev + k / 2) / k)
+
+# The same in DEVICE 1/64 px (1/(64 k) CSS px), unrounded.
+# reason: node index in, device 1/64 px out; layout scalars.
+# @allow(primitive_api)
+fn _html_draw_ir_grid_item_rest64_dev(a: i32) -> i64:
+    val k = layout_device_scale() as i64
+    # The edges are LayoutUnits kept as truncated milli-px: k x one milli of slack.
+    _html_draw_ir_lu_floor64(box_right_edge_err_at(a) * k + k - 1) - _html_draw_ir_lu_floor64(box_line_start_err_at(a) * k + k - 1) - (box_device_dx_at(a) as i64) * 64
 
 # True when box `a` is an in-flow child of a flex or grid container (an
 # absolutely placed child is not an item).
@@ -3012,6 +3021,26 @@ fn _html_draw_ir_is_flex_grid_item(nodes: [HNode], styles: [Style], a: i32, grid
         return false
     val gd = styles[ap].display
     if grid: gd == "grid" or gd == "inline-grid" else: gd == "flex" or gd == "inline-flex"
+
+# True when block `owner` is a table cell or fills one through auto-width
+# in-flow blocks: its recorded edges are the cell's column edges, which
+# Chrome 159 floors onto the LayoutUnit grid like grid tracks (three equal
+# columns of a 1000 px table start at 333.328125 and 666.65625).
+fn _html_draw_ir_block_in_cell(nodes: [HNode], styles: [Style], owner: i32) -> bool:
+    var a = owner
+    var hops = 0
+    # cpu-lane-loop-ok: one ancestor walk per aligned text run, bounded by tree depth
+    while a >= 0 and a < styles.len() and hops < 256:
+        val ast = styles[a]
+        if ast.display == "table-cell":
+            return true
+        if ast.position_absolute or ast.position_fixed or ast.float_mode != 0 or ast.width_px > 0 or ast.width_zero or ast.display != "block":
+            return false
+        if _html_draw_ir_is_flex_grid_item(nodes, styles, a, true) or _html_draw_ir_is_flex_grid_item(nodes, styles, a, false):
+            return false
+        a = nodes[a].parent as i32
+        hops = hops + 1
+    false
 
 # 1/64 px a flex item's exact border-box width holds past its whole-px one,
 # both edges on the LayoutUnit grid, when the flex row kept it
@@ -3095,7 +3124,7 @@ fn _html_draw_ir_block_right_edge_err64(nodes: [HNode], styles: [Style], bw: [i3
     val above = _html_draw_ir_block_item_rest64(nodes, styles, bw, owner)
     if above != HTML_DRAW_IR_EDGE_UNKNOWN:
         return above + own_err64
-    if _html_draw_ir_is_flex_grid_item(nodes, styles, owner, true):
+    if _html_draw_ir_is_flex_grid_item(nodes, styles, owner, true) or _html_draw_ir_block_in_cell(nodes, styles, owner):
         return _html_draw_ir_grid_item_rest64(owner) + own_err64
     if k > 1:
         return (box_device_extra_w_at(owner) as i64) * 64 / k
@@ -3112,20 +3141,44 @@ fn _html_draw_ir_block_right_edge_err64(nodes: [HNode], styles: [Style], bw: [i3
 # @allow(primitive_api)
 fn _html_draw_ir_block_own_left_milli(nodes: [HNode], styles: [Style], bw: [i32], owner: i32) -> i64:
     val own_err = box_line_start_err_at(owner)
-    val k1 = layout_device_scale() == 1
-    if k1 and _html_draw_ir_is_flex_grid_item(nodes, styles, owner, true):
-        return _html_draw_ir_lu_floor64(own_err) * 1000 / 64
+    if _html_draw_ir_block_grid_item(nodes, styles, bw, owner) >= 0:
+        val k = layout_device_scale() as i64
+        return _html_draw_ir_lu_floor64(own_err * k + k - 1) * 1000 / (64 * k)
     if _html_draw_ir_block_item_rest64(nodes, styles, bw, owner) == HTML_DRAW_IR_EDGE_UNKNOWN:
         return own_err
-    var a = nodes[owner].parent as i32
-    # cpu-lane-loop-ok: one ancestor walk per aligned text run, bounded by tree depth
-    while a >= 0 and a < styles.len():
-        if k1 and _html_draw_ir_is_flex_grid_item(nodes, styles, a, true):
-            return _html_draw_ir_lu_floor64(own_err) * 1000 / 64
-        if _html_draw_ir_is_flex_grid_item(nodes, styles, a, false) or _html_draw_ir_is_flex_grid_item(nodes, styles, a, true):
-            break
-        a = nodes[a].parent as i32
     _html_draw_ir_lu_round64(own_err) * 1000 / 64
+
+# The box whose floored track edges bound block `owner`'s line box: the
+# block itself when it is a grid item or carries a table cell's column edges
+# (`_html_draw_ir_block_in_cell`), or the grid item whose content box it
+# fills (`_html_draw_ir_block_item_rest64`); -1 for none or a flex item.
+fn _html_draw_ir_block_grid_item(nodes: [HNode], styles: [Style], bw: [i32], owner: i32) -> i32:
+    if _html_draw_ir_is_flex_grid_item(nodes, styles, owner, true) or _html_draw_ir_block_in_cell(nodes, styles, owner):
+        return owner
+    if _html_draw_ir_block_item_rest64(nodes, styles, bw, owner) == HTML_DRAW_IR_EDGE_UNKNOWN:
+        return -1
+    var a = nodes[owner].parent as i32
+    var hops = 0
+    # cpu-lane-loop-ok: one ancestor walk per aligned text run, bounded by tree depth
+    while a >= 0 and a < styles.len() and hops < 256:
+        if _html_draw_ir_is_flex_grid_item(nodes, styles, a, true):
+            return a
+        if _html_draw_ir_is_flex_grid_item(nodes, styles, a, false):
+            return -1
+        a = nodes[a].parent as i32
+        hops = hops + 1
+    -1
+
+# Device 1/64 px the grid item bounding block `owner` holds past k x its
+# CSS 1/64 px width rest (`_html_draw_ir_grid_item_rest64` rounds to CSS
+# units): the k > 1 aligned pen adds it to its device line box. 0 for none.
+# reason: node index and box widths in, device 1/64 px out; layout scalars.
+# @allow(primitive_api)
+fn _html_draw_ir_block_grid_dev_rest64(nodes: [HNode], styles: [Style], bw: [i32], owner: i32) -> i64:
+    val g = _html_draw_ir_block_grid_item(nodes, styles, bw, owner)
+    if g < 0:
+        return 0
+    _html_draw_ir_grid_item_rest64_dev(g) - _html_draw_ir_grid_item_rest64(g) * (layout_device_scale() as i64)
 
 # True when `#text` run `i` lies across the whole content box of its parent,
 # an in-flow block or a sized inline-block (not a control): its aligned line
@@ -3136,7 +3189,7 @@ fn _html_draw_ir_plain_block_owner(nodes: [HNode], styles: [Style], bw: [i32], i
         return false
     val ost = styles[owner]
     val sized_inline_block = ost.display == "inline-block" and ost.width_px > 0
-    if nodes[owner].tag == "button" or (ost.display != "block" and not sized_inline_block) or ost.position_absolute or ost.position_fixed or ost.float_mode != 0:
+    if nodes[owner].tag == "button" or (ost.display != "block" and ost.display != "table-cell" and not sized_inline_block) or ost.position_absolute or ost.position_fixed or ost.float_mode != 0:
         return false
     # A `width:64.5px` block is laid out 65 px wide; its run keeps 64.
     bw[i] == bw[owner] - ost.pad_l - ost.pad_r - ost.border_l - ost.border_r or (ost.width_milli > 0 and not ost.border_box and bw[i] == ost.width_px)
