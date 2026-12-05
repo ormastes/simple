@@ -45,10 +45,11 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.io_runtime.{env_get}
 use std.gc_async_mut.env.platform.{is_windows}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
 use test.helpers.gpu_offload_perf_ratchet.{
     gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
     gpu_perf_count_mismatches, gpu_perf_verdict, gpu_perf_engine,
-    gpu_perf_lane_verdict
+    gpu_perf_lane_verdict, gpu_perf_provisional_lane
 }
 
 val STEADY_FRAMES: i64 = 5
@@ -170,7 +171,7 @@ fn measure_page(label: text, lane: text, row: text, page: text, w: i32, h: i32) 
     val median = gpu_perf_median(permilles)
     print "[perf] {label}: engine={gpu_perf_engine()} rounds={rounds_text} median={median} worst={worst}"
     val budget_verdict = gpu_perf_verdict(row, worst)
-    if lane == "directx" and budget_verdict.starts_with("budget-missing:"):
+    if gpu_perf_provisional_lane(lane, budget_verdict):
         print "[perf] {label}: provisional (no ratchet row yet: {budget_verdict})"
     else:
         expect(budget_verdict).to_equal("")
@@ -186,7 +187,43 @@ fn lane_viable(lane: text) -> bool:
         attempt = attempt + 1
     false
 
-describe "Simple Web at 3840x2160: vulkan and directx against software":
+fn named_lane_4k_pages(lane: text, on_lane_host: bool):
+    """The three 4K pages on a lane that only its own platform runs
+    (`directx` on Windows, `metal` on macOS). Off that platform the probe
+    fails and the lane prints `not exercised`; on it, SIMPLE_GPU_REQUIRED=1
+    turns a failed probe into a failure."""
+    if gpu_perf_engine() != "jit":
+        print "[perf] web4k {lane}: not exercised (engine={gpu_perf_engine()}; JIT only)"
+        return
+    if not lane_viable(lane):
+        print "[perf] web4k {lane}: not exercised ({lane} probe not initialized)"
+        if on_lane_host and env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(lane + " lane").to_equal("exercised")
+        return
+    step("Sparse page, three alternated rounds")
+    val sparse = measure_page("web4k sparse " + lane, lane, "web4k_sparse_" + lane + "_permille", "sparse", 3840, 2160)
+    step("Text-heavy page, three alternated rounds")
+    val text_page = measure_page("web4k text " + lane, lane, "web4k_text_" + lane + "_permille", "text", 3840, 2160)
+    step("List page, three alternated rounds")
+    val list_page = measure_page("web4k list " + lane, lane, "web4k_list_" + lane + "_permille", "list", 3840, 2160)
+    val holds = sparse <= 1000 and text_page <= 1000 and list_page <= 1000
+    print "[perf] web4k {lane} evidence: sparse={sparse} text={text_page} list={list_page} {lane}_at_or_below_software_on_every_page={holds}"
+
+fn named_lane_1440_list(lane: text, on_lane_host: bool):
+    """The list page at 2560x1440 on a platform-only lane; same gating as
+    `named_lane_4k_pages`."""
+    if gpu_perf_engine() != "jit":
+        print "[perf] web1440 {lane}: not exercised (engine={gpu_perf_engine()}; JIT only)"
+        return
+    if not lane_viable(lane):
+        print "[perf] web1440 {lane}: not exercised ({lane} probe not initialized)"
+        if on_lane_host and env_get("SIMPLE_GPU_REQUIRED") == "1":
+            expect(lane + " lane").to_equal("exercised")
+        return
+    step("List page between 1920x1080 and 3840x2160")
+    val _median = measure_page("web1440 list " + lane, lane, "web1440_list_" + lane + "_permille", "list", 2560, 1440)
+
+describe "Simple Web at 3840x2160: vulkan, directx and metal against software":
     it "renders the sparse, text and list pages on vulkan at 0 px within their ratchets":
         # @req REQ-2D-OFFLOAD-002
         if gpu_perf_engine() != "jit":
@@ -220,35 +257,19 @@ describe "Simple Web at 3840x2160: vulkan and directx against software":
 
     it "renders the sparse, text and list pages on directx at 0 px within their ratchets":
         # @req REQ-2D-OFFLOAD-002
-        if gpu_perf_engine() != "jit":
-            print "[perf] web4k directx: not exercised (engine={gpu_perf_engine()}; JIT only)"
-            return
-        if not lane_viable("directx"):
-            print "[perf] web4k directx: not exercised (directx probe not initialized)"
-            if is_windows() and env_get("SIMPLE_GPU_REQUIRED") == "1":
-                expect("directx lane").to_equal("exercised")
-            return
-        step("DirectX sparse page, three alternated rounds")
-        val sparse = measure_page("web4k sparse directx", "directx", "web4k_sparse_directx_permille", "sparse", 3840, 2160)
-        step("DirectX text-heavy page, three alternated rounds")
-        val text_page = measure_page("web4k text directx", "directx", "web4k_text_directx_permille", "text", 3840, 2160)
-        step("DirectX list page, three alternated rounds")
-        val list_page = measure_page("web4k list directx", "directx", "web4k_list_directx_permille", "list", 3840, 2160)
-        val holds = sparse <= 1000 and text_page <= 1000 and list_page <= 1000
-        print "[perf] web4k directx evidence: sparse={sparse} text={text_page} list={list_page} directx_at_or_below_software_on_every_page={holds}"
+        named_lane_4k_pages("directx", is_windows())
 
     it "renders the list page at 2560x1440 on directx at 0 px within its ratchet":
         # @req REQ-2D-OFFLOAD-002
-        if gpu_perf_engine() != "jit":
-            print "[perf] web1440 directx: not exercised (engine={gpu_perf_engine()}; JIT only)"
-            return
-        if not lane_viable("directx"):
-            print "[perf] web1440 directx: not exercised (directx probe not initialized)"
-            if is_windows() and env_get("SIMPLE_GPU_REQUIRED") == "1":
-                expect("directx lane").to_equal("exercised")
-            return
-        step("DirectX list page between 1920x1080 and 3840x2160")
-        val _median = measure_page("web1440 list directx", "directx", "web1440_list_directx_permille", "list", 2560, 1440)
+        named_lane_1440_list("directx", is_windows())
+
+    it "renders the sparse, text and list pages on metal at 0 px within their ratchets":
+        # @req REQ-2D-OFFLOAD-002
+        named_lane_4k_pages("metal", is_apple_metal_platform())
+
+    it "renders the list page at 2560x1440 on metal at 0 px within its ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        named_lane_1440_list("metal", is_apple_metal_platform())
 
     it "keeps an unpinned 4K page on software":
         # @req REQ-2D-OFFLOAD-002
