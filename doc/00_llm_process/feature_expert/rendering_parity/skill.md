@@ -1332,3 +1332,10 @@ to a bitmap font) and assert a real threshold.
   place a Chrome pen against a tie, move the run by 1/64 device px
   (`left` in 1/256 CSS px at 4x) and watch which row flips.
   Detail: `doc/08_tracking/bug/authored_font_size_sub_milli_3x_2026-12-05.md`.
+
+## Vulkan lane on the catalog (2026-12-05)
+
+Vulkan (NVIDIA GB10) is byte-identical to cpu_simd on the 8 catalog pages and
+the 8 canvas_chrome probe pages at 1x and 4x, and at odd, narrow and 4K
+viewports, so a catalog gap against Chrome CPU is never Vulkan-specific today.
+Numbers and traps: `../engine2d_vulkan_parity/skill.md`, same date.

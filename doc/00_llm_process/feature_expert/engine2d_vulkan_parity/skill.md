@@ -305,3 +305,54 @@ of a comparison use the same font at the same size.
 - Catalog evidence (seed `f43f68c218e`, nvidia ICD): the 8 pages through
   `check-chrome-catalog-pixel-diff.shs --simple-only`, at 1x (900x760) and 4x,
   are `cmp`-identical between vulkan and cpu_simd.
+
+## Web catalog + canvas probes: Vulkan == cpu_simd (2026-12-05)
+
+- Measured at release/1.0.0 `9279068b525`, interim seed `4782e31b6ea`
+  (vulkan,cuda; interpreter), NVIDIA GB10, `SIMPLE_2D_BACKEND_STRICT=1`. The
+  Vulkan frame is byte-identical (`cmp`) to cpu_simd on all 56 legs:
+  - 8 catalog pages at 900x760 at 1x and 4x, 901x757 at 3x, 333x517 at 1x and
+    3840x2160 at 1x;
+  - 8 `canvas_chrome` probe pages at 400x300 at 1x and 4x.
+- Against Chrome 159 CPU raster (`pixel_diff --pair`, tol 8) all 8 catalog
+  pages are 0 px at 1x and at 4x on both lanes. There is no Vulkan-only gap on
+  these pages; a difference from Chrome is a shared (layout / paint) one.
+- `check-engine2d-backend-parity.shs`: PASS, 38 primitives, 0 bytes differing.
+- RenderDoc capture of `overview.html` at 900x760 on lavapipe passes
+  (`rdoc_capture_simple_vulkan`, RenderDoc home
+  `/home/yoon/toolchains/renderdoc/build`, which now carries
+  `etc/vulkan/implicit_layer.d`; no shim needed): `num_captures=1`, 2.2 MB
+  `.rdc`, 79 `vkCmdDispatch`.
+- Pin: `canvas_probes_vulkan_cpu_parity_spec` covers the six probes that had
+  no Vulkan row (stroke, path fill, dash, clip + gradient, text, text2) at 4x,
+  up to 4800 device px wide. The canvas bitmap is rastered by the script
+  runtime and reaches the frame as an image, so on Vulkan these pages test the
+  image composite, not canvas path code.
+- Trap: rendering a `canvas_*_probe.html` page whole and diffing it against a
+  Chrome screenshot shows 2-9 % off on BOTH lanes. Those probes write their
+  `getImageData` dump into a `<pre>` from script, which the page render does
+  not apply. Their specs compare the canvas cells only; use those numbers.
+- Trap: `cmp -l a b | wc -l` prints 0 when a file is missing. Check the files
+  exist (or compare `sha256sum`) before calling two frames identical.
+- Stale specs fixed (spec-side only, no renderer change):
+  - `vulkan_named_retry_spec` asked the auto lane for a "web" page, which
+    stays on software since todo 860, so the one-attempt rule on the Vulkan
+    candidate was not exercised. It now asks for the 2D workload.
+  - `engine_vulkan_font_route_spec` pinned 28 `Engine2D(` sites; the engine
+    has 30, every one seeding `font_owner`.
+  - `vulkan_compute_oracle_spec`, showcase example, passed a font FILE PATH to
+    `resolve_font_metrics`, whose first argument is a family. An unknown
+    family now resolves to the host default face (Liberation Serif), so the
+    metrics identity no longer matched the loaded Noto Sans Mono face. It now
+    passes the registry family name `"Noto Sans Mono"`.
+- Still red on this host in a sweep of the 91 `*vulkan*_spec.spl` files under
+  engine2d paths, not triaged here (several report an empty source read, so
+  they may be a moved file and not drift): eight
+  `test/01_unit/check/vulkan_engine2d_*_contract_spec` files,
+  `vulkan_sffi_provider_ownership_spec`, `vulkan_sffi_provider_parity_spec`,
+  `engine2d_vulkan_2d_perf_contract_spec`. All are source-text contract specs;
+  none renders a frame.
+  The presenter contract specs read files that do not exist on release/1.0.0
+  (`gpu/engine2d/vulkan_presenter.spl` in both tiers,
+  `runtime/src/vulkan_graphics_runtime_presenter.rs`,
+  `interpreter_extern/vulkan_presenter.rs`).
