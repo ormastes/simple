@@ -66,6 +66,9 @@ expect(readback.pixel_count).to_equal(16)
 
 ## Acceptance
 
+- `leaf=native-d3d11` means Windows native D3D11 hardware (`DirectXSession` +
+  `spl_directx.dll` HLSL CS 5.0 compute shaders on `d_framebuffer`, or the
+  legacy seed readback capsule) is active.
 - `leaf=dlopen` means a real Vulkan/DXVK/VKD3D library was found at probe time.
 - `leaf=structured` means no loadable library was found and the structured
   handle fallback is active.
@@ -94,6 +97,9 @@ use std.spec
 use std.io_runtime.{file_read}
 use std.gc_async_mut.env.platform.{is_windows}
 use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend, DxPlatformProbe, dx_platform_probe, probe_directx}
+use std.gc_async_mut.gpu.engine2d.backend_directx_hlsl.{DX_SLOT_CLEAR, DX_SLOT_RECT_FILLED}
+use std.gc_async_mut.gpu.engine2d.directx_session.{DirectXSession, directx_shared_session_acquire, directx_shared_session_release}
+use std.gc_async_mut.gpu.engine2d.backend_capability.{Engine2dBackendKind}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus}
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
 
@@ -324,7 +330,7 @@ describe "DirectX 2D backend — init and name":
         var has_direct_extern = false
         for line in backend.split("\n"):
             val trimmed = line.trim()
-            if not trimmed.starts_with("#") and trimmed.contains("rt_directx_"):
+            if not trimmed.starts_with("#") and (trimmed.contains("rt_directx_") or trimmed.contains("spl_dlopen") or trimmed.contains("spl_dlsym") or trimmed.contains("spl_dx_")):
                 has_direct_extern = true
         expect(has_direct_extern).to_equal(false)
         expect(backend).to_contain("directx_execute_readback_checked")
@@ -333,8 +339,14 @@ describe "DirectX 2D backend — init and name":
         expect(backend).to_contain("native.device_identity == self.native_device_identity")
         expect(backend).to_contain("engine2d_readback_with_identity")
         expect(backend).to_contain("self.native_receipt_eligible = false\n            self.native_cached_handle = 0\n            self.native_cached_pixels = []")
+        expect(backend).to_contain("dx_sffi_run_packed_frame")
+        expect(backend).to_contain("dx_sffi_download_u32s_with_checksum")
         expect(facade).to_contain("extern fn rt_directx_execute_readback_checked")
         expect(facade).to_contain("extern fn rt_directx_hardware_adapter_identity")
+        expect(facade).to_contain("extern fn spl_dlopen")
+        expect(facade).to_contain("extern fn spl_dlsym")
+        expect(facade).to_contain("fn dx_sffi_run_packed_frame")
+        expect(facade).to_contain("fn dx_sffi_download_u32s_with_checksum")
         expect(facade).to_contain("device_identity")
         expect(runtime).to_contain("if (command_index == 0) return 0;")
         expect(runtime).to_contain("command_index == 0 && (x != 0 || y != 0 || w != width || h != height)")
@@ -378,6 +390,7 @@ describe "DirectX 2D backend — init and name":
                 # Native Windows D3D11: a real device really did execute and
                 # read back, so device provenance here is genuine.
                 expect(readback.source).to_equal("device_readback")
+                expect(readback.device_identity).to_be_greater_than(0)
             else:
                 expect(readback.source).to_equal("emulated_icd_readback")
                 expect(readback.source).to_not_equal("device_readback")  # oracle: the emulated ICD never submits to a queue, so it may not stamp device provenance
@@ -385,6 +398,7 @@ describe "DirectX 2D backend — init and name":
             expect(readback.pixel_count).to_equal(16)  # oracle: a 4x4 frame is sixteen pixels
             expect(readback.checksum).to_be_greater_than(0)
             expect(readback.pixels[0]).to_equal(0xFF224466)
+            b.shutdown()
         else:
             # No DXVK device came up, so nothing was uploaded and nothing was
             # read back. The honest answer is the CPU mirror — a backend that
@@ -590,3 +604,66 @@ describe "DirectX 2D backend — dispatch chain evidence":
         val result = probe_directx()
         val expected_tag = if is_windows(): "native-d3d11" else: "dxvk-d3d11"
         expect(result.reason.contains(expected_tag)).to_equal(true)
+
+
+describe "DirectX 2D backend — native D3D11 SFFI session contract":
+
+    it "DirectXSession fails closed on non-Windows and compiles CS slots when native hardware is present":
+        # @req REQ-HOST-GPU-LANE-001
+        # @capture(statistics): DirectXSession initialization and shader slot compilation
+        step("Probe DirectXSession lifecycle for the host OS")
+        if not is_windows():
+            var sess = DirectXSession.create()
+            expect(sess.init()).to_equal(false)
+            expect(sess.init_error).to_equal("directx-requires-windows")
+            expect(sess.is_valid()).to_equal(false)
+        else:
+            var sess = directx_shared_session_acquire()
+            if sess.is_valid():
+                expect(sess.device_handle).to_be_greater_than(0)
+                expect(sess.device_identity).to_be_greater_than(0)
+                expect(sess.ensure_slot(DX_SLOT_CLEAR)).to_be_greater_than(0)
+                expect(sess.ensure_slot(DX_SLOT_RECT_FILLED)).to_be_greater_than(0)
+                directx_shared_session_release()
+            else:
+                expect(sess.init_error.len()).to_be_greater_than(0)
+
+    it "GPU-active DirectXSession clear + filled rect produces device_readback with non-zero device_identity":
+        # @req REQ-HOST-GPU-LANE-001
+        # @capture(gui_image): GPU-active clear and filled rect readback + region parity
+        step("Init DirectXBackend, run clear + filled rect on GPU if native, and verify readback provenance")
+        var b = DirectXBackend.create()
+        val ok = b.init(8, 8)
+        if ok and b._gpu_active():
+            expect(b.native_hardware).to_equal(true)
+            expect(b.leaf).to_equal("leaf=native-d3d11")
+            expect(b.device_handle).to_be_greater_than(0)
+            expect(b.device_identity).to_be_greater_than(0)
+            expect(b.d_framebuffer).to_be_greater_than(0)
+            val cap = b.capability()
+            expect(cap.kind == Engine2dBackendKind.RealGpu).to_equal(true)
+            expect(cap.device_present).to_equal(true)
+
+            b.clear(0xFF112233u32)
+            b.draw_rect_filled(2, 2, 4, 4, 0xFF445566u32)
+
+            val rb = b.read_pixels_with_source()
+            expect(rb.source).to_equal("device_readback")
+            expect(rb.backend_handle).to_equal(b.d_framebuffer)
+            expect(rb.device_identity).to_equal(b.device_identity)
+            expect(rb.device_identity).to_be_greater_than(0)
+            expect(rb.pixel_count).to_equal(64)
+            expect(rb.checksum).to_be_greater_than(0)
+            expect(rb.pixels[0]).to_equal(0xFF112233u32)
+            expect(rb.pixels[2 * 8 + 2]).to_equal(0xFF445566u32)
+            expect(b.cpu_fallback_used).to_equal(false)
+
+            val region = b.read_pixels_region(2, 2, 4, 4)
+            expect(region.source).to_equal("device_readback")
+            expect(region.device_identity).to_equal(b.device_identity)
+            expect(region.pixel_count).to_equal(16)
+            expect(region.pixels[0]).to_equal(0xFF445566u32)
+        else:
+            expect(b._gpu_active()).to_equal(false)
+            expect(b.capability().device_present).to_equal(false)
+        b.shutdown()

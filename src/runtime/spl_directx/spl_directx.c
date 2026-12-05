@@ -56,6 +56,8 @@ typedef struct DxDeviceState {
     uint64_t tick;
     ID3D11Buffer *upload_buf;
     uint64_t upload_cap;
+    uint64_t upload_cursor;
+    int can_map_no_overwrite_srv;
     ID3D11ComputeShader *slots[SPL_DX_MAX_KERNEL_SLOTS];
     ID3D11ComputeShader *present_cs;
     ID3D11VertexShader *present_vs;
@@ -775,6 +777,7 @@ static ID3D11Buffer *dx_acquire_upload_buf(DxDeviceState *dev, uint64_t needed_b
     if (dev->upload_buf) ID3D11Buffer_Release(dev->upload_buf);
     dev->upload_buf = buf;
     dev->upload_cap = cap;
+    dev->upload_cursor = 0;
     return buf;
 }
 
@@ -804,6 +807,8 @@ static void dx_device_release_resources(DxDeviceState *dev) {
     if (dev->upload_buf) {
         ID3D11Buffer_Release(dev->upload_buf);
         dev->upload_buf = NULL;
+        dev->upload_cap = 0;
+        dev->upload_cursor = 0;
     }
     if (dev->cb0) {
         ID3D11Buffer_Release(dev->cb0);
@@ -1157,6 +1162,16 @@ int64_t spl_dx_create_device(int64_t adapter_idx) {
 
     ID3D11DeviceContext_QueryInterface(dev->context, &IID_ID3D11DeviceContext1, (void **)&dev->context1);
 
+    {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS opts;
+        memset(&opts, 0, sizeof(opts));
+        if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(
+                dev->device, D3D11_FEATURE_D3D11_OPTIONS, &opts, sizeof(opts))) &&
+            opts.MapNoOverwriteOnDynamicBufferSRV) {
+            dev->can_map_no_overwrite_srv = 1;
+        }
+    }
+
     dev->identity = dx_adapter_identity_from_device(dev->device);
     if (dev->identity <= 0) {
         dx_set_error("adapter rejected by WARP/identity check");
@@ -1323,11 +1338,14 @@ int64_t spl_dx_upload_buffer_offset(int64_t dev_h, int64_t buf_h, int64_t dst_by
     ID3D11Buffer *upload_buf;
     D3D11_MAPPED_SUBRESOURCE mapped;
     D3D11_BOX src_box;
+    D3D11_MAP map_type;
+    uint64_t aligned_len;
+    uint64_t write_off;
     HRESULT hr;
 
     if (byte_len == 0) return 1;
     if (dst_byte_off < 0 || byte_len < 0 || host_ptr == 0) return 0;
-    if ((uint64_t)byte_len > UINT32_MAX || (uint64_t)dst_byte_off > UINT32_MAX) return 0;
+    if ((uint64_t)byte_len > UINT32_MAX - 15u || (uint64_t)dst_byte_off > UINT32_MAX) return 0;
     if (!dx_enter()) return 0;
 
     dev = (DxDeviceState *)dx_handle_get_locked(dev_h, DX_HANDLE_DEVICE);
@@ -1345,27 +1363,39 @@ int64_t spl_dx_upload_buffer_offset(int64_t dev_h, int64_t buf_h, int64_t dst_by
         return 0;
     }
 
-    upload_buf = dx_acquire_upload_buf(dev, (uint64_t)byte_len);
+    aligned_len = ((uint64_t)byte_len + 15u) & ~(uint64_t)15u;
+    upload_buf = dx_acquire_upload_buf(dev, aligned_len);
     if (!upload_buf) {
         dx_leave();
         return 0;
     }
 
+    if (dev->can_map_no_overwrite_srv &&
+        dev->upload_cursor > 0 &&
+        dev->upload_cursor + aligned_len <= dev->upload_cap) {
+        map_type = D3D11_MAP_WRITE_NO_OVERWRITE;
+        write_off = dev->upload_cursor;
+    } else {
+        map_type = D3D11_MAP_WRITE_DISCARD;
+        write_off = 0;
+    }
+
     memset(&mapped, 0, sizeof(mapped));
     hr = ID3D11DeviceContext_Map(dev->context, (ID3D11Resource *)upload_buf,
-                                 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+                                 0, map_type, 0, &mapped);
     if (FAILED(hr) || !mapped.pData) {
         dx_set_error("Map(upload_buf) failed: 0x%08lx", (unsigned long)hr);
         dx_leave();
         return 0;
     }
-    memcpy(mapped.pData, (const void *)(uintptr_t)host_ptr, (size_t)byte_len);
+    dev->upload_cursor = write_off + aligned_len;
+    memcpy((uint8_t *)mapped.pData + write_off, (const void *)(uintptr_t)host_ptr, (size_t)byte_len);
     ID3D11DeviceContext_Unmap(dev->context, (ID3D11Resource *)upload_buf, 0);
 
-    src_box.left = 0;
+    src_box.left = (UINT)write_off;
     src_box.top = 0;
     src_box.front = 0;
-    src_box.right = (UINT)byte_len;
+    src_box.right = (UINT)(write_off + (uint64_t)byte_len);
     src_box.bottom = 1;
     src_box.back = 1;
     ID3D11DeviceContext_CopySubresourceRegion(dev->context, (ID3D11Resource *)buf_st->buf,
