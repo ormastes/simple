@@ -1175,6 +1175,80 @@ fn main():
     );
 }
 
+/// `Option<[S]>` / `Result<[S], E>` of a fresh array literal, dropped after
+/// variant tests or as a discarded call: the JIT frees the box (Rust runtime,
+/// no interning) and, only for `Some` / `Ok`, the array. `None` / `Err` paths,
+/// early returns and bound (kept) payloads read the interpreter's values.
+/// Bug: doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+#[test]
+fn wrapped_fresh_array_drop_matches_interpreter() {
+    assert_success_parity(
+        "wrapped_array_drop.spl",
+        r#"
+struct Memo:
+    length: i64
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+
+fn find(n: i64) -> [Memo]?:
+    if n > 0:
+        return Some([Memo(length: n), make(n)])
+    nil
+
+fn load(n: i64) -> Result<[Memo], text>:
+    if n < 0:
+        return Err("neg")
+    Ok([Memo(length: n), Memo(length: n + 1)])
+
+fn ints(n: i64) -> [i64]?:
+    if n > 0:
+        return Some([n, n + 1])
+    nil
+
+fn t_find(n: i64) -> i64:
+    val r = find(n)
+    if n > 40:
+        return 9
+    if r.is_some():
+        return 1
+    0
+
+fn t_load(n: i64) -> bool:
+    val r = load(n)
+    if n == 3:
+        return r.is_ok()
+    r.is_ok()
+
+fn t_ints(n: i64) -> bool:
+    val r = ints(n)
+    r.is_none()
+
+fn bound(n: i64) -> i64:
+    val r = find(n)
+    if val Some(a) = r:
+        return a[1].length + a.len()
+    0
+
+fn main():
+    var acc = 0
+    var t = 0
+    var i = -25
+    while i < 50:
+        acc = acc + t_find(i) + bound(i)
+        if t_load(i):
+            t = t + 1
+        if t_ints(i):
+            t = t + 100
+        find(i)
+        load(i)
+        i = i + 1
+    print "acc={acc} t={t}"
+"#,
+        "acc=1444 t=2650\n",
+    );
+}
+
 /// A generic `pair<T>` called with a value struct is monomorphized per struct
 /// `T`: the two elements are independent values on JIT/native, as in the
 /// interpreter. `ident<T>` hands back an independent value, and a generic

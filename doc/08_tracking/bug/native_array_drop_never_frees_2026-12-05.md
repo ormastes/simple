@@ -168,7 +168,7 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
 ## Remaining
 
 - An array built by index set, returned from a field, or one whose `push` receives a place is not fresh (buffer-only for a local); `push`-built arrays of fresh blocks are done, see the last section.
-- `Option`/`Result` wrapping a fresh array (skipped, see the last section); arrays of text.
+- `Option`/`Result` wrapping a fresh array whose payload the caller BINDS (`if val Some(a) = r`, `match`, `.unwrap()`, `?`): kept unfreed; only variant-test reads and discarded calls are freed (see "Option / Result of a fresh array" below). Arrays of text.
 - Inner blocks of elements of a fresh-array CALL result (the callee summary
   `compute_fresh_array_returns` lists no inner fields yet) and of place
   elements.
@@ -289,3 +289,48 @@ Evidence (`live.so` shim, `native-build`, 100,000 iterations of a 20-push `[i64]
 `closure_call_copy_free`, `generic_struct_specialization`, `jit_struct_array_field_leak` green.
 
 Still open: `Option`/`Result` of arrays, text arrays, primitive push into an inferred `var r = []`.
+
+## Option / Result of a fresh array (2026-12-05, `work/seed-array-optwrap-20261205`)
+
+A function whose every result leaf is `Some([..])` / `nil` (`[S]?` or `Option<[S]>`) or `Ok([..])` /
+`Err(..)` (same `Err` rule as the struct lane), with every payload a non-empty array literal of owned
+value-struct elements or of primitives (the `compute_fresh_array_returns` literal leaf rule), is now a
+fresh wrapped-array callee (`compute_fresh_wrapped_array_returns`, shape from
+`MirLowerer::wrapped_release_array`, which also accepts the optional-pointer form of `[S]?`). Its result
+is released by the caller when it is a discarded statement call, or a `val r = f(..)` whose every other
+mention is `r.is_some()` / `is_none()` / `is_ok()` / `is_err()` (`variant_test_exempt`; even a field
+chain is rejected by a mention count). `emit_wrapped_array_release` reads the payload word and
+`rt_enum_check_variant(r, Option=1 | Result=0, Some | Ok)` while the box is alive, calls
+`rt_enum_release_fresh` (frees the box only, never the payload; refuses interned/unit/scoped boxes), and
+only in the `Some` / `Ok` branch runs `emit_fresh_array_release` (element loop when owned, then
+`rt_array_free`). A `None` / `Err` payload never reaches `rt_array_len`.
+
+Still open: a bound payload (`if val Some(a) = r`, `match`, `.unwrap()`, `?`) is an escape and leaks;
+`Some(local)` / push-built payloads and inner element blocks are not admitted.
+
+Evidence (`live.so` shim, `native-build` with `SIMPLE_NATIVE_BUILD_RUST=1`, 100,000 iterations of an
+`Option` struct-array, a `Result<[Memo], text>`, an `Option<[i64]>`, and a discarded call of each,
+plus 10 bound-payload calls; `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`; seeds `d43ba1a438f259b6` before =
+`617daa441e0`, `32f7425aea22af5d` after):
+
+| probe | output | live before | live after | bad_free |
+|---|---|---|---|---|
+| Some / Ok path (`n > 0`) | `acc=700000 b=20` both | 2,300,185 | 109 | 0 |
+| None / Err path (`n < 0`) | `acc=0 b=0` both | 18 | 18 | 0 |
+| early `return` edges + `return r.is_ok()` (mixed Some/None, Ok/Err) | `acc=50618700` both | 500,086 | 24 | 0 |
+
+The 109 live after include the 10 bound-payload calls (`if val Some(a) = r`), which keep theirs.
+
+Allocations also drop (2,300,650 -> 1,800,113, 5 boxes per iteration): consistent with the C runtime's
+enum intern table handing back the interned box for a reused payload address (that box is refused by
+`rt_enum_release_fresh` and stays live, bounded by the intern table). The JIT lane (Rust runtime, no
+interning, so the box itself is freed) is covered by `jit_error_paths_parity`
+`wrapped_fresh_array_drop_matches_interpreter` (Some/None, Ok/Err, early returns, bound payloads).
+
+Not covered: `var r = find(n); r = ..` does not compile (W1003, a `[S]?` slot cannot be reassigned).
+The struct lane's `wrapped_value_struct` matches the name `Option` only, so `S?` (optional-pointer
+form) is probably not released there either; not changed here.
+
+Tests: `wrapped_array_return_free` (new, 5 tests; red on the base: the three positive groups failed,
+the two negative groups passed), `returned_struct_free`, `returned_result_free`,
+`fresh_array_local_release` (30), `closure_call_copy_free` (6), driver `jit_error_paths_parity` (95).

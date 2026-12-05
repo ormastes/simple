@@ -697,6 +697,14 @@ impl<'a> MirLowerer<'a> {
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
+                    // ...or the `Option<[S]>` / `Result<[S], E>` the plain call
+                    // to a fresh wrapped-array callee returned.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.wrapped_array_locals.contains(&local_idx)
+                        && self.is_plain_wrapped_array_call(val, vreg)
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
 
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
@@ -1911,6 +1919,17 @@ impl<'a> MirLowerer<'a> {
                 {
                     let elements = self.release_array_elem(expr.ty).is_some_and(|(_, value)| value);
                     self.emit_fresh_array_release(vreg, elements, None)?;
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
+                // ...and for a discarded fresh wrapped-array call.
+                if self
+                    .struct_return_releases
+                    .discarded_wrapped_array_calls
+                    .contains(&(stmt as *const HirStmt as usize))
+                    && self.is_plain_wrapped_array_call(expr, vreg)
+                {
+                    self.emit_wrapped_array_release(vreg, expr.ty)?;
                     self.last_expr_value = None;
                     return Ok(());
                 }
@@ -3888,6 +3907,87 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
+    /// `expr` is a direct call to a `fresh_wrapped_array_returns` function that
+    /// lowered through the plain call arm into exactly `result`.
+    fn is_plain_wrapped_array_call(&self, expr: &HirExpr, result: VReg) -> bool {
+        let HirExprKind::Call { func, .. } = &expr.kind else {
+            return false;
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return false;
+        };
+        self.fresh_wrapped_array_returns.get(name) == Some(&expr.ty)
+            && self
+                .last_plain_call
+                .as_ref()
+                .is_some_and(|(n, r)| n == name && *r == result)
+    }
+
+    /// Release a dropped `Option<[S]>` / `Result<[S], E>` from a
+    /// `fresh_wrapped_array_returns` callee. The payload word and the variant
+    /// (`Some` / `Ok`, the same test `is_some()` / `is_ok()` lowers to) are
+    /// read while the box is alive; the box goes through the fail-closed
+    /// `rt_enum_release_fresh` (which never frees a payload); only in the
+    /// `Some` / `Ok` branch is the payload, the callee's fresh array literal,
+    /// released by `emit_fresh_array_release`. A `None` (nil) or `Err` payload
+    /// is never read: `rt_array_len` has no nil or tag guard.
+    fn emit_wrapped_array_release(&mut self, value: VReg, wrapper_ty: TypeId) -> MirLowerResult<()> {
+        let Some(shape) = self.wrapped_release_array(wrapper_ty) else {
+            return Ok(());
+        };
+        let Some((_, elements)) = self.release_array_elem(shape.payload) else {
+            return Ok(());
+        };
+        let disc = Self::enum_variant_discriminant(if shape.is_option { "Some" } else { "Ok" });
+        let (payload, ok_block, join) = self.with_func(|func, current_block| {
+            let payload = func.new_vreg();
+            let id_reg = func.new_vreg();
+            let disc_reg = func.new_vreg();
+            let is_variant = func.new_vreg();
+            let released = func.new_vreg();
+            let ok_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(payload),
+                target: CallTarget::from_name("rt_enum_payload"),
+                args: vec![value],
+            });
+            // Option is runtime enum id 1 (as `f64_option_some_as_tagged_float`);
+            // 0 is the builtin Result lane (as `emit_wrapped_release`).
+            block.instructions.push(MirInst::ConstInt {
+                dest: id_reg,
+                value: i64::from(shape.is_option),
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: disc_reg,
+                value: disc,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(is_variant),
+                target: CallTarget::from_name("rt_enum_check_variant"),
+                args: vec![value, id_reg, disc_reg],
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(released),
+                target: CallTarget::from_name("rt_enum_release_fresh"),
+                args: vec![value],
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_variant,
+                then_block: ok_block,
+                else_block: join,
+            };
+            (payload, ok_block, join)
+        })?;
+        self.set_current_block(ok_block)?;
+        self.emit_fresh_array_release(payload, elements, None)?;
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().terminator = Terminator::Jump(join);
+        })?;
+        self.set_current_block(join)
+    }
+
     /// Free the OUTER block of a struct handle in `value` with `rt_free`,
     /// only if it is a heap-tagged handle (`(value & 7) == 1`). A param-copy
     /// result can be its source unchanged when that source is nil or not a
@@ -3986,6 +4086,17 @@ impl<'a> MirLowerer<'a> {
         if let Some(owned) = self.struct_return_releases.array_locals.get(&local_index).copied() {
             let inner = self.struct_return_releases.array_inner.get(&local_index).cloned();
             return self.emit_fresh_array_release(value, owned, inner.as_ref());
+        }
+        if self.struct_return_releases.wrapped_array_locals.contains(&local_index) {
+            let wrapper_ty = self.with_func(|func, _| {
+                let nparams = func.params.len();
+                if local_index < nparams {
+                    func.params[local_index].ty
+                } else {
+                    func.locals[local_index - nparams].ty
+                }
+            })?;
+            return self.emit_wrapped_array_release(value, wrapper_ty);
         }
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
             let inner = self
