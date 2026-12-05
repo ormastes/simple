@@ -895,7 +895,9 @@ bool rt_is_dir(const char* path) {
 #if defined(_WIN32)
 #include "platform/runtime_win_remove_tree.h"
 static bool core_dir_remove_all_impl(const char* path) {
-    return rt_win_remove_tree_utf8(path, true, true);
+    /* files_ok=false: a regular-file ROOT is refused (Rust seed parity);
+       files inside a removed tree are still deleted. */
+    return rt_win_remove_tree_utf8(path, true, false);
 }
 #else
 static bool core_dir_remove_all_impl(const char* path) {
@@ -926,6 +928,17 @@ static bool core_dir_remove_all_impl(const char* path) {
 bool rt_dir_remove_all(const uint8_t* path_ptr, uint64_t path_len) {
     char path[4096];
     if (!legacy_copy_text_path(path, sizeof(path), path_ptr, path_len)) return false;
+#if !defined(_WIN32)
+    /* Refuse a regular-file (or other non-directory) ROOT, matching the Rust
+     * seed (directory.rs: std::fs::remove_dir_all fails on a file). The
+     * recursive worker still unlinks files INSIDE the tree. Unchanged: an
+     * absent root reports removed (ENOENT), and a root symlink is unlinked
+     * without following it. Windows enforces the same via files_ok=false. */
+    struct stat root_metadata;
+    if (lstat(path, &root_metadata) == 0 && !S_ISDIR(root_metadata.st_mode) &&
+            !S_ISLNK(root_metadata.st_mode))
+        return false;
+#endif
     return core_dir_remove_all_impl(path);
 }
 
