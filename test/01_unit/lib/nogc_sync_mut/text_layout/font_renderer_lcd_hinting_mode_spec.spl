@@ -1,0 +1,63 @@
+"""
+## Purpose and audience
+Purpose: One FontRenderer switched between light-hinted LCD glyphs (Chrome at
+device scale 1) and unhinted ones (Chrome above it) with `set_lcd_hinting`
+must never hand out a cell of the other mode. The same (glyph, size) has two
+rasters, and the outline, phase-cell and raster caches are shared across
+renderers, so each keys the mode (`_lcd_hint_tag`).
+Audience: `FontRenderer.set_lcd_hinting` (font_renderer.spl).
+"""
+
+"""
+Traceability: REQ-WEB-LCD-TEXT-UNHINTED-DSF-002 — the LCD hinting mode is part of every shared glyph cache key.
+"""
+# @tag: unit, text_layout, lcd
+use std.spec.*
+use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer}
+use std.nogc_sync_mut.text_layout.font_types.{font_render_config_default_for_size}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+
+# Per-row alpha sums of the staged `x` cell, with its height and dst_y: the
+# hinted and unhinted 32 px `x` differ in both.
+fn _x_signature(r: FontRenderer) -> text:
+    var fr = r
+    val n = fr.stage_text_with_advances_configured("x", [16], 0xFF000000u32, font_render_config_default_for_size(32), 0, 0, 0, 0)
+    if n != 1:
+        return "staged {n}"
+    val b = fr.staged_batch()
+    if not b.valid or b.quads.len() != 1:
+        return "invalid batch"
+    val q = b.quads[0]
+    var s = "h={q.height} y={q.dst_y}:"
+    var row = 0
+    while row < q.height:
+        var sum: u32 = 0u32
+        var col = 0
+        while col < q.width:
+            sum = sum + ((b.atlas_pixels[(q.atlas_y + row) * b.atlas_width + q.atlas_x + col] >> 24) & 0xFFu32)
+            col = col + 1
+        s = s + " {sum}"
+        row = row + 1
+    s
+
+describe "FontRenderer.set_lcd_hinting keeps the two LCD rasters apart":
+    it "AC-1: hinted, unhinted, hinted again on one renderer; unhinted matches a fresh renderer":
+        if not file_exists(SANS):
+            return
+        var r = FontRenderer.new()
+        r.set_lcd_text(true)
+        expect(r.try_load_runtime_ttf(SANS)).to_equal(true)
+        val hinted = _x_signature(r)
+        r.set_lcd_hinting(false)
+        val unhinted = _x_signature(r)
+        r.set_lcd_hinting(true)
+        val hinted_again = _x_signature(r)
+        expect(unhinted != hinted).to_equal(true)
+        expect(hinted_again).to_equal(hinted)
+        var fresh = FontRenderer.new()
+        fresh.set_lcd_text(true)
+        fresh.set_lcd_hinting(false)
+        expect(fresh.try_load_runtime_ttf(SANS)).to_equal(true)
+        expect(_x_signature(fresh)).to_equal(unhinted)
