@@ -8,6 +8,8 @@
 # spec proves it with a member that cannot even be parsed.
 
 use std.spec.*
+use std.spec.step
+use compiler.backend.linker.coff.archive_closure.{coff_archive_index, coff_archive_closure_from_index}
 use compiler.backend.linker.coff.coff_link.{CoffLinkRequest, coff_link_amd64}
 
 fn _cl_u16(bytes: [u8], value: i64) -> [u8]:
@@ -140,3 +142,42 @@ describe "COFF lazy archive search":
             entry: "_start"))
         if linked.is_err(): print("link error: {linked.unwrap_err()}")
         expect(linked.is_ok()).to_equal(true)
+
+    it "reuses an archive index with fresh roots and aliases for every solve":
+        step("select different providers from the same ordered archive index")
+        val first = _lz_indexed_archive("foo", _cl_object("foo", 1), _lz_bad_object())
+        val duplicate = _lz_indexed_archive("foo", _lz_bad_object(), _lz_bad_object())
+        val second = _lz_indexed_archive("bar", _cl_object("bar", 1), _lz_bad_object())
+        val broken = _lz_indexed_archive("bad", _lz_bad_object(), _lz_bad_object())
+        val index = coff_archive_index([first, duplicate, second, broken]).unwrap()
+        val via_foo = coff_archive_closure_from_index([], index, ["entry"], {"entry": "foo"}).unwrap()
+        expect(via_foo.members.len()).to_equal(1)
+        expect(via_foo.members[0].archive_index).to_equal(0)
+        expect(via_foo.members[0].name).to_equal("good.obj")
+        val via_bar = coff_archive_closure_from_index([], index, ["entry"], {"entry": "bar"}).unwrap()
+        expect(via_bar.members.len()).to_equal(1)
+        expect(via_bar.members[0].archive_index).to_equal(2)
+        expect(coff_archive_closure_from_index([], index, [], {}).unwrap().members.len()).to_equal(0)
+        step("repeat a failed lookup and then select the original provider again")
+        for attempt in 0..2:
+            val failure = coff_archive_closure_from_index([], index, ["bad"], {})
+            expect(failure.is_err()).to_equal(true)
+            expect(failure.unwrap_err()).to_contain("COFF archive 3 member 'good.obj'")
+        val again = coff_archive_closure_from_index([], index, ["foo"], {}).unwrap()
+        expect(again.members.len()).to_equal(1)
+        expect(again.members[0].archive_index).to_equal(0)
+
+    it "keeps unindexed members independent of materialized index entries":
+        step("resolve a plain archive, load an indexed member, then reuse the plain archive")
+        val plain = _lz_append(_cl_ascii([], "!<arch>\n", 8),
+            _lz_member("plain.obj/", _cl_object("plain", 1)))
+        val indexed = _lz_indexed_archive("fast", _cl_object("fast", 1), _lz_bad_object())
+        val index = coff_archive_index([plain, indexed]).unwrap()
+        val fast = coff_archive_closure_from_index([], index, ["fast"], {}).unwrap()
+        expect(fast.members.len()).to_equal(1)
+        expect(fast.members[0].archive_index).to_equal(1)
+        expect(index.unindexed_members.len()).to_equal(1)
+        val slow = coff_archive_closure_from_index([], index, ["plain"], {}).unwrap()
+        expect(slow.members.len()).to_equal(1)
+        expect(slow.members[0].name).to_equal("plain.obj")
+        expect(slow.members[0].archive_index).to_equal(0)
