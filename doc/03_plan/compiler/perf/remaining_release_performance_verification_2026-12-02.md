@@ -255,3 +255,62 @@ validation attempt, no environment-key relaxation.
 TODO725, 726–728, 738–740, 755–758 and 762 remain open or blocked per their existing statuses.
 Historical diagnostics are neither current host admission, six executed modern acceptance specs,
 nor algorithm/JIT/loader or runtime performance qualification.
+
+
+## Native COFF component fidelity and performance — 2026-12-05
+
+Source verified in release/1.0.0 at `f9447d56d30e2caa85fe61725c04468eebe090b0`.
+The following source and native component evidence is separate from current full compiler admission.
+All these native components used retained historical Linux P1 SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`,
+`SIMPLE_FEATURES=coff`, fixed runtime composition and the same controlled input where compared.
+The integrated release SSpec runner was unavailable; component fixture bodies/controls are not
+integrated SSpec execution.
+
+| Merged change | Actual component evidence | Next acceptance |
+|---|---|---|
+| [#14321](https://github.com/ormastes/simple/pull/14321) preserve instrumented COFF load configuration flags | 18 helper/control cases (six each x64/i686/ARM64), LLD comparison; earlier full replay unavailable at that checkpoint | Actual full emitted-image flags, ABI/security semantics; subsequent replay below does not certify all architectures. |
+| [#14332](https://github.com/ormastes/simple/pull/14332) retain resolved weak fallback sections during COFF GC | Sealed RC75 47 objects + 18 libraries replay produced Windows Hello with exit 0. Pure PE 17,408 B vs LLD 15,360 B; 64 imports, 9 DLLs, 41 unwind rows and GuardFlags match; TLS alignment still differed. Diagnostic pure-link time 1,298 ms plus 950 ms prep. | Integrated normal output path and weak fallback/GC, exact emitted diagnostics, not general size/speed claim. |
+| [#14337](https://github.com/ormastes/simple/pull/14337) align TLS members relative to template and record PE alignment | 17 real COFF object controls matched LLD across x64/i686/ARM64 on directory size, alignment/other flags and template extent. Final pure Windows Hello 17,408 B/exit0; one byte changed (offset 9550), TLS now 8-byte alignment, GuardFlags 0x100. | Actual integrated layout and selected target semantics; no claim that other geometry changed. |
+| [#14341](https://github.com/ormastes/simple/pull/14341) reuse request-local COFF archive indexes across closure solves | Twelve interleaved fresh native component processes, identical 17,408 B PE, median pure link 1,407.99→1,029.91 ms and process peak RSS 212,370→168,408 KiB. Exact 29,933 distinct indexed names, 47 objects/18 libraries; inputs staged before timing; Windows Hello exit0. | Actual current compiler link closure, archive precedence/retry/unindexed-library SSpecs and cold/warm/end-to-end timing. |
+| [#14351](https://github.com/ormastes/simple/pull/14351) reuse decoded COFF section header names during parsing | 20 alternating fresh native component processes, 47 root objects/13,910 headers/23,162 symbols, median parse 257.700→198.643 ms, process peak RSS 48,418→39,920 KiB. Separate 18-run whole-link trial 956.838→934.434 ms (overlap, not a whole-link win claim; discarded scan 958.135 ms). Exact output bytes; Windows Hello exit0. | Strict UTF-8/error/standard and bigobj name/string-table behavior through integrated SSpec and current pure native link. |
+
+Local reproducible evidence roots (all under `C:/dev/wt-perf`):
+
+- Guard controls: `coff-guard-closure-proof/component/main.spl`, `component.o`,
+  `component-compile.log`, `component-link.log`, `link-component.py`; LLD references
+  `coff-loadconfig-guard-controls-crzxz96l/`.
+- Sealed replay: `rc75-map-only-5pp3h747/link.tar`, extracted
+  `lld-sealed-inputs-_cpcud59/link/response.txt`;
+  `coff-guard-closure-proof/{replay-final.py,sealed-final.log,default-pe.txt,sealed-final-pe.txt,pe-compare.py}`.
+  Historical pure PE SHA-256
+  `64dd2b035edc7557080cce17eeba8e4158c1a5bfe17e1a9e0f231ec51146f0e6`.
+- TLS: `coff-tls-alignment-controls/{verified.txt,oracle.log,sealed-final.log,sealed-final.exe}`.
+- Archive index reuse: `coff-pure-owner-profile/{retained-run.log,retained.exe,interleaved.log,bench.py}`;
+  bench verifies every SHA; peak RSS is component process memory, not application running memory.
+- Section name decode reuse: `coff-index-owner-round2/{interleaved.log,root-bench.log,names.exe}`;
+  exact output parity and parse vs full-link boundaries retained.
+
+The diagnostic pure linker improvements are real bounded component results, not current release
+application build timing or the 500ms fresh-Hello gate. In particular the full replay used
+archived inputs, not a fresh application compiling against an admitted warm runtime.
+
+**Rejected runtime variants:** `coff-tls-alignment-controls/hist.txt` recorded 396 CPU samples,
+including immortal-pointer registration (68), membership (61), raw persistent insert (48)
+and core dictionary put (34). The controlled native Windows runtime registry experiments
+`runtime-immortal-member-evidence-20261205/runtime-registry-optimization-results.sdn` used
+nine randomized/interleaved independent direct processes per lane and exact outputs.
+Direct-map, associative two-entry, single-entry hash reorder and persistent raw changes were
+rejected because gains did not generalize to wider positive/miss/rehash workloads; baseline
+and direct-map lock-free native controls recorded zero false negatives, not proof of broad
+performance improvement. Accepted runtime source changes: zero. Do not trade lifetime or
+thread-safety guarantees for a microbenchmark.
+
+**Windows host checkpoint:** named run [47244177852](https://github.com/ormastes/simple/actions/runs/47244177852)
+R4 was canceled (GNU evidence +18 HIR and +27 SPAB objects); automatic run
+[47258768011](https://github.com/ormastes/simple/actions/runs/47258768011) R4 still active at this
+checkpoint. Partial progress and cancellation are not successor compiler admission.
+
+TODO725, 727, 732, 736, 738 and 762 retain existing open statuses. The current self-hosted
+compiler, fresh 500ms compile target, independent M00–M30 output/closure/startup/memory,
+matched algorithm suite and JIT/interpreter acceptance remain unqualified.
