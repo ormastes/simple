@@ -1455,18 +1455,36 @@ native_action() {
     response=${response%$'\r'}
     case "$response" in
         OK) return 0 ;;
-        OK'|'*) printf '%s\n' "${response#OK|}"; return 0 ;;
+        OK'|'*) NA_OUT=${response#OK|}; printf '%s\n' "$NA_OUT"; return 0 ;;
         *) echo "$response" >&2; return 1 ;;
     esac
 }
 
 validate_materialized_file() {
-    native_action file "$(to_win_path "$abs_link")" "$(to_win_path "$target_abs")"
+    twp_v twp_a "$abs_link"; twp_v twp_b "$target_abs"
+    native_action file "$twp_a" "$twp_b"
 }
 validate_materialized_directory() {
-    [ "$(native_action directory-status "$(to_win_path "$abs_link")" "$(to_win_path "$target_abs")")" = junction ]
+    twp_v twp_a "$abs_link"; twp_v twp_b "$target_abs"
+    NA_OUT=
+    native_action directory-status "$twp_a" "$twp_b" >/dev/null && [ "$NA_OUT" = junction ]
 }
 
+# twp_v VAR POSIX_PATH: fork-free conversion for /<drive>/... paths. MSYS fork
+# is the bottleneck on a loaded Windows host (child_copy Win32 error 299 /
+# multi-minute cygpath spawns); falls back to to_win_path for anything else.
+twp_v() {
+    case "$2" in
+        /[A-Za-z]/*)
+            case "$2" in
+                *//*|*/./*|*/../*|*/.|*/..) ;;
+                *)
+                    twp_rest=${2#/?}; twp_drive=${2:1:1}; twp_rest=${twp_rest//\//\\}
+                    printf -v "$1" '%s' "${twp_drive^^}:${twp_rest}"; return 0 ;;
+            esac ;;
+    esac
+    printf -v "$1" '%s' "$(to_win_path "$2")"
+}
 to_win_path() {
     # POSIX path -> native Windows path, for PowerShell
     if command -v host_path_native >/dev/null 2>&1; then
@@ -1597,16 +1615,16 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
     fi
     last_path="$path"
     abs_link="$repo_root/$path"
-    link_dir=$(dirname "$abs_link")
+    link_dir=${abs_link%/*}
     native_action gitblob "$oid" "" || materializer_fail "cannot read tracked target: $path"
-    # Inspect bytes BEFORE shell substitution: NUL and newlines must not be
-    # discarded by the shell. Reject control bytes and Windows-invalid syntax.
-    LC_ALL=C od -An -v -tu1 "$blob_file" | awk '
-        { for (i=1; i<=NF; i++) if ($i < 32 || $i == 127) bad=1 }
-        END { exit bad ? 1 : 0 }' || materializer_fail "blob.control-byte: $path"
-    native_action blob "$(to_win_path "$blob_file")" "" || materializer_fail "blob.invalid-encoding-or-path: $path"
-    target_rel=$(cat "$blob_file" && printf '.') || materializer_fail "blob.read: $path"
-    target_rel=${target_rel%.}
+    # Fork-free byte inspection: `read -d ''` stops at a NUL, so a second read
+    # that still finds bytes proves a NUL; newlines/control bytes fail the case.
+    target_rel=; twp_more=
+    { IFS= read -r -d '' target_rel; IFS= read -r -N 1 twp_more && twp_more=1; } <"$blob_file"
+    [ -z "$twp_more" ] || materializer_fail "blob.control-byte: $path"
+    case "$target_rel" in *[[:cntrl:]]*) materializer_fail "blob.control-byte: $path" ;; esac
+    twp_v twp_a "$blob_file"
+    native_action blob "$twp_a" "" || materializer_fail "blob.invalid-encoding-or-path: $path"
     case "$target_rel" in
         ""|*[\\\":\<\>\|\?\*]*|/*) materializer_fail "blob.invalid-path: $path" ;;
     esac
@@ -1621,7 +1639,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
         fi
         continue
     }
-    native_action target "$(to_win_path "$target_abs")" "" || materializer_fail "target path predicate: $path"
+    twp_v twp_a "$target_abs"
+    native_action target "$twp_a" "" || materializer_fail "target path predicate: $path"
 
     # MSYS reports NTFS junctions as -L too. Accept an already-materialized
     # junction through the existing native receipt validator before treating
@@ -1652,7 +1671,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
             materializer_fail "index symlink differs from HEAD: $path"
         git -C "$repo_root" diff --cached --quiet "$head_sha" -- "$path" ||
             materializer_fail "index symlink changed before normalization: $path"
-        native_action normalize-symlink "$(to_win_path "$abs_link")" "" ||
+        twp_v twp_a "$abs_link"
+        native_action normalize-symlink "$twp_a" "" ||
             materializer_fail "cannot restore verified symlink placeholder: $path"
         [ ! -L "$abs_link" ] && cmp -s -- "$abs_link" "$blob_file" ||
             materializer_fail "verified symlink placeholder restore mismatch: $path"
@@ -1719,8 +1739,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
         materializer_fail "ordinary or tampered placeholder bytes: $path"
 
     if [ -d "$target_abs" ]; then
-        win_link=$(to_win_path "$abs_link")
-        win_target=$(to_win_path "$target_abs")
+        twp_v win_link "$abs_link"
+        twp_v win_target "$target_abs"
         if make_junction "$win_link" "$win_target"; then
             created=$((created + 1))
             printf 'directory\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
@@ -1729,8 +1749,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
             failed=$((failed + 1))
         fi
     elif [ -f "$target_abs" ]; then
-        win_link=$(to_win_path "$abs_link")
-        win_target=$(to_win_path "$target_abs")
+        twp_v win_link "$abs_link"
+        twp_v win_target "$target_abs"
         if make_hardlink "$win_link" "$win_target"; then
             created=$((created + 1))
             printf 'file\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
