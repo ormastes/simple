@@ -219,6 +219,7 @@ impl DynI64FnSlot:
         dynlib_lifetime_end_v1(identity)
         result
 
+use std.common.sffi.raw_bytes.{bytes_from_raw}
 use std.common.structural.digest.hash256.{hash256_hex_valid}
 use std.io_runtime.{env_get, file_exists, host_os}
 use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
@@ -770,9 +771,56 @@ fn sffi_call_checked(func_name: text, args: [i64]) -> Result<i64, text>:
     var loader = DynLoader.instance()
     loader.call_checked(lib_path, func_name, args)
 
+struct SffiBytesOut:
+    status: i64
+    bytes: [u8]
+    out_len: i64
+
+# Bounded OUT-byte-buffer foreign call without `&mut` short borrows.
+# Allocates caller-owned heap buffers via rt_alloc so the call passes MIR
+# borrow checks and links under both core-c-bootstrap and Rust runtimes.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sffi_call_i64_into_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+@unsafe(reason: "bounded caller-allocated out-byte-buffer foreign call using heap slots", capabilities: [ffi, raw_ptr])
+fn sffi_call_i64_into_bytes(fptr: i64, prefix_args: [i64], capacity: i64) -> SffiBytesOut:
+    if fptr == 0:
+        return SffiBytesOut(status: -2, bytes: [], out_len: 0)
+    if capacity < 0:
+        return SffiBytesOut(status: -1, bytes: [], out_len: 0)
+    if prefix_args.len() > 5:
+        return SffiBytesOut(status: -3, bytes: [], out_len: 0)
+    val alloc_cap = if capacity > 0: capacity else: 1
+    val buf_ptr = rt_alloc(alloc_cap)
+    if buf_ptr == 0:
+        return SffiBytesOut(status: -1, bytes: [], out_len: 0)
+    val out_slot = rt_alloc(8)
+    if out_slot == 0:
+        rt_free(buf_ptr)
+        return SffiBytesOut(status: -1, bytes: [], out_len: 0)
+    rt_ptr_write_i64(out_slot, 0, 0)
+    var args: [i64] = []
+    var i = 0
+    while i < prefix_args.len():
+        args.push(prefix_args[i])
+        i = i + 1
+    args.push(buf_ptr)
+    args.push(capacity)
+    args.push(out_slot)
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, args, args.len())
+    val raw_len = rt_ptr_read_i64(out_slot, 0)
+    val written = if raw_len > 0: raw_len else: 0
+    var bytes: [u8] = []
+    if capacity > 0 and written > 0:
+        val copy_len = if written <= capacity: written else: capacity
+        bytes = bytes_from_raw(buf_ptr, copy_len)
+    rt_free(buf_ptr)
+    rt_free(out_slot)
+    SffiBytesOut(status: rc, bytes: bytes, out_len: written)
+
 export spl_dlopen, spl_dlopen_checked, spl_dlsym, spl_dlsym_checked, spl_dlsym_process_checked, spl_dlclose
 export spl_wffi_call_i64, spl_wffi_call_i64_checked, spl_wffi_try_call_i64_out
 export spl_wffi_call_i64_with_bytes, spl_wffi_call_i64_into_bytes
+export SffiBytesOut, sffi_call_i64_into_bytes
 export bytes_zeroed, BYTES_ZEROED_MAX
 export DynI64FnSlot, DynLib, DynLoader
 export platform_name, platform_lib_extension, sffi_lib_candidates_for_platform, sffi_lib_candidates, sffi_select_lib_path_for_platform, sffi_lib_path

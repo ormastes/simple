@@ -26,7 +26,7 @@
 # `open`/`load_model`/`open_context`/`generate`/`close` surface, so callers do
 # not change when the backend does.
 
-use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64, sffi_call_i64_into_bytes}
 use std.common.string_core.{text_to_utf8_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.gc_async_mut.slang.host.slang_host.{host_file_exists}
@@ -36,10 +36,6 @@ use std.common.binary_io.{f32_from_bits}
 # Bytes IN only: the callee gets (prefix..., ptr, len, suffix...) for a copy that
 # lives for this one call. Media payloads cross the int64-only ABI this way.
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
-# Bytes OUT: the callee gets (prefix..., buf, cap, out_len*, suffix...) and fills
-# `out_bytes[offset .. offset + cap]`. Local declaration until L2 exports it
-# from std.nogc_sync_mut.sffi.dynamic (design gap G1); drop it then.
-extern fn spl_wffi_call_i64_into_bytes(fptr: i64, prefix_args: [i64], out_bytes: &mut [u8], offset: i64, capacity: i64, out_len: &mut i64, suffix_args: [i64]) -> i64
 
 enum BackendError:
     LibraryNotFound
@@ -586,17 +582,16 @@ fn _out_buffer(n: i64) -> [u8]:
 # Reads `fptr`'s (prefix..., buf, cap, out_len) output whole: a cap-0 call
 # reports the size, the second call fills a buffer of exactly that size.
 fn _read_bytes_into(fptr: i64, prefix: [i64]) -> Result<[u8], i64>:
-    var sizer = _out_buffer(1)
-    var need: i64 = 0
-    val probe = spl_wffi_call_i64_into_bytes(fptr, prefix, &mut sizer, 0, 0, &mut need, [])
+    val probe = unsafe(capabilities: [ffi, raw_ptr]):
+        sffi_call_i64_into_bytes(fptr, prefix, 0)
+    val need = probe.out_len
     if need <= 0:
-        return if probe < 0: Err(probe) else: Ok([])
-    var buf = _out_buffer(need)
-    var written: i64 = 0
-    val rc = spl_wffi_call_i64_into_bytes(fptr, prefix, &mut buf, 0, need, &mut written, [])
-    if rc < 0 or written != need:
-        return Err(if rc < 0: rc else: -4)
-    Ok(buf[0:written])
+        return if probe.status < 0: Err(probe.status) else: Ok([])
+    val res = unsafe(capabilities: [ffi, raw_ptr]):
+        sffi_call_i64_into_bytes(fptr, prefix, need)
+    if res.status < 0 or res.out_len != need or res.bytes.len() != need:
+        return Err(if res.status < 0: res.status else: -4)
+    Ok(res.bytes)
 
 fn _read_out(b: GgmlBackend) -> text:
     if b.bulk_io:
