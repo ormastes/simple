@@ -713,6 +713,55 @@ fn legacy_panel_fill(nodes: [HNode], i: i32) -> bool:
 
 # Exact grown main sizes (milli px, -1 = none) of the last
 # `col_flex_target_heights` call, set only when its row gap has a fraction:
+# True when the style carries an authored `min-height` (an explicit
+# `min-height:0` included: it switches the automatic minimum off, Flexbox 4.5,
+# where the initial `auto` keeps it).
+fn style_has_authored_min_height(st: Style) -> bool:
+    for entry in st.box_geometry_raw_tokens:
+        if entry.starts_with("min-height=") and not entry.ends_with("=auto") and entry.byte_len() > 11:
+            return true
+    false
+
+# Exact outer height (milli px) of an item with a definite `height`.
+fn item_height_outer_milli(nodes: [HNode], styles: [Style], c: i32, st: Style) -> i32:
+    val outer_is_box = nodes[c].has_widget_class or nodes[c].has_icon_image_class or st.border_box
+    (if outer_is_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + st.border_t + st.border_b) * 1000 + item_outer_frac_milli(nodes, styles, st, outer_is_box)
+
+# Exact outer height (milli px) a column item with a definite `flex-basis`
+# and a larger `height` takes from its automatic minimum (Flexbox 4.5):
+# min(height, content) when that is over the basis. -1 when the basis stands:
+# the item clips, is empty, has a `min-height` (an explicit 0 included), or
+# its content fits the basis. One trial layout at `height:auto`; floats and
+# the inline-entry state are rolled back.
+fn col_flex_basis_auto_min_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, st: Style, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, origin_frac: i32) -> i32:
+    if st.flex_basis_px <= 0 or st.height_px < st.flex_basis_px or flex_item_zero_basis(st):
+        return -1
+    # The height must be over the basis, by a LayoutUnit fraction at least.
+    if st.height_px == st.flex_basis_px and container_height_frac_milli(nodes, styles, st) == 0:
+        return -1
+    if st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y or child_index.first_child[c] < 0 or st.min_height_px != 0 or style_has_authored_min_height(st):
+        return -1
+    val saved_float_n = float_ctx_count()
+    val saved_float_max = g_float_max_y1
+    val saved_origin_frac = g_origin_frac_milli
+    val saved_enter_after = g_inline_enter_after_space
+    val saved_enter_start = g_inline_enter_at_line_start
+    val saved_enter_err = g_inline_enter_err_milli
+    g_origin_frac_milli = origin_frac
+    val trial = layout_with_style(nodes, styles, child_index, c, x, y, w, viewport_w, viewport_h, [], [], [], [], [], [], [], style_with_height(st, 0))
+    float_ctx_truncate(saved_float_n)
+    g_float_max_y1 = saved_float_max
+    g_origin_frac_milli = saved_origin_frac
+    g_inline_enter_after_space = saved_enter_after
+    g_inline_enter_at_line_start = saved_enter_start
+    g_inline_enter_err_milli = saved_enter_err
+    val outer_is_box = nodes[c].has_widget_class or nodes[c].has_icon_image_class or st.border_box
+    val basis_outer = if outer_is_box: st.flex_basis_px else: st.flex_basis_px + st.pad_t + st.pad_b + st.border_t + st.border_b
+    val height_milli = item_height_outer_milli(nodes, styles, c, st)
+    val content_milli = trial.height * 1000
+    val auto_min = if content_milli < height_milli: content_milli else: height_milli
+    if auto_min > basis_outer * 1000: auto_min else: -1
+
 # Chrome grows items into the LayoutUnit free space, the gap fraction taken
 # out (`height:36px;row-gap:0.5px`, two `flex:1`: 17.75 each, the second
 # starting at 18.25). Read right after the call; a nested column clobbers it.
@@ -762,6 +811,15 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             if kbase >= 0 and rst.height_px > 0 and not flex_item_zero_basis(rst) and rst.flex_basis_px <= 0:
                 kfrac = item_outer_frac_milli(nodes, styles, rst, nodes[c].has_widget_class or nodes[c].has_icon_image_class or rst.border_box)
                 base_frac_sum = base_frac_sum + (kfrac as i64)
+            # A `flex-basis` base is never under the automatic minimum
+            # (`flex:0 0 10px;height:10.5px` around a 30 px child is 10.5).
+            if kbase >= 0 and rst.flex_basis_px > 0 and rst.height_px >= rst.flex_basis_px:
+                val kmin_w = iw - resolve_horizontal_margin(rst.margin_l, rst.margin_l_pct, iw) - resolve_horizontal_margin(rst.margin_r, rst.margin_r_pct, iw)
+                val kmin = col_flex_basis_auto_min_milli(nodes, styles, child_index, c, rst, 0, 0, if kmin_w < 1: 1 else: kmin_w, viewport_w, viewport_h, 0)
+                if kmin >= 0:
+                    kbase = kmin / 1000
+                    kfrac = kmin % 1000
+                    base_frac_sum = base_frac_sum + (kfrac as i64)
             if kbase < 0:
                 val k_ml = resolve_horizontal_margin(rst.margin_l, rst.margin_l_pct, iw)
                 val k_mr = resolve_horizontal_margin(rst.margin_r, rst.margin_r_pct, iw)
@@ -882,10 +940,15 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             if free_exact < 0:
                 var s_frozen: [bool] = [false; n]
                 var s_changed = true
+                # Work on a copy: an item the loop leaves at its base is NOT a
+                # flexed item (an empty sibling stays 0 px high, a
+                # `flex:0 0 N` one keeps its automatic minimum), so only an
+                # item that really shrank gets an exact target below.
+                var s_exact: [i32] = [-1; n]
                 k = 0
                 while k < n:
                     if base[k] >= 0:
-                        exact[k] = base[k] * 1000 + base_frac[k]
+                        s_exact[k] = base[k] * 1000 + base_frac[k]
                     k = k + 1
                 while s_changed:
                     s_changed = false
@@ -896,7 +959,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                         if base[k] >= 0:
                             val s_be = (base[k] * 1000 + base_frac[k]) as i64
                             if s_frozen[k]:
-                                s_deficit = s_deficit - (s_be - (exact[k] as i64))
+                                s_deficit = s_deficit - (s_be - (s_exact[k] as i64))
                             elif shrink[k] > 0 and floor[k] >= 0 and s_be > (frame_milli[k] as i64):
                                 s_scaled = s_scaled + (shrink[k] as i64) * (s_be - (frame_milli[k] as i64))
                         k = k + 1
@@ -908,12 +971,17 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                                 val s_t = s_be2 - s_deficit * (shrink[k] as i64) * (s_be2 - (frame_milli[k] as i64)) / s_scaled
                                 val s_floor = (floor[k] * 1000 + floor_frac[k]) as i64
                                 if s_t < s_floor:
-                                    exact[k] = (if s_floor < s_be2: s_floor else: s_be2) as i32
+                                    s_exact[k] = (if s_floor < s_be2: s_floor else: s_be2) as i32
                                     s_frozen[k] = true
                                     s_changed = true
                                 else:
-                                    exact[k] = s_t as i32
+                                    s_exact[k] = s_t as i32
                             k = k + 1
+                k = 0
+                while k < n:
+                    if base[k] >= 0 and s_exact[k] >= 0 and (s_exact[k] < base[k] * 1000 + base_frac[k] or grow[k] > 0):
+                        exact[k] = s_exact[k]
+                    k = k + 1
             g_col_target_milli = exact
         return target
     var frozen: [bool] = [false; n]
@@ -6038,22 +6106,16 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # 4.5): with visible overflow that is the smaller of its
                 # `height` and its content (the same item around a 54 px
                 # child is 30 px; clipped, or around a 10 px child, 20 px).
-                if col_t < 0 and resolved_cst.flex_basis_px > 0 and resolved_cst.height_px > 0 and resolved_cst.flex_basis_px != resolved_cst.height_px and not flex_item_zero_basis(resolved_cst):
-                    var basis_h = resolved_cst.flex_basis_px
-                    val basis_clips = resolved_cst.overflow_hidden or resolved_cst.overflow_auto_y or resolved_cst.overflow_scroll_y
-                    if not basis_clips and child_index.first_child[flex_c] >= 0 and resolved_cst.height_px > basis_h and resolved_cst.min_height_px == 0:
-                        val basis_float_n = float_ctx_count()
-                        val basis_float_max = g_float_max_y1
-                        g_origin_frac_milli = col_item_frac
-                        val basis_trial = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], style_with_height(resolved_cst, 0))
-                        float_ctx_truncate(basis_float_n)
-                        g_float_max_y1 = basis_float_max
+                if col_t < 0 and resolved_cst.flex_basis_px > 0 and resolved_cst.height_px > 0 and (resolved_cst.flex_basis_px != resolved_cst.height_px or container_height_frac_milli(nodes, styles, resolved_cst) != 0) and not flex_item_zero_basis(resolved_cst):
+                    # The height itself is the minimum: the item keeps its
+                    # own height (and its fraction). Content under the height:
+                    # the item is its content high. Otherwise the basis.
+                    val basis_auto = col_flex_basis_auto_min_milli(nodes, styles, child_index, flex_c, resolved_cst, child_x, cy_flex, child_w, viewport_w, viewport_h, col_item_frac)
+                    if basis_auto < 0:
+                        item_cst = style_with_height(resolved_cst, resolved_cst.flex_basis_px)
+                    elif basis_auto < item_height_outer_milli(nodes, styles, flex_c, resolved_cst):
                         val basis_frame = if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: 0 else: resolved_cst.pad_t + resolved_cst.pad_b + resolved_cst.border_t + resolved_cst.border_b
-                        val basis_content = basis_trial.height - basis_frame
-                        val basis_auto_min = if basis_content < resolved_cst.height_px: basis_content else: resolved_cst.height_px
-                        if basis_auto_min > basis_h:
-                            basis_h = basis_auto_min
-                    item_cst = style_with_height(resolved_cst, basis_h)
+                        item_cst = style_with_height(resolved_cst, basis_auto / 1000 - basis_frame)
                 val col_float_n = float_ctx_count()
                 val col_float_max = g_float_max_y1
                 g_origin_frac_milli = col_item_frac

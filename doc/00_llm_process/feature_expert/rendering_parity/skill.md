@@ -1028,8 +1028,21 @@ separators or `..` and equal comparisons are rejected without publishing.
       (`col_flex_shrink_floor_h` plus `authored_min_height_frac_milli`).
       In 21 px: `height:10.75px;flex-grow:1` beside a plain
       `height:10.75px` are 10.5 each; two with `min-height:10.75px` stay
-      10.75. It runs only when the WHOLE-px bases fit and the fractions do
-      not; a whole-px deficit still takes the older whole-px loop.
+      10.75. It runs only in the grow branch (whole-px bases under the
+      main size AND a grower present, `grow_total > 0`) when the
+      fractions do not fit. It does NOT run when the whole-px bases equal
+      the main size (`main == sum` returns early) or when nothing grows;
+      a whole-px deficit takes the older whole-px loop. Only an item the
+      loop really shrank gets an exact target: an item left at its base is
+      not a flexed item (an empty sibling stays 0 px, a `flex:0 0 N` one
+      keeps its automatic minimum; ACs 23-24, 3480 / 56000 -> 0 / 0).
+    - The automatic minimum is one helper (`col_flex_basis_auto_min_milli`)
+      used for the flex BASE too, so a `flex:0 0 10px;height:10.5px` item
+      around a 30 px child counts 10.5 and the grower beside it shrinks to
+      10.5. An authored `min-height` switches it off, an explicit
+      `min-height:0` included (read from the raw geometry tokens; the
+      style value alone cannot tell 0 from auto). The trial rolls back
+      floats and the inline-entry state.
     - A bottom-anchored absolute box with a fractional height starts that
       fraction higher (`bottom:0;height:50%` in 61 px spans 30.5..61):
       `absolute_box_snap` takes the RESOLVED style's height fraction
