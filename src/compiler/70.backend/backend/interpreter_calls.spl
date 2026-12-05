@@ -136,32 +136,46 @@ fn spec_panic_message(e: BackendError) -> text?:
 var _builtin_tag_map: Dict<text, i64> = {}
 var _builtin_tag_map_ready: i64 = 0
 
-fn lookup_builtin_tag(name: text) -> BuiltinTag:
-    """Map a function name to its BuiltinTag via an O(1) lookup table."""
+fn _init_builtin_tag_map():
+    _builtin_tag_map["__assert"] = 1
+    _builtin_tag_map["panic"] = 2
+    _builtin_tag_map["print"] = 3
+    _builtin_tag_map["println"] = 4
+    _builtin_tag_map["to_string"] = 5
+    _builtin_tag_map["str"] = 5
+    _builtin_tag_map["text"] = 5
+    _builtin_tag_map["type_of"] = 6
+    _builtin_tag_map["clone"] = 7
+    _builtin_tag_map["file_exists"] = 8
+    _builtin_tag_map["rt_file_exists_probe_begin"] = 9
+    _builtin_tag_map["rt_file_exists_probe_end"] = 10
+    _builtin_tag_map["file_is_regular_no_follow"] = 11
+    _builtin_tag_map["file_read"] = 12
+    _builtin_tag_map["file_write"] = 13
+    _builtin_tag_map["file_delete"] = 14
+    _builtin_tag_map["env_get"] = 15
+    _builtin_tag_map["env_set"] = 16
+    _builtin_tag_map["spec_catch_panic"] = 17
+    _builtin_tag_map["Some"] = 18
+    _builtin_tag_map["Ok"] = 19
+    _builtin_tag_map["Err"] = 20
+    _builtin_tag_map_ready = 1
+
+fn lookup_builtin_or_special_code(name: text) -> i64:
+    """Single-probe code lookup: 0=user fn, 1..16=builtin, 17=spec_catch_panic, 18..20=Some/Ok/Err."""
     if _builtin_tag_map_ready == 0:
-        _builtin_tag_map["__assert"] = 1
-        _builtin_tag_map["panic"] = 2
-        _builtin_tag_map["print"] = 3
-        _builtin_tag_map["println"] = 4
-        _builtin_tag_map["to_string"] = 5
-        _builtin_tag_map["str"] = 5
-        _builtin_tag_map["text"] = 5
-        _builtin_tag_map["type_of"] = 6
-        _builtin_tag_map["clone"] = 7
-        _builtin_tag_map["file_exists"] = 8
-        _builtin_tag_map["rt_file_exists_probe_begin"] = 9
-        _builtin_tag_map["rt_file_exists_probe_end"] = 10
-        _builtin_tag_map["file_is_regular_no_follow"] = 11
-        _builtin_tag_map["file_read"] = 12
-        _builtin_tag_map["file_write"] = 13
-        _builtin_tag_map["file_delete"] = 14
-        _builtin_tag_map["env_get"] = 15
-        _builtin_tag_map["env_set"] = 16
-        _builtin_tag_map_ready = 1
+        _init_builtin_tag_map()
     val hit = _builtin_tag_map.get(name)
     if hit.is_none():
+        return 0
+    hit.unwrap()
+
+fn lookup_builtin_tag(name: text) -> BuiltinTag:
+    """Map a function name to its BuiltinTag via an O(1) lookup table."""
+    val code = lookup_builtin_or_special_code(name)
+    if code == 0 or code > 16:
         return BuiltinTag.Unknown
-    match hit.unwrap():
+    match code:
         case 1: BuiltinTag.Assert
         case 2: BuiltinTag.Panic
         case 3: BuiltinTag.Print
@@ -341,14 +355,16 @@ fn interp_cache_scope_unbound(cache: Dict<text, bool>, name: text):
 
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
-        if ctx.fn_by_name.has(name):
-            return Some(ctx.fn_by_name[name])
+        val hit: HirFunction? = ctx.fn_by_name.get(name)
+        if hit.is_some():
+            return hit
         if ctx.has_fn_index:
             return None
         val candidates = ctx.module.functions.values()
         var found_index = -1
         var i = 0
-        while i < candidates.len():
+        val n = candidates.len()
+        while i < n:
             val candidate: HirFunction = candidates[i]
             if candidate.name == name:
                 found_index = i
@@ -361,12 +377,12 @@ impl InterpreterBackendImpl:
     fn ensure_module_index(m: HirModule, ctx: EvalContext) -> InterpModuleIndex:
         """Return pre-indexed lookup tables for `m` in O(1), lazily building and
         caching in `ctx.env` only when `ctx` omitted pre-built indexes."""
-        if ctx.env.module_indexes.has(m.name):
-            val env_hit: InterpModuleIndex = ctx.env.module_indexes[m.name]
-            return env_hit
-        if ctx.module_indexes.has(m.name):
-            val hit: InterpModuleIndex = ctx.module_indexes[m.name]
-            return hit
+        val env_opt: InterpModuleIndex? = ctx.env.module_indexes.get(m.name)
+        if env_opt.is_some():
+            return env_opt.unwrap()
+        val ctx_opt: InterpModuleIndex? = ctx.module_indexes.get(m.name)
+        if ctx_opt.is_some():
+            return ctx_opt.unwrap()
         val built = interp_build_module_index(m)
         ctx.env.cache_module_index(m.name, built)
         built
@@ -382,9 +398,10 @@ impl InterpreterBackendImpl:
             return None
         if val scoped = self.scoped_owner_module(name, ctx):
             return Some(self.module_context(scoped, ctx))
-        if not ctx.fn_owner.has(name):
+        val owner_opt: HirModule? = ctx.fn_owner.get(name)
+        if owner_opt.is_none():
             return None
-        val owner: HirModule = ctx.fn_owner[name]
+        val owner: HirModule = owner_opt.unwrap()
         Some(self.module_context(owner, ctx))
 
     fn scoped_owner_module(name: text, ctx: EvalContext) -> HirModule?:
@@ -393,14 +410,14 @@ impl InterpreterBackendImpl:
         declaring module as the bound symbol's `defining_module` for explicit
         and glob imports and through `pub use` / `export use` re-exports.
         Cached in the calling module's `scope_owner` / `scope_unbound` Dicts:
-        a repeat call costs one has + one index, like a `fn_owner` hit."""
+        a repeat call costs one get, like a `fn_owner` hit."""
         # Read and write through the `ctx` fields themselves. On the Rust seed
         # a typed rebind `val c: Dict<..> = ctx.scope_owner` does not alias
         # the field: writes through it were lost and every call re-walked
         # (measured 200 walks for 200 calls; 1 walk this way).
-        if ctx.scope_owner.has(name):
-            val cached_mod: HirModule = ctx.scope_owner[name]
-            return Some(cached_mod)
+        val cached_opt: HirModule? = ctx.scope_owner.get(name)
+        if cached_opt.is_some():
+            return cached_opt
         if ctx.scope_unbound.has(name):
             return None
         if val bound_mod = self.scope_bound_module(name, ctx):
@@ -428,9 +445,10 @@ impl InterpreterBackendImpl:
             if owner_raw == "":
                 return None
             val owner_name = hir_symbol_owner_module(owner_raw)
-            if owner_name != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(owner_name):
-                val owner_mod: HirModule = ctx.env.modules_by_name[owner_name]
-                return Some(owner_mod)
+            if owner_name != hir_symbol_owner_module(ctx.module.name):
+                val mod_opt: HirModule? = ctx.env.modules_by_name.get(owner_name)
+                if mod_opt.is_some():
+                    return mod_opt
         None
 
     fn function_value_owner(name: text, sid: i64, ctx: EvalContext) -> HirModule?:
@@ -439,8 +457,9 @@ impl InterpreterBackendImpl:
         module its scope binds the name to, else the module its SymbolId says
         an import alias reaches. None leaves resolution to where the value is
         invoked."""
-        if ctx.fn_by_name.has(name):
-            val own_fn: HirFunction = ctx.fn_by_name[name]
+        val own_opt: HirFunction? = ctx.fn_by_name.get(name)
+        if own_opt.is_some():
+            val own_fn: HirFunction = own_opt.unwrap()
             if own_fn.symbol.id == sid:
                 return Some(ctx.module)
             if val aliased_own = self.alias_target_module(name, sid, ctx):
@@ -468,9 +487,9 @@ impl InterpreterBackendImpl:
         as `defining_module`, exactly as it does a function. Cached in the
         separate `scope_type_owner` / `scope_type_unbound` Dicts (written
         through the ctx fields, see `scoped_owner_module`)."""
-        if ctx.scope_type_owner.has(name):
-            val cached_mod: HirModule = ctx.scope_type_owner[name]
-            return Some(cached_mod)
+        val cached_opt: HirModule? = ctx.scope_type_owner.get(name)
+        if cached_opt.is_some():
+            return cached_opt
         if ctx.scope_type_unbound.has(name):
             return None
         if val bound_mod = self.scope_bound_module(name, ctx):
@@ -493,9 +512,10 @@ impl InterpreterBackendImpl:
         # `defining_module` is the module name; `HirModule.name` is often
         # the source path. They meet only after owner-name normalization.
         val bound_to = hir_symbol_owner_module(bound_raw)
-        if bound_to != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(bound_to):
-            val bound_mod: HirModule = ctx.env.modules_by_name[bound_to]
-            return Some(bound_mod)
+        if bound_to != hir_symbol_owner_module(ctx.module.name):
+            val mod_opt: HirModule? = ctx.env.modules_by_name.get(bound_to)
+            if mod_opt.is_some():
+                return mod_opt
         None
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
@@ -533,22 +553,26 @@ impl InterpreterBackendImpl:
         )
 
     fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        if interp_trace_enabled():
+        val tracing = interp_trace_enabled()
+        if tracing:
             itrace("[CF] call_function enter")
         match fn_value:
             case Value.Function(f):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[CF] Function arm f_nil={f == nil}")
                 # Typed rebind (stage4 extracted-payload hazard, iteration 18).
                 val f_t: FunctionValue = f
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[CF] name={f_t.name}")
-                # Check for builtin functions first
-                if f_t.name == "spec_catch_panic":
-                    return self.call_spec_catch_panic(args, ctx, span)
-                val builtin_result = self.try_call_builtin(f_t.name, args)
-                if builtin_result.?:
-                    return builtin_result.unwrap()
+                # Check for builtin functions first (single lookup)
+                val bcode = lookup_builtin_or_special_code(f_t.name)
+                if bcode != 0:
+                    if bcode == 17:
+                        return self.call_spec_catch_panic(args, ctx, span)
+                    if bcode <= 16:
+                        val builtin_result = self.try_call_builtin(f_t.name, args)
+                        if builtin_result.?:
+                            return builtin_result.unwrap()
 
                 # Resolve the HirFunction by NAME, not by symbol key. The HIR
                 # `functions` Dict is keyed by a synthetic per-index SymbolId
@@ -581,13 +605,13 @@ impl InterpreterBackendImpl:
                 Err(BackendError.runtime_error("function '{f_t.name}' not found", Some(span)))
 
             case Value.Closure(c):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[CF] Closure arm")
                 val c_t: ClosureValue = c
                 self.call_closure(c_t, args, ctx)
 
             case _:
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[CF] default arm (not callable)")
                 Err(BackendError.type_error("value is not callable", Some(span)))
 
@@ -634,9 +658,12 @@ impl InterpreterBackendImpl:
         ctx.env.push_scope()
 
         # Bind parameters
-        for i in 0..fn_.params.len():
+        val n_params = fn_.params.len()
+        val n_args = args.len()
+        var i = 0
+        while i < n_params:
             val param = fn_.params[i]
-            val value = if i < args.len():
+            val value = if i < n_args:
                 args[i]
             elif param.has_default:
                 match self.eval_expr(param.default, ctx):
@@ -653,6 +680,7 @@ impl InterpreterBackendImpl:
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
             ctx.env.define(param.name, value)
+            i = i + 1
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
         # A `return` arrives as a ControlFlow error carrying its value on the env.
@@ -667,7 +695,8 @@ impl InterpreterBackendImpl:
                     decrement_recursion_depth()
                     return Err(e)
 
-        ctx.env.truncate_scopes(frame_depth + 1)
+        if ctx.env.scope_depth() != frame_depth + 1:
+            ctx.env.truncate_scopes(frame_depth + 1)
         ctx.env.pop_scope()
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.
@@ -677,18 +706,22 @@ impl InterpreterBackendImpl:
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""
-        # Look up function definition in module
-        if ctx.module.functions.has(method_id):
-            return self.dispatch_hir_call(ctx.module.functions[method_id], args, ctx)
         val raw_id: i64 = method_id.id
-        if ctx.fn_by_id.has(raw_id):
-            val hit_fn: HirFunction = ctx.fn_by_id[raw_id]
-            return self.dispatch_hir_call(hit_fn, args, ctx)
+        if ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+            if hit_opt.is_some():
+                return self.dispatch_hir_call(hit_opt.unwrap(), args, ctx)
+        val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
+        if mod_hit.is_some():
+            return self.dispatch_hir_call(mod_hit.unwrap(), args, ctx)
         if not ctx.has_fn_by_id:
+            val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
+            if hit_opt.is_some():
+                return self.dispatch_hir_call(hit_opt.unwrap(), args, ctx)
             val lazy_idx = self.ensure_module_index(ctx.module, ctx)
-            if lazy_idx.fn_by_id.has(raw_id):
-                val lazy_fn: HirFunction = lazy_idx.fn_by_id[raw_id]
-                return self.dispatch_hir_call(lazy_fn, args, ctx)
+            val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
+            if lazy_opt.is_some():
+                return self.dispatch_hir_call(lazy_opt.unwrap(), args, ctx)
         # SymbolIds are per module: a method of an imported type carries the
         # caller module's id for it, never the provider's. Resolve it by its
         # `Type::method` name in the module that defines it instead.
@@ -707,23 +740,24 @@ impl InterpreterBackendImpl:
         imported module that defines it; None when no module has it."""
         if key == "":
             return None
-        if ctx.method_by_key.has(key):
-            val own_hit: HirFunction = ctx.method_by_key[key]
-            return Some(self.dispatch_hir_call(own_hit, args, ctx))
+        val own_opt: HirFunction? = ctx.method_by_key.get(key)
+        if own_opt.is_some():
+            return Some(self.dispatch_hir_call(own_opt.unwrap(), args, ctx))
         if not ctx.has_method_index:
             val own_idx = self.ensure_module_index(ctx.module, ctx)
-            if own_idx.method_by_key.has(key):
-                val lazy_own: HirFunction = own_idx.method_by_key[key]
-                return Some(self.dispatch_hir_call(lazy_own, args, ctx))
+            val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
+            if lazy_opt.is_some():
+                return Some(self.dispatch_hir_call(lazy_opt.unwrap(), args, ctx))
             if val fallback_own = interp_find_method(ctx.module, key):
                 return Some(self.dispatch_hir_call(fallback_own, args, ctx))
         if not ctx.has_fn_owner:
             return None
         if ctx.has_provider_method_index:
-            if ctx.provider_method_by_key.has(key) and ctx.provider_method_owner.has(key):
-                val owner_fn: HirFunction = ctx.provider_method_by_key[key]
-                val owner_mod: HirModule = ctx.provider_method_owner[key]
-                return Some(self.dispatch_hir_call(owner_fn, args, self.module_context(owner_mod, ctx)))
+            val pfn_opt: HirFunction? = ctx.provider_method_by_key.get(key)
+            if pfn_opt.is_some():
+                val pmod_opt: HirModule? = ctx.provider_method_owner.get(key)
+                if pmod_opt.is_some():
+                    return Some(self.dispatch_hir_call(pfn_opt.unwrap(), args, self.module_context(pmod_opt.unwrap(), ctx)))
             return None
         var seen: Dict<text, bool> = {}
         for pm_ in ctx.fn_owner.values():
@@ -731,9 +765,9 @@ impl InterpreterBackendImpl:
             if not seen.has(pm.name):
                 seen[pm.name] = true
                 val pm_idx = self.ensure_module_index(pm, ctx)
-                if pm_idx.method_by_key.has(key):
-                    val pm_fn: HirFunction = pm_idx.method_by_key[key]
-                    return Some(self.dispatch_hir_call(pm_fn, args, self.module_context(pm, ctx)))
+                val pm_opt: HirFunction? = pm_idx.method_by_key.get(key)
+                if pm_opt.is_some():
+                    return Some(self.dispatch_hir_call(pm_opt.unwrap(), args, self.module_context(pm, ctx)))
                 if val owner_fn = interp_find_method(pm, key):
                     return Some(self.dispatch_hir_call(owner_fn, args, self.module_context(pm, ctx)))
         None
@@ -741,22 +775,23 @@ impl InterpreterBackendImpl:
     fn call_closure(closure: ClosureValue, args: [Value], caller_ctx: EvalContext) -> Result<Value, BackendError>:
         # Run in the defining module's scope (shares the caller's env).
         val ctx = if closure.owner.name == caller_ctx.module.name: caller_ctx else: self.module_context(closure.owner, caller_ctx)
+        val n_params = closure.params.len()
+        if args.len() < n_params:
+            return Err(BackendError.runtime_error("missing argument for parameter", None))
         val frame_depth = ctx.env.scope_depth()
         ctx.env.push_scope()
 
         # Captures already use the environment's stable text keys.
-        for name in closure.captures.keys():
-            ctx.env.define(name, closure.captures[name])
+        if closure.captures.len() > 0:
+            for name in closure.captures.keys():
+                ctx.env.define(name, closure.captures[name])
 
         # Bind parameters
-        for i in 0..closure.params.len():
+        var i = 0
+        while i < n_params:
             val param = closure.params[i]
-            val value = if i < args.len():
-                args[i]
-            else:
-                return Err(BackendError.runtime_error("missing argument for parameter", None))
-
-            ctx.env.define(param.name, value)
+            ctx.env.define(param.name, args[i])
+            i = i + 1
 
         # Evaluate body. A `return` (or a `?` early exit) inside the body ends
         # the closure itself, not the function that called it.
@@ -767,9 +802,11 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
+                    ctx.env.truncate_scopes(frame_depth)
                     return Err(e)
 
-        ctx.env.truncate_scopes(frame_depth + 1)
+        if ctx.env.scope_depth() != frame_depth + 1:
+            ctx.env.truncate_scopes(frame_depth + 1)
         ctx.env.pop_scope()
         Ok(result)
 
@@ -813,26 +850,32 @@ impl InterpreterBackendImpl:
         scan of BUILTIN_TABLE), then dispatches via match tag — avoids per-call string
         comparison chain in the common path.
         """
-        if interp_trace_enabled():
+        val tracing = interp_trace_enabled()
+        if tracing:
             itrace("[TCB0] try_call_builtin enter")
+        val code = lookup_builtin_or_special_code(name)
+        if code == 0 or code > 16:
+            if tracing:
+                itrace("[TCB] try_call_builtin name={name}")
+            return None
         val tag = lookup_builtin_tag(name)
-        if interp_trace_enabled():
+        if tracing:
             itrace("[TCB] try_call_builtin name={name}")
         match tag:
             case BuiltinTag.Print:
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[BUILTIN] Print reached args_len={args.len()}")
                 if args.len() > 0:
                     # Typed rebind (stage4 ANY-erased list element).
                     val arg: Value = args[0]
-                    if interp_trace_enabled():
+                    if tracing:
                         itrace("[BUILTIN] Print arg bound nil={arg == nil}")
                     # `print` ends the line like the language statement does;
                     # rt_print_value wrote no newline, so native runs printed
                     # every line glued together.
                     match arg:
                         case Value.RuntimeValue(ptr):
-                            if interp_trace_enabled():
+                            if tracing:
                                 itrace("[BUILTIN] Print RuntimeValue case")
                             rt_println_value(ptr)
                         # Pure-Simple print path for scalars: the
@@ -841,7 +884,7 @@ impl InterpreterBackendImpl:
                         # crash, iteration 18); value_to_string + print is
                         # equivalent and stays in Simple.
                         case Value.Int(iv):
-                            if interp_trace_enabled():
+                            if tracing:
                                 itrace("[BUILTIN] Print Int case")
                             print "{iv}"
                         case Value.Float(fv):
