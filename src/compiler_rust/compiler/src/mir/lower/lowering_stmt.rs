@@ -1884,7 +1884,8 @@ impl<'a> MirLowerer<'a> {
                     .contains(&(stmt as *const HirStmt as usize))
                     && self.is_plain_fresh_array_call(expr, vreg)
                 {
-                    self.emit_fresh_array_release(vreg, true, None)?;
+                    let elements = self.release_array_elem(expr.ty).is_some_and(|(_, value)| value);
+                    self.emit_fresh_array_release(vreg, elements, None)?;
                     self.last_expr_value = None;
                     return Ok(());
                 }
@@ -3522,7 +3523,14 @@ impl<'a> MirLowerer<'a> {
                         .instructions
                         .iter()
                         .rev()
-                        .any(|i| matches!(i, MirInst::ArrayLit { dest, .. } if *dest == vreg))
+                        .any(|i| match i {
+                            MirInst::ArrayLit { dest, .. } => *dest == vreg,
+                            // a packed `[f64]` literal (`lower_f64_lane_literal`)
+                            MirInst::Call { dest: Some(dest), target, .. } => {
+                                *dest == vreg && target.name() == "rt_array_new_with_cap_f64"
+                            }
+                            _ => false,
+                        })
                 })
             }),
             _ => Ok(false),

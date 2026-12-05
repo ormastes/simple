@@ -1102,6 +1102,79 @@ fn fresh_struct_array_drop_and_escapes_match_interpreter() {
     assert_eq!(jit.stdout, interp.stdout);
 }
 
+/// Primitive-element arrays (buffer only) and arrays built by `push` (owned only
+/// when every push is a fresh block; a pushed place aliases): released shapes and
+/// escapes read the interpreter's values.
+/// Bug: doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+#[test]
+fn primitive_and_pushed_array_drop_and_escapes_match_interpreter() {
+    assert_success_parity(
+        "prim_push_array_drop.spl",
+        r#"
+struct Memo:
+    length: i64
+
+var KEEP: [[Memo]] = []
+var KEEPI: [[i64]] = []
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+
+fn ints(n: i64) -> [i64]:
+    [n, n + 1, n + 2]
+
+fn built(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(make(n))
+    r.push(Memo(length: n + 1))
+    r
+
+fn place(m: Memo) -> i64:
+    var r: [Memo] = []
+    r.push(m)
+    r.push(m)
+    r[0].length + r.len()
+
+fn kept(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(make(n))
+    r
+
+fn main():
+    var acc = 0
+    var f = 0.0
+    val shared = Memo(length: 5)
+    var i = 0
+    while i < 50:
+        val a = [i, i + 1]
+        acc = acc + a[1]
+        val b = ints(i)
+        acc = acc + b[2] + b.len()
+        ints(i)
+        val fl = [1.5, 2.5]
+        f = f + fl[1]
+        for x in b:
+            acc = acc + x
+        var r: [Memo] = []
+        r.push(Memo(length: i))
+        r.push(make(i))
+        acc = acc + r[1].length + r.len()
+        val q = built(i)
+        acc = acc + q[1].length
+        built(i)
+        acc = acc + place(shared)
+        KEEP.push(kept(i))
+        KEEPI.push(a)
+        i = i + 1
+    var s = 0
+    for k in KEEP:
+        s = s + k[0].length
+    print "acc={acc} f={f} s={s} n={KEEP.len()} k={KEEPI[3][1]} shared={shared.length}"
+"#,
+        "acc=9525 f=125.0 s=1225 n=50 k=4 shared=5\n",
+    );
+}
+
 /// A generic `pair<T>` called with a value struct is monomorphized per struct
 /// `T`: the two elements are independent values on JIT/native, as in the
 /// interpreter. `ident<T>` hands back an independent value, and a generic
