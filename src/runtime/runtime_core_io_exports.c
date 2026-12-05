@@ -657,3 +657,312 @@ int64_t rt_string_from_byte_array(int64_t array_value) {
     free(buf);
     return result;
 }
+
+#ifdef SIMPLE_CORE_C_STANDALONE
+
+/* ==================================================================
+ * Group K: serial SFFI (standalone core-C counterpart to serial.rs)
+ * Keep strictly under SIMPLE_CORE_C_STANDALONE so there is zero
+ * symbol overlap with Rust simple_native_all.lib (value/serial.rs).
+ * ================================================================== */
+
+extern int64_t rt_value_bool(int64_t value);
+
+#ifndef _WIN32
+#include <termios.h>
+
+static speed_t core_serial_baud_to_speed(int64_t baud) {
+    switch (baud) {
+        case 50: return B50;
+        case 75: return B75;
+        case 110: return B110;
+        case 134: return B134;
+        case 150: return B150;
+        case 200: return B200;
+        case 300: return B300;
+        case 600: return B600;
+        case 1200: return B1200;
+        case 1800: return B1800;
+        case 2400: return B2400;
+        case 4800: return B4800;
+        case 9600: return B9600;
+        case 19200: return B19200;
+        case 38400: return B38400;
+        case 57600: return B57600;
+        case 115200: return B115200;
+#ifdef B230400
+        case 230400: return B230400;
+#endif
+        default: return B115200;
+    }
+}
+
+static int core_serial_valid_fd(int64_t handle) {
+    return handle > 0 && handle <= 2147483647LL;
+}
+#endif
+
+int64_t rt_serial_open(int64_t device_value, int64_t baud) {
+    char dev[512];
+    if (!core_text_arg(device_value, dev, sizeof(dev)) || dev[0] == '\0') {
+        return 0;
+    }
+#ifdef _WIN32
+    char norm[520];
+    if ((dev[0] == 'C' || dev[0] == 'c') &&
+        (dev[1] == 'O' || dev[1] == 'o') &&
+        (dev[2] == 'M' || dev[2] == 'm') &&
+        dev[3] >= '0' && dev[3] <= '9') {
+        if (snprintf(norm, sizeof(norm), "\\\\.\\%s", dev) >= (int)sizeof(norm)) {
+            return 0;
+        }
+    } else {
+        if (snprintf(norm, sizeof(norm), "%s", dev) >= (int)sizeof(norm)) {
+            return 0;
+        }
+    }
+    wchar_t* wdev = core_utf8_to_wide(norm);
+    if (!wdev) return 0;
+    HANDLE h = CreateFileW(wdev, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    free(wdev);
+    if (h == INVALID_HANDLE_VALUE || h == NULL) {
+        return 0;
+    }
+    DCB dcb;
+    ZeroMemory(&dcb, sizeof(dcb));
+    dcb.DCBlength = sizeof(dcb);
+    if (!GetCommState(h, &dcb)) {
+        CloseHandle(h);
+        return 0;
+    }
+    dcb.BaudRate = (baud > 0 && baud <= 0xFFFFFFFFLL) ? (DWORD)baud : CBR_115200;
+    dcb.ByteSize = 8;
+    dcb.Parity = NOPARITY;
+    dcb.StopBits = ONESTOPBIT;
+    dcb.fBinary = TRUE;
+    dcb.fDtrControl = DTR_CONTROL_ENABLE;
+    dcb.fRtsControl = RTS_CONTROL_ENABLE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fInX = FALSE;
+    dcb.fOutX = FALSE;
+    if (!SetCommState(h, &dcb)) {
+        CloseHandle(h);
+        return 0;
+    }
+    COMMTIMEOUTS to;
+    ZeroMemory(&to, sizeof(to));
+    to.ReadIntervalTimeout = MAXDWORD;
+    to.ReadTotalTimeoutMultiplier = MAXDWORD;
+    to.ReadTotalTimeoutConstant = 5000;
+    to.WriteTotalTimeoutMultiplier = 0;
+    to.WriteTotalTimeoutConstant = 5000;
+    if (!SetCommTimeouts(h, &to)) {
+        CloseHandle(h);
+        return 0;
+    }
+    int64_t h_val = (int64_t)(intptr_t)h;
+    if (h_val <= 0) {
+        CloseHandle(h);
+        return 0;
+    }
+    return h_val;
+#else
+    int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) return 0;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+    struct termios tios;
+    if (tcgetattr(fd, &tios) != 0) {
+        close(fd);
+        return 0;
+    }
+    tios.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    tios.c_oflag &= (tcflag_t)~OPOST;
+    tios.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    tios.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+    tios.c_cflag |= (tcflag_t)(CS8 | CREAD | CLOCAL);
+    tios.c_cc[VMIN] = 1;
+    tios.c_cc[VTIME] = 0;
+    speed_t spd = core_serial_baud_to_speed(baud);
+    (void)cfsetispeed(&tios, spd);
+    (void)cfsetospeed(&tios, spd);
+    if (tcsetattr(fd, TCSANOW, &tios) != 0) {
+        close(fd);
+        return 0;
+    }
+    if (fd <= 0) {
+        close(fd);
+        return 0;
+    }
+    return (int64_t)fd;
+#endif
+}
+
+int64_t rt_serial_close(int64_t handle) {
+    if (handle <= 0) return rt_value_bool(0);
+#ifdef _WIN32
+    return rt_value_bool(CloseHandle((HANDLE)(intptr_t)handle) ? 1 : 0);
+#else
+    if (!core_serial_valid_fd(handle)) return rt_value_bool(0);
+    return rt_value_bool(close((int)handle) == 0 ? 1 : 0);
+#endif
+}
+
+int64_t rt_serial_read(int64_t handle, int64_t max_bytes) {
+    if (handle <= 0) return core_io_empty_text();
+    int64_t cap = max_bytes;
+    if (cap < 1) cap = 1;
+    if (cap > 65536) cap = 65536;
+    uint8_t* buf = (uint8_t*)malloc((size_t)cap);
+    if (!buf) return core_io_empty_text();
+#ifdef _WIN32
+    DWORD got = 0;
+    BOOL ok = ReadFile((HANDLE)(intptr_t)handle, buf, (DWORD)cap, &got, NULL);
+    int64_t result = (ok && got > 0) ? rt_string_new(buf, (size_t)got) : core_io_empty_text();
+    free(buf);
+    return result;
+#else
+    if (!core_serial_valid_fd(handle)) {
+        free(buf);
+        return core_io_empty_text();
+    }
+    ssize_t n;
+    do {
+        n = read((int)handle, buf, (size_t)cap);
+    } while (n < 0 && errno == EINTR);
+    int64_t result = (n > 0) ? rt_string_new(buf, (size_t)n) : core_io_empty_text();
+    free(buf);
+    return result;
+#endif
+}
+
+int64_t rt_serial_write(int64_t handle, int64_t data_value) {
+    if (handle <= 0) return 0;
+    int64_t len = rt_string_len(data_value);
+    if (len <= 0) return 0;
+    const uint8_t* data = rt_string_data(data_value);
+    if (!data) return 0;
+#ifdef _WIN32
+    if ((uint64_t)len > 0xFFFFFFFFULL) len = 0xFFFFFFFFLL;
+    DWORD written = 0;
+    if (!WriteFile((HANDLE)(intptr_t)handle, data, (DWORD)len, &written, NULL)) {
+        return 0;
+    }
+    return (int64_t)written;
+#else
+    if (!core_serial_valid_fd(handle)) return 0;
+    ssize_t n;
+    do {
+        n = write((int)handle, data, (size_t)len);
+    } while (n < 0 && errno == EINTR);
+    return (n > 0) ? (int64_t)n : 0;
+#endif
+}
+
+int64_t rt_serial_set_timeout(int64_t handle, int64_t timeout_ms) {
+    if (handle <= 0) return rt_value_bool(0);
+#ifdef _WIN32
+    COMMTIMEOUTS to;
+    ZeroMemory(&to, sizeof(to));
+    if (timeout_ms < 0) {
+        to.ReadIntervalTimeout = 0;
+        to.ReadTotalTimeoutMultiplier = 0;
+        to.ReadTotalTimeoutConstant = 0;
+    } else if (timeout_ms == 0) {
+        to.ReadIntervalTimeout = MAXDWORD;
+        to.ReadTotalTimeoutMultiplier = 0;
+        to.ReadTotalTimeoutConstant = 0;
+    } else {
+        DWORD ms = (timeout_ms > 0x7FFFFFFFLL) ? 0x7FFFFFFFU : (DWORD)timeout_ms;
+        to.ReadIntervalTimeout = MAXDWORD;
+        to.ReadTotalTimeoutMultiplier = MAXDWORD;
+        to.ReadTotalTimeoutConstant = ms;
+    }
+    to.WriteTotalTimeoutMultiplier = 0;
+    to.WriteTotalTimeoutConstant = 5000;
+    return rt_value_bool(SetCommTimeouts((HANDLE)(intptr_t)handle, &to) ? 1 : 0);
+#else
+    if (!core_serial_valid_fd(handle)) return rt_value_bool(0);
+    struct termios tios;
+    if (tcgetattr((int)handle, &tios) != 0) return rt_value_bool(0);
+    if (timeout_ms < 0) {
+        tios.c_cc[VMIN] = 1;
+        tios.c_cc[VTIME] = 0;
+    } else if (timeout_ms == 0) {
+        tios.c_cc[VMIN] = 0;
+        tios.c_cc[VTIME] = 0;
+    } else {
+        int64_t ds = timeout_ms / 100;
+        if (ds < 1) ds = 1;
+        if (ds > 255) ds = 255;
+        tios.c_cc[VMIN] = 0;
+        tios.c_cc[VTIME] = (cc_t)ds;
+    }
+    return rt_value_bool(tcsetattr((int)handle, TCSANOW, &tios) == 0 ? 1 : 0);
+#endif
+}
+
+int64_t rt_serial_flush(int64_t handle) {
+    if (handle <= 0) return rt_value_bool(0);
+#ifdef _WIN32
+    return rt_value_bool(FlushFileBuffers((HANDLE)(intptr_t)handle) ? 1 : 0);
+#else
+    if (!core_serial_valid_fd(handle)) return rt_value_bool(0);
+    return rt_value_bool(tcdrain((int)handle) == 0 ? 1 : 0);
+#endif
+}
+
+int64_t rt_serial_relay(int64_t handle) {
+    if (handle <= 0) return rt_value_bool(0);
+#ifdef _WIN32
+    return rt_value_bool(0);
+#else
+    if (!core_serial_valid_fd(handle)) return rt_value_bool(0);
+    int sfd = (int)handle;
+    uint8_t buf[4096];
+    for (;;) {
+        struct pollfd fds[2];
+        fds[0].fd = STDIN_FILENO;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = sfd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        int ready = poll(fds, 2, 100);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return rt_value_bool(0);
+        }
+        if (fds[0].revents & POLLIN) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n <= 0) return rt_value_bool(n == 0 ? 1 : 0);
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(sfd, buf + off, (size_t)(n - off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) return rt_value_bool(0);
+                off += w;
+            }
+        }
+        if (fds[1].revents & POLLIN) {
+            ssize_t n = read(sfd, buf, sizeof(buf));
+            if (n <= 0) return rt_value_bool(n == 0 ? 1 : 0);
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) return rt_value_bool(0);
+                off += w;
+            }
+        }
+        if ((fds[0].revents | fds[1].revents) & (POLLHUP | POLLERR | POLLNVAL)) {
+            return rt_value_bool(1);
+        }
+    }
+#endif
+}
+
+#endif /* SIMPLE_CORE_C_STANDALONE */
