@@ -142,6 +142,75 @@ GB10, NVIDIA ICD, JIT, host load 15-19):
   dominates it. The parked set holds about 366 KB between engines. A cold
   first frame is not helped.
 
+2026-12-05, gui_vulkan and gui_cuda_vulkan, interpreter ratio mode, 152x84
+(seed sha256 `1d9d1ae141b9cf55`, `vulkan,cuda`, GB10, NVIDIA ICD):
+
+- Red: on base `492c8e861eb` the lanes ran 237-250 (vulkan, budget 162)
+  and 194-231 (cuda_vulkan, budget 152) permille in five alternated quiet
+  runs. Software median 1.27-1.31 s.
+- Profile: not device time. `sffi_submit_and_wait` was about 0.5 ms of a
+  250-300 ms frame. The interpreter sampler
+  (`SIMPLE_INTERP_SAMPLE=1`) gives the per-frame cost as the difference
+  between a 16-frame run and a 1-frame run. Four host loops recomputed what
+  the previous frame already had:
+  - a font evidence walk, 70-150 ms. The flushed-batch promotion folds a
+    checksum over every readback pixel. No GUI consumer reads it.
+  - `wm_content_frame_checksum`, 50 ms, on both lanes.
+  - the device-shadow coverage profiles, about 33 ms.
+  - the atlas identity digest, about 17 ms: an interpreted SHA-256 per text
+    run.
+  Ownership was unchanged: CPU work on host arrays, then one submit, one
+  fence and one readback per frame.
+- Fix: the GUI content renderer turns the font evidence fold off, as the web
+  lane already did. The checksum carries its index term as a running u64
+  sum, which gives the same value. The shadow profile words are memoised per
+  backend, 16 entries. The identity digest keeps its last input and output.
+  `test/05_perf/gui/gui_vulkan_steady_host_work_spec.spl` pins all three by
+  counter. With the memo lookups and evidence-off disabled, it showed
+  walked=25536, profiles=2 and digests=8 over 2 frames. With them enabled it
+  shows 0, 0 and 0, at 0 px. Those three changes were written before the
+  spec; the red run disables them. `wm_content_frame_checksum_spec` is a
+  characterisation spec and passes on both sides.
+- After, quiet runs: vulkan 130-137 permille (165-176 ms), cuda_vulkan
+  134-153 (171-207 ms). Eleven runs; one cuda_vulkan run read 153, over
+  152 by 1. Probe A/B (16 frames): vulkan 313-316 -> 167-170 ms, cuda_vulkan
+  255-258 -> 173-176 ms. Max RSS is unchanged within 0.3 %
+  (interpreter 959-1058 MB per lane probe, JIT below). The memos hold under
+  10 KB.
+- Noise: three other sessions' processes held the GPU outside the perf lock
+  (`nvidia-smi`). In those runs both sides inflated 2-3x, while software
+  stayed within 2 %. For example, base vulkan read 630-688, and fix read
+  247-389.
+- Memory: under the JIT, the steady frame keeps 319 KB of array capacity,
+  down from 402 KB (−21 %). The seed JIT frees no array, so the change is
+  measured with `heap_array_capacity_bytes`, 20 frames, on both lanes. The
+  interpreter frees them: 0 on both sides. Peak RSS is equal within run noise.
+- Other lanes on the fix: `gpu_offload_gui_perf_spec` passes under the JIT
+  (gui_vulkan_jit 993 permille). `gpu_offload_ide_perf_spec` passes under the
+  JIT: vulkan 398, cuda 3157, cuda_vulkan 843. Two specs fail the same two
+  examples on base `492c8e861eb`; this change does not cause either:
+  - `gui_content_ondevice_present_hop_spec`, JIT;
+  - `wm_nested_content_frame_spec`.
+- engine2d, JIT, 256x256, six alternated runs:
+  - engine2d_vulkan_jit reads 963-1041 permille against a budget of 636.
+    The lane takes 0.59-0.61 ms and software 0.58-0.63 ms.
+  - engine2d_cuda_vulkan_jit reads 714-1281 against a budget of 456. The
+    lane takes 0.44-0.80 ms.
+  - Both are unchanged by this fix, and both pass in absolute mode.
+- engine2d_cuda_vulkan is fixed hardware overhead:
+  - Clear plus readback on a retained engine costs 296-354 us. That is the
+    Vulkan/CUDA handoff, one submit, one fence and the readback.
+  - It is above the budget's 266-285 us before any draw.
+- engine2d_vulkan is not fixed overhead:
+  - The floor is 129-168 us and the budget about 380 us.
+  - `SIMPLE_VK_TIMING=1` over 22 frames shows 86 compute dispatches per frame
+    (1893 `enqueue`, 1745 `rect`) for 12 draw calls, because circles,
+    rounded rects and the triangle are split into span rects.
+  - The 32x32 patch is also re-uploaded twice a frame: 1024 px is over
+    `VK_IMAGE_INLINE_KEY_MAX_PIXELS`, so it is never keyed.
+  - Closing this lane means batching those span rects into one dispatch.
+    That is open work.
+
 ## 801
 
 vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED after its 5 attempts while another session holds the shared device (66 of 388 cells); a caller naming vulkan then waits up to 12.7 s for its first frame or runs on the CPU. Owner lane: unassigned
