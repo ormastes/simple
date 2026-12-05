@@ -297,19 +297,23 @@ symbols and 17 "rewinds" on #14368), not the merge result.
 
 The gate now admits a 0-file range **fail closed**, on one verified condition:
 the pushed tip is a merge commit whose tree is byte-identical to one of its
-parents, and that parent is the tip of, or an ancestor of, `main` or a
+parents, and **every** parent is the tip of, or an ancestor of, `main` or a
 versioned `release/<x.y>` on the **live** remote (`git ls-remote` of
-`MUST_CHECK_PUSH_REMOTE`, else `origin`; never a local tracking ref):
+`MUST_CHECK_PUSH_REMOTE`, else `origin`; never a local tracking ref). Requiring
+every parent, not only the identical one, stops a `-s ours` merge from
+smuggling unpublished history in behind an identical tree:
 
 ```
-PASS - tree-identical merge: <new> tree == parent <p>, published on origin refs/heads/release/1.0.0 (<tip>, live ls-remote); 0 files changed, range checks do not apply
+PASS - tree-identical merge: <new> tree == parent <p>, published on origin refs/heads/release/1.0.0 (<tip>); all 2 parents published (live ls-remote); 0 files changed, range checks do not apply
 ```
 
 Every other 0-file range stays `ERROR` (exit 2): an empty non-merge commit, a
-merge whose identical parent is unpublished or only on a `work/*` branch, or
-one known only through a local `refs/remotes/...` ref. `--selftest` pins all
-four cases. Push the sync merge on a `work/<topic>` branch with upstream
-`release/<x.y>`, as any other release-line PR.
+merge with any unpublished parent (identical or side), a parent only on a
+`work/*` or non-versioned `release/<name>` branch, or one known only through a
+local `refs/remotes/...` ref. `--selftest` pins these cases (the positive one
+through an ancestor of `release/9.9` plus `main`'s tip). Push the sync merge on
+a `work/<topic>` branch with upstream `release/<x.y>`, as any other
+release-line PR.
 
 ## Pre-push guards
 
