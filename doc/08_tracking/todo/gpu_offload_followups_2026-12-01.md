@@ -250,28 +250,40 @@ only if needed). Seed sha256 `1d9d1ae141b9cf55` (`vulkan,cuda`), tree
 
 - Still needed. Ten runs of `gpu_offload_2d_perf_spec` read 332-1256 permille
   against 456, 0 px and `device_readback` on every frame. #14383 does not
-  reach this lane. `CudaVulkanBackend` sends every unmasked shape to a CUDA
-  kernel and only the two images to Vulkan, so the span-rect batching never
-  runs.
+  reach this scene. `CudaVulkanBackend` sends clear, filled rects, rounded
+  rects, circles and the triangle to CUDA kernels when no mask is set, and
+  the clipped shapes too. Only the two images go to Vulkan. So the
+  span-rect batching never runs here. Outline rects, text, blend-mode
+  rects, rect lists, and clipped lines and gradients do go to Vulkan.
 - Breakdown: a probe on one retained engine, 30 frames, 3 runs, with the
   vulkan lane alongside. Each frame is clear, then optional draws,
   `submit_batch` (which drains both APIs), then `read_pixels_with_source`.
   - Total per frame: clear only 401-428 us, clear + shapes 452-494, clear +
     images 408-426, full scene 473-562.
-  - Hand-offs: exactly 1 CUDA->Vulkan a frame, the minimum for a scene that
-    ends on Vulkan images.
+  - Hand-offs: exactly 1 CUDA->Vulkan a frame. The readback drain forces it
+    even when nothing is drawn: clear runs on CUDA and the readback is a
+    Vulkan download. The probe counted the delta of
+    `cuda_vulkan_frame_handoffs()`. That counter resets only at
+    `present()` or `finalize_compute_frame_no_readback()`, and the probe
+    calls neither.
   - Clear + drain is 247-258 us. The vulkan lane's clear costs 88-112 us, so
     the hand-off adds about 150 us: an external-semaphore signal, a Vulkan
     submit that waits on it, a fence wait, and a CUDA sync.
   - The device readback is 135-203 us, the same as the vulkan lane's
     103-186 us.
-  - All shapes together add about 40 us and the images about 20 us.
-  - The cost does not grow with the draws, and the hand-off count is already
-    at its minimum, so this is fixed overhead with no draw cost to fix first.
+  - All shapes together add about 40 us and the images about 20 us. The
+    draws are 15-30 % of the full frame.
+  - The probe's frames are slower than the spec's quiet medians (347-411 us).
+    The probe ran at load 26-51, and another GPU process was up for the
+    later runs.
+  - Fixed overhead: the clear-only frame already costs 401-428 us, and the
+    hand-off count is at its minimum. No draw cost dominates that could be
+    fixed first.
 - Why the ratio moved: the lane took about 0.66 ms when 456 was set and
   takes 0.35-0.85 ms now. Software fell from 2.8-3.0 ms to 0.60-0.62 ms.
 - Quiet runs: the software median is at most 640 us and the same-process
-  vulkan median is at most 320 us, which is the #14383 quiet floor. Four of
+  vulkan median is at most 320 us, which is the #14383 quiet floor. The
+  filter was chosen after the runs. Four of
   the ten runs qualified:
 
   | lane (us) | software (us) | permille |
@@ -300,11 +312,12 @@ only if needed). Seed sha256 `1d9d1ae141b9cf55` (`vulkan,cuda`), tree
     typical.
 - Row 800 is closed. Every lane it lists is now within its ratio row, or has
   a stated re-baseline:
-  - engine2d_vulkan_jit: #14383.
+  - engine2d_vulkan_jit: #14383 (quiet 504-505; it read 703 once in this
+    lane at load 75).
   - ide_vulkan_jit: the parked image sources.
   - gui_vulkan and gui_cuda_vulkan: the steady host-work memos.
   - engine2d_cuda_vulkan_jit: this re-baseline.
-  - ide_cuda_vulkan_jit: covered by its `_abs_us` row, added 2026-12-03.
+  - ide_cuda_vulkan_jit: 805 permille against its ratio row of 1782.
 
 ## 801
 
