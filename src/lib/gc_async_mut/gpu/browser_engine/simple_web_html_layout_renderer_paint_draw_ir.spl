@@ -1513,7 +1513,7 @@ fn _html_draw_ir_aligned_pen_milli(
     val w64 = (exact_milli * 64 + 961) / 1000
     val ind64 = if line_i == 0: (indent_exact * 64 + 500) / 1000 else: 0
     val ind_px = if line_i == 0: indent_px else: 0
-    val button_frac64 = _html_draw_ir_sized_button_frac64(nodes: nodes, styles: styles, bw: bw, i: i, box_w: box_w)
+    val button_frac64 = _html_draw_ir_sized_button_frac64(nodes: nodes, styles: styles, bw: bw, i: i, box_w: box_w) + _html_draw_ir_sized_block_frac64(nodes, styles, bw, i, box_w)
     val box64 = ((box_w + ind_px) as i64) * 64 - ind64 + button_frac64
     if box64 < w64:
         return 0
@@ -1558,6 +1558,11 @@ fn _html_draw_ir_aligned_pen_milli(
     val owner_i = nodes[i].parent as i32
     if owner_i >= 0 and nodes[owner_i].tag == "button":
         d = d + box_line_start_err_at(owner_i)
+    elif _html_draw_ir_plain_block_owner(nodes, styles, bw, i):
+        # A block centres from its exact content left too: its line-start
+        # error plus its padding-left fraction (Chrome 159: `width:64px;
+        # padding-left:10.25px` pens `Alpha` at 10.25 + 14.953).
+        d = d + box_line_start_err_at(owner_i) + (styles[owner_i].pad_l_milli as i64)
     # A sized button's exact width adds up to half a px to a centred pen.
     val d_max: i64 = if button_frac64 > 0: 1500 else: 1000
     if d <= -1000 or d >= d_max:
@@ -2845,6 +2850,40 @@ fn _html_draw_ir_checkable_commands(
     ):
         commands.push(part)
     commands
+
+# True when `#text` run `i` lies across the whole content box of its parent,
+# an in-flow block (not a control): its aligned line starts at that block's
+# exact content left.
+fn _html_draw_ir_plain_block_owner(nodes: [HNode], styles: [Style], bw: [i32], i: i32) -> bool:
+    val owner = nodes[i].parent as i32
+    if owner < 0 or owner >= styles.len() or owner >= bw.len() or i >= bw.len():
+        return false
+    val ost = styles[owner]
+    if nodes[owner].tag == "button" or ost.display != "block" or ost.position_absolute or ost.position_fixed or ost.float_mode != 0:
+        return false
+    # A `width:64.5px` block is laid out 65 px wide; its run keeps 64.
+    bw[i] == bw[owner] - ost.pad_l - ost.pad_r - ost.border_l - ost.border_r or (ost.width_milli > 0 and not ost.border_box and bw[i] == ost.width_px)
+
+# 1/64 px a plain block's exact content width (`width:64.5px`) holds past
+# the whole-px line box `box_w` (0 when none, or not within one px).
+fn _html_draw_ir_sized_block_frac64(nodes: [HNode], styles: [Style], bw: [i32], i: i32, box_w: i32) -> i64:
+    if not _html_draw_ir_plain_block_owner(nodes, styles, bw, i):
+        return 0
+    val owner = nodes[i].parent as i32
+    val ost = styles[owner]
+    # An auto-width block keeps its whole-px right edge: its content is
+    # narrower than the whole-px line box by its left error, so a right
+    # line does not move and a centred one moves half of it.
+    if ost.width_px <= 0 and not ost.width_zero:
+        return 0 - ((box_line_start_err_at(owner) + (ost.pad_l_milli as i64)) * 64 / 1000)
+    if ost.width_milli <= 0:
+        return 0
+    val content = if ost.border_box:
+        (ost.width_px as i64) * 1000 + (ost.width_milli as i64) - ((ost.pad_l + ost.pad_r + ost.border_l + ost.border_r) as i64) * 1000 - (ost.pad_l_milli + ost.pad_r_milli) as i64
+    else:
+        (ost.width_px as i64) * 1000 + (ost.width_milli as i64)
+    val rest = content - (box_w as i64) * 1000
+    if rest <= -1000 or rest >= 1000: 0 else: rest * 64 / 1000
 
 # 1/64 px a sized `<button>` owner's exact (LayoutUnit-floored) border-box
 # content width exceeds the whole-px line box `box_w`, so its label centres on the exact content

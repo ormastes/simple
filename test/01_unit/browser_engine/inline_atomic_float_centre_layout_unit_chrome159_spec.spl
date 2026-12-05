@@ -1,0 +1,112 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 starts boxes and text on a line whose start
+is a fraction of a px: an atomic inline box (inline-block, `<button>`)
+with a fractional `margin-left` or after a fractional line start, a
+centred block with a fractional width, padding-left or margin-left, and a
+line beside a float whose exact right edge is fractional. Chrome keeps
+each edge as a LayoutUnit (1/(64 k) CSS px), snaps only the painted box
+and pens text from the exact edge. The engine snapped the box first
+(`margin-left:10.5px` painted from 10, Chrome 11), centred in the
+whole-px box, and opened a line beside a float at its whole-px edge (50,
+Chrome 50.09375).
+Audience: web renderer layout (inline loop, floats) and Draw IR text pen.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, window 400 x 400, k = 1 and 4). Probes are
+the first and last pixel of each 40 px row where base 181030facd3 differed
+from Chrome; the expected (r,g,b) is Chrome's at that device pixel.
+Tolerance 8 per channel (the catalog's mismatch threshold).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | centred div: margin-left 99.25, width 64.5, padding-left 10.25 | 690 / 2608 |
+| 3-4 | line beside a right / left float `<button>` | 46 / 1153 |
+| 5-6 | `<button>` with margin-left 99.25 / 10.5, width 80.5 | 566 / 4319 |
+| 7-8 | inline-block after a fractional line start / margin-left 10.5 | 80 / 320 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-004 — an atomic inline's own fractional margin-left, a fractional line start, a centred block's fractional content box and a float's fractional edge stay on Chrome's 1/(64 k) LayoutUnit grid; boxes snap and text pens from the exact edge.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+
+val PAGE_FD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .c{{height:40px;width:64px;font:13.333px Arial;text-align:center}}</style></head><body><div class=c style=\"margin-left:99.25px\">Alpha</div><div class=c style=\"width:64.5px\">Alpha</div><div class=c style=\"padding-left:10.25px\">Alpha</div></body></html>"
+
+val PAGE_FR: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"width:300px\"><button style=\"float:right\">Alpha</button><span>xx after</span></div><div style=\"width:300px;margin-top:40px\"><button style=\"float:left\">Alpha</button><span>xx after</span></div></body></html>"
+
+val PAGE_MF: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .r{{height:40px}}</style></head><body><div class=r><button style=\"width:80px;margin-left:99.25px\">Alpha</button></div><div class=r><button style=\"width:80.5px\">Alpha</button></div><div class=r><button style=\"width:80px;margin-left:10.5px\">Alpha</button></div></body></html>"
+
+val PAGE_IB: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}} .i{{display:inline-block;width:40px;height:20px;background:#2563eb}} .j{{display:inline-block;width:40px;height:20px;background:#dc2626;margin-left:10.5px}}</style></head><body><div class=r style=\"padding-left:99.5px\"><span class=i></span></div><div class=r style=\"padding-left:99.25px\"><span class=i></span></div><div class=r>ll <span class=i></span></div><div class=r>Wi <span class=i></span></div><div class=r><span class=j></span></div><div class=r style=\"margin-left:0.75px\"><span class=i></span><span class=i></span></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((CSS_W * k * css_h * k) as i64)
+    expect(_probe_text(px, CSS_W * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "A centred block centres in its exact content box (Chrome 159)":
+    it "AC-1: 1x, margin-left 99.25 / width 64.5 / padding-left 10.25":
+        _check(PAGE_FD, 400, 1, [[117, 3], [128, 14], [18, 43], [29, 54], [28, 83], [39, 94]], [[239, 191, 119], [151, 215, 247], [239, 191, 119], [151, 215, 247], [239, 191, 119], [151, 215, 247]])
+
+    it "AC-2: 4x, the same lines on the 1/256 grid":
+        _check(PAGE_FD, 400, 4, [[98, 169], [116, 218], [138, 329], [156, 378]], [[255, 255, 255], [122, 122, 122], [255, 255, 255], [122, 122, 122]])
+
+describe "A line beside a float opens at the float's exact edge (Chrome 159)":
+    it "AC-3: 1x, text after a left float <button>":
+        _check(PAGE_FR, 400, 1, [[79, 60], [82, 71]], [[255, 239, 215], [223, 247, 255]])
+
+    it "AC-4: 4x, the same line on the 1/256 grid":
+        _check(PAGE_FR, 400, 4, [[321, 247], [368, 292]], [[242, 242, 242], [234, 234, 234]])
+
+describe "An atomic inline box starts at its exact margin edge (Chrome 159)":
+    it "AC-5: 1x, <button> with margin-left 99.25 / 10.5":
+        _check(PAGE_MF, 400, 1, [[125, 6], [136, 17], [11, 80], [89, 100]], [[224, 179, 112], [141, 201, 231], [255, 255, 255], [162, 162, 162]])
+
+    it "AC-6: 4x, the same buttons on the 1/256 grid":
+        _check(PAGE_MF, 400, 4, [[402, 0], [710, 84], [46, 320], [355, 404]], [[255, 255, 255], [234, 234, 234], [255, 255, 255], [234, 234, 234]])
+
+    it "AC-7: 1x, inline-block after padding-left 99.5 / with margin-left 10.5":
+        _check(PAGE_IB, 400, 1, [[99, 0], [139, 19], [10, 120], [50, 139]], [[255, 255, 255], [37, 99, 235], [255, 255, 255], [220, 38, 38]])
+
+    it "AC-8: 4x, the same boxes on the 1/256 grid":
+        _check(PAGE_IB, 400, 4, [[40, 480], [201, 559]], [[255, 255, 255], [220, 38, 38]])
