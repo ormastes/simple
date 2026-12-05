@@ -87,17 +87,18 @@ intern, so each `[T]` annotation gets its own `TypeId`. The literal also carries
 `size: Some(n)`. As a result `value.ty == slot_ty` never held for an annotated
 slot. S1 now compares the scalar element type instead.
 
+Landed since (2026-12-05): #14446 (reassigned literal 496 B to 0, unannotated
+reassign 64 B to 0), #14463 (statement `push` 32 B to 0, annotated-empty 128 B
+to 0), #14468 (non-ASCII `chars()` 130 B to 0).
+
 Still open (todo 878 stays open for these):
 
-- `var a = [x]; a.push(y)`: 32 B per call, annotated or not. Mutating methods
-  are outside the S1 allowlist.
-- A reassigned `var span: [u32] = []`: 128 B. This is the shape in
-  `sw_fill_rect_rows`; its `empty_u32` goes to an unsummarized free function and
-  `work_buf` is stored into a field. These account for the IDE primitive rows
-  `draw_rect_filled` (624 B = 128 + 128 + 368) and `draw_image_blend_8x8`
-  (128 B), which are unchanged by these fixes.
-- `for ch in s.chars()`: the character strings themselves are not freed. With a
-  72-character path that is 26 B of live bytes per call (634 B before).
-- The pure-Simple MIR has no S1 block-end array release yet
-  (`src/compiler/50.mir/array_move/mir_array_move.spl` header TODO), so none of
-  these fixes has a twin.
+1. Pure-Simple twin port of the three fixes into
+   `src/compiler/50.mir/array_move/mir_array_move.spl` (S1; the pure-Simple MIR
+   has no block-end array release yet, so none of the fixes has a twin). The
+   seed side is about 3.9k lines and is blocked until R10 finishes, because of
+   the bootstrap memory budget.
+2. IDE `draw_rect_filled` still leaks 368 B (down from 624): the
+   `[color; count]` span passed to `write_span` is not recognised as a borrow.
+3. `draw_image_blend_8x8` leaks 512 B.
+4. `t = t + ch` concat leaks the old strings each iteration.
