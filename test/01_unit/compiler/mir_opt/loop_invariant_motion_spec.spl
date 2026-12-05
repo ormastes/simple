@@ -25,6 +25,21 @@ must not be hoisted.
 """
 
 use std.spec
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_instructions.{MirBlock, MirFunction}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{
+    BlockId, MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, MirTerminator,
+    mir_operand_copy, mir_operand_const_int
+}
+use compiler.mir.mir_types.{
+    LocalId, LocalKind, MirConstValue, MirSignature, MirType, MirTypeKind
+}
+use compiler.mir_opt.loop_licm.{LoopInvariantMotion}
+use compiler.mir_opt.loop_opt.{create_loop_opt_conservative, loop_opt_run_on_function}
 
 
 # ============================================================================
@@ -147,3 +162,185 @@ describe "LoopInvariantMotion":
             val hoisted = simulate_licm(instructions, loop_vars, side_effects)
             val count = simulate_hoist_stats(hoisted)
             expect(count).to_equal(0)
+
+
+# ============================================================================
+# Real MIR helpers for LoopInvariantMotion & LoopOptimization verification
+# ============================================================================
+
+fn licm_rt_callee(name: text, params: [MirType], ret: MirType, origin: MirCallOrigin) -> MirOperand:
+    val sig = MirSignature(params: params, return_type: ret, is_variadic: false, params_known: true)
+    MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(sig))),
+        call_origin: origin
+    )
+
+fn licm_count_calls_in_block(block: MirBlock, target: text) -> i64:
+    var count = 0
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Call(_, callee, _):
+                match callee.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                        if name == target:
+                            count = count + 1
+                    case _: pass_do_nothing
+            case _: pass_do_nothing
+    count
+
+fn licm_count_binop_in_block(block: MirBlock, expected: MirBinOp) -> i64:
+    var count = 0
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.BinOp(_, op, _, _):
+                if op == expected:
+                    count = count + 1
+            case _: pass_do_nothing
+    count
+
+fn licm_build_dense_f64_loop(mode: text) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val f64_ty = MirType(kind: MirTypeKind.F64)
+    val arr_ty = MirType(kind: MirTypeKind.Array(f64_ty, 0))
+    val sig = MirSignature(
+        params: [arr_ty, i64_ty, i64_ty],
+        return_type: i64_ty,
+        is_variadic: false,
+        params_known: true
+    )
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 601), "licm_dense_" + mode, sig, Span.empty())
+    var arr = LocalId(id: -1)
+    var row = LocalId(id: -1)
+    var cols = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): arr = local.id
+            case LocalKind.Arg(1): row = local.id
+            case LocalKind.Arg(2): cols = local.id
+            case _: pass_do_nothing
+
+    val idx = b.emit_const_int(0)
+    val acc = b.emit_const_int(0)
+    val pre_clobber = b.emit_const_int(99)
+
+    val header = b.new_block(Some("header"))
+    val body = b.new_block(Some("body"))
+    val exit = b.new_block(Some("exit"))
+    b.terminate_goto(header)
+
+    b.switch_to_block(header)
+    val len_origin = if mode == "foreign-len": MirCallOrigin.Foreign else: MirCallOrigin.Runtime
+    val len_fn = licm_rt_callee("rt_array_len", [arr_ty], i64_ty, len_origin)
+    var n = LocalId(id: -1)
+    if mode == "unvalidated-body-data":
+        # Header does NOT call rt_array_len(arr); uses cols as upper bound instead.
+        n = cols
+    else:
+        n = b.emit_call_value(len_fn, [mir_operand_copy(arr)], i64_ty)
+    val cond = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(n), MirType.bool())
+    b.terminate_if(mir_operand_copy(cond), body, exit)
+
+    b.switch_to_block(body)
+    # Invariant data-pointer load & invariant row*cols stride inside body
+    val data_fn = licm_rt_callee("rt_f64_array_data", [arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val data_ptr = b.emit_call_value(data_fn, [mir_operand_copy(arr)], i64_ty)
+    val row_off = b.emit_binop(MirBinOp.Mul, mir_operand_copy(row), mir_operand_copy(cols), i64_ty)
+
+    if mode == "div-in-body":
+        # Potentially trapping division on invariant operands must NOT be hoisted from body
+        val _q = b.emit_binop(MirBinOp.Div, mir_operand_copy(row), mir_operand_copy(cols), i64_ty)
+    if mode == "multi-def-dest":
+        # Redefines pre_clobber inside body: must NOT hoist because 0-trip expects 99
+        b.emit(MirInst(
+            kind: MirInstKind.BinOp(pre_clobber, MirBinOp.Mul, mir_operand_copy(row), mir_operand_copy(cols)),
+            span: None
+        ))
+    if mode == "mutates-push":
+        val push_fn = licm_rt_callee("rt_array_push", [arr_ty, i64_ty], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        b.emit_call_value(push_fn, [mir_operand_copy(arr), mir_operand_const_int(1)], MirType(kind: MirTypeKind.I8))
+    if mode == "in-place-set":
+        val set_fn = licm_rt_callee("rt_f64_array_set", [arr_ty, i64_ty, f64_ty], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        val zero_f = b.emit_const_float(0.0)
+        b.emit_call_value(set_fn, [mir_operand_copy(arr), mir_operand_copy(idx), mir_operand_copy(zero_f)], MirType(kind: MirTypeKind.I8))
+
+    val tmp = b.emit_binop(MirBinOp.Add, mir_operand_copy(data_ptr), mir_operand_copy(row_off), i64_ty)
+    val next_acc = b.emit_binop(MirBinOp.Add, mir_operand_copy(acc), mir_operand_copy(tmp), i64_ty)
+    b.emit_copy(acc, next_acc)
+    val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+    b.emit_copy(idx, next_idx)
+    b.terminate_goto(header)
+
+    b.switch_to_block(exit)
+    val ret_val = b.emit_binop(MirBinOp.Add, mir_operand_copy(acc), mir_operand_copy(pre_clobber), i64_ty)
+    b.terminate_return(Some(mir_operand_copy(ret_val)))
+    b.end_function()
+
+describe "LoopInvariantMotion real MIR pass":
+    it "hoists rt_array_len, rt_f64_array_data, and pure Mul out of dense loop into preheader":
+        val func = licm_build_dense_f64_loop("safe")
+        expect(licm_count_calls_in_block(func.blocks[0], "rt_array_len")).to_equal(0)
+        expect(licm_count_calls_in_block(func.blocks[1], "rt_array_len")).to_equal(1)
+        expect(licm_count_calls_in_block(func.blocks[2], "rt_f64_array_data")).to_equal(1)
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_array_len")).to_equal(1)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_f64_array_data")).to_equal(1)
+        expect(licm_count_calls_in_block(optimized.blocks[1], "rt_array_len")).to_equal(0)
+        expect(licm_count_calls_in_block(optimized.blocks[2], "rt_f64_array_data")).to_equal(0)
+        expect(licm_count_binop_in_block(optimized.blocks[0], MirBinOp.Mul)).to_equal(1)
+        expect(licm_count_binop_in_block(optimized.blocks[2], MirBinOp.Mul)).to_equal(0)
+        expect(licm.hoisted_count).to_be_greater_than(2)
+
+    it "still hoists metadata calls when loop updates elements in-place via rt_f64_array_set":
+        val func = licm_build_dense_f64_loop("in-place-set")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_array_len")).to_equal(1)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_f64_array_data")).to_equal(1)
+        expect(licm_count_calls_in_block(optimized.blocks[1], "rt_array_len")).to_equal(0)
+        expect(licm_count_calls_in_block(optimized.blocks[2], "rt_f64_array_data")).to_equal(0)
+
+    it "refuses to hoist rt_array_len and rt_f64_array_data when loop calls rt_array_push":
+        val func = licm_build_dense_f64_loop("mutates-push")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_array_len")).to_equal(0)
+        expect(licm_count_calls_in_block(optimized.blocks[1], "rt_array_len")).to_equal(1)
+        expect(licm_count_calls_in_block(optimized.blocks[2], "rt_f64_array_data")).to_equal(1)
+
+    it "refuses to hoist Foreign call named rt_array_len":
+        val func = licm_build_dense_f64_loop("foreign-len")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_array_len")).to_equal(0)
+        expect(licm_count_calls_in_block(optimized.blocks[1], "rt_array_len")).to_equal(1)
+
+    it "refuses to hoist potentially trapping Div from body (zero-trip safety)":
+        val func = licm_build_dense_f64_loop("div-in-body")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_binop_in_block(optimized.blocks[0], MirBinOp.Div)).to_equal(0)
+        expect(licm_count_binop_in_block(optimized.blocks[2], MirBinOp.Div)).to_equal(1)
+
+    it "refuses to hoist multi-def destination (preserves zero-trip prior value)":
+        val func = licm_build_dense_f64_loop("multi-def-dest")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        # row_off (single-def Mul) hoists, but pre_clobber (multi-def Mul) stays in body
+        expect(licm_count_binop_in_block(optimized.blocks[0], MirBinOp.Mul)).to_equal(1)
+        expect(licm_count_binop_in_block(optimized.blocks[2], MirBinOp.Mul)).to_equal(1)
+
+    it "refuses to hoist body rt_f64_array_data when receiver is not validated before loop":
+        val func = licm_build_dense_f64_loop("unvalidated-body-data")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_f64_array_data")).to_equal(0)
+        expect(licm_count_calls_in_block(optimized.blocks[2], "rt_f64_array_data")).to_equal(1)
+
+    it "wires conservative LoopOptimization pass to run canonical-preheader LICM":
+        val func = licm_build_dense_f64_loop("safe")
+        val lo = create_loop_opt_conservative()
+        val optimized = loop_opt_run_on_function(lo, func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_array_len")).to_equal(1)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_f64_array_data")).to_equal(1)

@@ -933,6 +933,91 @@ impl MirToLlvm:
                 self.emit_clmul_intrinsic(dest, args, "0")
             case "clmul_hi":
                 self.emit_clmul_intrinsic(dest, args, "17")
+            case "bit_rotate_left" | "bit_rotate_right" | "bit_bswap" | "bit_popcount" | "bit_clz" | "bit_ctz" | "bit_bitreverse" | "bit_parity":
+                # Pure portable bit-manipulation intrinsics: lower directly to
+                # native LLVM funnel-shift / bitmanip intrinsics so SHA-256,
+                # Sieve, and bitset kernels compile to single ROL/ROR/BSWAP/
+                # POPCNT/LZCNT/TZCNT/RBIT instructions instead of runtime stubs.
+                if dest.is_none():
+                    return
+                val need_args = if name == "bit_rotate_left" or name == "bit_rotate_right": 2 else: 1
+                if args.len() < need_args:
+                    return
+                val bm_dest_id = self.local_id_value(dest ?? LocalId(id: 0))
+                val bm_dest_name = self.get_local(bm_dest_id)
+                val bm_ret_ty = self.valid_llvm_type(self.get_local_type(bm_dest_id))
+                val bm_arg0_ty = self.valid_llvm_type(self.get_operand_type_at(args, 0))
+                val bm_op_ty = if bm_arg0_ty == "i8" or bm_arg0_ty == "i16" or bm_arg0_ty == "i32" or bm_arg0_ty == "i64":
+                    bm_arg0_ty
+                elif bm_ret_ty == "i8" or bm_ret_ty == "i16" or bm_ret_ty == "i32" or bm_ret_ty == "i64":
+                    bm_ret_ty
+                else:
+                    self.native_int()
+                val bm_val_raw = self.translate_operand_at(args, 0)
+                val bm_val = self.value_as_type_signed(bm_val_raw, bm_arg0_ty, bm_op_ty, self.get_operand_unsigned_at(args, 0))
+                val bm_out = if bm_ret_ty == bm_op_ty: bm_dest_name else: self.builder.fresh_local()
+                if name == "bit_rotate_left" or name == "bit_rotate_right":
+                    val bm_cnt_raw = self.translate_operand_at(args, 1)
+                    val bm_cnt = self.value_as_type_signed(bm_cnt_raw, self.get_operand_type_at(args, 1), bm_op_ty, self.get_operand_unsigned_at(args, 1))
+                    val bm_fn = if name == "bit_rotate_left": "llvm.fshl.{bm_op_ty}" else: "llvm.fshr.{bm_op_ty}"
+                    self.remember_function_return_type(bm_fn, bm_op_ty)
+                    self.remember_function_param_types(bm_fn, [bm_op_ty, bm_op_ty, bm_op_ty])
+                    self.unknown_func_decls[bm_fn] = true
+                    self.builder.emit("  {bm_out} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val}, {bm_op_ty} {bm_val}, {bm_op_ty} {bm_cnt})")
+                elif name == "bit_bswap":
+                    if bm_op_ty == "i8":
+                        self.builder.emit("  {bm_out} = add i8 {bm_val}, 0")
+                    else:
+                        val bm_fn = "llvm.bswap.{bm_op_ty}"
+                        self.remember_function_return_type(bm_fn, bm_op_ty)
+                        self.remember_function_param_types(bm_fn, [bm_op_ty])
+                        self.unknown_func_decls[bm_fn] = true
+                        self.builder.emit("  {bm_out} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val})")
+                elif name == "bit_popcount":
+                    val bm_fn = "llvm.ctpop.{bm_op_ty}"
+                    self.remember_function_return_type(bm_fn, bm_op_ty)
+                    self.remember_function_param_types(bm_fn, [bm_op_ty])
+                    self.unknown_func_decls[bm_fn] = true
+                    self.builder.emit("  {bm_out} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val})")
+                elif name == "bit_clz":
+                    val bm_fn = "llvm.ctlz.{bm_op_ty}"
+                    self.remember_function_return_type(bm_fn, bm_op_ty)
+                    self.remember_function_param_types(bm_fn, [bm_op_ty, "i1"])
+                    self.unknown_func_decls[bm_fn] = true
+                    self.builder.emit("  {bm_out} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val}, i1 false)")
+                elif name == "bit_ctz":
+                    val bm_fn = "llvm.cttz.{bm_op_ty}"
+                    self.remember_function_return_type(bm_fn, bm_op_ty)
+                    self.remember_function_param_types(bm_fn, [bm_op_ty, "i1"])
+                    self.unknown_func_decls[bm_fn] = true
+                    self.builder.emit("  {bm_out} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val}, i1 false)")
+                elif name == "bit_bitreverse":
+                    val bm_fn = "llvm.bitreverse.{bm_op_ty}"
+                    self.remember_function_return_type(bm_fn, bm_op_ty)
+                    self.remember_function_param_types(bm_fn, [bm_op_ty])
+                    self.unknown_func_decls[bm_fn] = true
+                    self.builder.emit("  {bm_out} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val})")
+                else:
+                    # bit_parity: popcount & 1
+                    val bm_fn = "llvm.ctpop.{bm_op_ty}"
+                    self.remember_function_return_type(bm_fn, bm_op_ty)
+                    self.remember_function_param_types(bm_fn, [bm_op_ty])
+                    self.unknown_func_decls[bm_fn] = true
+                    val bm_pop = self.builder.fresh_local()
+                    self.builder.emit("  {bm_pop} = call {bm_op_ty} @{bm_fn}({bm_op_ty} {bm_val})")
+                    self.builder.emit("  {bm_out} = and {bm_op_ty} {bm_pop}, 1")
+                if bm_ret_ty != bm_op_ty:
+                    val bm_unsigned_out = name == "bit_popcount" or name == "bit_clz" or name == "bit_ctz" or name == "bit_parity" or self.get_operand_unsigned_at(args, 0)
+                    val bm_conv = self.emit_value_type_conversion(bm_out, bm_op_ty, bm_ret_ty, bm_unsigned_out)
+                    if is_float_type(bm_ret_ty):
+                        self.builder.emit("  {bm_dest_name} = fadd {bm_ret_ty} {bm_conv}, -0.0")
+                    elif bm_ret_ty == "ptr":
+                        val bm_nit = self.native_int()
+                        self.builder.emit("  {bm_dest_name} = getelementptr i8, ptr {bm_conv}, {bm_nit} 0")
+                    else:
+                        self.builder.emit("  {bm_dest_name} = add {bm_ret_ty} {bm_conv}, 0")
+                self.value_types[bm_dest_name] = bm_ret_ty
+                self.defined_locals[bm_dest_id] = true
             case _:
                 # Generic fallback: forward to runtime stub. The stub is
                 # declared with i64 params, so COERCE each operand to i64

@@ -1,0 +1,272 @@
+# @tag: unit, compiler, backend
+#
+# Regression unit spec for Wave 3 Track A2:
+# - LLVM dense-array private alwaysinline fast paths (@simple.dense.*)
+# - LLVM runtime declaration attributes (nounwind, willreturn, noreturn, inbounds, memory(none))
+# - LLVM portable bitmanip / rotate intrinsics (@llvm.fshl, @llvm.fshr, @llvm.bswap, @llvm.ctpop, @llvm.ctlz, @llvm.cttz, @llvm.bitreverse)
+# - Function readonly soundness (StoreGlobal is not readonly; pure bitmanip/phi is readonly)
+# - Single-pass escape_llvm_string UTF-8 & ASCII escape fidelity
+# - Cranelift dense-array inline fast paths, exact I8/F64 runtime signatures, rotate/bswap intrinsics, and cached GEMM fusion detection
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.backend.{MirToLlvm}
+use compiler.backend._MirToLlvm.core_codegen.{llvm_first_duplicate_ssa_def}
+use compiler.backend._MirToLlvm.asm_constraints_helpers.{escape_llvm_string}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.cranelift_gemm_fusion.{detect_gemm_add_pair}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn make_single_fn_ir(func: MirFunction, debug: bool) -> text:
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[func.symbol] = func
+    val module = MirModule(name: "dense_opt_test", functions: functions, statics: {}, constants: {}, types: {})
+    var translator = MirToLlvm.create("dense_opt_test", CodegenTarget.X86_64, None)
+    if debug:
+        translator.enable_debug_info()
+    translator.translate_module(module)
+
+fn make_runtime_callee(name: text, params: [MirType], ret: MirType, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: ret, is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn make_dense_f64_fn(origin: MirCallOrigin) -> MirFunction:
+    val l_arr = LocalId(id: 0)
+    val l_idx = LocalId(id: 1)
+    val l_val = LocalId(id: 2)
+    val l_len = LocalId(id: 3)
+    val l_got = LocalId(id: 4)
+    val l_set = LocalId(id: 5)
+    val l_u8 = LocalId(id: 6)
+    val l_u64 = LocalId(id: 7)
+    val l_u32 = LocalId(id: 8)
+    val arr_ty = MirType.ptr(MirType.f64(), false)
+    val call_len = MirInst(
+        kind: MirInstKind.Call(
+            Some(l_len),
+            make_runtime_callee("rt_array_len", [arr_ty], MirType.i64(), origin),
+            [mir_operand_copy(l_arr)]
+        ),
+        span: None
+    )
+    val call_get = MirInst(
+        kind: MirInstKind.Call(
+            Some(l_got),
+            make_runtime_callee("rt_typed_f64_at", [arr_ty, MirType.i64()], MirType.f64(), origin),
+            [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]
+        ),
+        span: None
+    )
+    val call_set = MirInst(
+        kind: MirInstKind.Call(
+            Some(l_set),
+            make_runtime_callee("rt_typed_f64_set", [arr_ty, MirType.i64(), MirType.f64()], MirType(kind: MirTypeKind.I8), origin),
+            [mir_operand_copy(l_arr), mir_operand_copy(l_idx), mir_operand_copy(l_val)]
+        ),
+        span: None
+    )
+    val call_u8 = MirInst(
+        kind: MirInstKind.Call(
+            Some(l_u8),
+            make_runtime_callee("rt_bytes_u8_at", [arr_ty, MirType.i64()], MirType.i64(), origin),
+            [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]
+        ),
+        span: None
+    )
+    val call_u64 = MirInst(
+        kind: MirInstKind.Call(
+            Some(l_u64),
+            make_runtime_callee("rt_typed_words_u64_at", [arr_ty, MirType.i64()], MirType.i64(), origin),
+            [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]
+        ),
+        span: None
+    )
+    val call_u32 = MirInst(
+        kind: MirInstKind.Call(
+            Some(l_u32),
+            make_runtime_callee("rt_typed_words_u32_at", [arr_ty, MirType.i64()], MirType.i64(), origin),
+            [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]
+        ),
+        span: None
+    )
+    MirFunction(
+        symbol: SymbolId(id: 101),
+        name: "dense_array_kernel",
+        signature: MirSignature(params: [arr_ty, MirType.i64(), MirType.f64()], return_type: MirType.f64(), is_variadic: false),
+        locals: [
+            MirLocal(id: l_arr, name: Some("arr"), type_: arr_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: l_idx, name: Some("idx"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+            MirLocal(id: l_val, name: Some("v"), type_: MirType.f64(), kind: LocalKind.Arg(2), is_ghost: false),
+            MirLocal(id: l_len, name: Some("n"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_got, name: Some("got"), type_: MirType.f64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_set, name: Some("ok"), type_: MirType(kind: MirTypeKind.I8), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_u8, name: Some("b"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_u64, name: Some("w64"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_u32, name: Some("w32"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [
+            MirBlock(
+                id: BlockId.entry(),
+                label: Some("entry"),
+                instructions: [call_len, call_get, call_set, call_u8, call_u64, call_u32],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(l_got)))
+            )
+        ],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+
+fn make_bitmanip_fn() -> MirFunction:
+    val l_x = LocalId(id: 0)
+    val l_n = LocalId(id: 1)
+    val l_x32 = LocalId(id: 2)
+    val l_n32 = LocalId(id: 3)
+    val l_r1 = LocalId(id: 4)
+    val l_r2 = LocalId(id: 5)
+    val l_r3 = LocalId(id: 6)
+    val l_r4 = LocalId(id: 7)
+    val l_r5 = LocalId(id: 8)
+    val l_r6 = LocalId(id: 9)
+    val l_r7 = LocalId(id: 10)
+    val l_r8 = LocalId(id: 11)
+    val l_r9 = LocalId(id: 12)
+    val i32_ty = MirType(kind: MirTypeKind.I32)
+    MirFunction(
+        symbol: SymbolId(id: 102),
+        name: "bitmanip_kernel",
+        signature: MirSignature(params: [MirType.i64(), MirType.i64(), i32_ty, i32_ty], return_type: MirType.i64(), is_variadic: false),
+        locals: [
+            MirLocal(id: l_x, name: Some("x"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: l_n, name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+            MirLocal(id: l_x32, name: Some("x32"), type_: i32_ty, kind: LocalKind.Arg(2), is_ghost: false),
+            MirLocal(id: l_n32, name: Some("n32"), type_: i32_ty, kind: LocalKind.Arg(3), is_ghost: false),
+            MirLocal(id: l_r1, name: Some("r1"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r2, name: Some("r2"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r3, name: Some("r3"), type_: i32_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r4, name: Some("r4"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r5, name: Some("r5"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r6, name: Some("r6"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r7, name: Some("r7"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r8, name: Some("r8"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_r9, name: Some("r9"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [
+            MirBlock(
+                id: BlockId.entry(),
+                label: Some("entry"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r1), "bit_rotate_left", [mir_operand_copy(l_x), mir_operand_copy(l_n)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r2), "bit_rotate_right", [mir_operand_copy(l_r1), mir_operand_copy(l_n)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r3), "bit_rotate_right", [mir_operand_copy(l_x32), mir_operand_copy(l_n32)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r4), "bit_bswap", [mir_operand_copy(l_r2)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r5), "bit_popcount", [mir_operand_copy(l_r4)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r6), "bit_clz", [mir_operand_copy(l_r5)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r7), "bit_ctz", [mir_operand_copy(l_r6)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r8), "bit_bitreverse", [mir_operand_copy(l_r7)]), span: None),
+                    MirInst(kind: MirInstKind.Intrinsic(Some(l_r9), "bit_parity", [mir_operand_copy(l_r8)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(l_r9)))
+            )
+        ],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+
+describe "Wave 3 Track A2 LLVM & Cranelift dense-array and bitmanip optimizations":
+    it "routes hosted runtime dense-array calls to private alwaysinline fast paths":
+        step("Translate dense typed array accesses without debug info")
+        val ir = make_single_fn_ir(make_dense_f64_fn(MirCallOrigin.Runtime), false)
+        expect(llvm_first_duplicate_ssa_def(ir)).to_equal("")
+        expect(ir).to_contain("define private double @simple.dense.f64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("define private i8 @simple.dense.f64_set(ptr %arr, i64 %idx, double %val) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("define private i64 @simple.dense.u8_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("define private i64 @simple.dense.u64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("define private i64 @simple.dense.u32_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("define private i64 @simple.dense.array_len(ptr %arr) alwaysinline nounwind willreturn {")
+        expect(ir).to_contain("getelementptr inbounds double, ptr %dp, i64 %nidx")
+        expect(ir).to_contain("call i64 @simple.dense.array_len(")
+        expect(ir).to_contain("call double @simple.dense.f64_at(")
+        expect(ir).to_contain("call i8 @simple.dense.f64_set(")
+        expect(ir).to_contain("call i64 @simple.dense.u8_at(")
+        expect(ir).to_contain("call i64 @simple.dense.u64_at(")
+        expect(ir).to_contain("call i64 @simple.dense.u32_at(")
+        expect(ir).to_contain("declare void @rt_panic(ptr, i64) noreturn")
+        expect(ir).to_contain("declare double @rt_typed_f64_at(ptr, i64) nounwind willreturn")
+        expect(ir).to_contain("declare i8 @rt_typed_f64_set(ptr, i64, double) nounwind willreturn")
+        expect(ir).to_contain("declare i64 @rt_array_len(ptr) nounwind willreturn")
+
+    it "keeps direct runtime calls when debug info is enabled":
+        step("Translate dense typed array accesses with debug info enabled")
+        val ir = make_single_fn_ir(make_dense_f64_fn(MirCallOrigin.Runtime), true)
+        expect(llvm_first_duplicate_ssa_def(ir)).to_equal("")
+        expect(ir.contains("@simple.dense.f64_at")).to_equal(false)
+        expect(ir).to_contain("call double @rt_typed_f64_at(")
+        expect(ir).to_contain("call i8 @rt_typed_f64_set(")
+        expect(ir).to_contain("call i64 @rt_array_len(")
+
+    it "lowers portable rotate and bitmanip intrinsics to native LLVM intrinsics":
+        step("Translate bitmanip_kernel and verify LLVM intrinsic calls and readonly")
+        val ir = make_single_fn_ir(make_bitmanip_fn(), false)
+        expect(llvm_first_duplicate_ssa_def(ir)).to_equal("")
+        expect(ir).to_contain("call i64 @llvm.fshl.i64(")
+        expect(ir).to_contain("call i64 @llvm.fshr.i64(")
+        expect(ir).to_contain("call i32 @llvm.fshr.i32(")
+        expect(ir).to_contain("call i64 @llvm.bswap.i64(")
+        expect(ir).to_contain("call i64 @llvm.ctpop.i64(")
+        expect(ir).to_contain("call i64 @llvm.ctlz.i64(")
+        expect(ir).to_contain("call i64 @llvm.cttz.i64(")
+        expect(ir).to_contain("call i64 @llvm.bitreverse.i64(")
+        expect(ir).to_contain("declare i64 @llvm.fshl.i64(i64, i64, i64) nounwind memory(none) willreturn")
+        expect(ir).to_contain("declare i32 @llvm.fshr.i32(i32, i32, i32) nounwind memory(none) willreturn")
+        expect(ir).to_contain("declare i64 @llvm.bswap.i64(i64) nounwind memory(none) willreturn")
+        expect(ir).to_contain("define i64 @bitmanip_kernel(i64 %l0, i64 %l1, i32 %l2, i32 %l3) nounwind readonly alwaysinline")
+
+    it "escapes clean ASCII, special ASCII, and UTF-8 strings faithfully":
+        step("Verify escape_llvm_string fast path and escape sequences")
+        expect(escape_llvm_string("hello_world_123")).to_equal("hello_world_123")
+        expect(escape_llvm_string("a\\b\nc\rd\te\"f")).to_equal("a\\5Cb\\0Ac\\0Dd\\09e\\22f")
+        expect(escape_llvm_string("café")).to_equal("café")
+        expect(escape_llvm_string("café\n\"x\"")).to_equal("café\\0A\\22x\\22")
+
+    it "wires Cranelift dense-array inline fast paths, bitmanip intrinsics, and O(1) local lookup":
+        step("Verify Cranelift adapter and GEMM fusion improvements")
+        val cl_src = file_read("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl")
+        expect(cl_src).to_contain("fn cl_inline_typed_f64_at(")
+        expect(cl_src).to_contain("fn cl_inline_typed_f64_set(")
+        expect(cl_src).to_contain("fn cl_inline_bytes_u8_at(")
+        expect(cl_src).to_contain("fn cl_inline_array_len(")
+        expect(cl_src).to_contain("fn cl_translate_rotate_intrinsic(")
+        expect(cl_src).to_contain("fn cl_translate_bswap_intrinsic(")
+        expect(cl_src).to_contain("if local_id >= 0 and local_id < func.locals.len():")
+        val gemm_src = file_read("src/compiler/70.backend/backend/cranelift_gemm_fusion.spl")
+        expect(gemm_src).to_contain("var _gemm_binop_disc_cached: i64 = -1")

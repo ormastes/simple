@@ -1,23 +1,5 @@
-fn rotr32(x: i64, n: i64) -> i64:
-    val ux = x & 0xffffffff
-    ((ux >> n) | (ux << (32 - n))) & 0xffffffff
-
-fn sha256_bytes_prefix(data: [i64], k_table: [i64]) -> (i64, i64):
+fn sha256_bytes_prefix(data: [i64], k_table: [i64], w: [i64], tail: [i64]) -> (i64, i64):
     val n = data.len()
-    var padded: [i64] = []
-    var i = 0
-    while i < n:
-        padded.push(data[i])
-        i = i + 1
-    padded.push(0x80)
-    while (padded.len() % 64) != 56:
-        padded.push(0)
-    val bit_len = n * 8
-    var s = 56
-    while s >= 0:
-        padded.push((bit_len >> s) & 0xff)
-        s = s - 8
-
     var h0 = 0x6a09e667
     var h1 = 0xbb67ae85
     var h2 = 0x3c6ef372
@@ -27,28 +9,49 @@ fn sha256_bytes_prefix(data: [i64], k_table: [i64]) -> (i64, i64):
     var h6 = 0x1f83d9ab
     var h7 = 0x5be0cd19
 
-    var w: [i64] = []
-    i = 0
-    while i < 64:
-        w.push(0)
-        i = i + 1
+    val full_len = n & (~63)
+    val rem = n - full_len
+    val tail_len = if rem < 56: 64 else: 128
+    var t_i = 0
+    while t_i < rem:
+        tail[t_i] = data[full_len + t_i]
+        t_i = t_i + 1
+    tail[rem] = 0x80
+    t_i = rem + 1
+    while t_i < tail_len - 8:
+        tail[t_i] = 0
+        t_i = t_i + 1
+    val bit_len = n * 8
+    var s = 56
+    var b_pos = tail_len - 8
+    while s >= 0:
+        tail[b_pos] = (bit_len >> s) & 0xff
+        b_pos = b_pos + 1
+        s = s - 8
 
-    var off = 0
-    while off < padded.len():
-        i = 0
-        while i < 16:
-            val b0 = padded[off + i * 4]
-            val b1 = padded[off + i * 4 + 1]
-            val b2 = padded[off + i * 4 + 2]
-            val b3 = padded[off + i * 4 + 3]
-            w[i] = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0xffffffff
-            i = i + 1
+    val full_blocks = full_len >> 6
+    val total_blocks = full_blocks + (tail_len >> 6)
+    var blk = 0
+    while blk < total_blocks:
+        var i = 0
+        if blk < full_blocks:
+            var p = blk << 6
+            while i < 16:
+                w[i] = (data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]
+                p = p + 4
+                i = i + 1
+        else:
+            var p = (blk - full_blocks) << 6
+            while i < 16:
+                w[i] = (tail[p] << 24) | (tail[p + 1] << 16) | (tail[p + 2] << 8) | tail[p + 3]
+                p = p + 4
+                i = i + 1
         i = 16
         while i < 64:
             val w15 = w[i - 15]
             val w2 = w[i - 2]
-            val s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
-            val s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+            val s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & 0xffffffff
+            val s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & 0xffffffff
             w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff
             i = i + 1
 
@@ -56,10 +59,10 @@ fn sha256_bytes_prefix(data: [i64], k_table: [i64]) -> (i64, i64):
         var e = h4; var f = h5; var g = h6; var h = h7
         i = 0
         while i < 64:
-            val S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            val S1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & 0xffffffff
             val ch = (e & f) ^ ((e ^ 0xffffffff) & g)
             val temp1 = (h + S1 + ch + k_table[i] + w[i]) & 0xffffffff
-            val S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            val S0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & 0xffffffff
             val maj = (a & b) ^ (a & c) ^ (b & c)
             val temp2 = (S0 + maj) & 0xffffffff
             h = g; g = f; f = e; e = (d + temp1) & 0xffffffff
@@ -70,7 +73,7 @@ fn sha256_bytes_prefix(data: [i64], k_table: [i64]) -> (i64, i64):
         h2 = (h2 + c) & 0xffffffff; h3 = (h3 + d) & 0xffffffff
         h4 = (h4 + e) & 0xffffffff; h5 = (h5 + f) & 0xffffffff
         h6 = (h6 + g) & 0xffffffff; h7 = (h7 + h) & 0xffffffff
-        off = off + 64
+        blk = blk + 1
     (h0, h1 ^ h7)
 
 fn main():
@@ -84,16 +87,18 @@ fn main():
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
     ]
-    var buf: [i64] = []
+    var buf: [i64] = [0; 65536]
     var i = 0
     while i < 65536:
-        buf.push((i * 17 + 31) & 0xff)
+        buf[i] = (i * 17 + 31) & 0xff
         i = i + 1
+    var w: [i64] = [0; 64]
+    var tail: [i64] = [0; 128]
     var acc0: i64 = 0
     var acc1: i64 = 0
     var r = 0
     while r < 4:
-        val res = sha256_bytes_prefix(buf, k_table)
+        val res = sha256_bytes_prefix(buf, k_table, w, tail)
         acc0 = acc0 ^ res.0
         acc1 = (acc1 + res.1) & 0xffffffff
         buf[0] = (buf[0] + 1) & 0xff
