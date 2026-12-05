@@ -349,6 +349,8 @@ fn text_loop_keeps_an_escaping_character_string() {
         "        out.push(ch)\n",
         "        last = ch\n",
         "        if ch == \"z\":\n            return ch\n",
+        "        defer:\n            print ch\n        n = n + 1\n",
+        "        val c = \"{ch}\"\n        n = n + c.len()\n",
         "        val g = \\k: k + ch.len()\n        n = n + g(1)\n",
     ] {
         let src = |it: &str| {
@@ -356,5 +358,6 @@ fn text_loop_keeps_an_escaping_character_string() {
         };
         let jit = |it: &str| string_drops(&lower(&src(it), true));
         assert_eq!(jit("s.chars()"), jit("ts"), "{body}");
+        assert_eq!(jit("s"), jit("ts"), "{body}");
     }
 }

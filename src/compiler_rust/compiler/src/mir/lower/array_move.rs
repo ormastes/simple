@@ -2075,9 +2075,14 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
 /// in `body` -- every mention is a pure string consumer
 /// (`scan_pure_string_consumer`: scalar methods, comparisons, `+`, print),
 /// so no binding, field, container, closure or result can still hold the
-/// iteration's character string once the iteration ends. Mentions the walk
-/// cannot see (an unmodelled statement kind) make the answer false.
+/// iteration's character string once the iteration ends. A `defer` in the
+/// body is replayed after the iteration (the seed's defer stack is
+/// function-wide), so any `defer` makes the answer false. `seen == total`
+/// rejects a mention the statement walk does not reach.
 pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
+    if stmts_have_defer(body) {
+        return false;
+    }
     struct Scan {
         var: usize,
         bad: bool,
@@ -2102,7 +2107,9 @@ pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
     }
     impl Scan {
         fn expr(&mut self, e: &HirExpr) {
-            if scan_pure_string_consumer(self, e) {
+            // `rt_value_to_string` hands a string argument back unchanged.
+            let identity = matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_value_to_string");
+            if !identity && scan_pure_string_consumer(self, e) {
                 return;
             }
             match &e.kind {
