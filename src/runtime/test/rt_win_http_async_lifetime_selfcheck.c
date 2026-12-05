@@ -200,5 +200,9 @@ int main(void) {
     return success && cancellation ? 0 : 1;
 }
 #else
-#error This selfcheck requires actual Windows WinHTTP handles.
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: rt_win_http_async_lifetime_selfcheck requires actual Windows WinHTTP handles");
+    return 77;
+}
 #endif

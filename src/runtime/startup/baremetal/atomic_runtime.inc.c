@@ -7,6 +7,16 @@
 #ifndef SIMPLEOS_BAREMETAL_ATOMIC_RUNTIME_INC_C
 #define SIMPLEOS_BAREMETAL_ATOMIC_RUNTIME_INC_C
 
+#if defined(__INCLUDE_LEVEL__) && __INCLUDE_LEVEL__ == 0
+/* Standalone syntax check only: declare the documented prerequisites that
+ * every real includer supplies. Dead whenever this fragment is included. */
+typedef long long spl_i64;
+typedef unsigned long long spl_u64;
+#define RT_VALUE_SPECIAL_TRUE 1ULL
+#define RT_VALUE_SPECIAL_FALSE 2ULL
+spl_i64 rt_special(spl_u64 payload);
+#endif
+
 #include "atomic_slot_owner.inc.c"
 
 static spl_i64 simpleos_atomic_bool_arg(spl_i64 value) {

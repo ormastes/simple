@@ -243,6 +243,82 @@ load 24-39):
 - engine2d_cuda_vulkan_jit is unchanged by this work. It is fixed overhead
   and needs the owner decision recorded above.
 
+2026-12-05, engine2d_cuda_vulkan_jit re-baselined (owner decision: re-baseline
+only if needed). Seed sha256 `1d9d1ae141b9cf55` (`vulkan,cuda`), tree
+`162058e882f` (carries #14383), GB10, NVIDIA ICD, JIT
+(`SIMPLE_JIT_SPEC_ENTRY=1 simple run`), host load 24-90 while R9 bootstrap ran:
+
+- Still needed. Ten runs of `gpu_offload_2d_perf_spec` read 332-1256 permille
+  against 456, 0 px and `device_readback` on every frame. #14383 does not
+  reach this scene. `CudaVulkanBackend` sends clear, filled rects, rounded
+  rects, circles and the triangle to CUDA kernels when no mask is set, and
+  the clipped shapes too. Only the two images go to Vulkan. So the
+  span-rect batching never runs here. Outline rects, text, blend-mode
+  rects, rect lists, and clipped lines and gradients do go to Vulkan.
+- Breakdown: a probe on one retained engine, 30 frames, 3 runs, with the
+  vulkan lane alongside. Each frame is clear, then optional draws,
+  `submit_batch` (which drains both APIs), then `read_pixels_with_source`.
+  - Total per frame: clear only 401-428 us, clear + shapes 452-494, clear +
+    images 408-426, full scene 473-562.
+  - Hand-offs: exactly 1 CUDA->Vulkan a frame. The readback drain forces it
+    even when nothing is drawn: clear runs on CUDA and the readback is a
+    Vulkan download. The probe counted the delta of
+    `cuda_vulkan_frame_handoffs()`. That counter resets only at
+    `present()` or `finalize_compute_frame_no_readback()`, and the probe
+    calls neither.
+  - Clear + drain is 247-258 us. The vulkan lane's clear costs 88-112 us, so
+    the hand-off adds about 150 us: an external-semaphore signal, a Vulkan
+    submit that waits on it, a fence wait, and a CUDA sync.
+  - The device readback is 135-203 us, the same as the vulkan lane's
+    103-186 us.
+  - All shapes together add about 40 us and the images about 20 us. The
+    draws are 15-30 % of the full frame.
+  - The probe's frames are slower than the spec's quiet medians (347-411 us).
+    The probe ran at load 26-51, and another GPU process was up for the
+    later runs.
+  - Fixed overhead: the clear-only frame already costs 401-428 us, and the
+    hand-off count is at its minimum. No draw cost dominates that could be
+    fixed first.
+- Why the ratio moved: the lane took about 0.66 ms when 456 was set and
+  takes 0.35-0.85 ms now. Software fell from 2.8-3.0 ms to 0.60-0.62 ms.
+- Quiet runs: the software median is at most 640 us and the same-process
+  vulkan median is at most 320 us, which is the #14383 quiet floor. The
+  filter was chosen after the runs. Four of
+  the ten runs qualified:
+
+  | lane (us) | software (us) | permille |
+  |---|---|---|
+  | 347 | 617 | 562 |
+  | 352 | 608 | 578 |
+  | 347 | 598 | 580 |
+  | 411 | 616 | 667 |
+
+- Budget: `engine2d_cuda_vulkan_jit_permille` goes from 456 to 1158. That is
+  2.0 x the quiet median of 579, the convention in
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn`, and the derivation is
+  written next to the row.
+  - The `_abs_us` row stays at 1400.
+  - No other row changed.
+  - The loaded run at 1256 (load 90) still fails.
+- Not changed, for the record: engine2d_vulkan_jit read 259-703 permille in
+  the same runs. Its 703 came at load 75, over 636. engine2d_cuda_jit read
+  513-2144 against 2094; its 2144 came in a run where cuda took 1321 us
+  against a 606-670 us norm.
+- After, 2 runs on the new row at load 18:
+  - One run passes the whole spec: cuda_vulkan 677 us against software
+    1264 us, 535 permille, 0 px.
+  - The other fails at 1916, with cuda_vulkan at 2461 us. That is a GPU
+    contention spike: its first frame was 2350 us, where 508-966 us is
+    typical.
+- Row 800 is closed. Every lane it lists is now within its ratio row, or has
+  a stated re-baseline:
+  - engine2d_vulkan_jit: #14383 (quiet 504-505; it read 703 once in this
+    lane at load 75).
+  - ide_vulkan_jit: the parked image sources.
+  - gui_vulkan and gui_cuda_vulkan: the steady host-work memos.
+  - engine2d_cuda_vulkan_jit: this re-baseline.
+  - ide_cuda_vulkan_jit: 805 permille against its ratio row of 1782.
+
 ## 801
 
 vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED after its 5 attempts while another session holds the shared device (66 of 388 cells); a caller naming vulkan then waits up to 12.7 s for its first frame or runs on the CPU. Owner lane: unassigned

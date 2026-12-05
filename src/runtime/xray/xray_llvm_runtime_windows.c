@@ -37,14 +37,17 @@ _Static_assert(sizeof(long) == 4 && sizeof(long long) == 8,
 #define SIMPLE_XRAY_THREAD_LOCAL _Thread_local
 #endif
 
-#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64) || \
-    defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_WIN32) && \
+    (defined(_WIN64) || defined(__x86_64__) || defined(_M_X64) || \
+     defined(__aarch64__) || defined(_M_ARM64))
 #define SIMPLE_XRAY_WIN64_SUPPORTED 1
 #endif
 
-#ifndef SIMPLE_XRAY_WIN64_SUPPORTED
+#if defined(_WIN32) && !defined(SIMPLE_XRAY_WIN64_SUPPORTED)
 #error "xray_llvm_runtime_windows.c requires 64-bit Windows (x86_64 or arm64)"
 #endif
+
+#ifdef SIMPLE_XRAY_WIN64_SUPPORTED
 
 #define SIMPLE_XRAY_SLOT_MAGIC_V1 0x5358525944534c31ULL      /* "SXRYDSL1" */
 #define SIMPLE_XRAY_SLOT_WRAP_MAGIC_V1 0x5358525944534c32ULL /* "SXRYDSL2" */
@@ -808,3 +811,9 @@ SIMPLE_XRAY_EXPORT int64_t simple_xray_llvm_resident_drained_v1(void) {
 SIMPLE_XRAY_EXPORT int64_t simple_xray_llvm_resident_loss_inexact_v1(void) {
     return 0;
 }
+
+#else /* Non-Windows syntax-check stub: this runtime is PE/COFF-only. */
+
+typedef int simple_xray_windows_runtime_unused_tu_anchor;
+
+#endif

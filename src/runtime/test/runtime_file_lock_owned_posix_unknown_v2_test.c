@@ -2,8 +2,12 @@
  * this as Linux/Windows evidence. Actual descriptors are used and consumed by
  * the selected fault; production cannot know that, so quarantines generation. */
 #if !(defined(__APPLE__) || defined(__FreeBSD__))
-#error "requires an authorized macOS or FreeBSD native test slot"
-#endif
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: runtime_file_lock_owned_posix_unknown_v2_test requires an authorized macOS or FreeBSD native test slot");
+    return 77;
+}
+#else
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
@@ -38,3 +42,4 @@ int main(void) {
     assert(unlink(path) == 0 && rmdir(root) == 0);
     return 0;
 }
+#endif
