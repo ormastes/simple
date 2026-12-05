@@ -1,0 +1,356 @@
+# Chrome-matched DOM, selector, mutation, and rendering benchmark harness.
+# Fixture spec mirrors doc/03_plan/ui/web/dom_script_rendering_optimization_2026-12-04.md s7.
+use std.io_runtime.{time_now_unix_micros}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{html_tokenizer_new, html_tokenizer_tokenize}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build, html_tree_builder_flat_projection}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, DomNodeRoute, DomIdentityIndex, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_html}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_draw_ir}
+
+fn make_dashboard_html(cards: i64) -> text:
+    val sections = if cards / 20 > 1: cards / 20 else: 1
+    val per_sec = cards / sections
+    var parts: [text] = ["<!doctype html><html><head><meta charset=\"utf-8\"><title>Dash</title><style>"]
+    parts.push('body{margin:0;padding:8px;font-family:sans-serif;font-size:12px;background:#f5f6f8;color:#111}')
+    parts.push('.panel{display:block;margin:4px 0;padding:4px;background:#fff;border:1px solid #ddd}')
+    parts.push('.card{display:block;padding:2px 6px;margin:1px 0;border-bottom:1px solid #eee}')
+    parts.push('.card.hot{background:#fff8e1;border-left:3px solid #f59e0b}')
+    parts.push('.card.active{background:#e0f2fe;color:#0369a1}')
+    parts.push('.lbl{font-weight:bold;margin-right:8px}')
+    parts.push('.val{color:#059669}')
+    parts.push('.panel > .card.hot .val{color:#b45309}')
+    parts.push('.card[data-band="3"]{border-right:2px solid #6366f1}')
+    parts.push('.card[data-tier="t2"]{padding-left:10px}')
+    parts.push('.tail-marker{background:#fef2f2}')
+    parts.push('#card-0{font-size:13px}')
+    var r = 0
+    while r < 20:
+        parts.push('.unused-rule-' + r.to_text() + '{color:#123;margin:' + r.to_text() + 'px}')
+        r = r + 1
+    parts.push("</style></head><body><div id=\"root\">")
+    var idx: i64 = 0
+    var s: i64 = 0
+    while s < sections:
+        parts.push("<section id=\"sec-" + s.to_text() + "\" class=\"panel group\">")
+        var j: i64 = 0
+        while j < per_sec:
+            val hot = if (idx % 20) == 0: " hot" else: ""
+            val tail = if idx == cards - 1: " tail-marker" else: ""
+            val extra = if (idx % 10) == 1: " data-flag=\"1\"" else: ""
+            parts.push("<div id=\"card-" + idx.to_text() + "\" class=\"card row" + hot + tail + "\" data-idx=\"" + idx.to_text() + "\" data-band=\"" + (idx % 10).to_text() + "\" data-tier=\"t" + (idx % 4).to_text() + "\"" + extra + "><span id=\"lbl-" + idx.to_text() + "\" class=\"lbl\">Item " + idx.to_text() + "</span><span id=\"val-" + idx.to_text() + "\" class=\"val\">$" + (100 + (idx % 50)).to_text() + ".00</span></div>")
+            idx = idx + 1
+            j = j + 1
+        parts.push("</section>")
+        s = s + 1
+    parts.push("</div></body></html>")
+    parts.join("")
+
+fn build_prog_dom(cards: i64) -> BeDomNode:
+    var root = BeDomNode.element_with_id(1, "div")
+    var next_id: i64 = 2
+    var i: i64 = 0
+    while i < cards:
+        var d = BeDomNode.element_with_id(next_id, "div")
+        next_id = next_id + 1
+        d.set_attr("id", "p-" + i.to_text())
+        if (i % 20) == 0:
+            d.set_attr("class", "card row hot")
+        else:
+            d.set_attr("class", "card row")
+        d.set_attr("data-band", (i % 10).to_text())
+        var s1 = BeDomNode.element_with_id(next_id, "span")
+        next_id = next_id + 1
+        s1.set_attr("class", "lbl")
+        s1.add_child(BeDomNode.text_node(next_id, "Item " + i.to_text()))
+        next_id = next_id + 1
+        var s2 = BeDomNode.element_with_id(next_id, "span")
+        next_id = next_id + 1
+        s2.set_attr("class", "val")
+        s2.add_child(BeDomNode.text_node(next_id, "$100"))
+        next_id = next_id + 1
+        d.add_child(s1)
+        d.add_child(s2)
+        root.add_child(d)
+        i = i + 1
+    root
+
+fn print_stats(name: text, samples: [i64]):
+    var s = samples
+    s.sort()
+    val n = s.len()
+    val p50 = s[(n - 1) / 2]
+    val p95_idx = ((n - 1) * 95) / 100
+    val p95 = s[p95_idx]
+    val min_v = s[0]
+    var sum: i64 = 0
+    var i = 0
+    while i < n:
+        sum = sum + s[i]
+        i = i + 1
+    val mean = sum / n
+    print "SIMPLE|" + name + "|p50_us=" + p50.to_text() + "|p95_us=" + p95.to_text() + "|min_us=" + min_v.to_text() + "|mean_us=" + mean.to_text()
+
+fn main() -> i64:
+    val html1k = make_dashboard_html(200)
+    val html10k = make_dashboard_html(2000)
+
+    var s_p1k_tb: [i64] = []
+    var s_p1k_ph: [i64] = []
+    var s_p10k_tb: [i64] = []
+    var s_p10k_ph: [i64] = []
+    var i = 0
+    while i < 2 + 10:
+        val t0 = time_now_unix_micros()
+        val d = html_tree_builder_build(html1k)
+        val dt = time_now_unix_micros() - t0
+        if i >= 2:
+            s_p1k_tb.push(dt)
+        val t1 = time_now_unix_micros()
+        val h = parse_html(html1k)
+        val dt1 = time_now_unix_micros() - t1
+        if i >= 2:
+            s_p1k_ph.push(dt1)
+        i = i + 1
+    print_stats("parse_html_1k_tb", s_p1k_tb)
+    print_stats("parse_html_1k_hnode", s_p1k_ph)
+
+    i = 0
+    while i < 1 + 5:
+        val t0 = time_now_unix_micros()
+        val d = html_tree_builder_build(html10k)
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_p10k_tb.push(dt)
+        val t1 = time_now_unix_micros()
+        val h = parse_html(html10k)
+        val dt1 = time_now_unix_micros() - t1
+        if i >= 1:
+            s_p10k_ph.push(dt1)
+        i = i + 1
+    print_stats("parse_html_10k_tb", s_p10k_tb)
+    print_stats("parse_html_10k_hnode", s_p10k_ph)
+
+    var s_prog1k: [i64] = []
+    var s_prog10k: [i64] = []
+    i = 0
+    while i < 2 + 10:
+        val t0 = time_now_unix_micros()
+        val r = build_prog_dom(200)
+        val dt = time_now_unix_micros() - t0
+        if i >= 2:
+            s_prog1k.push(dt)
+        i = i + 1
+    print_stats("create_prog_1k", s_prog1k)
+
+    i = 0
+    while i < 1 + 5:
+        val t0 = time_now_unix_micros()
+        val r = build_prog_dom(2000)
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_prog10k.push(dt)
+        i = i + 1
+    print_stats("create_prog_10k", s_prog10k)
+
+    val doc10k = html_tree_builder_build(html10k)
+    val gen = DomDocumentGeneration.create(1).unwrap()
+    var s_idx10k: [i64] = []
+    i = 0
+    while i < 1 + 3:
+        val t0 = time_now_unix_micros()
+        val idx = dom_identity_index_build(doc10k, gen).unwrap()
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_idx10k.push(dt)
+        i = i + 1
+    print_stats("index_build_10k", s_idx10k)
+
+    var s_frag32: [i64] = []
+    var s_frag1024: [i64] = []
+    var frag_oracle = ""
+    i = 0
+    while i < 1 + 5:
+        var bridge = JsDomBridge.new(doc10k, dom_identity_index_build(doc10k, gen).unwrap())
+        val root_r = bridge.route_for_author_id("root").unwrap()
+        var host = BeDomNode.element_with_id(0, "div")
+        host.set_attr("id", "frag-host")
+        val _ah = bridge.append_child(root_r, host)
+        val host_r = bridge.route_for_author_id("frag-host").unwrap()
+        val t0 = time_now_unix_micros()
+        var frag = BeDomNode.element_with_id(0, "div")
+        var fi: i64 = 0
+        while fi < 32:
+            var d = BeDomNode.element_with_id(0, "div")
+            d.set_attr("id", "frag-" + fi.to_text())
+            d.set_attr("class", "card frag")
+            d.add_child(BeDomNode.text_node(0, "f" + fi.to_text()))
+            frag.add_child(d)
+            fi = fi + 1
+        val _ins = bridge.append_child(host_r, frag)
+        val last_r = bridge.find_by_id("frag-31").unwrap()
+        val last_n = bridge.node_for_route(last_r).unwrap()
+        val txt = be_dom_get_text_content(last_n)
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_frag32.push(dt)
+        i = i + 1
+    print_stats("fragment_attach_32", s_frag32)
+
+    i = 0
+    while i < 1 + 3:
+        var bridge = JsDomBridge.new(doc10k, dom_identity_index_build(doc10k, gen).unwrap())
+        val root_r = bridge.route_for_author_id("root").unwrap()
+        var host = BeDomNode.element_with_id(0, "div")
+        host.set_attr("id", "frag-host")
+        val _ah = bridge.append_child(root_r, host)
+        val host_r = bridge.route_for_author_id("frag-host").unwrap()
+        val t0 = time_now_unix_micros()
+        var frag = BeDomNode.element_with_id(0, "div")
+        var fi: i64 = 0
+        while fi < 1024:
+            var d = BeDomNode.element_with_id(0, "div")
+            d.set_attr("id", "frag-" + fi.to_text())
+            d.set_attr("class", "card frag")
+            d.add_child(BeDomNode.text_node(0, "f" + fi.to_text()))
+            frag.add_child(d)
+            fi = fi + 1
+        val _ins = bridge.append_child(host_r, frag)
+        val last_r = bridge.find_by_id("frag-1023").unwrap()
+        val last_n = bridge.node_for_route(last_r).unwrap()
+        val txt = be_dom_get_text_content(last_n)
+        val dt = time_now_unix_micros() - t0
+        if i == 0:
+            frag_oracle = txt
+        if i >= 1:
+            s_frag1024.push(dt)
+        i = i + 1
+    print_stats("fragment_attach_1024", s_frag1024)
+
+    var sel_bridge = JsDomBridge.new(doc10k, dom_identity_index_build(doc10k, gen).unwrap())
+    val r_root = sel_bridge.route_for_author_id("root").unwrap()
+    val r_sec50 = sel_bridge.route_for_author_id("sec-50").unwrap()
+    var dup_host = BeDomNode.element_with_id(0, "div")
+    dup_host.set_attr("id", "dup-host")
+    val first_sec_r = sel_bridge.route_for_author_id("sec-0").unwrap()
+    val _ih = sel_bridge.insert_before(r_root, dup_host, first_sec_r)
+    val r_duphost = sel_bridge.route_for_author_id("dup-host").unwrap()
+    var dup_back = BeDomNode.element_with_id(0, "div")
+    dup_back.set_attr("id", "dup-target")
+    dup_back.add_child(BeDomNode.text_node(0, "back"))
+    val _ib = sel_bridge.append_child(r_sec50, dup_back)
+    var s_sel: [i64] = []
+    var sel_oracle = ""
+    i = 0
+    while i < 1 + 5:
+        val t0 = time_now_unix_micros()
+        var dup_front = BeDomNode.element_with_id(0, "div")
+        dup_front.set_attr("id", "dup-target")
+        dup_front.add_child(BeDomNode.text_node(0, "front"))
+        val _a = sel_bridge.append_child(r_duphost, dup_front)
+        val fr_opt = sel_bridge.find_by_id("dup-target")
+        val first_hit = if val Some(fr) = fr_opt: be_dom_get_text_content(sel_bridge.node_for_route(fr).unwrap()) else: "NONE"
+        val fr_r = sel_bridge.find_by_id("dup-target").unwrap()
+        val _rm = sel_bridge.remove_child(r_duphost, fr_r)
+        val ar_opt = sel_bridge.find_by_id("dup-target")
+        val after_rem = if val Some(ar) = ar_opt: be_dom_get_text_content(sel_bridge.node_for_route(ar).unwrap()) else: "NONE"
+        var hits = 0
+        var q = 0
+        while q < 20:
+            if sel_bridge.find_by_id("card-" + ((q * 97) % 2000).to_text()).is_some():
+                hits = hits + 1
+            q = q + 1
+        val tail = sel_bridge.query_selector(".tail-marker")
+        val hots = sel_bridge.query_selector_all(".hot").len()
+        val bands = sel_bridge.query_selector_all("[data-band=\"3\"]").len()
+        val scoped = sel_bridge.query_selector_all("section.panel > div.card.hot").len()
+        val dt = time_now_unix_micros() - t0
+        if i == 0:
+            val tail_id = if val Some(tr) = tail: sel_bridge.author_id_for_route(tr) ?? "" else: ""
+            sel_oracle = first_hit + "|" + after_rem + "|" + hits.to_text() + "|" + tail_id + "|" + hots.to_text() + "|" + bands.to_text() + "|" + scoped.to_text()
+        if i >= 1:
+            s_sel.push(dt)
+        i = i + 1
+    print_stats("dup_id_and_selector", s_sel)
+
+    var mut_bridge = JsDomBridge.new(doc10k, dom_identity_index_build(doc10k, gen).unwrap())
+    var card_routes: [DomNodeRoute] = []
+    var val_routes: [DomNodeRoute] = []
+    var ci: i64 = 0
+    while ci < 2000:
+        card_routes.push(mut_bridge.route_for_author_id("card-" + ci.to_text()).unwrap())
+        val_routes.push(mut_bridge.route_for_author_id("val-" + ci.to_text()).unwrap())
+        ci = ci + 1
+
+    var s_mut1: [i64] = []
+    i = 0
+    while i < 1 + 10:
+        val t0 = time_now_unix_micros()
+        var sum_len = 0
+        var k: i64 = 0
+        while k < 20:
+            val cid = (k * 10 + (i % 10)) % 2000
+            val cr = card_routes[cid]
+            val vr = val_routes[cid]
+            val _t = mut_bridge.set_text_content(vr, "$" + (200 + i + k).to_text())
+            val _a = mut_bridge.set_attribute(cr, "data-v", i.to_text())
+            val _c = mut_bridge.toggle_class(cr, "active")
+            val _s = mut_bridge.set_style_prop(vr, "color", if (i % 2) == 0: "#dc2626" else: "#059669")
+            val vn = mut_bridge.node_for_route(vr).unwrap()
+            val cn = mut_bridge.node_for_route(cr).unwrap()
+            sum_len = sum_len + be_dom_get_text_content(vn).len() + cn.get_attr("data-v").len()
+            k = k + 1
+        val hot_count = mut_bridge.query_selector_all(".hot").len()
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_mut1.push(dt)
+        i = i + 1
+    print_stats("dash_1pct_script_only", s_mut1)
+
+    var s_mut10: [i64] = []
+    i = 0
+    while i < 1 + 5:
+        val t0 = time_now_unix_micros()
+        var sum_len = 0
+        var k: i64 = 0
+        while k < 200:
+            val cid = (k * 10 + (i % 10)) % 2000
+            val cr = card_routes[cid]
+            val vr = val_routes[cid]
+            val _t = mut_bridge.set_text_content(vr, "$" + (200 + i + k).to_text())
+            val _a = mut_bridge.set_attribute(cr, "data-v", i.to_text())
+            val _c = mut_bridge.toggle_class(cr, "active")
+            val _s = mut_bridge.set_style_prop(vr, "color", if (i % 2) == 0: "#dc2626" else: "#059669")
+            val vn = mut_bridge.node_for_route(vr).unwrap()
+            val cn = mut_bridge.node_for_route(cr).unwrap()
+            sum_len = sum_len + be_dom_get_text_content(vn).len() + cn.get_attr("data-v").len()
+            k = k + 1
+        val hot_count = mut_bridge.query_selector_all(".hot").len()
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_mut10.push(dt)
+        i = i + 1
+    print_stats("dash_10pct_script_only", s_mut10)
+
+    var s_dr1k: [i64] = []
+    i = 0
+    while i < 1 + 3:
+        val t0 = time_now_unix_micros()
+        val ir1k = simple_web_layout_render_html_draw_ir(html1k, 1280, 900)
+        val dt = time_now_unix_micros() - t0
+        if i >= 1:
+            s_dr1k.push(dt)
+        i = i + 1
+    print_stats("render_drawir_1k", s_dr1k)
+
+    val t_dr10 = time_now_unix_micros()
+    val ir10k = simple_web_layout_render_html_draw_ir(html10k, 1280, 900)
+    val dt_dr10 = time_now_unix_micros() - t_dr10
+    print "SIMPLE|render_drawir_10k_1rep|us=" + dt_dr10.to_text() + "|batches=" + ir10k.batches.len().to_text()
+
+    print "SIMPLE_ORACLE|frag=" + frag_oracle + "|sel=" + sel_oracle
+    0

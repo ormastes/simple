@@ -33,11 +33,19 @@ struct Memo:
 class Node:
     v: i64
 
+struct Inner:
+    v: i64
+
+struct Outer:
+    length: i64
+    inner: Inner
+
 struct Holder:
     items: [Memo]
 
 var KEEP: [Memo] = []
 var KEEP_ALL: [[Memo]] = []
+var KEEP_INNER: [Inner] = []
 
 fn make(n: i64) -> Memo:
     Memo(length: n)
@@ -191,9 +199,180 @@ fn keep_lit_pushed(n: i64) -> i64:
     val r = [Memo(length: n)]
     KEEP_ALL.push(r)
     n
+
+# ---- break / continue edges and `for` over the array ----------------------------------
+
+fn brk_edge(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = pairc(m)
+        if i > 3:
+            break
+        acc = acc + r[1].length
+        i = i + 1
+    acc
+
+fn cont_edge(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = pairc(m)
+        i = i + 1
+        if i < 3:
+            continue
+        acc = acc + r[0].length
+    acc
+
+fn brk_inner_loop_only(m: Memo, n: i64) -> i64:
+    val r = pairc(m)
+    var j = 0
+    while j < n:
+        j = j + 1
+        if j == 2:
+            break
+    r.len() + j
+
+fn brk_before_let(m: Memo, n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        if i > 5:
+            break
+        val r = pairc(m)
+        acc = acc + r.len()
+        i = i + 1
+    acc
+
+fn brk_array_outside_loop(m: Memo, n: i64) -> i64:
+    val r = pairc(m)
+    var i = 0
+    while i < n:
+        if i > 3:
+            break
+        i = i + 1
+    r.len() + i
+
+fn brk_lit_edge(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val r = [Memo(length: i), Memo(length: 2)]
+        if i > 3:
+            continue
+        acc = acc + r[0].length
+        i = i + 1
+    acc
+
+fn for_over_fresh(m: Memo) -> i64:
+    val r = pairc(m)
+    var s = 0
+    for e in r:
+        s = s + e.length
+    s
+
+fn for_with_break(m: Memo) -> i64:
+    val r = pairc(m)
+    var s = 0
+    for e in r:
+        if e.length > 100:
+            break
+        s = s + e.length
+    s
+
+fn for_with_return(m: Memo) -> i64:
+    val r = pairc(m)
+    var s = 0
+    for e in r:
+        if e.length > 1:
+            return 7
+        s = s + e.length
+    s
+
+fn keep_for_pushed(m: Memo) -> i64:
+    val r = pairc(m)
+    for e in r:
+        KEEP.push(e)
+    KEEP.len()
+
+fn keep_for_bound(m: Memo) -> i64:
+    val r = pairc(m)
+    var t = 0
+    for e in r:
+        val c = e
+        t = t + c.length
+    t
+
+fn keep_for_passed(m: Memo) -> i64:
+    val r = pairc(m)
+    var t = 0
+    for e in r:
+        t = t + make(e.length).length + pass_through(e).length
+    t
+
+fn keep_for_returned(m: Memo) -> Memo:
+    val r = pairc(m)
+    for e in r:
+        return e
+    m
+
+fn keep_for_captured(m: Memo) -> i64:
+    val r = pairc(m)
+    var t = 0
+    for e in r:
+        val f = \: e.length
+        t = t + f()
+    t
+
+fn pass_through(x: Memo) -> Memo:
+    x
+
+# ---- inner value-struct blocks of an element -------------------------------------------
+
+fn make_outer(n: i64) -> Outer:
+    Outer(length: n, inner: Inner(v: n))
+
+fn inner_lit(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1)), Outer(length: 2, inner: Inner(v: 3))]
+    r[0].inner.v + r[1].length
+
+fn inner_via_fresh_call(n: i64) -> i64:
+    val r = [make_outer(n), make_outer(n + 1)]
+    r[0].inner.v
+
+fn inner_for_scalar(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1)), Outer(length: 2, inner: Inner(v: 3))]
+    var s = 0
+    for e in r:
+        s = s + e.inner.v
+    s
+
+fn inner_one_element_lacks_it(n: i64, i: Inner) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1)), Outer(length: 2, inner: i)]
+    r[0].inner.v
+
+fn inner_place_element(o: Outer) -> i64:
+    val r = [o, o]
+    r[0].inner.v
+
+fn keep_inner_read_out(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1))]
+    val q = r[0].inner
+    q.v
+
+fn keep_inner_stored(n: i64) -> i64:
+    val r = [Outer(length: n, inner: Inner(v: 1))]
+    KEEP_INNER.push(r[0].inner)
+    n
 "#;
 
 fn counts_in(func_name: &str) -> (usize, usize) {
+    let (array_free, loops, _) = counts3_in(func_name);
+    (array_free, loops)
+}
+
+/// (`rt_array_free` calls, element-release loops, `rt_free` calls).
+fn counts3_in(func_name: &str) -> (usize, usize, usize) {
     let hir = parse_and_lower(SOURCE);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
     let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
@@ -211,7 +390,7 @@ fn counts_in(func_name: &str) -> (usize, usize) {
         .flat_map(|f| f.locals.iter())
         .filter(|l| l.name == "__array_release_index")
         .count();
-    (calls("rt_array_free"), loops)
+    (calls("rt_array_free"), loops, calls("rt_free"))
 }
 
 // ---- POSITIVE ------------------------------------------------------------------------
@@ -284,4 +463,68 @@ fn callee_bodies_free_nothing_for_the_array_they_return() {
         let (array_free, _) = counts_in(name);
         assert_eq!(array_free, 0, "{name}");
     }
+}
+
+// ---- break / continue edges and `for` over the array -----------------------------------
+
+#[test]
+fn fresh_array_is_freed_on_break_and_continue_edges() {
+    // break/continue leaving the array's own scope: edge + list end
+    assert_eq!(counts_in("brk_edge"), (2, 2));
+    assert_eq!(counts_in("cont_edge"), (2, 2));
+    assert_eq!(counts_in("brk_lit_edge"), (2, 2));
+}
+
+#[test]
+fn break_that_does_not_leave_the_arrays_scope_adds_no_release() {
+    // the break targets a loop nested inside, or outside, the array's scope
+    assert_eq!(counts_in("brk_inner_loop_only"), (1, 1));
+    assert_eq!(counts_in("brk_array_outside_loop"), (1, 1));
+    // the break precedes the `Let`: nothing to free on that edge
+    assert_eq!(counts_in("brk_before_let"), (1, 1));
+}
+
+#[test]
+fn for_over_fresh_array_frees_after_the_loop() {
+    assert_eq!(counts_in("for_over_fresh"), (1, 1));
+    // `break` of the `for` itself stays inside the array's scope
+    assert_eq!(counts_in("for_with_break"), (1, 1));
+    // `return` in the body: edge + fall-through
+    assert_eq!(counts_in("for_with_return"), (2, 2));
+}
+
+#[test]
+fn for_over_array_whose_loop_variable_escapes_keeps_the_array() {
+    for name in [
+        "keep_for_pushed",
+        "keep_for_bound",
+        "keep_for_passed",
+        "keep_for_returned",
+        "keep_for_captured",
+    ] {
+        assert_eq!(counts_in(name), (0, 0), "{name}");
+    }
+}
+
+// ---- inner value-struct blocks of an element -------------------------------------------
+
+#[test]
+fn inner_blocks_are_freed_when_every_element_owns_them() {
+    // outer block + one inner block per element (the loop frees both)
+    assert_eq!(counts3_in("inner_lit"), (1, 1, 2));
+    assert_eq!(counts3_in("inner_via_fresh_call"), (1, 1, 2));
+    assert_eq!(counts3_in("inner_for_scalar"), (1, 1, 2));
+}
+
+#[test]
+fn inner_blocks_stay_when_ownership_is_not_proven() {
+    // one element's inner is a parameter, a place element is a snapshot: outer only
+    assert_eq!(counts3_in("inner_one_element_lacks_it"), (1, 1, 1));
+    assert_eq!(counts3_in("inner_place_element"), (1, 1, 1));
+}
+
+#[test]
+fn inner_block_read_out_keeps_the_array() {
+    assert_eq!(counts3_in("keep_inner_read_out"), (0, 0, 0));
+    assert_eq!(counts3_in("keep_inner_stored"), (0, 0, 0));
 }

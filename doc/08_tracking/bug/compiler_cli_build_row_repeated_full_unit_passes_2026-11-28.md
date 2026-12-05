@@ -399,6 +399,54 @@ Spec: `test/01_unit/app/cli/shard_pool_live_probe_spec.spl` (fresh lookup ==
 cached lookup, probe fields, scope pairing) — red before (unresolved
 imports), green after (6/6).
 
+### Residual after the probe fix (2026-12-05, second pass)
+
+A second native harness (same Stage 2 `a044af0f5545`, harness sha
+`6c2f517a4548`) runs the post-fix slot-pool round body for 120 s against one
+live child: the scoped probe every 1 s, the estimate/window arithmetic, the
+`ready_*` reset, a 10 ms `process_wait`. With a child whose peak stays flat it
+grows 52 KB in 120 s (~0.4 KB/s): the round body and the scoped probe are
+clean. The remaining sites, each measured on its own (200,000 or 2,000 calls):
+
+| what (per call) | where | native bytes leaked |
+|---|---|---|
+| `native_build_peak_record_write_v1` (read old record, format path + value, atomic write) | every probe while the child's VmHWM keeps rising, any label except `hir-shard` | **19,449 B / write** |
+| `shard_pool_admitted_peer_count_v1` + `env_set("SIMPLE_NATIVE_FILE_WORKERS", "{n}")` | every ~10 ms round, `mir-shard` only | 170 B / round (116 B is the count array) |
+| `shard_commit_live_footprint_v1` (fresh `live_private`) | every probe | 116 B / probe |
+| est/window/cap arithmetic, `time_now_monotonic_ms`, `process_wait` (10 ms) | every round | 0 |
+
+A worker's VmHWM rises by some KiB on most probes while it grows, so the peak
+record was rewritten about once a second: ~19 KB/s on the `file-worker`
+coordinator. On a `mir-shard` pool the peer recount adds ~17 KB/s more.
+
+Fix (`run_ledger_shards`): the peak record write runs inside its own transient
+scope (only the bool crosses the end; not under `hir-shard`, same rule as the
+probe); the peer count is recomputed and the variable re-exported only when
+`dynamic_window`, the admit headroom or the estimate changes, and `env_set`
+runs only when the count changes; `live_private` is refilled in place from
+the new `shard_commit_live_per_worker_kib_v1` when its length matches.
+
+| harness loop, 120 s, child peak rising | before | after |
+|---|---|---|
+| `file-worker` shape | 18.1 KB/s (2,524 -> 4,696 KiB) | 0.3 KB/s (2,504 -> 2,540) |
+| `mir-shard` shape | 37.0 KB/s (2,608 -> 7,048 KiB) | 0.4 KB/s (2,568 -> 2,616) |
+
+The peak record file reads back the same value with and without the scope
+(1119 in both runs). Spec: `shard_commit_admission_spec.spl` gains two
+examples for `shard_commit_live_per_worker_kib_v1` — red before (2 of 17
+failed, missing function), green after (17/17); `shard_pool_live_probe_spec`
+6/6, `native_build_worker_launch_guard_spec` 3/3.
+
+Not attributed, stated rather than closed: of the ~64 KB/s the first pass left
+over, ~19 KB/s is the peak record write above, if the R9 file worker's VmHWM
+rose every second (run3 logged only `ps` RSS, so this is not proven). The
+rest, and the step term, are not reproduced by the harness. The step term
+still fits the runtime's immortal pointer registry
+(`rt_core_register_immortal_ptr`, `runtime_native.c`): every unscoped
+allocation is registered there and the table doubles with the leaked object
+count, so it should shrink with the linear term. Next check: a coordinator
+RSS trace on a real row with a compiler that carries both fixes.
+
 ### Watchdog over-count (measured, guard not changed)
 
 The row was killed by the process-tree RSS guard at `peak_kib=45326808`

@@ -61,6 +61,7 @@ struct _CoffImageLayout:
     section_indices: {text: i64}
     import_thunk_rva: i64
     common_layout: CoffCommonLayout
+    tls_alignment_code: i64
     next_rva: i64
 
 struct CoffPreparedLink:
@@ -257,19 +258,17 @@ fn _coff_gc_target_indexed(objects: [CoffObject], accepted: [[bool]],
                 section_index: section_index, rva: 0))
     if symbol.is_absolute() or (not symbol.is_defined() and symbol.value > 0):
         return Ok(CoffSymbolLocation(object_index: -1, section_index: -1, rva: 0))
-    var names: [text] = [symbol.name]
     val resolved = coff_symbol_resolution_name(objects[source_object], symbol)
     if resolved.is_err(): return Err(resolved.unwrap_err())
     val alternate = coff_resolve_alternate_name(resolved.unwrap(), aliases)
     if alternate.is_err(): return Err(alternate.unwrap_err())
-    if not names.contains(alternate.unwrap()): names = names.push(alternate.unwrap())
-    for name in names:
-        if ext_locs.has(name):
-            val locs = ext_locs[name]
-            if locs.len() > 1:
-                return Err("duplicate external COFF symbol '{name}'")
-            if locs.len() == 1:
-                return Ok(locs[0])
+    val name = if ext_locs.has(symbol.name): symbol.name else: alternate.unwrap()
+    if ext_locs.has(name):
+        val locs = ext_locs[name]
+        if locs.len() > 1:
+            return Err("duplicate external COFF symbol '{name}'")
+        if locs.len() == 1:
+            return Ok(locs[0])
     Ok(CoffSymbolLocation(object_index: -1, section_index: -1, rva: 0))
 
 fn _coff_section_gc_eligible(section: CoffSection) -> bool:
@@ -333,19 +332,13 @@ fn _coff_gc_accepted(objects: [CoffObject], accepted: [[bool]],
         if root == "": continue
         val alternate = coff_resolve_alternate_name(root, aliases)
         if alternate.is_err(): return Err(alternate.unwrap_err())
-        var names: [text] = [root]
-        if not names.contains(alternate.unwrap()):
-            names = names.push(alternate.unwrap())
-        var found_root = false
-        for name in names:
-            if found_root: continue
-            if ext_locs.has(name):
-                for loc in ext_locs[name]:
-                    if not live[loc.object_index][loc.section_index]:
-                        live[loc.object_index][loc.section_index] = true
-                        work_oi.push(loc.object_index)
-                        work_si.push(loc.section_index)
-                    found_root = true
+        val name = if ext_locs.has(root): root else: alternate.unwrap()
+        if ext_locs.has(name):
+            for loc in ext_locs[name]:
+                if not live[loc.object_index][loc.section_index]:
+                    live[loc.object_index][loc.section_index] = true
+                    work_oi.push(loc.object_index)
+                    work_si.push(loc.section_index)
 
     var cursor: i64 = 0
     while cursor < work_oi.len():
@@ -686,6 +679,7 @@ fn _coff_layout_sections(objects: [CoffObject],
         group_names[gb] = current
         ga = ga + 1
 
+    var tls_alignment_code: i64 = 0
     var next_rva = section_alignment
     var section_bases: {text: i64} = {}
     var section_indices: {text: i64} = {}
@@ -773,8 +767,20 @@ fn _coff_layout_sections(objects: [CoffObject],
                     continue
                 val alignment = _coff_section_alignment(section)
                 if alignment.is_err(): return Err(alignment.unwrap_err())
-                group_offset = pe_align_up(
-                    next_rva + group_offset, alignment.unwrap()) - next_rva
+
+                if group == ".tls":
+                    # COFF defaults to 16-byte alignment without an alignment flag.
+                    # The legacy TYPE_NO_PAD flag requests one-byte alignment.
+                    var code = (section.characteristics >> 20) & 15
+                    if (section.characteristics & 8) != 0: code = 1
+                    elif code == 0: code = 5
+                    # The loader copies the section into an aligned TLS block.
+                    # Member offsets must therefore be relative to the template.
+                    group_offset = pe_align_up(group_offset, 1 << (code - 1))
+                    if code > tls_alignment_code: tls_alignment_code = code
+                else:
+                    group_offset = pe_align_up(
+                        next_rva + group_offset, alignment.unwrap()) - next_rva
                 val section_rva = next_rva + group_offset
                 result[oi][si] = section_rva
                 if group_base_rva == 0 or section_rva < group_base_rva:
@@ -821,6 +827,7 @@ fn _coff_layout_sections(objects: [CoffObject],
     if import_thunk_rva == 0: import_thunk_rva = next_rva
     Ok(_CoffImageLayout(imports: imports, rvas: result, section_bases: section_bases,
         section_indices: section_indices, import_thunk_rva: import_thunk_rva,
+        tls_alignment_code: tls_alignment_code,
         common_layout: CoffCommonLayout(virtual_address: common_base_rva,
             size: common_size, symbol_rvas: common_symbols),
         next_rva: next_rva))
@@ -922,6 +929,10 @@ fn coff_attach_amd64_tls_directory(sections: [PeImageSection],
 fn coff_attach_tls_directory_sized(sections: [PeImageSection],
         directory_rva: i64, directory_size: i64) -> Result<[PeImageSection], text>:
     """Attach a file-backed TLS directory (40 bytes PE32+, 24 bytes PE32)."""
+    _coff_attach_tls_directory(sections, directory_rva, directory_size, 0)
+
+fn _coff_attach_tls_directory(sections: [PeImageSection], directory_rva: i64,
+        directory_size: i64, alignment_code: i64) -> Result<[PeImageSection], text>:
     var result = sections
     var found = false
     var index: i64 = 0
@@ -931,6 +942,11 @@ fn coff_attach_tls_directory_sized(sections: [PeImageSection],
         if offset >= 0 and offset + directory_size <= section.data.len():
             if found: return Err("COFF TLS directory overlaps multiple output sections")
             var updated = section
+            if alignment_code > 0:
+                # Characteristics occupies the last DWORD in both PE32 and PE32+.
+                val index_in_data = offset + directory_size - 2
+                updated.data[index_in_data] = ((updated.data[index_in_data] as i64 & 0x0f) |
+                    (alignment_code << 4)) as u8
             updated.tls_directory_offset = offset
             updated.tls_directory_size = directory_size
             result[index] = updated
@@ -2061,14 +2077,21 @@ fn _coff_machine_name(machine: i64) -> text:
     else: "AMD64"
 
 fn _coff_synthetic_absolutes(objects: [CoffObject], machine: i64) -> CoffObject:
-    """Absolute zero symbols lld-link always defines so the MSVC CRT load-config
-    and enclave tables link without /guard:cf (Driver.cpp addAbsolute rows)."""
+    """Absolute symbols used by MSVC load-config and enclave tables without /guard:cf."""
     var defined_names: {text: bool} = {}
+    var guard_flags: i64 = 0
     for object in objects:
+        var feature_bits: i64 = 0
         for symbol in object.symbols:
+            if symbol.name == "@feat.00" and symbol.is_absolute():
+                feature_bits = symbol.value
             if symbol.name != "" and symbol.is_external() and
                     (symbol.is_defined() or symbol.is_absolute()):
                 defined_names[symbol.name] = true
+        # The last absolute @feat.00 describes this selected object. MSVC's
+        # GuardCF feature bit contributes IMAGE_GUARD_CF_INSTRUMENTED even
+        # when the link does not build CFG function tables.
+        if (feature_bits & 0x800) != 0: guard_flags = 0x100
     var symbols: [CoffSymbol] = []
     var table_index: i64 = 0
     for base_name in ["__guard_fids_count", "__guard_fids_table", "__guard_flags",
@@ -2077,7 +2100,8 @@ fn _coff_synthetic_absolutes(objects: [CoffObject], machine: i64) -> CoffObject:
             "__guard_eh_cont_table"]:
         val name = _coff_decorate(machine, base_name)
         if defined_names.has(name): continue
-        symbols = symbols.push(CoffSymbol(name: name, value: 0, section_number: -1,
+        val value = if base_name == "__guard_flags": guard_flags else: 0
+        symbols = symbols.push(CoffSymbol(name: name, value: value, section_number: -1,
             symbol_type: 0, storage_class: COFF_STORAGE_CLASS_EXTERNAL,
             auxiliary_count: 0, table_index: table_index, weak_default_index: -1,
             weak_characteristics: 0))
@@ -2482,9 +2506,10 @@ fn _coff_link_retained(request: CoffLinkRequest,
     val tls_name = _coff_decorate(machine, "_tls_used")
     val tls_directory = _coff_global_symbol_rva_indexed(sym_index, tls_name)
     if tls_directory.is_ok():
-        val attached = coff_attach_tls_directory_sized(
+        val attached = _coff_attach_tls_directory(
             output_sections, tls_directory.unwrap(),
-            if machine == COFF_MACHINE_I386: 24 else: 40)
+            if machine == COFF_MACHINE_I386: 24 else: 40,
+            if has_tls_data: layout.tls_alignment_code else: 0)
         if attached.is_err(): return Err(attached.unwrap_err())
         output_sections = attached.unwrap()
     elif has_tls_data:

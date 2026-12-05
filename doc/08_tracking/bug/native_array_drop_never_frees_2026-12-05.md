@@ -123,14 +123,59 @@ only), `driver/tests/jit_error_paths_parity.rs`
 intentionally: `returned_struct_free.rs` `result_in_array` 0 -> 1 (`[r]` holds a
 snapshot of `r`; its death frees that copy, `r` itself is still not freed).
 
+## Edges follow-up (2026-12-05, `work/fresh-array-edges-20261205`)
+
+- **`break` / `continue`**: a fresh array local is also released on every
+  `break` / `continue` after its `Let` that leaves the list holding the `Let`
+  (nested through `if` arms, never through a loop nested in that list: such a
+  jump targets the inner loop and the array stays live). Planned in
+  `exit_releases` (`collect_loop_exits`); lowering already ran
+  `emit_exit_struct_releases` on those edges. A jump before the `Let`, or one
+  that only leaves a loop nested inside the array's scope, adds nothing.
+- **`for e in r`** over the local: the iterable mention is exempt when the loop
+  variable only reads scalars (`e.f`), never bare, bound, passed, returned,
+  stored or captured (`array_read_exempt`). The array is freed at list end,
+  after the loop; `return` inside the body is an exit edge as before.
+- **Inner value-struct blocks of an element** (`Outer` with an `Inner` field):
+  for an array LITERAL whose elements are all struct literals or fresh-struct
+  calls, the inner blocks every element lists (intersection of
+  `literal_inner_fields` / `fresh_inner_fields`) are freed under the outer block
+  (`array_inner`, `emit_guarded_struct_free_with_inner`). A place element
+  (snapshot) or an element without the field empties the intersection. Safe
+  because every other mention is `len()` / a scalar read, so no inner block
+  is read out.
+
+Evidence (shim = `LD_PRELOAD` live-set malloc counter, `native-build`, seed
+binaries `8463d20bb9d67920` before, `4c82fe3a191895f4` after, 0 unknown frees
+throughout):
+
+| probe (100,000 iterations) | live before | live after |
+|---|---|---|
+| continue/break + `for` over a fresh `[Memo]` | 400,134 | 11 |
+| `[Outer(.. Inner(..)), make_outer(i)]` + `for` | 600,133 | 10 |
+| negative mix (field push in `for`, early return in `for`, continue/break) | 110,099 | 30,059 (the pushed elements) |
+
+All three print the same result before/after, also under
+`MALLOC_CHECK_=3 MALLOC_PERTURB_=165`. 2,000,000 iterations of the first
+probe, alternating run order, 3 rounds: before 1.36-1.76 s / 477 MB RSS, after
+0.46-0.70 s / 1.1-1.3 MB.
+
+Tests: `compiler/tests/fresh_array_local_release.rs` (red first: 2 of 11 failed
+on the base lowering for edges/`for`; the inner-block test failed 1 of 14 with
+the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
+`driver/tests/jit_error_paths_parity.rs` `fresh_*` (2).
+
 ## Remaining
 
 - An array built by `push` / index set (`var r = [x]; r.push(x); r`), returned
   from a field, or returned through a local is not fresh; its elements may
   alias. Needs a proof that every construction path copies.
-- Inner value-struct blocks of an element; `Option`/`Result` wrapping a fresh
-  array; arrays of text or floats.
-- `break` / `continue` edges and a `for` over the array.
+- `Option`/`Result` wrapping a fresh array; arrays of text or floats.
+- Inner blocks of elements of a fresh-array CALL result (the callee summary
+  `compute_fresh_array_returns` lists no inner fields yet) and of place
+  elements.
+- A `break` / `continue` inside a block EXPRESSION in the array's scope (not a
+  statement-list `if`) still leaks rather than frees.
 - **Pure-Simple twin: MIR-level port landed 2026-12-05, Stage 2 not run.** `compute_fresh_array_returns_v1`,
   `scan_array_release_let_v1`, `maybe_register_array_let_v1`, `emit_fresh_array_release_v1` and
   `maybe_free_discarded_array_call_v1` in `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`
@@ -139,4 +184,5 @@ snapshot of `r`; its death frees that copy, `r` itself is still not freed).
   the seed: a callee's elements are admitted only as struct literals, fresh-struct calls or a parameter that
   keeps its entry copy (field / global / index place elements are not), and an Index place element is not
   snapshotted at all (`maybe_copy_struct_value` declines a decoded `i64` element). Spec:
-  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`.
+  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`. The twin does not yet cover the
+  `break` / `continue` and `for` edges or inner element blocks (#14325 seed only).

@@ -1,12 +1,14 @@
 # Linker-synthesized symbols.
 #
-# lld-link defines __ImageBase (RVA 0) and absolute-zero CFG/enclave table
-# symbols (__guard_fids_table, __guard_flags, __enclave_config, ...) for every
+# lld-link defines __ImageBase (RVA 0) and CFG instrumentation flags and zero table
+# symbols (__guard_fids_table, __enclave_config, ...) for every
 # image; MSVC CRT objects in msvcrt.lib reference them. The internal engine
 # failed the hosted hello world with "unresolved external COFF symbol
 # '__ImageBase'" and then "'__guard_fids_table'".
 
 use std.spec.*
+use std.spec.step
+use compiler.backend.linker.pe_inspect.{pe_inspect}
 use compiler.backend.linker.coff.coff_link.{CoffLinkRequest, coff_link_amd64}
 
 fn _cl_u16(bytes: [u8], value: i64) -> [u8]:
@@ -27,28 +29,35 @@ fn _cl_name(bytes: [u8], value: text) -> [u8]:
         i = i + 1
     result
 
-fn _ib_object(name: text) -> [u8]:
-    # `_start` (RET) plus an undefined reference to a long `name` stored in
-    # the string table at offset 4.
+fn _ib_object(name: text, features: [i64] = []) -> [u8]:
+    # _start returns the absolute symbol through MOV RAX, imm64; RET.
+    # Its ADDR64 relocation names the second symbol-table entry.
     var bytes: [u8] = []
     bytes = _cl_u16(bytes, 0x8664)
     bytes = _cl_u16(bytes, 1)
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, 61)
-    bytes = _cl_u32(bytes, 2)
+    bytes = _cl_u32(bytes, 81)  # 60 header bytes, 11 code bytes, 10 relocation bytes
+    bytes = _cl_u32(bytes, 2 + features.len())
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_name(bytes, ".text")
     bytes = _cl_u32(bytes, 0)
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, 1)
+    bytes = _cl_u32(bytes, 11)
     bytes = _cl_u32(bytes, 60)
+    bytes = _cl_u32(bytes, 71)  # pointer to relocations
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u16(bytes, 0)
+    bytes = _cl_u16(bytes, 1)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u32(bytes, 0x60000020)
+    bytes = bytes.push(0x48)
+    bytes = bytes.push(0xb8)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u32(bytes, 0)
     bytes = bytes.push(0xc3)
+    bytes = _cl_u32(bytes, 2)
+    bytes = _cl_u32(bytes, 1)
+    bytes = _cl_u16(bytes, 1)  # IMAGE_REL_AMD64_ADDR64
     bytes = _cl_name(bytes, "_start")
     bytes = _cl_u32(bytes, 0)
     bytes = _cl_u16(bytes, 1)
@@ -62,6 +71,13 @@ fn _ib_object(name: text) -> [u8]:
     bytes = _cl_u16(bytes, 0)
     bytes = bytes.push(2)
     bytes = bytes.push(0)
+    for bits in features:
+        bytes = _cl_name(bytes, "@feat.00")
+        bytes = _cl_u32(bytes, bits)
+        bytes = _cl_u16(bytes, 0xffff)  # IMAGE_SYM_ABSOLUTE
+        bytes = _cl_u16(bytes, 0)
+        bytes = bytes.push(3)
+        bytes = bytes.push(0)
     bytes = _cl_u32(bytes, 4 + name.len() + 1)
     var i: i64 = 0
     while i < name.len():
@@ -81,3 +97,17 @@ describe "COFF synthesized symbols":
             objects: [_ib_object("__guard_fids_table")], archives: [], entry: "_start"))
         if linked.is_err(): print("link error: {linked.unwrap_err()}")
         expect(linked.is_ok()).to_equal(true)
+
+    it "relocates guard flags from the last feature marker in each selected object":
+        step("Link an ADDR64 reference with absent, unrelated, and instrumented feature bits")
+        val markers: [[i64]] = [[], [0x4000], [0x800], [0x800, 0], [0, 0x800]]
+        val expected = [0, 0, 0x100, 0, 0x100]
+        for i in 0..markers.len():
+            val linked = coff_link_amd64(CoffLinkRequest(
+                objects: [_ib_object("__guard_flags", markers[i])], archives: [], entry: "_start")).unwrap()
+            val image = pe_inspect(linked).unwrap()
+            val operand = image.sections[0].raw_pointer + 2
+            expect(linked[operand] as i64).to_equal(0)
+            expect((linked[operand + 1] as i64) << 8).to_equal(expected[i])
+            for k in 2..8:
+                expect(linked[operand + k] as i64).to_equal(0)

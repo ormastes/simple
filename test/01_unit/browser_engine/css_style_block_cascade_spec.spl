@@ -1,0 +1,306 @@
+"""
+## Purpose and audience
+Purpose: Pin the CSS cascade of the style-block path
+(`style_block.process_style_blocks`) to Chrome. Owner decision 2026-12-04:
+CSS follows Chrome, Selectors Level 4 and CSS Cascade.
+Audience: browser-engine CSS maintainers.
+
+The expected values come from Selectors Level 4 section 17 (specificity),
+section 16 (combinators), and the CSS Cascade origin/importance and
+source-order rules. They were derived, not measured in a browser. The
+renderer path (`simple_web_html_layout_renderer`) already agrees; this spec
+holds the style-block path to the same rules.
+
+Every case reads `background-color`, which does not inherit, so a value can
+only come from a rule that matched the element itself. A bare
+`*\{background-color:base}` gives every element a (0,0,0) baseline.
+
+Three gaps are pinned:
+1. Cascade order. A declaration wins by importance, then specificity
+   (a,b,c), then source order. `*` adds nothing. `:is()`, `:not()` and
+   `:has()` weigh as their most specific argument; `:where()` weighs 0.
+   `!important` beats any normal declaration, and the stored value has the
+   marker removed.
+2. Combinators. A descendant (` `), child (`>`), next-sibling (`+`) and
+   subsequent-sibling (`~`) combinator must check the element's real
+   ancestors and preceding siblings.
+3. Rule-index buckets. A compound whose functional pseudo-class argument
+   contains `.` or `#` (`*:not(.x)`, `div:not(.x)`) must be bucketed by its
+   own top-level simple selectors, never by text inside the parentheses, or
+   the rule is silently dropped.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-CSS-STYLE-BLOCK-CASCADE-001 — the style-block path resolves the cascade by importance, specificity and source order, matches combinators against real ancestors and siblings, and indexes rules by top-level simple selectors only, as in Chrome.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style_block.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style_block_resolve.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.style_block.{
+    process_style_blocks, selector_bucket_discriminant,
+    apply_css_rules_to_tree_with_w0_stats, apply_css_rules_to_tree_linear,
+    build_selector_rule_index, selector_index_candidates, CssRule, CssDecl}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_css_rules}
+use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{sb_selector_specificity}
+use std.gc_async_mut.gpu.browser_engine.style_invalidation.{
+    new_invalidation_state, apply_css_rules_to_tree_invalidated, invalidation_reset_counter}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_id, be_dom_get_children}
+
+fn find_by_id(node: BeDomNode, wanted: text) -> BeDomNode?:
+    if be_dom_get_id(node) == wanted:
+        return node
+    for kid in be_dom_get_children(node):
+        if val found = find_by_id(kid, wanted):
+            return found
+    None
+
+fn bg_in(css: text, body: text, id: text) -> text:
+    val page = "<!doctype html><html><head><style>*\{background-color:base}\n" + css + "</style></head><body>" + body + "</body></html>"
+    val root = process_style_blocks(html_tree_builder_build(page), page)
+    if val node = find_by_id(root, id):
+        return node.style.background_color
+    "<missing>"
+
+fn bg_of(root: BeDomNode, id: text) -> text:
+    if val node = find_by_id(root, id):
+        return node.style.background_color
+    "<missing>"
+
+fn rule_text(selector: text, bg: text) -> text:
+    selector + "\{background-color:" + bg + "}\n"
+
+describe "style-block cascade: specificity, then source order":
+    it "AC-1: a type selector beats a later bare * (0,0,1 over 0,0,0)":
+        expect(bg_in("section\{background-color:red}\n*\{background-color:blue}\n", "<section id='s'>s</section>", "s")).to_equal("red")
+
+    it "AC-2: a class beats a later type selector, an id beats a later class":
+        expect(bg_in(".f\{background-color:green}\ndiv\{background-color:gray}\n", "<div id='f' class='f'>f</div>", "f")).to_equal("green")
+        expect(bg_in("#i\{background-color:navy}\n.c\{background-color:teal}\n", "<div id='i' class='c'>i</div>", "i")).to_equal("navy")
+
+    it "AC-3: equal specificity falls back to source order":
+        expect(bg_in(".a\{background-color:one}\n.b\{background-color:two}\n", "<div id='e' class='b a'>e</div>", "e")).to_equal("two")
+
+    it "AC-4: :where() weighs 0, so a later or earlier type selector wins":
+        expect(bg_in("div\{background-color:y}\n:where(.w)\{background-color:x}\n", "<div id='w' class='w'>w</div>", "w")).to_equal("y")
+        expect(bg_in(":where(.w)\{background-color:x}\ndiv\{background-color:y}\n", "<div id='w' class='w'>w</div>", "w")).to_equal("y")
+
+    it "AC-5: :is() and :not() weigh as their most specific argument":
+        expect(bg_in(":is(#k, .z)\{background-color:p}\ndiv.z\{background-color:q}\n", "<div id='k' class='z'>k</div>", "k")).to_equal("p")
+        expect(bg_in(":not(#zz)\{background-color:m}\ndiv.c2\{background-color:n}\n", "<div id='n2' class='c2'>n</div>", "n2")).to_equal("m")
+
+    it "AC-6: :has() weighs as its argument":
+        expect(bg_in(":has(.kid)\{background-color:h}\ndiv\{background-color:d}\n", "<div id='h'><span class='kid'>k</span></div>", "h")).to_equal("h")
+
+    it "AC-7: !important beats a more specific later normal declaration, marker stripped":
+        expect(bg_in(".imp\{background-color:red !important}\n#imp\{background-color:blue}\n", "<div id='imp' class='imp'>i</div>", "imp")).to_equal("red")
+
+    it "AC-8: specificity scores follow Selectors 4 section 17":
+        expect(sb_selector_specificity("*")).to_equal(0)
+        expect(sb_selector_specificity("div")).to_equal(1)
+        expect(sb_selector_specificity("*.c")).to_equal(1000)
+        expect(sb_selector_specificity("#a .b > p + q ~ [x]")).to_equal(1002002)
+        expect(sb_selector_specificity(":where(#a, .b)")).to_equal(0)
+        expect(sb_selector_specificity("p:not(#a, .b)")).to_equal(1000001)
+        expect(sb_selector_specificity(":is(.a, div)")).to_equal(1000)
+        expect(sb_selector_specificity("li:first-child::before")).to_equal(1002)
+
+describe "style-block combinators check real ancestors and siblings":
+    it "AC-9: a descendant selector does not match outside the ancestor":
+        val body = "<div class='u'><div id='in'>i</div></div><div id='out'>o</div>"
+        expect(bg_in(".u *\{background-color:u}\n", body, "in")).to_equal("u")
+        expect(bg_in(".u *\{background-color:u}\n", body, "out")).to_equal("base")
+
+    it "AC-10: a type descendant selector needs that type as an ancestor":
+        val body = "<article><p id='ap'>a</p></article><section><p id='sp'>s</p></section>"
+        expect(bg_in("article p\{background-color:ap}\n", body, "ap")).to_equal("ap")
+        expect(bg_in("article p\{background-color:ap}\n", body, "sp")).to_equal("base")
+
+    it "AC-11: a descendant step may skip any number of ancestors":
+        val body = "<main class='m'><div><div><span id='deep'>d</span></div></div></main>"
+        expect(bg_in(".m span\{background-color:deep}\n", body, "deep")).to_equal("deep")
+
+    it "AC-12: chained child and descendant combinators":
+        val body = "<div class='p'><div class='q'><span id='cs'>c</span></div></div><div class='q'><span id='nq'>n</span></div>"
+        expect(bg_in(".p > .q span\{background-color:cq}\n", body, "cs")).to_equal("cq")
+        expect(bg_in(".p > .q span\{background-color:cq}\n", body, "nq")).to_equal("base")
+
+    it "AC-13: the next-sibling combinator checks the preceding element sibling":
+        val body = "<div><h1>t</h1><p id='after'>a</p><p id='later'>l</p></div>"
+        expect(bg_in("h1 + p\{background-color:adj}\n", body, "after")).to_equal("adj")
+        expect(bg_in("h1 + p\{background-color:adj}\n", body, "later")).to_equal("base")
+        expect(bg_in("h1+p\{background-color:tight}\n", body, "after")).to_equal("tight")
+
+    it "AC-14: the subsequent-sibling combinator checks any preceding sibling":
+        val body = "<div><p id='first'>f</p><h2>t</h2><p id='second'>s</p><p id='third'>x</p></div>"
+        expect(bg_in("h2 ~ p\{background-color:sib}\n", body, "second")).to_equal("sib")
+        expect(bg_in("h2 ~ p\{background-color:sib}\n", body, "third")).to_equal("sib")
+        expect(bg_in("h2 ~ p\{background-color:sib}\n", body, "first")).to_equal("base")
+
+describe "style-block rule index: bucket key from top-level simple selectors":
+    it "AC-15: a functional pseudo argument never supplies the bucket key":
+        expect(selector_bucket_discriminant("*:not(.x)")[0]).to_equal("universal")
+        expect(selector_bucket_discriminant("div:not(.x)")[0]).to_equal("tag")
+        expect(selector_bucket_discriminant("div:not(.x)")[1]).to_equal("div")
+        expect(selector_bucket_discriminant("div:not(#x)")[1]).to_equal("div")
+        expect(selector_bucket_discriminant(".a:is(.b)")[1]).to_equal("a")
+        expect(selector_bucket_discriminant("h1+p")[1]).to_equal("p")
+
+    it "AC-16: *:not(.x) and div:not(.x) apply instead of being dropped":
+        val body = "<div id='nx'>n</div><div id='hx' class='x'>h</div>"
+        expect(bg_in("*:not(.x)\{background-color:nx}\n", body, "nx")).to_equal("nx")
+        expect(bg_in("*:not(.x)\{background-color:nx}\n", body, "hx")).to_equal("base")
+        expect(bg_in("div:not(.x)\{background-color:dn}\n", body, "nx")).to_equal("dn")
+        expect(bg_in("div:not(.x)\{background-color:dn}\n", body, "hx")).to_equal("base")
+
+    it "AC-17: a class or id compound with a functional pseudo matches by its own parts":
+        val body = "<div id='cb' class='a'>c</div><div id='cc' class='a b'>d</div>"
+        expect(bg_in(".a:not(.b)\{background-color:ab}\n", body, "cb")).to_equal("ab")
+        expect(bg_in(".a:not(.b)\{background-color:ab}\n", body, "cc")).to_equal("base")
+        expect(bg_in("#cb:not(.b)\{background-color:ib}\n", body, "cb")).to_equal("ib")
+        expect(bg_in("div:not(:is(.b, #zz))\{background-color:nest}\n", body, "cb")).to_equal("nest")
+        expect(bg_in("div:not(:is(.b, #zz))\{background-color:nest}\n", body, "cc")).to_equal("base")
+
+    it "AC-18: the indexed path and the linear reference path cascade identically":
+        val css = rule_text("*", "base") + rule_text("*:not(.x)", "nx") + rule_text("div:not(.x)", "dn") + rule_text(".u *", "u") + rule_text("h1 + p", "adj") + rule_text("section", "sec")
+        val page = "<!doctype html><html><head></head><body><div id='nx'>n</div><div id='hx' class='x'>h</div><div class='u'><section id='su'>s</section></div><h1>t</h1><p id='pa'>p</p></body></html>"
+        val rules = parse_css_rules(css)
+        var stats: Dict<text, i64> = {}
+        val indexed = apply_css_rules_to_tree_with_w0_stats(html_tree_builder_build(page), rules, stats)
+        val linear = apply_css_rules_to_tree_linear(html_tree_builder_build(page), rules)
+        for id in ["nx", "hx", "su", "pa"]:
+            expect(bg_of(indexed, id)).to_equal(bg_of(linear, id))
+        expect(bg_of(indexed, "nx")).to_equal("dn")
+        expect(bg_of(indexed, "su")).to_equal("u")
+        expect(bg_of(indexed, "pa")).to_equal("nx")
+
+describe "style-block cascade: dependent values and invalid selectors":
+    it "AC-19: an em length resolves against the winning font-size, whatever the rule order":
+        val page = "<!doctype html><html><head><style>.t\{font-size:20px}\ndiv\{width:2em}\n</style></head><body><div id='t' class='t'>t</div></body></html>"
+        val root = process_style_blocks(html_tree_builder_build(page), page)
+        var width = -1.0
+        if val node = find_by_id(root, "t"):
+            width = node.style.width
+        expect(width).to_equal(40.0)
+
+    it "AC-20: a selector with a dangling combinator is invalid and matches nothing":
+        val body = "<div id='dg'>d</div>"
+        expect(bg_in(rule_text("div >", "bad"), body, "dg")).to_equal("base")
+        expect(bg_in(rule_text("> div", "bad"), body, "dg")).to_equal("base")
+
+    it "AC-21: !important against !important falls back to specificity, then source order":
+        expect(bg_in(rule_text("#ii", "hi !important") + rule_text(".ii", "lo !important"), "<div id='ii' class='ii'>i</div>", "ii")).to_equal("hi")
+        expect(bg_in(rule_text(".p1", "one !important") + rule_text(".p2", "two !important"), "<div id='pp' class='p2 p1'>p</div>", "pp")).to_equal("two")
+
+    it "AC-22: a ~ b + c chains a subsequent-sibling and a next-sibling step":
+        val body = "<div><h1>a</h1><span>s</span><h2>b</h2><p id='y'>y</p><p id='n'>n</p></div><div><h2>b</h2><p id='z'>z</p></div>"
+        val css = rule_text("h1 ~ h2 + p", "chain")
+        expect(bg_in(css, body, "y")).to_equal("chain")
+        expect(bg_in(css, body, "n")).to_equal("base")
+        expect(bg_in(css, body, "z")).to_equal("base")
+
+    it "AC-23: each member of a selector list cascades with its own specificity":
+        val body = "<div id='cl' class='c'>a</div><div id='cx' class='c'>b</div>"
+        val css = rule_text("#cl, div", "list") + rule_text(".c", "cls")
+        expect(bg_in(css, body, "cl")).to_equal("list")
+        expect(bg_in(css, body, "cx")).to_equal("cls")
+
+    it "AC-24: inline style beats every normal rule and loses only to !important":
+        val body = "<div id='in1' class='k' style='background-color:inl'>a</div><div id='in2' style='background-color:inl2 !important'>b</div>"
+        expect(bg_in(rule_text("#in1.k", "sheet"), body, "in1")).to_equal("inl")
+        expect(bg_in(rule_text("div", "imp !important"), body, "in1")).to_equal("imp")
+        expect(bg_in(rule_text("#in2", "imp2 !important"), body, "in2")).to_equal("inl2")
+
+    it "AC-24b: inline style applies on a page with no <style> block":
+        val page = "<!doctype html><html><head></head><body><div id='ns' style='background-color:inl'>a</div><div id='nn'>b</div></body></html>"
+        val root = process_style_blocks(html_tree_builder_build(page), page)
+        expect(bg_of(root, "ns")).to_equal("inl")
+        expect(bg_of(root, "nn")).to_equal("")
+        # The attribute name is case-insensitive and `=` may have spaces.
+        val upper = "<!doctype html><html><head></head><body><div id='nu' STYLE='background-color:up'>a</div></body></html>"
+        expect(bg_of(process_style_blocks(html_tree_builder_build(upper), upper), "nu")).to_equal("up")
+        val spaced = "<!doctype html><html><head></head><body><div id='nq' style = 'background-color:sp'>a</div></body></html>"
+        expect(bg_of(process_style_blocks(html_tree_builder_build(spaced), spaced), "nq")).to_equal("sp")
+
+    it "AC-25: two combinators in a row make the selector invalid":
+        val body = "<div><p id='gp'>p</p></div>"
+        expect(bg_in(rule_text("div > > p", "bad"), body, "gp")).to_equal("base")
+        expect(bg_in(rule_text("div >> p", "bad"), body, "gp")).to_equal("base")
+
+    it "AC-26: CSS2 single-colon pseudo-elements weigh as type selectors":
+        expect(sb_selector_specificity("p:before")).to_equal(2)
+        expect(sb_selector_specificity("p:after")).to_equal(2)
+        expect(sb_selector_specificity("p:first-line")).to_equal(2)
+        expect(sb_selector_specificity("p:first-letter")).to_equal(2)
+
+describe "style-block incremental restyle agrees with the full restyle":
+    it "AC-27: style_invalidation resolves combinators, specificity, !important and inline style the same way":
+        val css = rule_text("*", "base") + rule_text(".f", "green") + rule_text("div", "gray") + rule_text(".u *", "u") + rule_text("h1 + p", "adj") + rule_text(".m", "imp !important") + rule_text("#m", "id")
+        val page = "<!doctype html><html><head></head><body><div id='f' class='f'>f</div><div class='u'><span id='su'>s</span></div><span id='so'>o</span><h1>t</h1><p id='pa'>a</p><p id='pl'>l</p><div id='m' class='m'>m</div><div id='il' style='background-color:inl'>i</div></body></html>"
+        val rules = parse_css_rules(css)
+        var stats: Dict<text, i64> = {}
+        val full = apply_css_rules_to_tree_with_w0_stats(html_tree_builder_build(page), rules, stats)
+        var state = new_invalidation_state()
+        val incremental = apply_css_rules_to_tree_invalidated(html_tree_builder_build(page), rules, build_selector_rule_index(rules), state)
+        for id in ["f", "su", "so", "pa", "pl", "m", "il"]:
+            expect(bg_of(incremental, id)).to_equal(bg_of(full, id))
+        expect(bg_of(incremental, "f")).to_equal("green")
+        expect(bg_of(incremental, "so")).to_equal("base")
+        expect(bg_of(incremental, "pl")).to_equal("base")
+        expect(bg_of(incremental, "m")).to_equal("imp")
+        expect(bg_of(incremental, "il")).to_equal("inl")
+
+    it "AC-28: restyling with the same selectors but new declarations uses the new declarations":
+        val body = "<div id='rc' class='rc'>r</div>"
+        expect(bg_in(rule_text(".rc", "one"), body, "rc")).to_equal("one")
+        expect(bg_in(rule_text(".rc", "two"), body, "rc")).to_equal("two")
+        expect(bg_in(rule_text("#rc", "three"), body, "rc")).to_equal("three")
+
+    it "AC-29: the selector index cache never confuses two selector lists that concatenate alike":
+        val decl = [CssDecl(property: "color", value: "red")]
+        val first = [CssRule(selector: ".a\{.b", declarations: decl), CssRule(selector: ".c", declarations: decl)]
+        val second = [CssRule(selector: ".a", declarations: decl), CssRule(selector: ".b\{.c", declarations: decl)]
+        val _warm = build_selector_rule_index(first)
+        expect(selector_index_candidates(build_selector_rule_index(second), "div", "", ["a"])).to_equal([0])
+        val shorter = [CssRule(selector: ".a", declarations: decl)]
+        expect(build_selector_rule_index(shorter).compiled.len()).to_equal(1)
+
+    it "AC-30: the no-inline, no-!important path writes what the tiered path writes":
+        val css = rule_text("*", "base") + ".k\{color:red;font-size:20px;margin:1px}\n" + "div.k\{font-size:2em;padding:3px}\n" + "#t1, #t2\{border-style:solid}\n"
+        val page = "<!doctype html><html><head><style>" + css + "</style></head><body><div id='t1' class='k'>a</div><div id='t2' class='k' style='outline-style:dotted'>b</div></body></html>"
+        val root = process_style_blocks(html_tree_builder_build(page), page)
+        expect(find_by_id(root, "t1").is_some()).to_equal(true)
+        expect(find_by_id(root, "t2").is_some()).to_equal(true)
+        if val fast = find_by_id(root, "t1"):
+            if val tiered = find_by_id(root, "t2"):
+                expect(fast.style.color).to_equal(tiered.style.color)
+                expect(fast.style.font_size).to_equal(tiered.style.font_size)
+                expect(fast.style.background_color).to_equal(tiered.style.background_color)
+                expect(fast.style.padding_top).to_equal(tiered.style.padding_top)
+                expect(fast.style.margin_left).to_equal(tiered.style.margin_left)
+                expect(fast.style.border_top_style).to_equal(tiered.style.border_top_style)
+
+    it "AC-31: a second incremental pass with nothing dirty skips every rematch and keeps the styles":
+        val css = rule_text("*", "base") + rule_text(".f", "green") + rule_text(".u *", "u")
+        val page = "<!doctype html><html><head></head><body><div id='f' class='f'>f</div><div class='u'><span id='su'>s</span></div></body></html>"
+        val rules = parse_css_rules(css)
+        val idx = build_selector_rule_index(rules)
+        var state = new_invalidation_state()
+        val once = apply_css_rules_to_tree_invalidated(html_tree_builder_build(page), rules, idx, state)
+        expect(state.rematch_count > 0).to_equal(true)
+        invalidation_reset_counter(state)
+        val twice = apply_css_rules_to_tree_invalidated(once, rules, idx, state)
+        expect(state.rematch_count).to_equal(0)
+        expect(bg_of(twice, "f")).to_equal("green")
+        expect(bg_of(twice, "su")).to_equal("u")
+
+    it "AC-32: reusing per-selector facts across sheets keeps each sheet's own rule order":
+        val decl = [CssDecl(property: "color", value: "red")]
+        val first = [CssRule(selector: ".x", declarations: decl), CssRule(selector: ".y", declarations: decl)]
+        val second = [CssRule(selector: ".y", declarations: decl), CssRule(selector: ".x", declarations: decl), CssRule(selector: "#z.x", declarations: decl)]
+        val _warm = build_selector_rule_index(first)
+        val idx = build_selector_rule_index(second)
+        expect(selector_index_candidates(idx, "div", "", ["x"])).to_equal([1])
+        expect(selector_index_candidates(idx, "div", "z", ["x"])).to_equal([1, 2])
+        expect(idx.specificities).to_equal([1000, 1000, 1001000])

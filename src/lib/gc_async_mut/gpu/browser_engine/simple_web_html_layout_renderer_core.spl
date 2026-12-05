@@ -7,7 +7,7 @@ use std.common.encoding.utf8.{text_codepoints, char_from_codepoint, codepoint_is
 use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use common.ui.glyph_bitmap_5x7.{glyph_row_bits, glyph_index_for_char_code}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{spaced_advances_milli, decl_get, parse_int, HNODE_ATTR_HREF_BIT, font_milli_of, web_font_style_trace_enabled, web_hide_scrollbars_enabled}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{spaced_advances_milli, decl_get, parse_int, HNODE_ATTR_HREF_BIT, hnode_attr_bloom_bit, hnode_hot_bit_for_name, font_milli_of, web_font_style_trace_enabled, web_hide_scrollbars_enabled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_cp_is_rtl, bidi_cp_is_neutral, apply_text_transform_for_paint, bidi_visual_text_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{CHROME_FRAME_FIELD, CHROME_FRAME_BUTTON, CHROME_FRAME_FIELD_DISABLED, CHROME_FRAME_BUTTON_DISABLED}
 
@@ -1044,15 +1044,16 @@ fn _apply_cross_node_kerning(nodes: [HNode], child_index: HtmlChildIndex, mut st
     while p < node_count:  # cpu-lane-loop-ok: one pass over the document per style recompute; each child is visited once, from its parent
         var prev = -1
         var c = child_index.first_child[p]
-        while c >= 0:
-            if styles[c].display != "none" and styles[c].display != "marker":
-                if prev >= 0:
-                    val left = _xnode_edge_leaf(nodes, child_index, styles, prev, false)
-                    val right = _xnode_edge_leaf(nodes, child_index, styles, c, true)
-                    if left >= 0 and right >= 0:
-                        _xnode_kern_pair(nodes, left, right, styles)
-                prev = c
-            c = child_index.next_sibling[c]
+        if c >= 0 and child_index.next_sibling[c] >= 0:
+            while c >= 0:
+                if styles[c].display != "none" and styles[c].display != "marker":
+                    if prev >= 0:
+                        val left = _xnode_edge_leaf(nodes, child_index, styles, prev, false)
+                        val right = _xnode_edge_leaf(nodes, child_index, styles, c, true)
+                        if left >= 0 and right >= 0:
+                            _xnode_kern_pair(nodes, left, right, styles)
+                    prev = c
+                c = child_index.next_sibling[c]
         p = p + 1
 
 fn _xnode_kern_pair(nodes: [HNode], left: i32, right: i32, mut styles: [Style]):
@@ -1081,13 +1082,28 @@ fn _xnode_kern_pair(nodes: [HNode], left: i32, right: i32, mut styles: [Style]):
     val k = cross_node_kern(family, font_milli_of(ls.font_size, ls.font_size_milli), language, lcps[lcps.len() - 1], rcps[0])
     if k[0] == 0:
         return
-    var st = ls
+    var st = renderer_default_style()
+    st.copy_from(ls)
     val old_milli = st.resolved_font_width_milli
     st.resolved_font_width_milli = old_milli + k[0]
     st.resolved_font_width = (st.resolved_font_width_milli + 499) / 1000
     if st.resolved_font_width_q20 >= 0 and k[1] != 0:
         st.resolved_font_width_q20 = st.resolved_font_width_q20 + k[1]
     styles[left] = st
+
+fn _filtered_anc_feature_keys(nd: HNode, wanted_tags: Dict<text, bool>, wanted_ids: Dict<text, bool>, wanted_classes: Dict<text, bool>) -> [text]:
+    var keys: [text] = []
+    if wanted_tags.has(nd.tag):
+        keys.push("t:" + nd.tag)
+    if nd.id_attr.len() > 0 and wanted_ids.has(nd.id_attr):
+        keys.push("i:" + nd.id_attr)
+    var ci = 0
+    while ci < nd.class_words.len():  # cpu-lane-loop-ok: ONE node's class words filtered by selector-wanted classes
+        val cw = nd.class_words[ci]
+        if cw.len() > 0 and wanted_classes.has(cw):
+            keys.push("c:" + cw)
+        ci = ci + 1
+    keys
 
 # Freestanding-safe material provenance channel: the realized solid-material
 # entries are built HERE from the loop-local style (before any aggregate
@@ -1157,6 +1173,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
     var style_inherit_ids: [i32] = [-1; node_count]
     var style_inherit_index: Dict<text, i32> = {}
     var style_inherit_next: i32 = 0
+    var memo_inherit_ids: Dict<text, i32> = {}
     # Inherited `lang`, computed top-down ONCE per node instead of walked per
     # #text node. `_html_text_language`'s ancestor loop is O(depth) and re-parses
     # every ancestor's `attrs_raw` for a `lang` attribute on each text node it is
@@ -1177,17 +1194,87 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
     # current node's `.parent` chain, root first; `anc_counts` is the multiset
     # of the chain's feature keys. Per-rule group keys are derived lazily, once
     # per rule per pass, from the same pre-parsed groups the matcher walks.
-    val rule_count = rules.group_parts.len()
-    var has_child: [bool] = [false; node_count]
-    var hci = 0
-    while hci < node_count:  # cpu-lane-loop-ok: precomputes which nodes have children so leaf nodes skip ancestor-feature and inherited-digest work; bound is node count
-        val hcp = nodes[hci].parent as i32
-        if hcp >= 0 and hcp < node_count:
-            has_child[hcp] = true
-        hci = hci + 1
     val attr_bucket_count = rule_buckets.attr_keys.len()
+    var attr_bucket_mask_union: u32 = 0u32
+    var abi = 0
+    while abi < attr_bucket_count:
+        val ab_key = rule_buckets.attr_keys[abi]
+        val ab_hot = hnode_hot_bit_for_name(ab_key)
+        attr_bucket_mask_union = attr_bucket_mask_union | hnode_attr_bloom_bit(ab_key) | ab_hot
+        abi = abi + 1
     var cand_cache_idx: Dict<text, i32> = {}
     var cand_cache_lists: [[i32]] = []
+    var rules_have_nonlocal_selectors = false
+    var referenced_rule_ids: Dict<text, bool> = {}
+    var wanted_anc_tags: Dict<text, bool> = {}
+    var wanted_anc_ids: Dict<text, bool> = {}
+    var wanted_anc_classes: Dict<text, bool> = {}
+    var wanted_anc_count: i32 = 0
+    val rule_count = rules.group_parts.len()
+    var group_anc_keys: [[[text]]] = [[]; rule_count]
+    var group_anc_ready: [bool] = [false; rule_count]
+    var pg_ri = 0
+    while pg_ri < rule_count:
+        val pg_groups = rule_buckets.parsed_groups[pg_ri]
+        var pg_has_comb = false
+        var pg_gi = 0
+        while pg_gi < pg_groups.len():
+            val pg_parts = pg_groups[pg_gi]
+            val parts_len = pg_parts.len()
+            if parts_len > 1:
+                rules_have_nonlocal_selectors = true
+                pg_has_comb = true
+                var right_idx = (parts_len as i32) - 1
+                while right_idx >= 0 and pg_parts[right_idx].kind != 0:
+                    right_idx = right_idx - 1
+                var ap_i = 0
+                while ap_i < right_idx:
+                    val ap = pg_parts[ap_i]
+                    if ap.kind == 0:
+                        if ap.check_tag and not wanted_anc_tags.has(ap.want_tag):
+                            wanted_anc_tags[ap.want_tag] = true
+                            wanted_anc_count = wanted_anc_count + 1
+                        if ap.check_id and ap.want_id != "" and not wanted_anc_ids.has(ap.want_id):
+                            wanted_anc_ids[ap.want_id] = true
+                            wanted_anc_count = wanted_anc_count + 1
+                        var aci = 0
+                        while aci < ap.want_classes.len():
+                            val acw = ap.want_classes[aci]
+                            if acw != "" and not wanted_anc_classes.has(acw):
+                                wanted_anc_classes[acw] = true
+                                wanted_anc_count = wanted_anc_count + 1
+                            aci = aci + 1
+                    ap_i = ap_i + 1
+            var pg_pi = 0
+            while pg_pi < parts_len:
+                val pg_part = pg_parts[pg_pi]
+                if pg_part.attr_tests.len() > 0 or pg_part.pseudo_codes.len() > 0 or pg_part.pseudo_root_attrs.len() > 0:
+                    rules_have_nonlocal_selectors = true
+                if pg_part.check_id and pg_part.want_id != "":
+                    referenced_rule_ids[pg_part.want_id] = true
+                pg_pi = pg_pi + 1
+            pg_gi = pg_gi + 1
+        if pg_has_comb:
+            var rule_anc_keys: [[text]] = []
+            var rgi = 0
+            while rgi < pg_groups.len():
+                rule_anc_keys.push(selector_group_ancestor_keys(pg_groups[rgi]))
+                rgi = rgi + 1
+            group_anc_keys[pg_ri] = rule_anc_keys
+            group_anc_ready[pg_ri] = true
+        pg_ri = pg_ri + 1
+    val use_elem_fast_cache = not rules_have_nonlocal_selectors and attr_bucket_count == 0
+    var text_fast_cache: Dict<i64, Style> = {}
+    var text_vec_cache: Dict<text, Style> = {}
+    var text_vec_cache_count: i32 = 0
+    var text_face_family_memo: Dict<text, text> = {}
+    var text_face_units_memo: Dict<text, [i64]> = {}
+    var elem_fast_st: Dict<text, Style> = {}
+    var elem_fast_iid: Dict<text, i32> = {}
+    var fast_candsig_st: Dict<text, Style> = {}
+    var fast_candsig_iid: Dict<text, i32> = {}
+    var fast_candsig_count: i32 = 0
+    var node_bidi_override_active: [bool] = [false; node_count]
     var rule_flags_ready: [bool] = [false; rule_count]
     var rule_norm_flags: [i32] = [0; rule_count]
     var rule_imp_flags: [i32] = [0; rule_count]
@@ -1210,12 +1297,18 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
     var cpu_material_parts: [text] = []
     var solid_material_parts: [text] = []
     var has_any_marker = false
+    var has_ws_only_text = false
     var anc_counts: Dict<text, i32> = {}
     var anc_stack: [i32] = []
     var anc_stack_keys: [[text]] = []
-    var anc_filter_on = true
-    var group_anc_keys: [[[text]]] = [[]; rule_count]
-    var group_anc_ready: [bool] = [false; rule_count]
+    var anc_filter_on = wanted_anc_count > 0
+    var has_child: [bool] = [false; node_count]
+    var hci = 0
+    while hci < node_count:  # cpu-lane-loop-ok: precomputes which nodes have children so leaf nodes skip ancestor-feature and inherited-digest work; bound is node count
+        val hcp = nodes[hci].parent as i32
+        if hcp >= 0 and hcp < node_count:
+            has_child[hcp] = true
+        hci = hci + 1
     var i = 0
     while i < node_count:  # cpu-lane-loop-ok: THE per-node cascade loop; bound is the document node count and it runs once per style invalidation, not per paint frame (simple_web_layout_rerender_retained gates compute_styles_with_material behind dirty_stage == "css" and reuses prior styles on paint-only frames)
         # Budget guard (outer): stop resolving further nodes on expiry; nodes not
@@ -1232,7 +1325,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
             print "[web-phase] style_progress i={i} of={node_count} elapsed_ms={(_phase_clock.now_micros() - _phase_loop_start_us) / 1000}"
         var _wsc_t = if _wsc_armed(): _wsc_now_us() else: 0
         val nd = nodes[i]
-        val _own_lang = attr_value(nd.attrs_raw, "lang").trim()
+        val _own_lang = if nd.tag != "#text" and nd.attrs_raw.len() >= 4: attr_value(nd.attrs_raw, "lang").trim() else: ""
         if _own_lang != "":
             node_lang[i] = _own_lang
             node_lang_exact[i] = true
@@ -1245,6 +1338,72 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
         else:
             node_lang[i] = "und"
             node_lang_exact[i] = false
+        val is_text_node = nd.tag == "#text"
+        if is_text_node and nd.text_trimmed == "":
+            has_ws_only_text = true
+        val fast_memo_parent = if nd.parent >= 0: style_inherit_ids[nd.parent] else: -1
+        val text_fast_eligible = (
+            is_text_node and nd.parent >= 0 and nd.parent < (i as i64) and
+            fast_memo_parent >= 0 and not has_child[i] and
+            not details_hidden[i] and not trace_stages and not _font_style_trace_on and
+            not node_bidi_override_active[nd.parent]
+        )
+        var text_base_seeded = false
+        var text_vec_eligible = false
+        var text_vec_key = ""
+        if text_fast_eligible:
+            val p64 = fast_memo_parent as i64
+            if text_fast_cache.has(p64):
+                val base_t = text_fast_cache[p64]
+                if not vector_fonts or _html_metadata_text_container(nodes[nd.parent].tag):
+                    styles[i] = base_t
+                    if _wsc_armed():
+                        _wsc_add_section(0, _wsc_now_us() - _wsc_t)
+                    i = i + 1
+                    continue
+                val _tv_lo = (base_t.font_language_override ?? "").trim()
+                if (_tv_lo == "" or _tv_lo.lower() == "normal") and node_lang_exact[i] and nd.text_data.len() <= 64:
+                    text_vec_key = "{p64}\t{node_lang[i]}\t{nd.text_data}"
+                    if text_vec_cache.has(text_vec_key):
+                        styles[i] = text_vec_cache[text_vec_key]
+                        if _wsc_armed():
+                            _wsc_add_section(0, _wsc_now_us() - _wsc_t)
+                        i = i + 1
+                        continue
+                    if text_vec_cache_count < WEB_STYLE_CASCADE_MEMO_LIMIT:
+                        text_vec_eligible = true
+                text_base_seeded = true
+        var elem_fast_key = ""
+        var elem_fast_eligible = false
+        if (
+            use_elem_fast_cache and not is_text_node and
+            nd.parent >= 0 and nd.parent < (i as i64) and fast_memo_parent >= 0 and
+            not details_hidden[i] and not trace_stages and not _font_style_trace_on and
+            nd.style_attr == "" and _own_lang == "" and
+            nd.tag != "a" and nd.tag != "::marker" and nd.tag != "::before" and nd.tag != "::after" and
+            nd.tag != "html" and nd.tag != "audio" and nd.tag != "input" and nd.tag != "select" and
+            nd.tag != "button" and nd.tag != "textarea" and nd.tag != "selectedcontent" and nd.tag != "br" and
+            not list_container_tag(nd.tag) and
+            (nd.attrs_raw.len() == 0 or (not html_has_presentational_attr(nd.attrs_raw) and not nd.attrs_raw.contains("data-wm-theme-") and not nd.attrs_raw.contains("dir")))
+        ):
+            val fast_id = if nd.id_attr.len() > 0 and referenced_rule_ids.has(nd.id_attr): nd.id_attr else: ""
+            val em_parent = styles[nd.parent].font_size
+            elem_fast_key = "{fast_memo_parent}\t{em_parent}\t{styles[nd.parent].display}\t{nd.tag}\t{fast_id}\t{nd.class_attr}"
+            if elem_fast_st.has(elem_fast_key):
+                val hit_st = elem_fast_st[elem_fast_key]
+                styles[i] = hit_st
+                if has_child[i]:
+                    style_inherit_ids[i] = elem_fast_iid[elem_fast_key]
+                val ub_hit = hit_st.unicode_bidi
+                if ub_hit == "bidi-override" or ub_hit == "isolate-override":
+                    node_bidi_override_active[i] = true
+                elif ub_hit == "normal" and hit_st.display == "inline" and nd.tag != "bdi" and not attr_present(nd.attrs_raw, "dir"):
+                    node_bidi_override_active[i] = node_bidi_override_active[nd.parent]
+                if _wsc_armed():
+                    _wsc_add_section(0, _wsc_now_us() - _wsc_t)
+                i = i + 1
+                continue
+            elem_fast_eligible = true
         if trace_stages:
             print "[layout-trace] style_stage=node-start index={i} parent={nd.parent} tag={nd.tag}"
         # Level-gated (default off, permanent per log-retention policy):
@@ -1261,62 +1420,11 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
             val raw_style_attr_len: i64 = raw_style_attr.len()
             if raw_style_attr_len > 0:
                 print "[font-inherit-trace] index={i} tag={nd.tag} parent={nd.parent} style_attr_len={style_attr_len} style_attr_has_bungee={style_attr_has_bungee} raw_attrs_style_len={raw_style_attr_len}"
-        var st = renderer_default_style()
         val inherited_display = if nd.parent >= 0:
             styles[nd.parent].display
         else:
             "block"
-        if nd.parent >= 0:
-            val parent_style = styles[nd.parent]
-            if trace_stages:
-                print "[layout-trace] style_stage=parent-loaded index={i}"
-                print "[layout-trace] style_stage=parent-display index={i} display={parent_style.display}"
-                print "[layout-trace] style_stage=parent-font index={i} size={parent_style.font_size} family={parent_style.font_family}"
-            if _font_style_trace_on:
-                print "[font-inherit-trace] index={i} parent_font_family={parent_style.font_family} parent_font_size={parent_style.font_size}"
-            st.inherit_from(parent_style)
-            if trace_stages:
-                print "[layout-trace] style_stage=inherit-returned index={i} display={st.display} font={st.font_family}"
-            if _font_style_trace_on:
-                print "[font-inherit-trace] index={i} post_inherit_font_family={st.font_family} post_inherit_font_size={st.font_size}"
-        # em/% font-size resolve against the inherited (parent) font-size, not the
-        # UA-default set by tag_defaults (so h1{font-size:1.5em} == 1.5 x parent).
         val em_base = if nd.parent >= 0: styles[nd.parent].font_size else: 16
-        if trace_stages:
-            print "[layout-trace] style_stage=em-base-ready index={i} em={em_base}"
-        val inherited_fg = st.fg
-        val inherited_underline = st.text_decoration_underline
-        st = tag_defaults(st, nd.tag)
-        # Fast path for `#text` nodes: text never carries attributes, inline styles,
-        # author rules, or non-leaf descendants; skip selector matching, 4x writing-mode/
-        # display/overflow probing, WM material scanning, and 75-field inherit digests.
-        val is_text_node = nd.tag == "#text"
-        # `unicode-bidi` is not inherited, but a #text run IS content of the
-        # inline boxes around it, so an override on the nearest one that has
-        # one (`<bdo>`, `bidi-override`, `isolate-override`) reorders this
-        # run: Chrome paints `<bdo dir=rtl>ab<b>cd</b>ef</bdo>` as `fedcba`.
-        # Painters read the run's own style, so carry that override onto it,
-        # with the override box's direction: the override sets the embedding
-        # direction for everything it reaches. The walk goes up through plain
-        # inline boxes (`unicode-bidi: normal`, including one that only sets
-        # CSS `direction` -- Chrome reverses `mi` in
-        # `<bdo dir=rtl>ab<span style="direction:ltr">mi</span>ef</bdo>`); any
-        # other `unicode-bidi`, a non-inline box, or an isolate the HTML UA
-        # sheet makes (`<bdi>`, any element with a `dir` attribute: Chrome
-        # keeps `<bdo dir=rtl>ab<span dir=rtl>mi</span>ef</bdo>` as `femiba`)
-        # ends it. Ancestors' styles are final: styles are built in preorder.
-        if is_text_node and nd.parent >= 0:
-            var bidi_p = nd.parent
-            while bidi_p >= 0:  # cpu-lane-loop-ok: walks ONE #text run's inline ancestor chain; bound is the tree depth
-                val bidi_ub = styles[bidi_p].unicode_bidi
-                if bidi_ub == "bidi-override" or bidi_ub == "isolate-override":
-                    st.unicode_bidi = bidi_ub
-                    st.direction_rtl = styles[bidi_p].direction_rtl
-                    bidi_p = -1
-                elif bidi_ub != "normal" or styles[bidi_p].display != "inline" or nodes[bidi_p].tag == "bdi" or attr_present(nodes[bidi_p].attrs_raw, "dir"):
-                    bidi_p = -1
-                else:
-                    bidi_p = nodes[bidi_p].parent
         var empty_cells_hide = false
         var combined_decls = ""
         var combined_important_decls = ""
@@ -1327,47 +1435,29 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
         var wm_mode_is_empty = true
         if nd.tag == "::marker":
             has_any_marker = true
+        var cascade_memo_key = ""
+        var cascade_memo_hit = false
+        var can_cache_inherit_id = false
+        val is_table_cell = nd.tag == "td" or nd.tag == "th"
+        var norm_flags: i32 = 0
+        var imp_flags: i32 = 0
+        var post_sig = "0"
+        var post_cache_key = ""
+        var post_cache_eligible = false
         if not is_text_node:
-            # Chrome's UA link style (`a:-webkit-any-link`: blue + underline) needs an
-            # href; tag_defaults() sees only the tag, so an anchor without one gets
-            # its inherited color / decoration back here (`<a>`, `<a name>`).
-            if nd.tag == "a" and (nd.attr_mask & HNODE_ATTR_HREF_BIT) == 0u32:
-                st.fg = inherited_fg
-                st.text_decoration_underline = inherited_underline
-            val ua_control_decls = form_control_ua_box_decls(nd, standards_document)
-            if ua_control_decls != "":
-                st = apply_decls(st, ua_control_decls, em_base)
-            val nested_list_ua = (
-                list_container_tag(nd.tag) and has_list_container_ancestor(nodes, i)
-            )
-            if nested_list_ua:
-                st.margin_t = 0
-                st.margin_b = 0
-            val ua_display = st.display
-            if trace_stages:
-                print "[layout-trace] style_stage=tag-defaults-ready index={i} display={st.display}"
-                print "[layout-trace] style_stage=attrs-ready index={i} attrs_len={nd.attrs_raw.len()}"
-            var pres_decls = presentational_attr_decls(nd)
-            if nd.attrs_raw.len() > 0 and nd.attrs_raw.contains("auto"):
-                pres_decls = pres_decls + dir_auto_decls(nodes, i)
-            if trace_stages:
-                print "[layout-trace] style_stage=presentational-ready index={i} decls_len={pres_decls.len()}"
-            if pres_decls.len() > 0:
-                st = apply_decls(st, pres_decls, em_base)
-            if trace_stages:
-                print "[layout-trace] style_stage=selector-inputs index={i} class_attr={nd.class_attr} classes={nd.class_words.len()} id_len={nd.id_attr.len()}"
             if _wsc_armed():
                 _wsc_add_section(0, _wsc_now_us() - _wsc_t)
                 _wsc_t = _wsc_now_us()
             val anc_parent: i32 = nd.parent as i32
-            while anc_stack.len() > 0 and anc_stack[anc_stack.len() - 1] != anc_parent:  # cpu-lane-loop-ok: pops the ancestor stack back to this node's parent; amortised O(1) per node over the pass since every node is pushed once
-                val popped_keys = anc_stack_keys[anc_stack_keys.len() - 1]
-                var pk = 0
-                while pk < popped_keys.len():  # cpu-lane-loop-ok: ONE popped node's feature keys; bound is its class count + 2
-                    anc_counts[popped_keys[pk]] = anc_counts[popped_keys[pk]] - 1
-                    pk = pk + 1
-                anc_stack.pop()
-                anc_stack_keys.pop()
+            if anc_filter_on:
+                while anc_stack.len() > 0 and anc_stack[anc_stack.len() - 1] != anc_parent:  # cpu-lane-loop-ok: pops the ancestor stack back to this node's parent; amortised O(1) per node over the pass since every node is pushed once
+                    val popped_keys = anc_stack_keys[anc_stack_keys.len() - 1]
+                    var pk = 0
+                    while pk < popped_keys.len():  # cpu-lane-loop-ok: ONE popped node's feature keys; bound is its class count + 2
+                        anc_counts[popped_keys[pk]] = anc_counts[popped_keys[pk]] - 1
+                        pk = pk + 1
+                    anc_stack.pop()
+                    anc_stack_keys.pop()
             if anc_filter_on and anc_parent >= 0 and anc_stack.len() == 0:
                 var anc_chain: [i32] = []
                 var anc_c = anc_parent
@@ -1379,7 +1469,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 else:
                     var anc_r = anc_chain.len() - 1
                     while anc_r >= 0:  # cpu-lane-loop-ok: pushes the rebuilt chain root-first; bound is the tree depth
-                        val chain_keys = selector_node_feature_keys(nodes[anc_chain[anc_r]])
+                        val chain_keys = _filtered_anc_feature_keys(nodes[anc_chain[anc_r]], wanted_anc_tags, wanted_anc_ids, wanted_anc_classes)
                         var ck = 0
                         while ck < chain_keys.len():  # cpu-lane-loop-ok: ONE chain node's feature keys; bound is its class count + 2
                             val ckey = chain_keys[ck]
@@ -1389,8 +1479,11 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         anc_stack_keys.push(chain_keys)
                         anc_r = anc_r - 1
             var candidates_raw: [i32] = []
-            if nd.id_attr.len() == 0 and (nd.attr_mask == 0u32 or attr_bucket_count == 0) and nd.class_words.len() <= 1:
-                val cand_cache_key = if nd.class_words.len() == 0: "t:" + nd.tag else: "tc:" + nd.tag + "\n" + nd.class_words[0]
+            val rel_attr_mask: u32 = nd.attr_mask & attr_bucket_mask_union
+            val cand_id_relevant = nd.id_attr.len() > 0 and rule_buckets.id_key_dict.contains_key(nd.id_attr)
+            if not cand_id_relevant:
+                val base_ck = if nd.class_words.len() == 0: "t:" + nd.tag elif nd.class_words.len() == 1: "tc:" + nd.tag + "\n" + nd.class_words[0] else: "tm:" + nd.tag + "\n" + nd.class_attr
+                val cand_cache_key = if rel_attr_mask == 0u32: base_ck else: base_ck + "\n" + rel_attr_mask.to_text()
                 if cand_cache_idx.has(cand_cache_key):
                     candidates_raw = cand_cache_lists[cand_cache_idx[cand_cache_key]]
                 else:
@@ -1411,14 +1504,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 val specificity_rule = candidates_raw[specificity_i]
                 val specificity_groups = rule_buckets.parsed_groups[specificity_rule]
                 val precomputed_specificities = rules.group_specificities[specificity_rule]
-                if not group_anc_ready[specificity_rule]:
-                    var rule_anc_keys: [[text]] = []
-                    var rk = 0
-                    while rk < specificity_groups.len():  # cpu-lane-loop-ok: derives each comma-group's ancestor keys ONCE per rule per pass; bound is that rule's group count
-                        rule_anc_keys.push(selector_group_ancestor_keys(specificity_groups[rk]))
-                        rk = rk + 1
-                    group_anc_keys[specificity_rule] = rule_anc_keys
-                    group_anc_ready[specificity_rule] = true
+                val use_rule_anc = anc_filter_on and group_anc_ready[specificity_rule]
                 val rule_anc_groups = group_anc_keys[specificity_rule]
                 var matched_specificity = -1
                 var group_i = 0
@@ -1429,7 +1515,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         break
                     val group_specificity = precomputed_specificities[group_i]
                     if group_specificity > matched_specificity:
-                        val anc_possible = not anc_filter_on or selector_ancestor_keys_present(
+                        val anc_possible = not use_rule_anc or selector_ancestor_keys_present(
                             anc_counts, rule_anc_groups[group_i]
                         )
                         if anc_possible and selector_group_matches_node_parsed(
@@ -1446,7 +1532,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 rule_specificities[specificity_rule] = matched_specificity
                 specificity_i = specificity_i + 1
             if anc_filter_on and has_child[i]:
-                val own_anc_keys = selector_node_feature_keys(nd)
+                val own_anc_keys = _filtered_anc_feature_keys(nd, wanted_anc_tags, wanted_anc_ids, wanted_anc_classes)
                 var ok_i = 0
                 while ok_i < own_anc_keys.len():  # cpu-lane-loop-ok: this node's feature keys; bound is its class count + 2
                     val okey = own_anc_keys[ok_i]
@@ -1472,13 +1558,11 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 _wsc_add_section(1, _wsc_now_us() - _wsc_t)
                 _wsc_t = _wsc_now_us()
             val candidate_count = candidates.len()
-            val is_table_cell = nd.tag == "td" or nd.tag == "th"
-            var norm_flags: i32 = 0
-            var imp_flags: i32 = 0
             val _sb_t2 = if _wsc_armed(): _wsc_now_us() else: 0
             if candidate_count == 1:
                 val r0 = candidates[0]
                 if r0 < WEB_STYLE_RULE_QUOTA and rule_specificities[r0] >= 0:
+                    post_sig = r0.to_text()
                     if not single_ready[r0]:
                         if not rule_flags_ready[r0]:
                             rule_norm_flags[r0] = _decls_prop_flags(rules.decls[r0])
@@ -1511,6 +1595,8 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         sig_parts.push(sr.to_text())
                     sig_i = sig_i + 1
                 val cand_sig = sig_parts.join(",")
+                if cand_sig != "":
+                    post_sig = cand_sig
                 if cand_sig != "" and batch_memo_idx.has(cand_sig):
                     val bi = batch_memo_idx[cand_sig]
                     combined_decls = batch_norm_decls[bi]
@@ -1569,6 +1655,93 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         batch_ec_hide.push(batch_ec_val)
             if _wsc_armed():
                 _wsc_add_sub(2, _wsc_now_us() - _sb_t2)
+            if (
+                not elem_fast_eligible and
+                not trace_stages and not _font_style_trace_on and
+                nd.parent >= 0 and nd.parent < (i as i64) and fast_memo_parent >= 0 and
+                not details_hidden[i] and
+                nd.style_attr == "" and _own_lang == "" and
+                not is_table_cell and
+                nd.tag != "a" and nd.tag != "::marker" and nd.tag != "::before" and nd.tag != "::after" and
+                nd.tag != "html" and nd.tag != "audio" and nd.tag != "input" and nd.tag != "select" and
+                nd.tag != "button" and nd.tag != "textarea" and nd.tag != "selectedcontent" and nd.tag != "br" and
+                not list_container_tag(nd.tag) and
+                (nd.attrs_raw.len() == 0 or (not html_has_presentational_attr(nd.attrs_raw) and not nd.attrs_raw.contains("data-wm-theme-") and not nd.attrs_raw.contains("dir")))
+            ):
+                val disp_needed = ((norm_flags | imp_flags) & _STYLE_FLAG_DISPLAY) != 0
+                val disp_suffix = if disp_needed: "\t" + inherited_display else: ""
+                post_cache_key = "{fast_memo_parent}\t{em_base}\t{nd.tag}\t{post_sig}{disp_suffix}"
+                if fast_candsig_st.has(post_cache_key):
+                    val hit_st = fast_candsig_st[post_cache_key]
+                    styles[i] = hit_st
+                    if has_child[i]:
+                        style_inherit_ids[i] = fast_candsig_iid[post_cache_key]
+                    val ub_hit = hit_st.unicode_bidi
+                    if ub_hit == "bidi-override" or ub_hit == "isolate-override":
+                        node_bidi_override_active[i] = true
+                    elif ub_hit == "normal" and hit_st.display == "inline" and nd.tag != "bdi" and not attr_present(nd.attrs_raw, "dir"):
+                        node_bidi_override_active[i] = node_bidi_override_active[nd.parent]
+                    if _wsc_armed():
+                        _wsc_add_section(0, _wsc_now_us() - _wsc_t)
+                    i = i + 1
+                    continue
+                if fast_candsig_count < WEB_STYLE_CASCADE_MEMO_LIMIT:
+                    post_cache_eligible = true
+        var st = renderer_default_style()
+        var inherited_fg: u32 = 0u32
+        var inherited_underline = false
+        if text_base_seeded:
+            st.copy_from(text_fast_cache[fast_memo_parent as i64])
+        else:
+            if nd.parent >= 0:
+                val parent_style = styles[nd.parent]
+                if trace_stages:
+                    print "[layout-trace] style_stage=parent-loaded index={i}"
+                    print "[layout-trace] style_stage=parent-display index={i} display={parent_style.display}"
+                    print "[layout-trace] style_stage=parent-font index={i} size={parent_style.font_size} family={parent_style.font_family}"
+                if _font_style_trace_on:
+                    print "[font-inherit-trace] index={i} parent_font_family={parent_style.font_family} parent_font_size={parent_style.font_size}"
+                st.inherit_from(parent_style)
+                if trace_stages:
+                    print "[layout-trace] style_stage=inherit-returned index={i} display={st.display} font={st.font_family}"
+                if _font_style_trace_on:
+                    print "[font-inherit-trace] index={i} post_inherit_font_family={st.font_family} post_inherit_font_size={st.font_size}"
+            # em/% font-size resolve against the inherited (parent) font-size, not the
+            # UA-default set by tag_defaults (so h1{font-size:1.5em} == 1.5 x parent).
+            if trace_stages:
+                print "[layout-trace] style_stage=em-base-ready index={i} em={em_base}"
+            inherited_fg = st.fg
+            inherited_underline = st.text_decoration_underline
+            st = tag_defaults(st, nd.tag)
+        if not is_text_node:
+            # Chrome's UA link style (`a:-webkit-any-link`: blue + underline) needs an
+            # href; tag_defaults() sees only the tag, so an anchor without one gets
+            # its inherited color / decoration back here (`<a>`, `<a name>`).
+            if nd.tag == "a" and (nd.attr_mask & HNODE_ATTR_HREF_BIT) == 0u32:
+                st.fg = inherited_fg
+                st.text_decoration_underline = inherited_underline
+            val ua_control_decls = form_control_ua_box_decls(nd, standards_document)
+            if ua_control_decls != "":
+                st = apply_decls(st, ua_control_decls, em_base)
+            val nested_list_ua = (
+                list_container_tag(nd.tag) and has_list_container_ancestor(nodes, i)
+            )
+            if nested_list_ua:
+                st.margin_t = 0
+                st.margin_b = 0
+            val ua_display = st.display
+            if trace_stages:
+                print "[layout-trace] style_stage=tag-defaults-ready index={i} display={st.display}"
+                print "[layout-trace] style_stage=attrs-ready index={i} attrs_len={nd.attrs_raw.len()}"
+            var pres_decls = presentational_attr_decls(nd)
+            if nd.attrs_raw.len() > 0 and nd.attrs_raw.contains("auto"):
+                pres_decls = pres_decls + dir_auto_decls(nodes, i)
+            if trace_stages:
+                print "[layout-trace] style_stage=presentational-ready index={i} decls_len={pres_decls.len()}"
+            if pres_decls.len() > 0:
+                st = apply_decls(st, pres_decls, em_base)
+            if trace_stages:
+                print "[layout-trace] style_stage=selector-inputs index={i} class_attr={nd.class_attr} classes={nd.class_words.len()} id_len={nd.id_attr.len()}"
             val _sb_t3 = if _wsc_armed(): _wsc_now_us() else: 0
             if _wsc_armed():
                 _wsc_add_sub(3, _wsc_now_us() - _sb_t3)
@@ -1619,11 +1792,13 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         "{pres_decls.len()}:{pres_decls}\n{combined_decls}"
                 else:
                     ""
+                cascade_memo_key = memo_key
                 var memo_applied = false
                 if memo_usable:
                     if val memo_hit = web_style_cascade_memo_lookup(memo_key):
                         st.copy_from(memo_hit)
                         memo_applied = true
+                        cascade_memo_hit = true
                 if _wsc_armed():
                     _wsc_add_sub(5, _wsc_now_us() - _sb_t5)
                 if not memo_applied:
@@ -1635,6 +1810,12 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         web_style_cascade_memo_store(memo_key, st)
                     if _wsc_armed():
                         _wsc_add_sub(6, _wsc_now_us() - _sb_t6)
+                can_cache_inherit_id = (
+                    memo_usable and nd.tag != "a" and
+                    inline_normal == "" and combined_important_decls == "" and
+                    inline_important == "" and (all_flags & _STYLE_FLAG_DISPLAY) == 0 and
+                    not details_hidden[i]
+                )
             val _sb_t7 = if _wsc_armed(): _wsc_now_us() else: 0
             var _sb_t8 = if _wsc_tail_sub_armed(): _wsc_now_us() else: 0
             if inline_normal != "":
@@ -1781,9 +1962,28 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                 print "[layout-trace] style_stage=inline-ready index={i}"
             if empty_cells_hide and is_table_cell and not selector_ctx.has_content_child[i]:
                 st = apply_decls(st, "background-color:transparent;background-image:none", em_base)
-        else:
+        elif not text_base_seeded:
+            if is_text_node and nd.parent >= 0:
+                var bidi_p = nd.parent
+                while bidi_p >= 0:  # cpu-lane-loop-ok: walks ONE #text run's inline ancestor chain; bound is the tree depth
+                    val bidi_ub = styles[bidi_p].unicode_bidi
+                    if bidi_ub == "bidi-override" or bidi_ub == "isolate-override":
+                        st.unicode_bidi = bidi_ub
+                        st.direction_rtl = styles[bidi_p].direction_rtl
+                        bidi_p = -1
+                    elif bidi_ub != "normal" or styles[bidi_p].display != "inline" or nodes[bidi_p].tag == "bdi" or attr_present(nodes[bidi_p].attrs_raw, "dir"):
+                        bidi_p = -1
+                    else:
+                        bidi_p = nodes[bidi_p].parent
             if details_hidden[i]:
                 st = apply_decls(st, "display:none", em_base)
+            if text_fast_eligible:
+                if vector_fonts:
+                    var tb = renderer_default_style()
+                    tb.copy_from(st)
+                    text_fast_cache[fast_memo_parent as i64] = tb
+                else:
+                    text_fast_cache[fast_memo_parent as i64] = st
             if _wsc_armed():
                 _wsc_add_section(0, _wsc_now_us() - _wsc_t)
                 _wsc_t = _wsc_now_us()
@@ -1845,7 +2045,13 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
             # Weight is part of the FACE, not a synthesis step: `<b>abcdefg</b>` is 64 px
             # in Chrome against 60 for the identical regular run, and Simple measured
             # both at 56 because bold never reached font resolution at all.
-            val metric_family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+            val fkey = "{st.font_family}\t{st.bold}\t{st.font_style_italic}"
+            val metric_family = if text_face_family_memo.has(fkey):
+                text_face_family_memo[fkey]
+            else:
+                val mf = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+                text_face_family_memo[fkey] = mf
+                mf
             val metrics = if st.font_size_milli > 0: resolve_font_metrics_with_language_milli(metric_family, metric_text, font_milli_of(st.font_size, st.font_size_milli), language) else: resolve_font_metrics_with_language(metric_family, metric_text, st.font_size, language)
             if _wsc_armed():
                 _wsc_add_section(7, _wsc_now_us() - _wsc_rt)
@@ -1986,7 +2192,14 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                                             st.resolved_trail_space_q20 = trail_e[1]
                 st.resolved_font_line_height = metrics.line_height
                 # Only a FALLBACK face widens the line box; the primary face already is the strut.
-                st.used_face_units = if metrics.used_face_units.len() == 4 and metrics.used_face_units != browser_face_line_units(st.font_family, st.bold, st.font_style_italic): metrics.used_face_units else: []
+                val fkey_units = "{st.font_family}\t{st.bold}\t{st.font_style_italic}"
+                val primary_face_units = if text_face_units_memo.has(fkey_units):
+                    text_face_units_memo[fkey_units]
+                else:
+                    val pfu = browser_face_line_units(st.font_family, st.bold, st.font_style_italic)
+                    text_face_units_memo[fkey_units] = pfu
+                    pfu
+                st.used_face_units = if metrics.used_face_units.len() == 4 and metrics.used_face_units != primary_face_units: metrics.used_face_units else: []
         if _wsc_armed():
             _wsc_add_section(4, _wsc_now_us() - _wsc_t)
             _wsc_t = _wsc_now_us()
@@ -2058,20 +2271,44 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
         if _wsc_armed():
             _wsc_add_section(5, _wsc_now_us() - _wsc_t)
         styles[i] = st
+        if not is_text_node:
+            val ub_cur = st.unicode_bidi
+            if ub_cur == "bidi-override" or ub_cur == "isolate-override":
+                node_bidi_override_active[i] = true
+            elif ub_cur == "normal" and st.display == "inline" and nd.tag != "bdi" and not attr_present(nd.attrs_raw, "dir"):
+                if nd.parent >= 0 and nd.parent < (i as i64):
+                    node_bidi_override_active[i] = node_bidi_override_active[nd.parent]
+                else:
+                    node_bidi_override_active[i] = true
         if nd.tag == "html":
             # Every later `rem` resolves against the root computed font-size.
             css_cascade_root_font_set(st.font_size)
         # Intern this node's inherited identity ONLY if it has children (leaves
         # have no descendants that read `style_inherit_ids[i]`).
         val _wsc_dt = if _wsc_armed(): _wsc_now_us() else: 0
-        if has_child[i]:
-            val inherit_digest = st.inherited_digest()
-            if style_inherit_index.has(inherit_digest):
-                style_inherit_ids[i] = style_inherit_index[inherit_digest]
+        if has_child[i] or elem_fast_eligible or post_cache_eligible:
+            if can_cache_inherit_id and cascade_memo_hit and memo_inherit_ids.has(cascade_memo_key):
+                style_inherit_ids[i] = memo_inherit_ids[cascade_memo_key]
             else:
-                style_inherit_index[inherit_digest] = style_inherit_next
-                style_inherit_ids[i] = style_inherit_next
-                style_inherit_next = style_inherit_next + 1
+                val inherit_digest = st.inherited_digest()
+                if style_inherit_index.has(inherit_digest):
+                    style_inherit_ids[i] = style_inherit_index[inherit_digest]
+                else:
+                    style_inherit_index[inherit_digest] = style_inherit_next
+                    style_inherit_ids[i] = style_inherit_next
+                    style_inherit_next = style_inherit_next + 1
+                if can_cache_inherit_id:
+                    memo_inherit_ids[cascade_memo_key] = style_inherit_ids[i]
+        if elem_fast_eligible and not empty_cells_hide and st.display != "table-cell" and st.display != "table":
+            elem_fast_st[elem_fast_key] = st
+            elem_fast_iid[elem_fast_key] = style_inherit_ids[i]
+        elif post_cache_eligible and not empty_cells_hide and st.display != "table-cell" and st.display != "table":
+            fast_candsig_st[post_cache_key] = st
+            fast_candsig_iid[post_cache_key] = style_inherit_ids[i]
+            fast_candsig_count = fast_candsig_count + 1
+        elif text_vec_eligible:
+            text_vec_cache[text_vec_key] = st
+            text_vec_cache_count = text_vec_cache_count + 1
         if _wsc_armed():
             _wsc_add_section(8, _wsc_now_us() - _wsc_dt)
         if trace_stages:
@@ -2098,36 +2335,39 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                         marker_st.display = "none"
                         styles[marker_i] = marker_st
             marker_i = marker_i + 1
-    var ws_parent = 0
-    while ws_parent < node_count:  # cpu-lane-loop-ok: one pass over the document per style recompute; each child is visited once, from its parent
-        var ws_c = child_index.first_child[ws_parent]
-        if ws_c >= 0:
-            val box_parent = _whitespace_free_container(styles[ws_parent].display)
-            var prev_block = false
-            var next_vis_after: i32 = -1
-            var next_vis_valid = false
-            while ws_c >= 0:
-                if next_vis_valid and ws_c == next_vis_after:
-                    next_vis_valid = false
-                if nodes[ws_c].tag == "#text" and nodes[ws_c].text_trimmed == "":
-                    if not next_vis_valid:
-                        var nxt = child_index.next_sibling[ws_c]
-                        while nxt >= 0 and (styles[nxt].display == "none" or styles[nxt].display == "marker"):
-                            nxt = child_index.next_sibling[nxt]
-                        next_vis_after = nxt
-                        next_vis_valid = true
-                    val next = next_vis_after
-                    val next_block = next >= 0 and nodes[next].tag != "#text" and _block_level_display(styles[next].display)
-                    val kept_newline = html_kept_newlines(nodes[ws_c], styles[ws_c].white_space_newline) > 0
-                    if box_parent or ((prev_block or next_block) and not styles[ws_c].white_space_pre and not kept_newline):
-                        var ws_st = styles[ws_c]
-                        ws_st.display = "none"
-                        styles[ws_c] = ws_st
-                elif styles[ws_c].display != "none" and styles[ws_c].display != "marker":
-                    prev_block = nodes[ws_c].tag != "#text" and _block_level_display(styles[ws_c].display)
-                ws_c = child_index.next_sibling[ws_c]
-        ws_parent = ws_parent + 1
-    _apply_cross_node_kerning(nodes, child_index, styles)
+    if has_ws_only_text:
+        var ws_parent = 0
+        while ws_parent < node_count:  # cpu-lane-loop-ok: one pass over the document per style recompute; each child is visited once, from its parent
+            var ws_c = child_index.first_child[ws_parent]
+            if ws_c >= 0:
+                val box_parent = _whitespace_free_container(styles[ws_parent].display)
+                var prev_block = false
+                var next_vis_after: i32 = -1
+                var next_vis_valid = false
+                while ws_c >= 0:
+                    if next_vis_valid and ws_c == next_vis_after:
+                        next_vis_valid = false
+                    if nodes[ws_c].tag == "#text" and nodes[ws_c].text_trimmed == "":
+                        if not next_vis_valid:
+                            var nxt = child_index.next_sibling[ws_c]
+                            while nxt >= 0 and (styles[nxt].display == "none" or styles[nxt].display == "marker"):
+                                nxt = child_index.next_sibling[nxt]
+                            next_vis_after = nxt
+                            next_vis_valid = true
+                        val next = next_vis_after
+                        val next_block = next >= 0 and nodes[next].tag != "#text" and _block_level_display(styles[next].display)
+                        val kept_newline = html_kept_newlines(nodes[ws_c], styles[ws_c].white_space_newline) > 0
+                        if box_parent or ((prev_block or next_block) and not styles[ws_c].white_space_pre and not kept_newline):
+                            var ws_st = renderer_default_style()
+                            ws_st.copy_from(styles[ws_c])
+                            ws_st.display = "none"
+                            styles[ws_c] = ws_st
+                    elif styles[ws_c].display != "none" and styles[ws_c].display != "marker":
+                        prev_block = nodes[ws_c].tag != "#text" and _block_level_display(styles[ws_c].display)
+                    ws_c = child_index.next_sibling[ws_c]
+            ws_parent = ws_parent + 1
+    if vector_fonts:
+        _apply_cross_node_kerning(nodes, child_index, styles)
     if material_channel_ready:
         if cpu_material_parts.len() > 0:
             material_entries[0] = material_entries[0] + cpu_material_parts.join("")
@@ -2142,6 +2382,531 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
     css_cascade_viewport_set(-1, -1)
     css_cascade_root_font_set(16)
     styles
+
+class SparseStylePatchResult:
+    layout_dirty: [i32]
+    paint_dirty: [i32]
+    fallback_full: bool
+
+fn rule_buckets_safe_for_sparse(rule_buckets: RuleBuckets) -> bool:
+    var ri = 0
+    val rn = rule_buckets.parsed_groups.len()
+    while ri < rn:
+        val groups = rule_buckets.parsed_groups[ri]
+        var gi = 0
+        while gi < groups.len():
+            val parts = groups[gi]
+            var pi = 0
+            while pi < parts.len():
+                val part = parts[pi]
+                if part.kind == 3 or part.kind == 4:
+                    return false
+                if part.pseudo_codes.len() > 0 or part.pseudo_root_attrs.len() > 0:
+                    return false
+                pi = pi + 1
+            gi = gi + 1
+        ri = ri + 1
+    true
+
+fn _sparse_rules_have_descendant_combinator(rule_buckets: RuleBuckets) -> bool:
+    var ri = 0
+    val rn = rule_buckets.parsed_groups.len()
+    while ri < rn:
+        val groups = rule_buckets.parsed_groups[ri]
+        var gi = 0
+        while gi < groups.len():
+            if groups[gi].len() > 1:
+                return true
+            gi = gi + 1
+        ri = ri + 1
+    false
+
+fn _sparse_style_affects_layout(a: Style, b: Style) -> bool:
+    if a.display != b.display or a.display_inline_flex_authored != b.display_inline_flex_authored:
+        return true
+    if a.width_px != b.width_px or a.width_zero != b.width_zero or a.height_px != b.height_px or a.height_auto != b.height_auto:
+        return true
+    if a.width_milli != b.width_milli or a.min_width_milli != b.min_width_milli or a.max_width_milli != b.max_width_milli:
+        return true
+    if a.min_width_px != b.min_width_px or a.max_width_px != b.max_width_px or a.min_height_px != b.min_height_px or a.max_height_px != b.max_height_px or a.min_height_vh != b.min_height_vh:
+        return true
+    if a.pad_l != b.pad_l or a.pad_t != b.pad_t or a.pad_r != b.pad_r or a.pad_b != b.pad_b:
+        return true
+    if a.pad_l_pct != b.pad_l_pct or a.pad_t_pct != b.pad_t_pct or a.pad_r_pct != b.pad_r_pct or a.pad_b_pct != b.pad_b_pct:
+        return true
+    if a.border_l != b.border_l or a.border_t != b.border_t or a.border_r != b.border_r or a.border_b != b.border_b or a.border_box != b.border_box:
+        return true
+    if a.margin_l != b.margin_l or a.margin_t != b.margin_t or a.margin_r != b.margin_r or a.margin_b != b.margin_b:
+        return true
+    if a.margin_l_milli != b.margin_l_milli or a.margin_t_milli != b.margin_t_milli or a.margin_r_milli != b.margin_r_milli or a.margin_b_milli != b.margin_b_milli:
+        return true
+    if a.margin_l_auto != b.margin_l_auto or a.margin_r_auto != b.margin_r_auto or a.margin_t_auto != b.margin_t_auto or a.margin_b_auto != b.margin_b_auto:
+        return true
+    if a.margin_l_pct != b.margin_l_pct or a.margin_r_pct != b.margin_r_pct:
+        return true
+    if a.font_size != b.font_size or a.font_size_milli != b.font_size_milli or a.font_family != b.font_family or a.bold != b.bold or a.font_style_italic != b.font_style_italic:
+        return true
+    if a.line_height_px != b.line_height_px or a.line_height_em_milli != b.line_height_em_milli or a.letter_spacing_milli != b.letter_spacing_milli or a.word_spacing_milli != b.word_spacing_milli:
+        return true
+    if a.text_transform != b.text_transform or a.text_align != b.text_align or a.text_align_last != b.text_align_last or a.text_indent_px != b.text_indent_px or a.text_indent_milli != b.text_indent_milli or a.text_indent_pct_x1000 != b.text_indent_pct_x1000 or a.tab_size != b.tab_size:
+        return true
+    if a.white_space_nowrap != b.white_space_nowrap or a.white_space_pre != b.white_space_pre or a.white_space_newline != b.white_space_newline or a.overflow_wrap != b.overflow_wrap or a.word_break != b.word_break:
+        return true
+    if a.overflow_hidden != b.overflow_hidden or a.overflow_auto_y != b.overflow_auto_y or a.overflow_scroll_y != b.overflow_scroll_y or a.scrollbar_width_none != b.scrollbar_width_none:
+        return true
+    if a.float_mode != b.float_mode or a.clear_mode != b.clear_mode or a.position_relative != b.position_relative or a.position_absolute != b.position_absolute or a.position_sticky != b.position_sticky or a.position_fixed != b.position_fixed:
+        return true
+    if a.left_px != b.left_px or a.top_px != b.top_px or a.right_px != b.right_px or a.bottom_px != b.bottom_px or a.left_pct != b.left_pct or a.top_pct != b.top_pct or a.right_pct != b.right_pct or a.bottom_pct != b.bottom_pct:
+        return true
+    if a.left_auto != b.left_auto or a.top_auto != b.top_auto or a.right_auto != b.right_auto or a.bottom_auto != b.bottom_auto or a.left_milli != b.left_milli or a.top_milli != b.top_milli or a.right_milli != b.right_milli or a.bottom_milli != b.bottom_milli:
+        return true
+    if a.flex_direction != b.flex_direction or a.flex_wrap != b.flex_wrap or a.flex_grow != b.flex_grow or a.flex_shrink != b.flex_shrink or a.flex_basis_px != b.flex_basis_px or a.order != b.order:
+        return true
+    if a.grid_template_columns != b.grid_template_columns or a.grid_template_rows != b.grid_template_rows or a.grid_column != b.grid_column or a.grid_row != b.grid_row or a.grid_template_areas != b.grid_template_areas or a.grid_area != b.grid_area or a.grid_auto_flow_column != b.grid_auto_flow_column or a.grid_auto_rows != b.grid_auto_rows or a.grid_auto_columns != b.grid_auto_columns:
+        return true
+    if a.table_layout != b.table_layout or a.border_collapse != b.border_collapse or a.border_spacing_x_px != b.border_spacing_x_px or a.border_spacing_y_px != b.border_spacing_y_px:
+        return true
+    if a.justify_content != b.justify_content or a.align_items != b.align_items or a.align_self != b.align_self or a.align_content != b.align_content or a.gap_px != b.gap_px or a.row_gap_px != b.row_gap_px or a.column_gap_px != b.column_gap_px:
+        return true
+    if a.direction_rtl != b.direction_rtl or a.unicode_bidi != b.unicode_bidi or a.writing_mode != b.writing_mode or a.vertical_align != b.vertical_align:
+        return true
+    if a.contain_layout != b.contain_layout or a.box_geometry_unresolved != b.box_geometry_unresolved or a.native_frame != b.native_frame or a.appearance_none != b.appearance_none or a.text_overflow_ellipsis != b.text_overflow_ellipsis:
+        return true
+    if a.content_visibility_hidden != b.content_visibility_hidden or a.object_fit != b.object_fit or a.object_position != b.object_position:
+        return true
+    if a.resolved_font_width != b.resolved_font_width or a.resolved_font_width_milli != b.resolved_font_width_milli or a.resolved_font_line_height != b.resolved_font_line_height or a.used_face_units != b.used_face_units:
+        return true
+    false
+
+fn _sparse_style_paint_equal(a: Style, b: Style) -> bool:
+    if _sparse_style_affects_layout(a, b):
+        return false
+    if a.fg != b.fg or a.bg != b.bg or a.opacity_pct != b.opacity_pct or a.visibility_hidden != b.visibility_hidden or a.content_visibility_hidden != b.content_visibility_hidden:
+        return false
+    if a.border_color_l != b.border_color_l or a.border_color_t != b.border_color_t or a.border_color_r != b.border_color_r or a.border_color_b != b.border_color_b:
+        return false
+    if a.border_style_l != b.border_style_l or a.border_style_t != b.border_style_t or a.border_style_r != b.border_style_r or a.border_style_b != b.border_style_b:
+        return false
+    if a.border_radius_px != b.border_radius_px or a.border_radius_tl_px != b.border_radius_tl_px or a.border_radius_tr_px != b.border_radius_tr_px or a.border_radius_br_px != b.border_radius_br_px or a.border_radius_bl_px != b.border_radius_bl_px:
+        return false
+    if a.outline_w != b.outline_w or a.outline_color != b.outline_color or a.outline_offset_px != b.outline_offset_px or a.z_index != b.z_index:
+        return false
+    if a.text_decoration_underline != b.text_decoration_underline or a.text_decoration_overline != b.text_decoration_overline or a.text_decoration_line_through != b.text_decoration_line_through or a.text_decoration_color != b.text_decoration_color or a.text_decoration_style != b.text_decoration_style or a.text_decoration_thickness_px != b.text_decoration_thickness_px or a.text_underline_offset_px != b.text_underline_offset_px or a.text_underline_position != b.text_underline_position:
+        return false
+    if a.box_shadow_raw != b.box_shadow_raw or a.text_shadow_raw != b.text_shadow_raw or a.text_shadow_x_px != b.text_shadow_x_px or a.text_shadow_y_px != b.text_shadow_y_px or a.text_shadow_color != b.text_shadow_color or a.bg_layers_raw != b.bg_layers_raw or a.backdrop_filter_raw != b.backdrop_filter_raw or a.filter_raw != b.filter_raw:
+        return false
+    if a.background_gradient_from != b.background_gradient_from or a.background_gradient_to != b.background_gradient_to or a.background_image_uri != b.background_image_uri or a.background_size_w_px != b.background_size_w_px or a.background_size_h_px != b.background_size_h_px or a.background_position_x_px != b.background_position_x_px or a.background_position_y_px != b.background_position_y_px or a.background_repeat != b.background_repeat or a.background_clip != b.background_clip or a.background_origin != b.background_origin or a.background_attachment != b.background_attachment:
+        return false
+    if a.transform_raw != b.transform_raw or a.transform_origin != b.transform_origin or a.translate_raw != b.translate_raw or a.scale_raw != b.scale_raw or a.rotate_raw != b.rotate_raw or a.caret_color != b.caret_color or a.accent_color != b.accent_color:
+        return false
+    true
+
+fn _sparse_text_font_inputs_equal(a: Style, b: Style) -> bool:
+    (a.font_family == b.font_family and a.bold == b.bold and a.font_style_italic == b.font_style_italic and
+     a.font_size == b.font_size and a.font_size_milli == b.font_size_milli and
+     a.letter_spacing_milli == b.letter_spacing_milli and a.word_spacing_milli == b.word_spacing_milli and
+     a.text_transform == b.text_transform and a.white_space_nowrap == b.white_space_nowrap and
+     a.direction_rtl == b.direction_rtl and a.unicode_bidi == b.unicode_bidi and
+     a.font_language_override == b.font_language_override)
+
+fn _sparse_resolve_text_vector_metrics(nodes: [HNode], i: i32, base_st: Style, vector_fonts: bool) -> Style:
+    var st = renderer_default_style()
+    st.copy_from(base_st)
+    if not vector_fonts:
+        st.resolved_font_identity = ""
+        st.resolved_font_advances = []
+        st.resolved_font_width = 0
+        st.resolved_font_width_milli = -1
+        st.resolved_font_line_height = 0
+        return st
+    val nd = nodes[i]
+    val metric_text_raw = if st.white_space_nowrap: nd.text_data else: nd.text_trimmed
+    val metric_text_logical = apply_text_transform_for_paint(metric_text_raw, st.text_transform)
+    val metric_text = bidi_visual_text_for_style(metric_text_logical, st.direction_rtl, st.unicode_bidi)
+    val language = _html_text_language(nodes, i, st)
+    val metric_family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val font_milli = font_milli_of(st.font_size, st.font_size_milli)
+    val metrics = if st.font_size_milli > 0: resolve_font_metrics_with_language_milli(metric_family, metric_text, font_milli, language) else: resolve_font_metrics_with_language(metric_family, metric_text, st.font_size, language)
+    if metrics.valid:
+        st.resolved_font_identity = metrics.identity
+        val metric_scale = web_glyph_scale(st.font_size)
+        val needs_clamp = metric_scale == 1 and (st.font_size <= 8 or _web_bitmap_paint_lane)
+        val has_spacing = st.letter_spacing_milli != 0 or st.word_spacing_milli != 0
+        var can_fast_advances = not needs_clamp and not has_spacing
+        if can_fast_advances:
+            var fi = 0
+            val adv_n = metrics.advances.len()
+            while fi < adv_n:
+                if metrics.advances[fi] < 1:
+                    can_fast_advances = false
+                    break
+                fi = fi + 1
+        var used_fast_advances = false
+        if can_fast_advances:
+            used_fast_advances = true
+            st.resolved_font_advances = metrics.advances
+            st.resolved_font_width = metrics.width
+        if not used_fast_advances:
+            val metric_cps = text_codepoints(metric_text)
+            if metric_cps.len() == metrics.advances.len():
+                var adjusted: [i32] = []
+                var adjusted_width = 0
+                var clamped_any = false
+                var ai = 0
+                while ai < metrics.advances.len():
+                    var a = metrics.advances[ai]
+                    val cp = metric_cps[ai]
+                    val is_mark = codepoint_is_cluster_extend(cp)
+                    if needs_clamp and not is_mark:
+                        val inked = _glyph_inked_width_for_paint(cp, metric_scale)
+                        if a < inked:
+                            a = inked
+                            clamped_any = true
+                    if a < 1 and not is_mark:
+                        a = 1
+                    adjusted.push(a)
+                    adjusted_width = adjusted_width + a
+                    ai = ai + 1
+                if has_spacing:
+                    adjusted = spaced_advances_milli(adjusted, metric_cps, st.letter_spacing_milli, st.word_spacing_milli)
+                    adjusted_width = 0
+                    for sa in adjusted:
+                        adjusted_width = adjusted_width + sa
+                if has_spacing or clamped_any:
+                    st.resolved_font_advances = adjusted
+                    st.resolved_font_width = adjusted_width
+                else:
+                    used_fast_advances = true
+                    st.resolved_font_advances = metrics.advances
+                    st.resolved_font_width = metrics.width
+            else:
+                st.resolved_font_advances = metrics.advances
+                st.resolved_font_width = metrics.width
+        if used_fast_advances and metrics.width_milli >= 0:
+            val space_metrics = resolve_font_metrics_with_language_milli(metric_family, " ", font_milli, language)
+            if space_metrics.valid and space_metrics.width_milli > 0:
+                st.resolved_font_width_milli = metrics.width_milli
+                st.resolved_space_milli = space_metrics.width_milli
+                st.resolved_font_width_q20 = metrics.width_q20
+                st.resolved_space_q20 = space_metrics.width_q20
+        st.resolved_font_line_height = metrics.line_height
+        st.used_face_units = if metrics.used_face_units.len() == 4 and metrics.used_face_units != browser_face_line_units(st.font_family, st.bold, st.font_style_italic): metrics.used_face_units else: []
+    st
+
+fn _sparse_element_style_single(
+    nodes: [HNode], selector_ctx: SelectorContext, rules: Rules, rule_buckets: RuleBuckets,
+    styles: [Style], i: i32, standards_document: bool, hide_scrollbars_on: bool,
+    viewport_w: i32, viewport_h: i32, parent_digest: text
+) -> Style?:
+    val nd = nodes[i]
+    if (nd.tag == "html" or nd.tag == "body" or nd.tag == "a" or nd.tag == "td" or nd.tag == "th" or
+        nd.tag == "br" or nd.tag == "input" or nd.tag == "button" or nd.tag == "select" or
+        nd.tag == "textarea" or nd.tag == "selectedcontent" or nd.tag == "audio" or
+        nd.tag == "::marker" or nd.tag == "::before" or nd.tag == "::after" or
+        list_container_tag(nd.tag) or nd.attrs_raw.contains("data-wm-theme-") or nd.attrs_raw.contains("dir")):
+        return None
+    val inherited_display = if nd.parent >= 0: styles[nd.parent].display else: "block"
+    val em_base = if nd.parent >= 0: styles[nd.parent].font_size else: 16
+    val pres_decls = presentational_attr_decls(nd)
+    val candidates_raw = style_rule_candidates(nd, rule_buckets)
+    var matched_ids: [i32] = []
+    var matched_specs: [i32] = []
+    var ci = 0
+    while ci < candidates_raw.len():
+        val r = candidates_raw[ci]
+        if r < WEB_STYLE_RULE_QUOTA:
+            val groups = rule_buckets.parsed_groups[r]
+            val specs = rules.group_specificities[r]
+            var best_spec = -1
+            var gi = 0
+            while gi < groups.len():
+                if specs[gi] > best_spec and selector_group_matches_node_parsed(nodes, selector_ctx, i, groups[gi]):
+                    best_spec = specs[gi]
+                gi = gi + 1
+            if best_spec >= 0:
+                matched_ids.push(r)
+                matched_specs.push(best_spec)
+        ci = ci + 1
+    # Insertion sort by (specificity, rule_id)
+    var si = 1
+    while si < matched_ids.len():
+        val rid = matched_ids[si]
+        val sp = matched_specs[si]
+        var sj = si - 1
+        while sj >= 0 and (matched_specs[sj] > sp or (matched_specs[sj] == sp and matched_ids[sj] > rid)):
+            matched_ids[sj + 1] = matched_ids[sj]
+            matched_specs[sj + 1] = matched_specs[sj]
+            sj = sj - 1
+        matched_ids[sj + 1] = rid
+        matched_specs[sj + 1] = sp
+        si = si + 1
+    var decl_parts: [text] = []
+    var imp_parts: [text] = []
+    var norm_flags: i32 = 0
+    var imp_flags: i32 = 0
+    for r in matched_ids:
+        if rules.decls[r] != "":
+            norm_flags = norm_flags | _decls_prop_flags(rules.decls[r])
+            decl_parts.push(rules.decls[r])
+        if rules.important_decls[r] != "":
+            imp_flags = imp_flags | _decls_prop_flags(rules.important_decls[r])
+            imp_parts.push(rules.important_decls[r])
+    val combined_decls = if decl_parts.len() > 0: _merged_decls_within_quota(decl_parts.join(";") + ";") else: ""
+    val combined_important_decls = if imp_parts.len() > 0: _merged_decls_within_quota(imp_parts.join(";") + ";") else: ""
+    if combined_important_decls != "":
+        return None
+    var inline_normal = ""
+    var inline_important = ""
+    if nd.style_attr != "":
+        val pri = css_declaration_priority_split(_inline_style_closed(nd.style_attr))
+        inline_normal = pri.normal
+        inline_important = pri.important
+        if inline_important != "":
+            return None
+    val sp_memo_key = "__sp__\n{nd.tag}\n{inherited_display}\n{em_base}\n{viewport_w}x{viewport_h}\n{css_cascade_root_font_px()}\n{standards_document}\n{hide_scrollbars_on}\n{parent_digest}\n{pres_decls.len()}:{pres_decls}\n{combined_decls}\n{inline_normal}"
+    if val memo_hit = web_style_cascade_memo_lookup(sp_memo_key):
+        var cached_st = renderer_default_style()
+        cached_st.copy_from(memo_hit)
+        return Some(cached_st)
+    var st = renderer_default_style()
+    if nd.parent >= 0:
+        st.inherit_from(styles[nd.parent])
+    st = tag_defaults(st, nd.tag)
+    val ua_display = st.display
+    if pres_decls != "":
+        st = apply_decls(st, pres_decls, em_base)
+    val inl_norm_flags = _decls_prop_flags(inline_normal)
+    val inl_imp_flags = _decls_prop_flags(inline_important)
+    val all_flags = norm_flags | inl_norm_flags | imp_flags | inl_imp_flags
+    var logical_wm = st.writing_mode
+    if (all_flags & _STYLE_FLAG_WRITING_MODE) != 0:
+        if (norm_flags & _STYLE_FLAG_WRITING_MODE) != 0:
+            logical_wm = resolve_writing_mode_decls(logical_wm, combined_decls)
+        if (inl_norm_flags & _STYLE_FLAG_WRITING_MODE) != 0:
+            logical_wm = resolve_writing_mode_decls(logical_wm, inline_normal)
+    val final_display = if (all_flags & _STYLE_FLAG_DISPLAY) != 0:
+        _final_authored_display_with_flags(
+            ua_display, inherited_display, combined_decls, norm_flags,
+            inline_normal, inl_norm_flags, "", 0, "", 0
+        )
+    else:
+        ""
+    if combined_decls != "":
+        st = apply_decls_without_display_on_writing_mode(st, combined_decls, em_base, logical_wm)
+    if inline_normal != "":
+        st = apply_decls_without_display_on_writing_mode(st, inline_normal, em_base, logical_wm)
+    val ua_em_ratio = _ua_em_block_margin_ratio(nd.tag)
+    if ua_em_ratio > 0:
+        st = _ua_em_block_margin_with_flags(
+            st, ua_em_ratio, combined_decls, norm_flags,
+            inline_normal, inl_norm_flags, "", 0, "", 0
+        )
+    if final_display != "":
+        if final_display == "contents":
+            st = apply_decls(st, "display:" + final_display, em_base)
+        else:
+            st.display = final_display
+    if (all_flags & _STYLE_FLAG_INLINE_FLEX) != 0:
+        st.display_inline_flex_authored = _inline_flex_display_authored(combined_decls, inline_normal, "", "")
+    if (all_flags & _STYLE_FLAG_OVERFLOW) != 0 or hide_scrollbars_on:
+        st = _normalize_final_overflow_axes(st, combined_decls, inline_normal, "", "", hide_scrollbars_on)
+    web_style_cascade_memo_store(sp_memo_key, st)
+    var out_st = renderer_default_style()
+    out_st.copy_from(st)
+    Some(out_st)
+
+fn _sparse_inside_closed_details(nodes: [HNode], child_index: HtmlChildIndex, idx: i32) -> bool:
+    var cur = idx
+    while cur >= 0 and cur < nodes.len():
+        val p = nodes[cur].parent as i32
+        if p < 0 or p >= nodes.len():
+            return false
+        if nodes[p].tag == "details" and not attr_present(nodes[p].attrs_raw, "open"):
+            var first_sum = -1
+            var fc = child_index.first_child[p]
+            while fc >= 0:
+                if nodes[fc].tag == "summary":
+                    first_sum = fc
+                    break
+                fc = child_index.next_sibling[fc]
+            if cur != first_sum:
+                return true
+        cur = p
+    false
+
+fn recompute_sparse_node_styles(
+    nodes: [HNode], selector_ctx: SelectorContext, rules: Rules, rule_buckets: RuleBuckets,
+    child_index: HtmlChildIndex, mut styles: [Style], dirty_nodes: [i32],
+    text_only_flags: [bool], vector_fonts: bool, viewport_w: i32, viewport_h: i32
+) -> SparseStylePatchResult:
+    if not rule_buckets_safe_for_sparse(rule_buckets):
+        return SparseStylePatchResult(layout_dirty: [], paint_dirty: [], fallback_full: true)
+    css_cascade_viewport_set(viewport_w, viewport_h)
+    var root_font = 16
+    if nodes.len() > 1 and nodes[1].tag == "html":
+        root_font = styles[1].font_size
+    css_cascade_root_font_set(root_font)
+    val standards_document = nodes.len() > 0 and nodes[0].standards_mode
+    val hide_sb = web_hide_scrollbars_enabled()
+    val has_descendant_rules = _sparse_rules_have_descendant_combinator(rule_buckets)
+    var layout_dirty: [i32] = []
+    var paint_dirty: [i32] = []
+    var seen_paint: Dict<i32, bool> = {}
+    var seen_layout: Dict<i32, bool> = {}
+    var queue_nodes: [i32] = []
+    var queue_recheck_desc: [bool] = []
+    var text_only_queue: [i32] = []
+    var seen_queued: Dict<i32, bool> = {}
+    var processed: Dict<i32, bool> = {}
+    var parent_digest_memo: Dict<i32, text> = {}
+    var di = 0
+    while di < dirty_nodes.len():
+        val u = dirty_nodes[di]
+        val is_text_only = text_only_flags[di]
+        if u < 0 or u >= nodes.len():
+            di = di + 1
+            continue
+        if _sparse_inside_closed_details(nodes, child_index, u):
+            css_cascade_viewport_set(-1, -1)
+            css_cascade_root_font_set(16)
+            return SparseStylePatchResult(layout_dirty: [], paint_dirty: [], fallback_full: true)
+        if nodes[u].tag == "#text" or is_text_only:
+            text_only_queue.push(u)
+        elif not seen_queued.contains_key(u):
+            seen_queued[u] = true
+            queue_nodes.push(u)
+            queue_recheck_desc.push(has_descendant_rules)
+        di = di + 1
+    var si = 1
+    while si < queue_nodes.len():
+        val key_n = queue_nodes[si]
+        val key_r = queue_recheck_desc[si]
+        var sj = si - 1
+        while sj >= 0 and queue_nodes[sj] > key_n:
+            queue_nodes[sj + 1] = queue_nodes[sj]
+            queue_recheck_desc[sj + 1] = queue_recheck_desc[sj]
+            sj = sj - 1
+        queue_nodes[sj + 1] = key_n
+        queue_recheck_desc[sj + 1] = key_r
+        si = si + 1
+    var qi = 0
+    while qi < queue_nodes.len():
+        if queue_nodes.len() > 512:
+            css_cascade_viewport_set(-1, -1)
+            css_cascade_root_font_set(16)
+            return SparseStylePatchResult(layout_dirty: [], paint_dirty: [], fallback_full: true)
+        val idx = queue_nodes[qi]
+        val recheck_desc = queue_recheck_desc[qi]
+        qi = qi + 1
+        processed[idx] = true
+        val nd = nodes[idx]
+        if nd.tag == "#text":
+            val old_t = styles[idx]
+            val p = nd.parent as i32
+            if p < 0 or old_t.display == "none":
+                continue
+            val pst = styles[p]
+            var new_t = renderer_default_style()
+            new_t.inherit_from(pst)
+            new_t = tag_defaults(new_t, "#text")
+            var same_metrics = _sparse_text_font_inputs_equal(old_t, new_t) and old_t.resolved_font_identity != ""
+            if same_metrics:
+                new_t.resolved_font_identity = old_t.resolved_font_identity
+                new_t.resolved_font_advances = old_t.resolved_font_advances
+                new_t.resolved_font_width = old_t.resolved_font_width
+                new_t.resolved_font_width_milli = old_t.resolved_font_width_milli
+                new_t.resolved_space_milli = old_t.resolved_space_milli
+                new_t.resolved_font_width_q20 = old_t.resolved_font_width_q20
+                new_t.resolved_space_q20 = old_t.resolved_space_q20
+                new_t.resolved_lead_space_milli = old_t.resolved_lead_space_milli
+                new_t.resolved_lead_space_q20 = old_t.resolved_lead_space_q20
+                new_t.resolved_trail_space_milli = old_t.resolved_trail_space_milli
+                new_t.resolved_trail_space_q20 = old_t.resolved_trail_space_q20
+                new_t.resolved_font_line_height = old_t.resolved_font_line_height
+                new_t.used_face_units = old_t.used_face_units
+            else:
+                new_t = _sparse_resolve_text_vector_metrics(nodes, idx, new_t, vector_fonts)
+            styles[idx] = new_t
+            if not _sparse_style_paint_equal(old_t, new_t) and not seen_paint.contains_key(idx):
+                seen_paint[idx] = true
+                paint_dirty.push(idx)
+            if _sparse_style_affects_layout(old_t, new_t) and not seen_layout.contains_key(idx):
+                seen_layout[idx] = true
+                layout_dirty.push(idx)
+            continue
+        val p_idx = nd.parent as i32
+        val p_dig = if p_idx < 0:
+            ""
+        elif parent_digest_memo.contains_key(p_idx):
+            parent_digest_memo[p_idx]
+        else:
+            val pd_s = styles[p_idx].inherited_digest()
+            parent_digest_memo[p_idx] = pd_s
+            pd_s
+        val old_st = styles[idx]
+        val computed_opt = _sparse_element_style_single(
+            nodes, selector_ctx, rules, rule_buckets, styles, idx, standards_document, hide_sb,
+            viewport_w, viewport_h, p_dig
+        )
+        if computed_opt.is_none():
+            css_cascade_viewport_set(-1, -1)
+            css_cascade_root_font_set(16)
+            return SparseStylePatchResult(layout_dirty: [], paint_dirty: [], fallback_full: true)
+        val new_st = computed_opt.unwrap()
+        if (_block_level_display(old_st.display) != _block_level_display(new_st.display) or
+            old_st.unicode_bidi != new_st.unicode_bidi or
+            old_st.display == "contents" or new_st.display == "contents"):
+            css_cascade_viewport_set(-1, -1)
+            css_cascade_root_font_set(16)
+            return SparseStylePatchResult(layout_dirty: [], paint_dirty: [], fallback_full: true)
+        val paint_same = _sparse_style_paint_equal(old_st, new_st)
+        val layout_diff = _sparse_style_affects_layout(old_st, new_st)
+        styles[idx] = new_st
+        parent_digest_memo.remove(idx)
+        if not paint_same and not seen_paint.contains_key(idx):
+            seen_paint[idx] = true
+            paint_dirty.push(idx)
+        if layout_diff and not seen_layout.contains_key(idx):
+            seen_layout[idx] = true
+            layout_dirty.push(idx)
+        val inherited_changed = old_st.inherited_digest() != new_st.inherited_digest()
+        if recheck_desc or inherited_changed:
+            var c = child_index.first_child[idx]
+            while c >= 0:
+                if (inherited_changed and (not seen_queued.contains_key(c) or processed.contains_key(c))) or (nodes[c].tag != "#text" and not seen_queued.contains_key(c)):
+                    seen_queued[c] = true
+                    queue_nodes.push(c)
+                    queue_recheck_desc.push(recheck_desc)
+                c = child_index.next_sibling[c]
+    var ti = 0
+    while ti < text_only_queue.len():
+        val u = text_only_queue[ti]
+        ti = ti + 1
+        val t_idx = if nodes[u].tag == "#text": u else: child_index.first_child[u]
+        if t_idx < 0 or t_idx >= nodes.len() or nodes[t_idx].tag != "#text":
+            css_cascade_viewport_set(-1, -1)
+            css_cascade_root_font_set(16)
+            return SparseStylePatchResult(layout_dirty: [], paint_dirty: [], fallback_full: true)
+        val old_st = styles[t_idx]
+        val p = nodes[t_idx].parent as i32
+        if p >= 0 and _html_metadata_text_container(nodes[p].tag):
+            continue
+        var base_t = old_st
+        if p >= 0 and seen_queued.contains_key(p):
+            base_t = renderer_default_style()
+            base_t.inherit_from(styles[p])
+            base_t = tag_defaults(base_t, "#text")
+        val new_st = _sparse_resolve_text_vector_metrics(nodes, t_idx, base_t, vector_fonts)
+        styles[t_idx] = new_st
+        if not seen_paint.contains_key(t_idx):
+            seen_paint[t_idx] = true
+            paint_dirty.push(t_idx)
+        if not seen_layout.contains_key(t_idx):
+            seen_layout[t_idx] = true
+            layout_dirty.push(t_idx)
+    css_cascade_viewport_set(-1, -1)
+    css_cascade_root_font_set(16)
+    SparseStylePatchResult(layout_dirty: layout_dirty, paint_dirty: paint_dirty, fallback_full: false)
 
 # Debug-only equivalence oracle for the pre-parsed selector path (round 9).
 # Runs BOTH the selector-TEXT matcher and the ParsedSel matcher over every

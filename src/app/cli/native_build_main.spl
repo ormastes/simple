@@ -101,7 +101,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
-    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1}
+    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1,
+    shard_commit_live_per_worker_kib_v1}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_capacity_text_v1,
@@ -1585,6 +1586,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var ready_flags: [bool] = []
         var ready_codes: [i64] = []
         var ready_deadlines: [bool] = []
+        # Inputs and value of the last exported MIR peer count (-1 = none yet).
+        var peers_window: i64 = -1
+        var peers_headroom: i64 = -1
+        var peers_est: i64 = -1
+        var peers_exported: i64 = -1
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
             if shard_pool_headroom_probe_due_v1(probe_at_ms, round_ms, probed_live, pids.len(), SHARD_POOL_HEADROOM_PROBE_MS):
@@ -1606,7 +1612,16 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 if (not probe_scope or not probe_scope_closed) and label != "hir-shard" and not probe_scope_noted:
                     probe_scope_noted = true
                     eprint("[{label}] live host probe ran without a transient scope (begin={probe_scope} end={probe_scope_closed}); its garbage is not reclaimed")
-                live_private = shard_commit_live_footprint_v1(pool_base_headroom, now_headroom, pids.len())
+                # Refill in place: a fresh footprint array per probe was never
+                # reclaimed in the native coordinator (~120 B per probe).
+                val per_worker_kib = shard_commit_live_per_worker_kib_v1(pool_base_headroom, now_headroom, pids.len())
+                if per_worker_kib >= 0 and live_private.len() == pids.len():
+                    i = 0
+                    while i < live_private.len():
+                        live_private[i] = per_worker_kib
+                        i = i + 1
+                else:
+                    live_private = shard_commit_live_footprint_v1(pool_base_headroom, now_headroom, pids.len())
                 val sample_peak_kib = if on_linux:
                     children_peak_kib
                 elif live_private.len() > 0:
@@ -1616,7 +1631,16 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 if sample_peak_kib > observed_peak_kib:
                     observed_peak_kib = sample_peak_kib
                     if producer != "" and observed_peak_kib > persisted_peak_kib:
-                        if native_build_peak_record_write_v1(peak_record, observed_peak_kib):
+                        # A rising worker peak rewrites this record on every
+                        # probe; each write left ~19 KB of path/text garbage.
+                        # Only the bool crosses the scope end.
+                        val write_scope = if label != "hir-shard": shard_pool_live_probe_scope_begin_v1() else: false
+                        val peak_written = native_build_peak_record_write_v1(peak_record, observed_peak_kib)
+                        val write_scope_closed = shard_pool_live_probe_scope_end_v1(write_scope)
+                        if (not write_scope or not write_scope_closed) and label != "hir-shard" and not probe_scope_noted:
+                            probe_scope_noted = true
+                            eprint("[{label}] peak record write ran without a transient scope (begin={write_scope} end={write_scope_closed}); its garbage is not reclaimed")
+                        if peak_written:
                             persisted_peak_kib = observed_peak_kib
                 probe_at_ms = round_ms
                 probed_live = pids.len()
@@ -1631,10 +1655,19 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 live_cg_spare_kib + commit_reserve_kib
             else:
                 now_headroom
-            if label == "mir-shard":
+            # Recount and re-export only when an input moved (a probe, spawn or
+            # reap): every ~10 ms round left ~170 B of count array and
+            # formatted text behind in the native coordinator.
+            if label == "mir-shard" and (peers_exported < 0 or dynamic_window != peers_window or
+                    admit_headroom != peers_headroom or est_kib != peers_est):
+                peers_window = dynamic_window
+                peers_headroom = admit_headroom
+                peers_est = est_kib
                 val actual_peers = shard_pool_admitted_peer_count_v1(window_size, dynamic_window,
                     admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib)
-                env_set("SIMPLE_NATIVE_FILE_WORKERS", "{actual_peers}")
+                if actual_peers != peers_exported:
+                    env_set("SIMPLE_NATIVE_FILE_WORKERS", "{actual_peers}")
+                    peers_exported = actual_peers
             # Admission (pure arithmetic) before the BLOCKED probe: the probe
             # formats a path, and with a free slot that admission keeps
             # refusing it would run, and leave that string behind, every
