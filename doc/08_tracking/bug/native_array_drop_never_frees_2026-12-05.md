@@ -167,10 +167,8 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
 
 ## Remaining
 
-- An array built by `push` / index set (`var r = [x]; r.push(x); r`), returned
-  from a field, or returned through a local is not fresh; its elements may
-  alias. Needs a proof that every construction path copies.
-- `Option`/`Result` wrapping a fresh array; arrays of text or floats.
+- An array built by index set, returned from a field, or one whose `push` receives a place is not fresh (buffer-only for a local); `push`-built arrays of fresh blocks are done, see the last section.
+- `Option`/`Result` wrapping a fresh array (skipped, see the last section); arrays of text.
 - Inner blocks of elements of a fresh-array CALL result (the callee summary
   `compute_fresh_array_returns` lists no inner fields yet) and of place
   elements.
@@ -213,3 +211,47 @@ seed `2262a817c45bdaae` (base a8c4192307f) 300,134 live; seed
 Tests: `fresh_array_local_release` 17 -> 18 passing (red first:
 `moved_param_element_makes_the_callee_fresh` got (0,0), wanted (1,1)); negatives
 `wrap_used_after`, `wrap_mut`, `one_field_callee` stay unfreed.
+
+## Primitive arrays and push-built arrays (2026-12-05, `work/seed-fresh-array-shapes-20261205`)
+
+- **Arrays of `i64`/`i32`/`f64`/`bool`** (`release_primitive_elem`, `release_array_elem` in
+  `lowering_core.rs`): a fresh literal local or fresh-array call result that dies without escaping
+  frees its buffer only (`rt_array_free`, no element loop; the flag is `false`). Allowed reads
+  besides `len()`: `r[i]` of a primitive element (also an element store) and `for x in r`
+  (`array_read_exempt`, `prim_elems`). A callee whose every leaf is a non-empty literal is fresh. The
+  packed `[f64]` literal (`rt_array_new_with_cap_f64`) is confirmed as stored in `fresh_array_stored`;
+  a discarded call releases with the element flag of its type (it was hard-coded `true`). `u8`, `u64`
+  and text keep their own constructors/ownership and are not admitted.
+- **Arrays built by `push`** (`push_receivers`, `pushed_leaf_local`): `var r: [S] = []` whose other
+  mentions are `r.push(arg)` receivers (arg does not mention `r`), `len()` and scalar reads is
+  released at list end and on exits. Elements are owned only when EVERY push argument is a struct
+  literal of the element type or a fresh-struct call; otherwise (or for a class `S`) the buffer only.
+  `push` stores its argument as-is (no snapshot, unlike an array literal), so a pushed PLACE aliases
+  even when pushed twice: it is never owned. A callee `var r = []; r.push(make(i)); r` (top-level
+  `Let`, all pushes owned, `r` only returned) is a fresh-array callee, so its callers release the
+  header, buffer and elements. Prims are not admitted for push-built callees (typed push lanes are
+  not confirmed at lowering).
+- **`Option`/`Result` wrapping a fresh array: skipped.** `wrapped_locals` / `compute_fresh_wrapped_returns`
+  model a scalar-or-single-struct payload (`rt_enum_release_fresh` then one guarded outer free); an
+  array payload needs the element loop, the owned flag and a callee summary keyed by payload kind, i.e.
+  a new release path, not a mapping onto the existing machinery.
+
+Evidence (`LD_PRELOAD` live-set shim, `native-build`, 100,000 iterations, 0 unknown frees; seeds
+`3c819352b6543cb7` before = base `162058e882f` + test file, `607967e068509e6d` after):
+
+| probe | live before | live after |
+|---|---|---|
+| primitive: `[i,i+1,i+2]` local, fresh `[i64]` call kept + discarded, `[f64]` literal and call, `[bool]` | 1,200,136 | 20 |
+| push: local push of literal + fresh call, pushing callee (kept and discarded) | 1,200,133 | 14 |
+| negatives (pushed place, escaping return, field store; 20,000 iterations) | 200,141 | 160,141 (the pushed-place buffers only) |
+
+All three print the same result before/after and under `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`;
+`t4.spl` prints `scope=true a=7 n=3`.
+
+Tests: `fresh_array_local_release` 24 passing, was 21 on the base lowering with the new fixtures (red first: `primitive_array_is_freed_buffer_only`,
+`array_pushed_only_with_fresh_structs_is_freed_with_its_elements`,
+`pushed_place_never_makes_the_array_own_elements` failed on the base; the escape and non-fresh
+negatives were green on both). `jit_error_paths_parity` `primitive_and_pushed_array_drop_and_escapes_match_interpreter`.
+
+Still open: prim `for x in r` with a non-prim-typed pattern, push into a prim array, `var r = []` with
+an inferred element type (`[any]` slot), `Option`/`Result` of arrays, text arrays.

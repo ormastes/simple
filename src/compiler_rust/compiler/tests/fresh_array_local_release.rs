@@ -417,6 +417,177 @@ fn keep_inner_stored(n: i64) -> i64:
     val r = [Outer(length: n, inner: Inner(v: 1))]
     KEEP_INNER.push(r[0].inner)
     n
+
+# ---- primitive element arrays: buffer only ---------------------------------------------
+
+var KEEP_INTS: [[i64]] = []
+
+fn sum_ints(a: [i64]) -> i64:
+    a.len()
+
+fn fresh_ints(n: i64) -> [i64]:
+    [n, n + 1]
+
+fn prim_ints(n: i64) -> i64:
+    val r = [n, n + 1, n + 2]
+    r[0] + r.len()
+
+fn prim_floats(x: f64) -> f64:
+    val r = [x, x * 2.0]
+    r[1]
+
+fn prim_bools(b: bool) -> bool:
+    val r = [b, true]
+    r[0]
+
+fn prim_for(n: i64) -> i64:
+    val r = [n, n]
+    var s = 0
+    for x in r:
+        s = s + x
+    s
+
+fn prim_call(n: i64) -> i64:
+    val r = fresh_ints(n)
+    r.len()
+
+fn prim_discarded(n: i64) -> i64:
+    fresh_ints(n)
+    0
+
+fn prim_returned(n: i64) -> [i64]:
+    val r = [n, n]
+    r
+
+fn prim_stored(n: i64) -> i64:
+    val r = [n, n]
+    KEEP_INTS.push(r)
+    n
+
+fn prim_passed(n: i64) -> i64:
+    val r = [n, n]
+    sum_ints(r)
+
+fn prim_captured(n: i64) -> i64:
+    val r = [n, n]
+    val f = \: r.len()
+    f()
+
+fn prim_pushed(n: i64) -> i64:
+    val r = [n, n]
+    r.push(3)
+    r.len()
+
+fn prim_for_stored(n: i64) -> i64:
+    val r = [n, n]
+    var s = 0
+    for x in r:
+        KEEP_INTS.push(r)
+        s = s + x
+    s
+
+# ---- arrays built by push -----------------------------------------------------------------
+
+fn count_memos(a: [Memo]) -> i64:
+    a.len()
+
+fn push_local(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(Memo(length: n))
+    r.push(make(n))
+    r[0].length + r.len()
+
+fn push_loop(n: i64) -> i64:
+    var r: [Memo] = []
+    var i = 0
+    while i < n:
+        r.push(make(i))
+        i = i + 1
+    r.len()
+
+fn push_place_arg(m: Memo) -> i64:
+    var r: [Memo] = []
+    r.push(m)
+    r.len()
+
+fn push_dup_place_arg(m: Memo) -> i64:
+    var r: [Memo] = []
+    r.push(m)
+    r.push(m)
+    r.len()
+
+fn push_mixed_arg(m: Memo, n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(Memo(length: n))
+    r.push(m)
+    r.len()
+
+fn build_pushed(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    var i = 0
+    while i < n:
+        r.push(make(i))
+        i = i + 1
+    r
+
+fn drop_build_pushed(n: i64) -> i64:
+    val r = build_pushed(n)
+    r.len()
+
+fn build_pushed_place(m: Memo) -> [Memo]:
+    var r: [Memo] = []
+    r.push(m)
+    r
+
+fn drop_build_pushed_place(m: Memo) -> i64:
+    val r = build_pushed_place(m)
+    r.len()
+
+fn push_returned(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    r.push(make(n))
+    r
+
+fn push_stored(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    KEEP_ALL.push(r)
+    n
+
+fn push_captured(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    val f = \: r.len()
+    f()
+
+fn push_passed(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    count_memos(r)
+
+fn push_self_arg(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    r.push(r[0])
+    r.len()
+
+fn push_bare_element(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    val e = r[0]
+    e.length
+
+fn push_reassigned(n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    r = [make(n)]
+    r.len()
+
+fn push_to_field(mut h: Holder, n: i64) -> i64:
+    var r: [Memo] = []
+    r.push(make(n))
+    h.items = r
+    n
 "#;
 
 fn counts_in(func_name: &str) -> (usize, usize) {
@@ -617,4 +788,67 @@ fn param_that_is_not_moved_keeps_the_callee_not_fresh() {
     for name in ["drop_wrap_used_after", "drop_wrap_mut"] {
         assert_eq!(counts_in(name), (0, 0), "{name}");
     }
+}
+
+// ---- primitive element arrays ---------------------------------------------------------
+
+#[test]
+fn primitive_array_is_freed_buffer_only() {
+    for name in ["prim_ints", "prim_floats", "prim_bools", "prim_for", "prim_call", "prim_discarded"] {
+        assert_eq!(counts_in(name), (1, 0), "{name}");
+    }
+}
+
+#[test]
+fn primitive_array_that_escapes_is_kept() {
+    for name in [
+        "prim_returned",
+        "prim_stored",
+        "prim_passed",
+        "prim_captured",
+        "prim_pushed",
+        "prim_for_stored",
+    ] {
+        assert_eq!(counts_in(name), (0, 0), "{name}");
+    }
+}
+
+// ---- arrays built by push ---------------------------------------------------------------
+
+#[test]
+fn array_pushed_only_with_fresh_structs_is_freed_with_its_elements() {
+    for name in ["push_local", "push_loop", "drop_build_pushed"] {
+        assert_eq!(counts_in(name), (1, 1), "{name}");
+    }
+}
+
+#[test]
+fn pushed_place_never_makes_the_array_own_elements() {
+    // a pushed place aliases (push stores the argument as-is, no snapshot): buffer only
+    for name in ["push_place_arg", "push_dup_place_arg", "push_mixed_arg"] {
+        assert_eq!(counts_in(name), (1, 0), "{name}");
+    }
+    // a callee that pushes a place is not a fresh-array callee
+    assert_eq!(counts_in("drop_build_pushed_place"), (0, 0));
+}
+
+#[test]
+fn pushed_array_that_escapes_is_kept() {
+    for name in [
+        "push_returned",
+        "push_stored",
+        "push_captured",
+        "push_passed",
+        "push_self_arg",
+        "push_bare_element",
+        "push_reassigned",
+        "push_to_field",
+    ] {
+        assert_eq!(counts_in(name), (0, 0), "{name}");
+    }
+}
+
+#[test]
+fn pushing_callee_frees_nothing_for_the_array_it_returns() {
+    assert_eq!(counts3_in("build_pushed").0, 0);
 }

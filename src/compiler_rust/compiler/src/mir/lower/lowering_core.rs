@@ -1422,6 +1422,20 @@ impl<'a> MirLowerer<'a> {
             .then(|| (*element, self.copies_as_value_struct(*element)))
     }
 
+    /// `ty` is an array of structs ([`Self::struct_array_elem`]) or of ints, floats
+    /// and bools: nothing inside a primitive element needs freeing, so the flag is
+    /// `false` (buffer only). Arrays of text, arrays or ANY are not releasable.
+    pub(super) fn release_array_elem(&self, ty: TypeId) -> Option<(TypeId, bool)> {
+        if let Some(info) = self.struct_array_elem(ty) {
+            return Some(info);
+        }
+        let registry = self.type_registry?;
+        let Some(crate::hir::HirType::Array { element, .. }) = registry.get(ty) else {
+            return None;
+        };
+        super::returned_struct_free::release_primitive_elem(*element).then_some((*element, false))
+    }
+
     /// `ty` is the builtin `Result<S, E>` / `Option<S>` (by name, with its
     /// variants materialized) whose `Ok` / `Some` payload `S` is a value
     /// struct ([`Self::copies_as_value_struct`]).
@@ -3241,7 +3255,7 @@ impl<'a> MirLowerer<'a> {
             let fresh_arrays = super::returned_struct_free::compute_fresh_array_returns(
                 &hir.functions,
                 &excluded,
-                &|ty| this.struct_array_elem(ty),
+                &|ty| this.release_array_elem(ty),
                 &fresh_structs,
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
             );
@@ -3629,7 +3643,7 @@ impl<'a> MirLowerer<'a> {
                 &|ty| self.literal_releases && self.copies_as_value_struct(ty),
                 &self.literal_lend_params,
                 &self.fresh_array_returns,
-                &|ty| if self.literal_releases { self.struct_array_elem(ty) } else { None },
+                &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();

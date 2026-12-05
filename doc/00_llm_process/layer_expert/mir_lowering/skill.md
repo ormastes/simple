@@ -1578,5 +1578,10 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `rt_array_len`/`rt_array_get`, guarded `rt_free` per element, then `rt_array_free`. Elements are freed only
   when `array_lit_owned` (every element confirmed a snapshot, moved entry copy, struct literal or fresh
   call) holds; class arrays and unconfirmed literals free the buffer only. Spec `array_literal_release_spec.spl`.
+- Rust seed twin (`returned_struct_free.rs`, 2026-12-05): also releases `[i64]/[i32]/[f64]/[bool]` fresh arrays (buffer
+  only; packed `[f64]` literal confirmed by `rt_array_new_with_cap_f64`) and `var r: [S] = []` arrays built by `push`
+  (elements owned only when EVERY push arg is a struct literal / fresh-struct call: `push` does not snapshot, so a
+  pushed place aliases and is never owned); a callee `var r = []; r.push(make(i)); r` is a fresh-array callee. The Simple
+  twin has none of this yet.
 - Traps: flat HIR has no `type_` on literals/fields (`has_type_` false), so modes come from elements and
   params; a `Let` carries a present-but-uninformative declared type, so compare only a resolved one.
