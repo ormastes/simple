@@ -49,3 +49,44 @@ a 5-line spec and attach it here.
 Whether the pure-Simple interpreter and native codegen share the defect (only
 the Rust seed was run), and whether array index-assignment (`arr[i] = v`) is
 affected.
+
+---
+
+## Lane p3c addendum 2026-12-06 — still LIVE, broader than filed; BLOCKED on Rust seed
+
+Re-verified on `origin/release/1.0.0` (`fe9d5e01b9c`) with seed
+`simple-local-20261202-carbon.exe`, using this 5-line-class repro (kept out of
+the tree so it does not add an untagged red; add it as the reproducer when the
+seed fix lands):
+
+```simple
+use std.spec
+var _it_dict: Dict<text, i64> = {}
+var _it_arr: [i64] = [0, 0, 0]
+fn _it_dict_read(k: text) -> i64:
+    _it_dict.get(k) ?? -1
+fn _it_arr_read(i: i64) -> i64:
+    _it_arr[i]
+describe "it-block index assignment into module-level containers":
+    it "persists dict[key] = v written directly in the it body":
+        _it_dict["k"] = 2
+        expect(_it_dict_read("k")).to_equal(2)
+    it "persists arr[i] = v written directly in the it body":
+        _it_arr[1] = 7
+        expect(_it_arr_read(1)).to_equal(7)
+```
+
+Verdict: `outcome=ERROR executed=2 passed=0 failed=2` — `expected -1 to equal 2`
+and `expected 0 to equal 7`. So **array index-assignment is affected too**
+(answers the "Not verified" question).
+
+Where: the plain-assignment index path in
+`src/compiler_rust/compiler/src/interpreter/node_exec.rs` (~line 2161, "Case 1:
+Plain identifier"). Its module-global fast path requires
+`!env.is_local(container_name)`; inside the `it` block's env the global is
+apparently bound as a local snapshot, so the write takes the generic Env path
+and never reaches `MODULE_GLOBALS`, which `_it_dict_read` then reads. (Inferred
+from code, not instrumented.)
+
+Blocker: the fix is in the Rust seed interpreter, outside a pure-Simple lane.
+Workaround (`_set_rc` helper) remains in `global_dataset_spec.spl`.

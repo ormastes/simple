@@ -90,3 +90,17 @@ fix is a tagging/roadmap decision, not a code change. Owner: test-infra decision
 `after_all` (spec/dsl.spl:369,376) and `class Mock` (spec/mock.spl:529) exist. Seed
 simple-local-20261127l.exe: `treesitter_parser_spec` 13/13, `treesitter_tree_spec` 14/14 pass.
 Residual: a dedicated red-by-contract marker for `error_path_100` is a roadmap decision.
+
+---
+
+## Lane p3c addendum 2026-12-06 — only the red-by-contract residual remains; owner decision
+
+Re-checked on `origin/release/1.0.0` (`fe9d5e01b9c`): the unbuilt-API rows stay
+closed per the 2026-11-29 p3we entry. The red-by-contract residual is smaller
+than recorded: only **1** file
+(`test/03_system/core/error_path/error_path_100_system_spec.spl`, scenario
+"error path 27 - option chain breaks", `verify(Some(nil).?)`) carries the
+RED-by-contract scenario, not 100. Whether that scenario gets a dedicated
+"deliberately red" marker — or is rewritten, given the owner rule that `nil`
+is only for unsafe code and `None` is the Option empty value — is an owner
+decision (spec runner / language owners). Left OPEN for that decision only.
