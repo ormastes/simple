@@ -15,7 +15,7 @@
 # pure common/audio/wav_decode.spl; a rate other than 16 kHz is refused with a
 # reason, never resampled silently.
 
-use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose, spl_wffi_call_i64, sffi_call_i64_into_bytes}
 use std.common.string_core.{text_to_utf8_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.audio.wav_decode.{decode_wav}
@@ -26,8 +26,6 @@ use std.gc_async_mut.slang.modality.kinds.{KindRequest, KindResult, OutputPart, 
 use std.gc_async_mut.slang.host.slang_host.{host_env, host_file_exists}
 
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
-@unsafe(reason: "hands the whisper shim a bounded caller-owned out buffer", capabilities: [ffi, raw_ptr])
-extern fn spl_wffi_call_i64_into_bytes(fptr: i64, prefix_args: [i64], out_bytes: &mut [u8], offset: i64, capacity: i64, out_len: *mut i64, suffix_args: [i64]) -> i64
 
 val WHISPER_LIB_ENV: text = "SLANG_WHISPER_LIB"
 val WHISPER_SAMPLE_RATE: i64 = 16000
@@ -160,17 +158,11 @@ fn whisper_run(request: KindRequest) -> Result<KindResult, text>:
                     val segments = spl_wffi_call_i64_with_bytes(WHISPER_F_TRANSCRIBE, [], pcm, 0, pcm.len(), [WHISPER_THREADS])
                     if segments < 0:
                         return Err("whisper failed to transcribe (rc " + segments.to_text() + ")")
-                    var out: [u8] = []
-                    var k = 0
-                    while k < WHISPER_TEXT_CAP:
-                        out.push(0)
-                        k = k + 1
-                    var written: i64 = 0
-                    val rc = unsafe(capabilities: [ffi, raw_ptr]):
-                        spl_wffi_call_i64_into_bytes(WHISPER_F_TEXT_INTO, [], &mut out, 0, WHISPER_TEXT_CAP, &mut written, [])
-                    if rc != 0 or written < 0 or written > WHISPER_TEXT_CAP:
-                        return Err("whisper transcript did not fit the " + WHISPER_TEXT_CAP.to_text() + " byte buffer (needs " + written.to_text() + ")")
-                    val decoded_transcript = match bytes_to_text_checked(out[0:written]):
+                    val res = unsafe(capabilities: [ffi, raw_ptr]):
+                        sffi_call_i64_into_bytes(WHISPER_F_TEXT_INTO, [], WHISPER_TEXT_CAP)
+                    if res.status != 0 or res.out_len < 0 or res.out_len > WHISPER_TEXT_CAP or res.bytes.len() != res.out_len:
+                        return Err("whisper transcript did not fit the " + WHISPER_TEXT_CAP.to_text() + " byte buffer (needs " + res.out_len.to_text() + ")")
+                    val decoded_transcript = match bytes_to_text_checked(res.bytes):
                         case Ok(decoded): decoded
                         case Err(_): return Err("whisper transcript is not valid UTF-8")
                     val transcript = decoded_transcript.trim()
