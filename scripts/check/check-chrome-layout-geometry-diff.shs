@@ -280,6 +280,16 @@ for page in $PAGES; do
     geom="$BUILD_DIR/$page.geom.txt"
     profile="$BUILD_DIR/chrome-profile-$page"
     rm -rf "$profile"
+    if command -v cygpath >/dev/null 2>&1; then
+        chrome_profile="$(cygpath -ma "$profile")"
+        probe_url="file:///$(cygpath -ma "$probe")"
+    else
+        chrome_profile="$profile"
+        case "$probe" in
+            /*) probe_url="file://$probe" ;;
+            *)  probe_url="file://$ROOT_DIR/$probe" ;;
+        esac
+    fi
     set +e
     # Chrome 152 headless does NOT exit after --dump-dom on this host; it
     # writes the DOM and then lingers, so the harvest must be time-bounded or
@@ -287,9 +297,9 @@ for page in $PAGES; do
     # the timeout fires.
     $CHROME_TIMEOUT "$CHROME" $HEADLESS_FLAG --disable-gpu --no-sandbox \
         ${GEOM_DIFF_CHROME_EXTRA_FLAGS:-} \
-        --user-data-dir="$profile" \
+        --user-data-dir="$chrome_profile" \
         --window-size="$WIDTH,$HEIGHT" --virtual-time-budget=2000 \
-        --dump-dom "file://$ROOT_DIR/$probe" >"$dom" 2>"$BUILD_DIR/$page.chrome.log"
+        --dump-dom "$probe_url" >"$dom" 2>"$BUILD_DIR/$page.chrome.log"
     set -e
     rm -f "$probe"
     # Un-escape the <pre> text back to plain GEOM lines.
@@ -308,10 +318,12 @@ for page in $PAGES; do
     # final element unreadable. The walker's text is entity-escaped, so a
     # literal `</pre>` can only be the real closing tag; cut it before
     # un-escaping.
-    sed -e 's/<\/pre>.*$//' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' \
-        -e 's/^.*<pre id="__geom__">GEOM|/GEOM|/' "$dom" \
+    tr -d '\r' <"$dom" \
+        | sed -e 's/<\/pre>.*$//' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' \
+              -e 's/^.*<pre id="__geom__">GEOM|/GEOM|/' \
         | grep '^GEOM|' >"$geom" || true
-    n_chrome="$(grep -c '^GEOM|' "$geom" 2>/dev/null || echo 0)"
+    n_chrome="$(grep -c '^GEOM|' "$geom" 2>/dev/null || true)"
+    [ -n "$n_chrome" ] || n_chrome=0
     # --harvest: the Chrome rows are the whole product; an id-keyed consumer
     # does its own comparison. 0 rows is ERROR here exactly as below.
     if [ "$HARVEST_ONLY" = "1" ]; then
@@ -326,13 +338,22 @@ for page in $PAGES; do
         continue
     fi
     log="$BUILD_DIR/$page.diff.log"
+    if command -v cygpath >/dev/null 2>&1; then
+        diff_src="$(cygpath -ma "$src")"
+        diff_geom="$(cygpath -ma "$geom")"
+        diff_out="$(cygpath -ma "$BUILD_DIR/$page.geometry_diff")"
+    else
+        diff_src="$src"
+        diff_geom="$geom"
+        diff_out="$BUILD_DIR/$page.geometry_diff"
+    fi
     set +e
     timeout "$TIMEOUT_SECS" "$SIMPLE_BIN" run "$DIFFER" diff \
-        "$src" "$geom" "$BUILD_DIR/$page.geometry_diff" "$WIDTH" "$HEIGHT" \
+        "$diff_src" "$diff_geom" "$diff_out" "$WIDTH" "$HEIGHT" \
         >"$log" 2>"$BUILD_DIR/$page.diff.err"
     set -e
-    compared="$(sed -n 's/^compared=//p' "$log" | tail -n 1)"
-    mismatched="$(sed -n 's/^mismatched=//p' "$log" | tail -n 1)"
+    compared="$(sed -n 's/^compared=//p' "$log" | tail -n 1 | tr -d '\r')"
+    mismatched="$(sed -n 's/^mismatched=//p' "$log" | tail -n 1 | tr -d '\r')"
     [ -n "$compared" ] || compared=0
     [ -n "$mismatched" ] || mismatched=0
     # A differ that timed out prints no compared= line; that is a page NOT

@@ -4,6 +4,10 @@
 
 use common.ui.render_opt.property_trees.{PropertyTrees}
 
+val DAMAGE_NONE: i64 = 0
+val DAMAGE_LOCAL: i64 = 1
+val DAMAGE_FULL: i64 = 2
+
 class DirtyTilePyramid:
     viewport_w: i64
     viewport_h: i64
@@ -133,6 +137,117 @@ class DirtyTilePyramid:
             return 0
         self.dirty_len[level]
 
+    me is_dirty(level: i64, tx: i64, ty: i64) -> bool:
+        if not self.valid or level < 0 or level >= self.dirty_len.len():
+            return false
+        if tx < 0 or ty < 0 or tx >= self.cols[level] or ty >= self.rows[level]:
+            return false
+        val slot = self.level_offset[level] + ty * self.cols[level] + tx
+        self.tile_epoch[slot] == self.frame_epoch
+
+    me dirty_row_active(level: i64, ty: i64) -> bool:
+        if not self.valid or level < 0 or level >= self.dirty_len.len():
+            return false
+        if ty < 0 or ty >= self.rows[level]:
+            return false
+        val cols = self.cols[level]
+        val base = self.level_offset[level]
+        val count = self.dirty_len[level]
+        var i: i64 = 0
+        while i < count:
+            val local_id = self.dirty_id[base + i]
+            if local_id / cols == ty:
+                return true
+            i += 1
+        false
+
+    me dirty_row_min_tx(level: i64, ty: i64) -> i64:
+        if not self.valid or level < 0 or level >= self.dirty_len.len():
+            return -1
+        if ty < 0 or ty >= self.rows[level]:
+            return -1
+        val cols = self.cols[level]
+        val base = self.level_offset[level]
+        val count = self.dirty_len[level]
+        var min_tx: i64 = -1
+        var i: i64 = 0
+        while i < count:
+            val local_id = self.dirty_id[base + i]
+            if local_id / cols == ty:
+                val tx = local_id % cols
+                if min_tx < 0 or tx < min_tx:
+                    min_tx = tx
+            i += 1
+        min_tx
+
+    me dirty_row_max_tx(level: i64, ty: i64) -> i64:
+        if not self.valid or level < 0 or level >= self.dirty_len.len():
+            return -1
+        if ty < 0 or ty >= self.rows[level]:
+            return -1
+        val cols = self.cols[level]
+        val base = self.level_offset[level]
+        val count = self.dirty_len[level]
+        var max_tx: i64 = -1
+        var i: i64 = 0
+        while i < count:
+            val local_id = self.dirty_id[base + i]
+            if local_id / cols == ty:
+                val tx = local_id % cols
+                if max_tx < 0 or tx > max_tx:
+                    max_tx = tx
+            i += 1
+        max_tx
+
+    me dirty_pixels(level: i64) -> i64:
+        if not self.valid or level < 0 or level >= self.dirty_len.len():
+            return 0
+        val cols = self.cols[level]
+        val tw = self.tile_w[level]
+        val th = self.tile_h[level]
+        val base = self.level_offset[level]
+        val count = self.dirty_len[level]
+        var total: i64 = 0
+        var i: i64 = 0
+        while i < count:
+            val local_id = self.dirty_id[base + i]
+            val tx = local_id % cols
+            val ty = local_id / cols
+            val x = tx * tw
+            val y = ty * th
+            var w = tw
+            var h = th
+            if x + w > self.viewport_w: w = self.viewport_w - x
+            if y + h > self.viewport_h: h = self.viewport_h - y
+            if w > 0 and h > 0:
+                total += w * h
+            i += 1
+        total
+
+    me damage_class(level: i64, full_threshold_percent: i64) -> i64:
+        if not self.valid or level < 0 or level >= self.dirty_len.len():
+            return DAMAGE_FULL
+        if self.dirty_len[level] == 0:
+            return DAMAGE_NONE
+        if self.viewport_w <= 0 or self.viewport_h <= 0:
+            return DAMAGE_FULL
+        if self.viewport_w > 9223372036854775807 / self.viewport_h:
+            return DAMAGE_FULL
+        val surface_area = self.viewport_w * self.viewport_h
+        val pixels = self.dirty_pixels(level)
+        if full_threshold_percent <= 0:
+            return DAMAGE_FULL
+        if pixels >= surface_area:
+            return DAMAGE_FULL
+        val limit = 9223372036854775807 / 100
+        if pixels <= limit and surface_area <= 9223372036854775807 / full_threshold_percent:
+            if pixels * 100 >= surface_area * full_threshold_percent:
+                return DAMAGE_FULL
+        else:
+            if pixels / full_threshold_percent >= surface_area / 100:
+                return DAMAGE_FULL
+        DAMAGE_LOCAL
+
     me dirty_rects(level: i64) -> [i64]:
         var rects: [i64] = []
         if level < 0 or level >= self.dirty_len.len():
@@ -159,12 +274,13 @@ class DirtyTilePyramid:
         rects
 
 fn damage_tiles_mark_property_damage(pyramid: DirtyTilePyramid,
-                                     trees: PropertyTrees):
+                                     trees: PropertyTrees) -> i64:
     var i: i64 = 0
     while i < trees.damage_len:
         pyramid.mark_rect(
             trees.damage_x[i] as i64, trees.damage_y[i] as i64,
             trees.damage_w[i] as i64, trees.damage_h[i] as i64)
         i += 1
+    trees.damage_len
 
-export DirtyTilePyramid, damage_tiles_mark_property_damage
+export DirtyTilePyramid, damage_tiles_mark_property_damage, DAMAGE_NONE, DAMAGE_LOCAL, DAMAGE_FULL
