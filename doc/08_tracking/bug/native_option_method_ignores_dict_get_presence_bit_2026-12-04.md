@@ -122,14 +122,8 @@ Already correct, now guarded by spec cases:
 
 Not fixed, recorded:
 
-- String interpolation (`"{x}"`) renders the raw word, so an absent value
-  prints as `3`. There is no defined native rendering of an Optional:
-  - an `i64?` param renders as a bool/int pair;
-  - boxing the word would print a handle address;
-  - the seed interpreter prints `Option::Some(<enum@..>)` even for an
-    absent key.
-
-  This needs a rendering decision first.
+- String interpolation (`"{x}"`) rendered the raw word, so an absent value
+  printed as `3`. Fixed 2026-12-05; see the follow-up below.
 - `for v in x` over an optional does not lower, even for an `i64?` param.
 - A float payload whose bits equal 3 is not covered. Only integer words take
   these paths.
@@ -145,3 +139,70 @@ cases. Most check both a `val` and a `var` binding.
 - This fix: 18/18. All checks are
 MIR-shape checks on the seed (diagnostic). There is no native execution of a
 stored-3 case yet.
+
+## Follow-up (2026-12-05): string interpolation of an Optional
+
+Symptom: `"{x}"` with `x = d.get(k)` over `Dict<text, i64>` printed the
+decoded word, so an absent key printed `3`, the same as a stored 3. A typed
+`i64?` (a parameter, a call result or a `Some(3)` literal) used the `(bool, T)`
+tuple render, which reads a one-word handle as two fields.
+
+Format. This follows existing convention; it is not new:
+- `src/runtime/runtime_native.c` `rt_opt_value_to_string` and its Rust twin
+  `io_print.rs` cite an owner rule of 2026-11-06: `Option::Some(v)` /
+  `Option::None`.
+- The seed interpreter prints `p=Option::Some(3) q=Option::None` and, for a
+  text payload, `t=Option::Some(hi)`.
+- `doc/07_guide/compiler/seed_jit_f64_option_some_print_sink_reverification.md`
+  shows interpolated `Option::Some(0.1)` for an `f64?`.
+- `test/01_unit/compiler/jit_erased_option_text_form_spec.spl` expects the same
+  form. It is tagged in-development, so it states intent and is not a
+  passing pin.
+
+Where the sources disagreed:
+- The pure-Simple interpreter's `value_to_string` had no `Value.Option` arm
+  and printed `<option>`. It now prints the form above.
+- For `d.get(k)`, the seed interpreter prints the bare value (`x=3`, absent
+  `nil`). `jit_parity/primitive_method_parity_spec.spl` records that
+  divergence. This change renders `Option::Some(3)` / `Option::None` there
+  too, which is an OWNER DECISION to confirm.
+
+Fix (`render_optional_interp_operand`, `expr_dispatch.spl`). It applies only
+when the operand's HIR type is `Optional`:
+- Integer payload (a `d.get` presence word, a `var` holding one, or an
+  `i64?` handle):
+  - Presence comes from the bit. If there is no bit, it comes from
+    `rt_is_none`.
+  - The payload comes from `option_scalar_payload_of`: the word itself, or
+    the handle after `rt_unwrap_or_self`.
+  - The `interp_opt_some` arm renders `Option::Some(` + `rt_raw_i64_to_string`
+    (or `_u64_`) + `)`. The `interp_opt_none` arm renders `Option::None`.
+  - A scalar handle stores its payload RAW, so `rt_opt_value_to_string` on the
+    unwrapped word would print a present 3 as `Option::None`. That function
+    is therefore not used for integer payloads.
+- Decoded text word: the same presence branch, wrapping the word itself.
+- Boxed text handle: `rt_unwrap_or_self` then `rt_opt_value_to_string`. A
+  text payload is never the nil word.
+- `if val` binders (payload-typed), `x ?? 0` and non-Optional operands keep
+  their old lowering.
+
+Still open:
+- `bool?`, `f64?`, `char?` and struct or enum payloads keep the old lowering:
+  the tuple render, or the raw word. The f64 form needs
+  `rt_opt_f64_value_to_string`.
+- The self-hosted Cranelift k1 JIT lane and the baremetal runtime list bind
+  neither `rt_unwrap_or_self` nor `rt_enum_new`, so Optionals do not run there
+  yet. The k1 probe failed with E-JIT-RUNTIME-EXTERN-UNBOUND (`rt_enum_new`).
+  `rt_opt_value_to_string` is defined in both the C and the Rust runtime.
+
+Spec: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`,
+16 cases: 5/16 pass on base (the unchanged-path guards and the
+already-correct text binder), 16/16 with this fix. Two older specs assumed the old lowering and were updated:
+- `if_val_payload_interp_type_spec.spl`: a plain `T?` local now tests
+  presence with `rt_is_none` and has no tuple render.
+- `string_temp_drop_spec.spl`: `rt_opt_value_to_string` returns a fresh
+  string, so it is a temporary producer.
+
+`numeric_interpolation_abi_spec.spl` fails 3/6 on base and with this change
+alike. Evidence is MIR-shape checks on the seed (diagnostic). Nothing
+executes natively.
