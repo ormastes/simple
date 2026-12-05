@@ -56,3 +56,29 @@ describe "Interpreter core host externs (spl_thread_current_id, rt_string_len, r
     it "raises a type error for a non-text rt_stderr_write argument":
         val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.log", true, [Value.Int(1)], [])
         expect(core_abi_error(r)).to_contain("must be text")
+
+# pipe.spl declares `rt_stderr_write(data: [u8])` (Stderr.write / write_all);
+# stderr_ops declares it with text. Both shapes reach the same arm.
+fn core_abi_byte_values(bytes: [i64]) -> Value:
+    var out: [Value] = []
+    for b in bytes:
+        out.push(Value.Int(b))
+    Value.Array(out)
+
+describe "Interpreter rt_stderr_write with a [u8] argument (pipe.spl declarer)":
+    it "writes the bytes of a [u8] argument and returns nil":
+        # "ok\n" as bytes; an empty array writes nothing.
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([111, 107, 10])], [])).to_equal(Some(Ok(Value.Nil)))
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([])], [])).to_equal(Some(Ok(Value.Nil)))
+        # U+00E9 as its two UTF-8 bytes.
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([195, 169, 10])], [])).to_equal(Some(Ok(Value.Nil)))
+
+    it "raises a type error for an array element that is not a byte":
+        val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([65, 256])], [])
+        expect(core_abi_error(r)).to_contain("must be text or [u8]")
+        val r2 = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [Value.Array([Value.String("a")])], [])
+        expect(core_abi_error(r2)).to_contain("must be text or [u8]")
+
+    it "refuses non-UTF-8 bytes with a named error instead of writing altered bytes":
+        val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.pipe", true, [core_abi_byte_values([255, 10])], [])
+        expect(core_abi_error(r)).to_contain("not valid UTF-8")

@@ -818,6 +818,18 @@ fn interpreter_simd_vec_abi(name: text, args: [Value]) -> Result<Value, BackendE
 # Bound by name for every declarer; each passes through to the compiled std
 # facade for the same runtime symbol. rt_string_len is the BYTE primitive
 # (runtime_native.c), hence byte_len(). A wrong argument shape is an Err.
+# pipe.spl declares rt_stderr_write(data: [u8]) (Stderr.write/write_all). Like
+# the C primitive's text arm, the bytes go out verbatim with nothing appended.
+# The compiled stderr facade carries text only, so the bytes cross as strict
+# UTF-8; non-UTF-8 bytes are an Err rather than a lossy or altered write.
+fn interpreter_stderr_write_bytes(arg: Value) -> Result<Value, BackendError>:
+    val bytes = _interp_abi_bytes(arg) ?? return Err(BackendError.type_error("rt_stderr_write argument must be text or [u8]", None))
+    match bytes_to_text_checked(bytes):
+        case Ok(s):
+            stderr_write(s)
+            Ok(Value.Nil)
+        case Err(_): Err(BackendError.type_error("rt_stderr_write [u8] argument is not valid UTF-8; the compiled stderr facade carries text only", None))
+
 fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if name == "spl_thread_current_id":
         if args.len() != 0:
@@ -831,7 +843,14 @@ fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, Backend
                 if name == "rt_string_len": return Some(Ok(Value.Int(s.byte_len())))
                 stderr_write(s)
                 return Some(Ok(Value.Nil))
-            case _: return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+            case Value.Array(_):
+                if name == "rt_stderr_write":
+                    return Some(interpreter_stderr_write_bytes(args[0]))
+                return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+            case _:
+                if name == "rt_stderr_write":
+                    return Some(Err(BackendError.type_error("rt_stderr_write argument must be text or [u8]", None)))
+                return Some(Err(BackendError.type_error(name + " argument must be text", None)))
     if name == "rt_stderr_flush":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_stderr_flush takes no arguments", None)))
