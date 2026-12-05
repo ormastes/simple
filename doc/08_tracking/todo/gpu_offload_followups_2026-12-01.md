@@ -209,7 +209,39 @@ GB10, NVIDIA ICD, JIT, host load 15-19):
   - The 32x32 patch is also re-uploaded twice a frame: 1024 px is over
     `VK_IMAGE_INLINE_KEY_MAX_PIXELS`, so it is never keyed.
   - Closing this lane means batching those span rects into one dispatch.
-    That is open work.
+    Done 2026-12-05 (below).
+
+2026-12-05, engine2d_vulkan_jit at 256x256 (seed sha256 `1d9d1ae141b9cf55`,
+`vulkan,cuda`, GB10, NVIDIA ICD, `SIMPLE_JIT_SPEC_ENTRY=1 simple run`, host
+load 24-39):
+
+- Red: `test/05_perf/graphics_2d/engine2d_vulkan_frame_batch_spec.spl` on
+  base `bcfa9c98b8d` read 90 dispatches and 2 image uploads every frame
+  (expected 11 and 0; 1 on the cold frame). The 80 extra dispatches were the
+  opaque `draw_circle` outline at r = 32. Rounded rects, the filled circle and
+  the triangle already took one dispatch each.
+- Fix: an opaque outline goes through `draw_rect_list_filled` as one
+  rect-batch dispatch. The runs come from `emu_circle_outline_spans`, which
+  `emu_draw_circle` also paints. A translucent outline keeps the per-run
+  path. Unkeyed images of 65-16384 px are matched against owned copies of
+  the last 4 uploads and reuse the pooled source. The copy and the blend of
+  the 32x32 patch share one upload. A patch changed in place uploads again.
+- After: 11 dispatches and 0 uploads a steady frame, 1 upload cold, 0 px at
+  256x256 and 1536x1536. The 1536 circle scene went from 3491 dispatches to 7.
+- Twelve alternated JIT runs: vulkan steady median 843-1431 us (base) vs
+  301-508 us (fix). Software read 597-631 us or 1226-1318 us in both sides'
+  runs (host noise), so permille is 639-1636 (base) and 321-686 (fix). The
+  two quietest fix runs read 504 and 505, against the budget of 636. One fix
+  run at load 38 read 686. Interpreter: vulkan 268 ms -> 22 ms a frame
+  (176 -> 17 permille, budget 112).
+- Memory: max RSS 1.27-1.33 GB (base) and 1.21-1.32 GB (fix). JIT array
+  capacity retained a frame is 536,576 bytes before and 534,656 after. The
+  reuse memo holds at most 4 copies of up to 64 KB.
+- Not this lane: on base, software and vulkan already differ for an r = 0
+  outline (the documented D2 centre stamp) and for a translucent outline
+  (508 px at r = 90, overlap blended twice). Both keep their old path.
+- engine2d_cuda_vulkan_jit is unchanged by this work. It is fixed overhead
+  and needs the owner decision recorded above.
 
 ## 801
 

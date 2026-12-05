@@ -915,3 +915,32 @@ The four costs, per frame, before the fix:
 Pinned by `test/05_perf/gui/gui_vulkan_steady_host_work_spec.spl`. Under the
 interpreter, a u64 loop costs about 2-4 us per element. Look for per-pixel
 evidence or checksum loops before you suspect the device.
+
+## Trap: an opaque circle outline was 80 dispatches (2026-12-05, todo 800)
+
+`engine2d_vulkan_jit` was over budget because the 2D scene recorded 90
+compute dispatches for 11 framebuffer draws. `draw_circle` (outline) painted
+the midpoint spans one `draw_rect_filled` each: 80 dispatches for r = 32.
+Rounded rects, filled circles and triangles already had one kernel each.
+
+- An opaque outline now goes through `draw_rect_list_filled` as one
+  rect-batch dispatch. The spans come from `emu_circle_outline_spans`
+  (`backend_emu.spl`), which `emu_draw_circle` paints too, so there is one
+  geometry source. A translucent outline keeps the per-span path: its
+  overlapping spans blend twice and the list lane is opaque-only.
+- Unkeyed images above `VK_IMAGE_INLINE_KEY_MAX_PIXELS` (64) were uploaded
+  on every draw. Up to `VK_IMAGE_REUSE_MAX_PIXELS` (16384) they are now
+  matched against owned copies of the last 4 uploads (`_image_reuse_key`).
+  A native `==` on `[u32]` is about 6.5 us for 1024 px; the typed upload it
+  saves was about 43 us. The copy is owned (`clone`), so an in-place change
+  to the caller's array uploads again. Reuse keys come from a process-wide
+  serial and are never parked.
+- Counters: `Engine2D.vulkan_last_frame_dispatch_count()` (framebuffer and
+  rect-batch dispatches; image composites are not counted) and
+  `vulkan_image_source_upload_total()`. Spec:
+  `test/05_perf/graphics_2d/engine2d_vulkan_frame_batch_spec.spl`.
+- The JIT perf lane needs `SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`; plain
+  `simple run` on a spec reports `engine=interp`.
+- Known divergences that are not this lane: r = 0 (software draws nothing,
+  emu stamps the centre) and a translucent outline (508 px at r = 90) differ
+  from software on base too.
