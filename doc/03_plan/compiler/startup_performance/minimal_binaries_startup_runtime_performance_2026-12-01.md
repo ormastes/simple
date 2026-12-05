@@ -23,7 +23,7 @@ Evidence classes used throughout:
 | **Proposed** | A design, metric, target, fixture or implementation change in this document. |
 | **Qualified** | Reserved for a future target-specific result with correct output, artifact provenance, measurements and reproducible receipts. |
 
-No release executable was built or benchmarked for this document. No repository file, protected bootstrap script or accepted ADR was changed. All new budgets below are proposals, and no universal claim that Simple beats another runtime is made.
+The original December 1 proposal did not build or benchmark a release executable or change an accepted ADR. The dated diagnostic evidence in Section 8.7 is subsequent measured work, not current release qualification. All budgets below remain proposals, and no universal claim that Simple beats another runtime is made.
 
 ## 1. Executive decisions
 
@@ -443,6 +443,139 @@ Run geometrically increasing problem sizes and fit/inspect growth with memory an
 
 Use existing lint/LSP diagnostics for potentially expensive source patterns and runtime profiles for confirmation. A loop-to-map/filter/reduce rewrite is accepted only if it preserves semantics and improves measured work or readability without hidden intermediate allocations. Collection pipelines are not automatically faster than loops.
 
+### 8.7 Recorded A01 native kernel and task diagnostics (2026-12-05)
+
+These are **recorded diagnostics, not current release qualification**. They use
+the exact matched A01 `lcg_u32` fixture and production kernel from source
+`e1e87a08d6d54db3d21ea3368e35f13fc2fbe039`: fixture SHA-256
+`c2b7554fd7bb475e622377f68325a9cb7660727074d06829e0f68158d03d50e6`,
+kernel source SHA-256
+`9a989a2b66f3688e4624334dbff9892078fe207710f04cf319d163c704539258`.
+Each lane receives runtime seed 123 and 10,000 / 1,000,000 / 10,000,000
+iterations, with the same modulo-2^32 recurrence. Independent arithmetic
+oracles and exact output/status checks accepted every measured observation.
+
+**Historical Windows x86-64/MSVC.** The published [RC71 Phase 4 full CLI](https://github.com/ormastes/simple/releases/tag/rc-1.0.0-rc.71)
+has source `8d226d6a95bdcd854be5c912e1ffa54781485a84`, exact binary
+SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`,
+and published runtime-source package SHA-256
+`805385cfe6000850f00d4a0c9e9d787d59317b0a7c56ec3283882e23146da545`.
+The source-interpreter attempt failed before the kernel (argv was nil;
+unresolved receiver `len`); no interpreter/JIT result is admitted.
+The native diagnostic used the historical runtime package, default optimization
+profile (one-binary packaging does not select release optimization), and LLVM.
+The first build timed out after 26 runtime units; all 26 object digests and
+470 distinct dependency files were verified. A same-source continuation
+without explicit cold SCV initialization hit both application module caches
+and 26 direct runtime-header cache entries, linked successfully, and produced
+the byte-exact greeting/checksum for the supplied arguments.
+Executable SHA-256
+`0eec0080a32d6e82e8cf132ccdfef2d6faca072e8b890d878cef9f32005d8e4f`.
+
+The direct task controller ran 30 randomized fresh-process blocks (360
+observations), with a monotonic clock around direct process creation through
+completion, excluding build, hashing and report work. No kernel-only
+inference follows from these noisy Windows launch times. C uses the existing
+default text API and emits CRLF; Simple, Rust and Bun emit LF. Bytes were
+retained and verified without normalization. The C row is therefore a
+default-text-API semantic comparison, not a strict byte-equivalent row.
+
+| Runtime/fixture mode | Artifact file bytes | 10k task p50 / p95 (ms) | 1m task p50 / p95 (ms) | 10m task p50 / p95 (ms) |
+|---|---:|---:|---:|---:|
+| Simple RC71 native default | 498,176 | 53.522 / 1,336.715 | 76.302 / 2,458.968 | 95.577 / 3,811.050 |
+| C clang 23.1.2 MSVC O2, CRLF | 145,920 | 68.231 / 1,362.659 | 63.721 / 1,549.268 | 62.022 / 3,627.998 |
+| Rust 1.101.0-nightly MSVC -O | 139,776 | 82.207 / 3,738.369 | 98.867 / 2,521.423 | 78.391 / 2,546.058 |
+| Bun 1.4.5 source, installed executable only | 115,378,776 | 100.646 / 1,418.944 | 131.212 / 1,452.135 | 168.659 / 1,425.217 |
+
+p95 is descriptive (30 samples, not a production-tail estimate); launch
+variance is large. Paired block-resampling 95% intervals for Simple/C
+task median ratios are [0.612,1.028], [0.762,1.964], [1.327,2.438].
+The Simple PE includes 357,766 text bytes, 66,792 rdata bytes and 62,337
+TLS section bytes; these are image payloads, **not** resident memory.
+Full deployment closure and runtime memory were not measured. Go was
+unavailable in this run. Bun's row includes its installed executable size
+only; it is not an AOT or complete deployment-size claim.
+
+**Kernel-only diagnostic.** The exact Simple COFF module object (646 bytes,
+SHA-256 `31978ebafa8cb01ea6ed7f343341cf05c4c3765e9d9b924913945fde56421da8`)
+was linked into a separate C timing driver with independently compiled,
+matching C and Rust recurrence functions. Its verified x64 calling convention
+takes the seed in ECX, count in RDX and returns EAX. No language runtime or
+argument adapter is replaced in the measured application: this is a different,
+explicit kernel-only component executable, timed around only the three
+calls with QPC and randomized call order. Thirty independent processes per
+input passed the arithmetic oracle.
+
+| Windows kernel | 10k median (us) | 1m median (us) | 10m median (us) |
+|---|---:|---:|---:|
+| Simple historical emitted COFF | 34.800 | 3,488.550 | 34,897.750 |
+| C O2 | 2.000 | 192.800 | 1,939.800 |
+| Rust -O | 2.000 | 192.850 | 1,937.550 |
+| Simple / C | 17.400 | 18.094 | 17.990 |
+
+The old Simple loop keeps state and count in stack slots on each iteration;
+C/Rust combine eight recurrence steps in registers. A separately requested
+historical `--profile=prod --opt-level=standard --emit-object` build rebuilt
+both modules and retained a kernel object **byte-identical** to the default
+kernel. Its aggregate COFF relocatable link failed (the required GNU BFD
+`ld -r` tool was unavailable); no optimized application executable or
+qualified release-mode task-time result is claimed. The older producer
+rejects the newer spelling `--profile=release` before code generation.
+
+**Linux x86-64 optimized P1 diagnostic.** The actual successful rung-1
+handoff from [run 47112955590](https://github.com/ormastes/simple/actions/runs/47112955590)
+(source `0420ce10fabb92ca4660f73a8b7b8132feb39ee1`, compiler SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`)
+compiled the same fixture with historical prod/standard policy to ELF
+objects in an isolated WSL diagnostic lane. This is a seed-native **P1
+producer handoff, not admitted Stage 3/4 tooling**. The actual Simple kernel
+object (824 bytes, SHA-256
+`1b6f099180ea1922feabc7f1b1d9cfed1eb752647e0a67db5ccc4ffcd4aeb5d2`)
+has the register-only eight-step recurrence, not the historical Windows
+stack loop. It was linked with matching clang 18.1.3 O2 C kernel in a
+separate diagnostic driver. Monotonic RAW call timing, randomized order,
+30 independent processes per input, all oracle checks passed.
+
+| Linux WSL kernel | 10k median (us) | 1m median (us) | 10m median (us) |
+|---|---:|---:|---:|
+| Simple P1 optimized ELF | 1.900 | 192.800 | 1,947.600 |
+| C O2 | 1.950 | 192.800 | 1,954.600 |
+| Simple / C | 0.974 | 1.000 | 0.996 |
+
+Paired block-resampling intervals are [0.905,1.056], [0.872,1.001],
+[0.903,1.020]; these do not establish universal superiority. The near-parity
+kernel is evidence that the recurrence's language semantics do not require
+the historical stack-loop overhead. Host/OS/tool/producer differences forbid
+attributing the Windows–Linux contrast to a single platform or pass.
+The private diagnostic tool launcher was not invoked by the compiler's
+absolute tool resolution, so exact optimizer argv remain **unobserved**;
+the emitted object and actual executed kernel are evidence, not a tool-argv
+receipt.
+
+Current inspected source `d9c2d48b1fb599f926b51327c9eeb27ab5c4e8aa` resolves
+Dev to Cranelift/standard, Debug to LLVM/none and Release to
+LLVM/aggressive/ThinLTO. The non-strict direct LLVM object path prefers
+clang and enables hosted IR passes for speed/standard/aggressive; bootstrap
+and debug suppress those passes, and strict non-LTO llc admission retains
+its existing policy. A current release executable and its actual tool
+command must establish which path ran. Do not weaken strict tool authority,
+target placement or safe bounds semantics on this evidence. Add the
+effective optimization/tool/profile/IR-pipeline receipt to future A01
+admission; require a current Windows and Linux release-mode run before
+claiming closure or speed qualification.
+
+**Raw receipts (retained local evidence, not repository payload):**
+under `C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202/`,
+`rc71-published-p4-diagnostic/lcg-matched-task-raw.json` SHA-256
+`077d7a971e22dcad53887bfb6ddad59d6bcb2826151332ee478f3d9eee9fffdc`;
+`rc71-published-p4-diagnostic/reference-lcg/kernel-raw.json` SHA-256
+`399a38cc794d574341991861ee31d1f89ae9952f19a28e89025947f5d7bcd53b`;
+`linux-p1-lcg-opt-control/kernel-raw.json` SHA-256
+`a14c8e28d5acdc7463b585d03c7d4877224063f364071aa74892a1c79de0249f`.
+The adjacent provenance, source, build/continuation and optimizer-result
+receipts, exact object digests, benchmark controllers and disassembly
+preserve the reproduction path. None of these rows is a newly admitted
+current release benchmark.
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property
