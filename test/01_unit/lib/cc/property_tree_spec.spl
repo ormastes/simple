@@ -1,12 +1,9 @@
 # Tests for cc::PropertyTrees — unified compositor property tree model.
 
 use std.spipe.*
-use std.cc.entity.property_tree.{
-    PropertyTrees, property_trees_new,
-    TransformNode, ClipNode, EffectNode, ScrollNode
-}
+use std.cc.entity.property_tree.{PropertyTrees, property_trees_new}
 use std.skia.entity.matrix.{Matrix3x3}
-use std.skia.entity.geometry.{SkRect, sk_rect}
+use std.skia.entity.geometry.{sk_rect}
 
 fn _approx(a: f64, b: f64) -> bool:
     val d = a - b
@@ -79,3 +76,37 @@ describe "PropertyTrees":
             expect(node.has_filter).to_equal(true)
         else:
             fail("expected filtered child node")
+
+    it "compute_transform_to_root: translate under a scale applies the parent first":
+        val pt = property_trees_new()
+        val parent = pt.add_transform(Matrix3x3.scale(2.0, 2.0), 0)
+        val child = pt.add_transform(Matrix3x3.translate(10.0, 0.0), parent)
+        val m = pt.compute_transform_to_root(child)
+        # scale * translate: the child translate is scaled, 10 -> 20 (wrong order gives 10)
+        expect(_approx(m.m02, 20.0)).to_equal(true)
+        expect(_approx(m.m00, 2.0)).to_equal(true)
+
+    it "compute_clip_to_root: disjoint parent and child clips give an empty rect":
+        val pt = property_trees_new()
+        val parent = pt.add_clip(sk_rect(0.0, 0.0, 10.0, 10.0), 0)
+        val child = pt.add_clip(sk_rect(20.0, 20.0, 30.0, 30.0), parent)
+        val r = pt.compute_clip_to_root(child)
+        expect(r.is_empty()).to_equal(true)
+
+    it "add_*: a parent that is not already present is rejected":
+        val pt = property_trees_new()
+        expect(pt.add_transform(Matrix3x3.identity(), 1)).to_equal(-1)
+        expect(pt.add_clip(sk_rect(0.0, 0.0, 1.0, 1.0), 5)).to_equal(-1)
+        expect(pt.add_effect(0.5, -2, false)).to_equal(-1)
+        expect(pt.add_scroll(1.0, 1.0, 1)).to_equal(-1)
+        expect(pt.transform_nodes.len().to_i64()).to_equal(1)
+        expect(pt.scroll_nodes.len().to_i64()).to_equal(1)
+
+    it "compute_*_to_root: an out-of-range index returns a safe value":
+        val pt = property_trees_new()
+        val m = pt.compute_transform_to_root(99)
+        expect(_approx(m.m00, 1.0)).to_equal(true)
+        expect(_approx(pt.compute_opacity_to_root(99), 1.0)).to_equal(true)
+        val (sx, sy) = pt.compute_scroll_to_root(99)
+        expect(_approx(sx, 0.0)).to_equal(true)
+        expect(_approx(sy, 0.0)).to_equal(true)

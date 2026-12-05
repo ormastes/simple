@@ -1,10 +1,11 @@
 # Property Tree — transform, clip, effect, and scroll trees for the compositor.
 #
 # Provides: TransformNode, TransformTree, ClipNode, ClipTree, EffectNode, EffectTree,
-# ScrollNode, ScrollTree, PropertyTrees, property_trees_new.
+# ScrollNode, PropertyTrees, property_trees_new.
 
 use std.common.drawing.vector.{Matrix3x3}
 use std.skia.entity.geometry.{SkRect, sk_rect}
+use std.viz.feature.aggregator_compose.{TransformComposer, _accumulate_clip, _accumulate_effect}
 
 struct TransformNode:
     id: i32
@@ -69,6 +70,7 @@ struct EffectNode:
     has_render_surface: bool
     clip_id: i32
     transform_id: i32
+    has_filter: bool = false
 
 class EffectTree:
     nodes: [EffectNode]
@@ -97,120 +99,78 @@ struct ScrollNode:
     offset_x: f64
     offset_y: f64
 
-class ScrollTree:
-    nodes: [ScrollNode]
-
-    static fn new() -> ScrollTree:
-        ScrollTree(nodes: [])
-
-    me add_node(node: ScrollNode):
-        me.nodes.push(node)
-
-    fn find(id: i32) -> Option<ScrollNode>:
-        for n in me.nodes:
-            if n.id == id:
-                return Option.Some(n)
-        Option.None
-
-    fn get(id: i32) -> ScrollNode:
-        for n in me.nodes:
-            if n.id == id:
-                return n
-        ScrollNode(id: -1, parent_id: -1, offset_x: 0.0, offset_y: 0.0)
-
-# Unified property-tree model. Nodes are addressed by index into each array;
-# index 0 is the root of every tree and parent index -1 marks "no parent".
-struct PropTransformNode:
-    parent: i64
-    local: Matrix3x3
-
-struct PropClipNode:
-    parent: i64
-    rect: SkRect
-
-struct PropEffectNode:
-    parent: i64
-    opacity: f64
-    has_filter: bool
-
-struct PropScrollNode:
-    parent: i64
-    offset_x: f64
-    offset_y: f64
-
+# Unified property-tree model over the four node kinds. A node's id is its
+# index in its array; index 0 is the root of every tree (parent_id -1). The
+# add_* methods return the new index, or -1 (nothing added) when the parent
+# is not an already-present node, which rules out self-parents and cycles.
+# The compute_*_to_root methods reuse the aggregator_compose helpers and
+# return the root identity value for an out-of-range index.
 class PropertyTrees:
-    transform_nodes: [PropTransformNode]
-    clip_nodes: [PropClipNode]
-    effect_nodes: [PropEffectNode]
-    scroll_nodes: [PropScrollNode]
+    transform_nodes: [TransformNode]
+    clip_nodes: [ClipNode]
+    effect_nodes: [EffectNode]
+    scroll_nodes: [ScrollNode]
 
     me add_transform(local: Matrix3x3, parent: i64) -> i64:
         val idx = me.transform_nodes.len().to_i64()
-        me.transform_nodes.push(PropTransformNode(parent: parent, local: local))
+        if parent < 0 or parent >= idx:
+            return -1
+        me.transform_nodes.push(TransformNode(id: idx.to_i32(), parent_id: parent.to_i32(), local: [
+            local.m00.to_f32(), local.m01.to_f32(), local.m02.to_f32(),
+            local.m10.to_f32(), local.m11.to_f32(), local.m12.to_f32(),
+            local.m20.to_f32(), local.m21.to_f32(), local.m22.to_f32()]))
         idx
 
     me add_clip(rect: SkRect, parent: i64) -> i64:
         val idx = me.clip_nodes.len().to_i64()
-        me.clip_nodes.push(PropClipNode(parent: parent, rect: rect))
+        if parent < 0 or parent >= idx:
+            return -1
+        me.clip_nodes.push(ClipNode(id: idx.to_i32(), parent_id: parent.to_i32(), clip_x: rect.left, clip_y: rect.top, clip_w: rect.width(), clip_h: rect.height()))
         idx
 
     me add_effect(opacity: f64, parent: i64, has_filter: bool) -> i64:
         val idx = me.effect_nodes.len().to_i64()
-        me.effect_nodes.push(PropEffectNode(parent: parent, opacity: opacity, has_filter: has_filter))
+        if parent < 0 or parent >= idx:
+            return -1
+        me.effect_nodes.push(EffectNode(id: idx.to_i32(), parent_id: parent.to_i32(), opacity: opacity, blend_mode: 0, has_render_surface: false, clip_id: 0, transform_id: 0, has_filter: has_filter))
         idx
 
     me add_scroll(offset_x: f64, offset_y: f64, parent: i64) -> i64:
         val idx = me.scroll_nodes.len().to_i64()
-        me.scroll_nodes.push(PropScrollNode(parent: parent, offset_x: offset_x, offset_y: offset_y))
+        if parent < 0 or parent >= idx:
+            return -1
+        me.scroll_nodes.push(ScrollNode(id: idx.to_i32(), parent_id: parent.to_i32(), offset_x: offset_x, offset_y: offset_y))
         idx
 
-    # Matrix mapping the node's local space to root space (parent * ... * local).
+    # Matrix mapping the node's local space to root space (parent applied first).
     fn compute_transform_to_root(idx: i64) -> Matrix3x3:
-        var acc = me.transform_nodes[idx].local
-        var p = me.transform_nodes[idx].parent
-        while p >= 0:
-            acc = me.transform_nodes[p].local.mul(acc)
-            p = me.transform_nodes[p].parent
-        acc
+        var composer = TransformComposer.new()
+        composer.accumulated(idx.to_i32(), TransformTree(nodes: me.transform_nodes))
 
-    # Intersection of the node's clip with every ancestor clip.
+    # Intersection of the node's clip with every ancestor clip (empty when disjoint).
     fn compute_clip_to_root(idx: i64) -> SkRect:
-        var acc = me.clip_nodes[idx].rect
-        var p = me.clip_nodes[idx].parent
-        while p >= 0:
-            val r = me.clip_nodes[p].rect
-            val l = if r.left > acc.left: r.left else: acc.left
-            val t = if r.top > acc.top: r.top else: acc.top
-            val rt = if r.right < acc.right: r.right else: acc.right
-            val b = if r.bottom < acc.bottom: r.bottom else: acc.bottom
-            acc = sk_rect(l, t, rt, b)
-            p = me.clip_nodes[p].parent
-        acc
+        _accumulate_clip(idx.to_i32(), ClipTree(nodes: me.clip_nodes))
 
     # Product of the node's opacity and every ancestor opacity.
     fn compute_opacity_to_root(idx: i64) -> f64:
-        var acc = me.effect_nodes[idx].opacity
-        var p = me.effect_nodes[idx].parent
-        while p >= 0:
-            acc = acc * me.effect_nodes[p].opacity
-            p = me.effect_nodes[p].parent
-        acc
+        _accumulate_effect(idx.to_i32(), EffectTree(nodes: me.effect_nodes)).opacity
 
     # Sum of the node's scroll offset and every ancestor scroll offset.
     fn compute_scroll_to_root(idx: i64) -> (f64, f64):
-        var sx = me.scroll_nodes[idx].offset_x
-        var sy = me.scroll_nodes[idx].offset_y
-        var p = me.scroll_nodes[idx].parent
-        while p >= 0:
-            sx = sx + me.scroll_nodes[p].offset_x
-            sy = sy + me.scroll_nodes[p].offset_y
-            p = me.scroll_nodes[p].parent
+        var sx = 0.0
+        var sy = 0.0
+        var p = idx
+        while p >= 0 and p < me.scroll_nodes.len().to_i64():
+            val n = me.scroll_nodes[p]
+            sx = sx + n.offset_x
+            sy = sy + n.offset_y
+            p = n.parent_id.to_i64()
         (sx, sy)
 
 fn property_trees_new() -> PropertyTrees:
-    var pt = PropertyTrees(transform_nodes: [], clip_nodes: [], effect_nodes: [], scroll_nodes: [])
-    pt.add_transform(Matrix3x3.identity(), -1)
-    pt.add_clip(sk_rect(-1.0e9, -1.0e9, 1.0e9, 1.0e9), -1)
-    pt.add_effect(1.0, -1, false)
-    pt.add_scroll(0.0, 0.0, -1)
-    pt
+    PropertyTrees(
+        transform_nodes: [TransformNode(id: 0, parent_id: -1, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])],
+        clip_nodes: [ClipNode(id: 0, parent_id: -1, clip_x: -1.0e9, clip_y: -1.0e9, clip_w: 2.0e9, clip_h: 2.0e9)],
+        effect_nodes: [EffectNode(id: 0, parent_id: -1, opacity: 1.0, blend_mode: 0, has_render_surface: false, clip_id: 0, transform_id: 0)],
+        scroll_nodes: [ScrollNode(id: 0, parent_id: -1, offset_x: 0.0, offset_y: 0.0)]
+    )
