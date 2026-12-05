@@ -723,7 +723,7 @@ fn main() -> i64:
 }
 
 #[test]
-fn match_arm_enum_ends_with_the_arm() {
+fn match_arm_enum_statics_end_with_the_arm() {
     let source = format!(
         "{MODULE_OPT}
 fn local() -> i64:
