@@ -41,7 +41,6 @@ Batch 4 (work/strict-use-census-4-20261127) fixed 11 of the 18 rows plus `SYM_OS
 
 Rows left (all re-checked, symbol exists nowhere, spec is the only caller):
 ```
-1	DescriptorTable	std.nogc_async_mut.gpu.object_vm.{...}	undefined: class folded into the object_vm oracle fns (descriptor_table.spl:29); object_vm_descriptor_spec is the superseded class-based spec, its 6 claims are only partly ported by descriptor_table_spec (resolve handles, miss coalescing, forged handle faults not ported)
 1	GpuCasStore	std.nogc_async_mut.gpu.store.{...}	undefined: only CasStore exists, create/open API differs; spec stale
 1	NVFS_STREAM_INGEST_PROVIDER_V1	std.fs_driver.nvfs_driver.{...}	whole streaming-ingest adapter (stream_ingest_begin/append/finish/abort_v1, evidence) missing; 3 specs name it
 1	PropertyTrees	std.cc.entity.property_tree.{...}	cc module has no PropertyTrees/property_trees_new/ScrollNode; only an unrelated render_opt.PropertyTrees class exists
@@ -59,7 +58,7 @@ For each site, import from the defining module, or add an explicit `export` when
 
 ## Batch 5 triage (2026-11-28): all 7 rows stay open
 Re-checked at `origin/release/1.0.0` (`32285585673`); no strict-use fix landed since batch 4. The only importers of each missing name are specs, and each spec asserts a feature that does not exist, so neither a minimal provider nor an import removal is honest:
-- `DescriptorTable`: `object_vm_descriptor_spec` is the superseded class-based spec; `gpu_mmu_spec` (test/03_system) also uses it. Deleting it drops 3 unported claims (handle resolve, miss coalescing, forged-handle fault). Port those claims to `descriptor_table_spec`, then delete the old spec.
+- `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class (it stays unparseable for a pre-existing unterminated docstring and other stale names, e.g. `GpuCasStore`).
 - `GpuCasStore`: `gpu_mmu_store_recovery_spec` (11 uses) and `gpu_mmu_spec` target an API that differs from `CasStore`; needs the spec rewritten against `CasStore` (owner decision on the intended surface).
 - `NVFS_STREAM_INGEST_PROVIDER_V1`: three specs (`nvfs_streaming_ingest_adapter_{source_,}spec`, `nvfs_staged_tree_materializer_v1_contract_spec`) need the whole streaming-ingest adapter.
 - `PropertyTrees`: `std.cc.entity.property_tree` provides only the Transform/Clip/Effect trees; `PropertyTrees`, `property_trees_new` and `ScrollNode` are missing. Sole importer is `test/01_unit/lib/cc/property_tree_spec.spl`; see `doc/08_tracking/todo/cc_compositor_backend_incomplete_2026-08-09.md`.

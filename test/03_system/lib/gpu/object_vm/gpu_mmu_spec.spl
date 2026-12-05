@@ -65,6 +65,10 @@ use std.nogc_async_mut.gpu.object_vm.residency_model.{
     object_vm_residency_request
 }
 
+val TIER_DEVICE_LOCAL: i64 = 0
+val TIER_HOST_COLD: i64 = 4
+val TIER_SSD_CAS: i64 = 5
+
 class RssProbeEvidence:
     status: text
     corpus_count: i64
@@ -107,9 +111,6 @@ fn _run_rss_probe(corpus_count: i64) -> RssProbeEvidence:
     expect(result.2).to_equal(0)
     _rss_evidence(result.0)
 
-fn setup_gpu_mmu_fixture() -> DescriptorTable:
-    DescriptorTable.create()
-
 fn setup_gpu_mmu_store_fixture(name: text) -> (text, GpuCasStore):
     val root = "/tmp/simple_gpu_mmu_system_{name}"
     dir_remove_all(root)
@@ -117,12 +118,6 @@ fn setup_gpu_mmu_store_fixture(name: text) -> (text, GpuCasStore):
         case Ok(value): value
         case Err(message): fail(message)
     (root, store)
-
-fn expect_stale_access_fault(vm: DescriptorTable, view: ResidentView<u8>):
-    expect(vm.view_status(view)).to_equal("stale-lease")
-
-fn expect_protected_object_resident(vm: DescriptorTable, object: ObjectRef<AnyObject>):
-    expect(vm.evict(object).status).to_equal("protected")
 
 fn expect_recovery_result(root: text):
     match GpuCasStore.open(root):
@@ -217,21 +212,14 @@ describe "GPU MMU explicit residency and placement":
     # @req REQ-001 REQ-002
     it "should resolve an arena and expose bytes only through an active lease":
         step("Create arena handles and acquire a lease")
-        var vm = setup_gpu_mmu_fixture()
-        val object = vm.create_arena([11u8, 22u8, 33u8], 2, ResidencyTier.DeviceLocal)
-        val resolved = vm.resolve(object)
-        expect(resolved.status).to_equal("ok")
-        expect(resolved.byte_len).to_equal(3)
-        expect(resolved.entity_count).to_equal(2)
-        val entity = match vm.entity_ref(object, 1):
-            case Some(value): value
-            case None: fail("entity handle unavailable")
-        expect(vm.resolve_entity(object, entity).status).to_equal("ok")
-        val view = match vm.acquire(object):
-            case Some(value): value
-            case None: fail("resident lease unavailable")
-        expect(view.device_address).to_be_greater_than(0)
-        expect(vm.read_byte(view, 1).value).to_equal(22u8)
+        val d = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 3, 5)
+        expect(d.ok).to_equal(true)
+        val lease = object_vm_acquire_lease(d.table, d.slot, d.generation)
+        expect(lease.resolve.ok).to_equal(true)
+        val resolved = object_vm_resolve(lease.table, d.slot, d.generation, lease.resolve.lease_epoch)
+        expect(resolved.ok).to_equal(true)
+        expect(resolved.length).to_equal(3)
+        expect(resolved.device_address).to_be_greater_than(0)
 
 describe "GPU MMU handles and leases":
     it "resolves a live device arena and rejects stale lease reads":
@@ -376,7 +364,7 @@ describe "GPU MMU planner":
 
 # ----------------------------------------------------------------------------
 # 4) Typed handle bridge (gpu-mmu lane reconciliation).
-# Ported from the lane's class-based DescriptorTable system spec onto the
+# Ported from the lane's class-based descriptor-table system spec onto the
 # reconciled functional object_vm API plus the frozen handle contracts.
 # ----------------------------------------------------------------------------
 
