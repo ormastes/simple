@@ -1,0 +1,56 @@
+#!/usr/bin/env simple
+# Acceptance (REQ-SFFI-AMBIENT-001..003): the authoritative SFFI inventory is
+# generated from resolved HIR symbols, one row per call with provider owner.
+# Bug: doc/08_tracking/bug/sffi_authority_census_ambient_call_gap_2026-08-24.md
+
+use std.spec
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
+use compiler.tools.sffi_audit.hir_inventory.{SffiHirCallRow, sffi_hir_call_rows}
+
+fn rows_for(provider_src: text, consumer_src: text) -> [SffiHirCallRow]:
+    val logger = Logger(level: 0)
+    val provider = parse_full_frontend(provider_src, "ffi_provider.spl", "ffi_provider", logger)
+    val consumer = parse_full_frontend(consumer_src, "ffi_consumer.spl", "ffi_consumer", logger)
+    var modules: Dict<text, Module> = {}
+    modules["ffi_provider"] = provider
+    modules["ffi_consumer"] = consumer
+    val sources = [
+        SourceFile(path: "ffi_provider.spl", content: provider_src, module_name: "ffi_provider"),
+        SourceFile(path: "ffi_consumer.spl", content: consumer_src, module_name: "ffi_consumer")
+    ]
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(surfaces):
+            var lowering = hirlowering_for_module("ffi_consumer.spl", surfaces)
+            val hir = lowering.lower_module(consumer)
+            if lowering.errors.len() > 0:
+                fail("fixture must lower without diagnostics")
+                return []
+            val (_ignored, _) = resolve_methods_quiet(hir)
+            sffi_hir_call_rows(resolve_methods_module_owner ?? hir)
+        case Err(_):
+            fail("fixture surfaces must resolve")
+            []
+
+describe "SFFI authority census from resolved HIR":
+    it "attributes an aliased call to the provider owner without a local extern":
+        step("Given a consumer with no local extern declaration or sffi import path")
+        val provider = "pub extern fn rt_probe_env(k: text) -> text\n"
+        val consumer = r"use ffi_provider.{rt_probe_env as probe}" + "\nfn f() -> text:\n    probe(\"K\")\n"
+        step("When the resolved HIR rows are generated")
+        val rows = rows_for(provider, consumer)
+        step("Then exactly one row names the canonical symbol and its provider")
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].canonical).to_equal("rt_probe_env")
+        expect(rows[0].owner != "ffi_consumer").to_equal(true)
+
+    it "does not report a pure-Simple rt_ named function":
+        step("Given a pure-Simple function that borrows an rt_ name")
+        val rows = rows_for("pub extern fn x(a: i64)\n", "fn rt_local() -> i64:\n    1\nfn f() -> i64:\n    rt_local()\n")
+        expect(rows.len()).to_equal(0)
