@@ -295,12 +295,17 @@ fn subject_observe_v2(slot: i64, generation: i64, owner: LinuxContainerContainme
     if populated and state.workspace.is_some(): subject_workspace_mount_v3(slot)?
     Ok(after.snapshot.unwrap())
 
+fn subject_mark_cleanup_if_ready_v2(slot: i64, generation: i64):
+    val loaded = subject_state_v2(slot, generation)
+    if loaded.is_ok() and loaded.unwrap().phase == "ready":
+        subject_slots_v2[slot].phase = "cleanup"
+
 fn subject_current_v2(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1,
         command: LinuxFreshWorkloadCommandV2) -> Result<LinuxContainerContainmentSnapshotV1, text>:
+    val initial = subject_state_v2(slot, generation)?
+    if initial.workspace.is_some(): return Err("fresh-workload-subject-request-changed")
     val result = subject_body_v2(slot, generation, owner, command)
-    if result.is_err():
-        val loaded = subject_state_v2(slot, generation)
-        if loaded.is_ok() and loaded.unwrap().phase != "closed": subject_slots_v2[slot].phase = "cleanup"
+    if result.is_err(): subject_mark_cleanup_if_ready_v2(slot, generation)
     result
 
 @unsafe(reason: "actual native owner observed first, pidfd and every new descriptor retained before validation", capabilities: [ffi, raw_ptr])
@@ -503,31 +508,51 @@ fn subject_stats_check_v1(slot: i64, generation: i64, owner: LinuxContainerConta
     if state.workspace.is_some() or subject_request_key_v2(command)? != state.request_key: return Err("container-stats-subject-key-changed")
     subject_observe_v2(slot, generation, owner, command)
 
-fn subject_stats_body_v1(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1,
+fn subject_stats_v1(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1,
         command: LinuxFreshWorkloadCommandV2, workspace: Option<LinuxFreshWorkspaceCommandV3>) -> Result<LinuxFreshWorkloadStatsCountersV1, text>:
+    val initial = subject_state_v2(slot, generation)?
+    if workspace.is_some() and initial.workspace.is_none():
+        return Err("fresh-workspace-subject-request-changed")
+    if workspace.is_none() and initial.workspace.is_some():
+        return Err("container-stats-subject-key-changed")
     val started = time_sample_monotonic_nanos_or_failure()
     if started <= 0: return Err("container-stats-monotonic-clock")
-    val before = subject_stats_check_v1(slot, generation, owner, command, workspace)?
+    val before_res = subject_stats_check_v1(slot, generation, owner, command, workspace)
+    if before_res.is_err():
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err(before_res.unwrap_err())
+    val before = before_res.unwrap()
     val state = subject_slots_v2[slot]
-    val cpu_raw = subject_stats_text_v1(slot, "cpu.stat", 8192)?
-    val memory_raw = subject_stats_text_v1(slot, "memory.current", 64)?
-    val pids_raw = subject_stats_text_v1(slot, "pids.current", 64)?
-    val io_raw = subject_stats_text_v1(slot, "io.stat", 32768)?
-    val (cpu, memory, pids, io) = linux_cgroup_stats_counters_parse_v1(cpu_raw, memory_raw, pids_raw, io_raw)?
-    val after = subject_stats_check_v1(slot, generation, owner, command, workspace)?
-    if before.state != after.state: return Err("container-stats-subject-state-changed")
+    val cpu_res = subject_stats_text_v1(slot, "cpu.stat", 8192)
+    if cpu_res.is_err():
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err(cpu_res.unwrap_err())
+    val memory_res = subject_stats_text_v1(slot, "memory.current", 64)
+    if memory_res.is_err():
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err(memory_res.unwrap_err())
+    val pids_res = subject_stats_text_v1(slot, "pids.current", 64)
+    if pids_res.is_err():
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err(pids_res.unwrap_err())
+    val io_res = subject_stats_text_v1(slot, "io.stat", 32768)
+    if io_res.is_err():
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err(io_res.unwrap_err())
+    # Pure parse errors never tear down a live subject; only custody/identity errors transition to cleanup.
+    val (cpu, memory, pids, io) = linux_cgroup_stats_counters_parse_v1(cpu_res.unwrap(), memory_res.unwrap(), pids_res.unwrap(), io_res.unwrap())?
+    val after_res = subject_stats_check_v1(slot, generation, owner, command, workspace)
+    if after_res.is_err():
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err(after_res.unwrap_err())
+    val after = after_res.unwrap()
+    if before.state != after.state:
+        subject_mark_cleanup_if_ready_v2(slot, generation)
+        return Err("container-stats-subject-state-changed")
     val finished = time_sample_monotonic_nanos_or_failure()
     if finished < started: return Err("container-stats-monotonic-clock")
     Ok(linux_cgroup_stats_sample_data_v1(state.request_key, state.handles[state.container].identity,
         subject_snapshot_key_v2(before), started, finished, cpu, memory, pids, io))
-
-fn subject_stats_v1(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1,
-        command: LinuxFreshWorkloadCommandV2, workspace: Option<LinuxFreshWorkspaceCommandV3>) -> Result<LinuxFreshWorkloadStatsCountersV1, text>:
-    val result = subject_stats_body_v1(slot, generation, owner, command, workspace)
-    if result.is_err():
-        val loaded = subject_state_v2(slot, generation)
-        if loaded.is_ok() and loaded.unwrap().phase == "ready": subject_slots_v2[slot].phase = "cleanup"
-    result
 
 fn subject_workspace_matches_v3(slot: i64, generation: i64, binding: LinuxFreshWorkspaceBindingV3, command: LinuxFreshWorkspaceCommandV3) -> Result<bool, text>:
     val state = subject_state_v2(slot, generation)?
@@ -548,9 +573,11 @@ fn subject_workspace_body_v3(slot: i64, generation: i64, owner: LinuxContainerCo
 
 fn subject_workspace_current_v3(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1,
         command: LinuxFreshWorkspaceCommandV3) -> Result<LinuxContainerContainmentSnapshotV1, text>:
+    val initial = subject_state_v2(slot, generation)?
+    if initial.workspace.is_none(): return Err("fresh-workspace-subject-request-changed")
     val result = subject_workspace_body_v3(slot, generation, owner, command)
     val loaded = subject_state_v2(slot, generation)
-    if loaded.is_ok() and loaded.unwrap().phase != "closed":
+    if loaded.is_ok() and loaded.unwrap().phase == "ready":
         if result.is_err(): subject_slots_v2[slot].phase = "cleanup"
         elif result.unwrap().state == LinuxContainerContainmentPopulationV1.Populated: subject_slots_v2[slot].confirmed = true
     result
@@ -675,11 +702,14 @@ fn subject_primary_close_v3(slot: i64, generation: i64) -> Result<(), text>:
 # No descriptor reopen/read/hash/latch or Attach projection may pass this
 # canonical guard after conclusive primary-close failure. Retirement never
 # invokes it: original cgroup/pidfd custody remains independently usable.
-fn subject_primary_effect_v3(slot: i64, generation: i64, command: LinuxFreshWorkspaceCommandV3) -> Result<(), text>:
+fn subject_primary_effect_v3(slot: i64, generation: i64, command: LinuxFreshWorkspaceCommandV3,
+        require_observed: bool = true) -> Result<(), text>:
     val state = subject_state_v2(slot, generation)?
     if state.primary_error != "": return Err(state.primary_error)
     if not state.confirmed or state.phase != "ready" or state.workspace.is_none():
         return Err("fresh-workspace-primary-confirmed-live-subject-required")
+    if require_observed and not state.primary_observed:
+        return Err("fresh-workspace-primary-observation-required")
     if subject_workspace_key_v3(command, state.workspace.unwrap())? != state.request_key:
         return Err("fresh-workspace-primary-request-changed")
     if command.command.action != LinuxFreshWorkloadActionV2.Inspect: return Err("fresh-workspace-primary-inspect-identity-required")
@@ -688,7 +718,7 @@ fn subject_primary_effect_v3(slot: i64, generation: i64, command: LinuxFreshWork
 fn subject_primary_body_v3(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1,
         command: LinuxFreshWorkspaceCommandV3, invocation_source: text,
         deadline_monotonic_ns: i64) -> Result<LinuxFreshWorkspacePrimaryObservationTurnV3, text>:
-    subject_primary_effect_v3(slot, generation, command)?
+    subject_primary_effect_v3(slot, generation, command, false)?
     val state = subject_state_v2(slot, generation)?
     val started = time_sample_monotonic_nanos_or_failure()
     if started < 0 or deadline_monotonic_ns <= 0: return Err("fresh-workspace-primary-clock-unavailable")
@@ -783,7 +813,7 @@ fn subject_close_v2(slot: i64, generation: i64) -> (bool, text):
     subject_slots_v2[slot].phase = "closed"
     (true, subject_slots_v2[slot].error)
 @else:
-fn subject_primary_effect_v3(slot: i64, generation: i64, command: LinuxFreshWorkspaceCommandV3) -> Result<(), text>: Err("fresh-workspace-linux-required")
+fn subject_primary_effect_v3(slot: i64, generation: i64, command: LinuxFreshWorkspaceCommandV3, require_observed: bool = true) -> Result<(), text>: Err("fresh-workspace-linux-required")
 fn subject_native_retire_v3(slot: i64, generation: i64, command: LinuxFreshWorkspaceCommandV3) -> Result<LinuxFreshWorkspaceNativeRetirementV3, text>: Err("fresh-workspace-linux-required")
 fn subject_native_retirement_current_v3(slot: i64, generation: i64) -> Result<LinuxFreshWorkspaceNativeRetirementSnapshotV3, text>: Err("fresh-workspace-linux-required")
 fn subject_workspace_primary_v3(slot: i64, generation: i64, owner: LinuxContainerContainmentOwnerV1, command: LinuxFreshWorkspaceCommandV3, invocation_source: text, deadline_monotonic_ns: i64) -> LinuxFreshWorkspacePrimaryObservationTurnV3: LinuxFreshWorkspacePrimaryObservationTurnV3(nil, false, "fresh-workspace-linux-required")

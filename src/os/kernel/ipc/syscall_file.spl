@@ -1,3 +1,4 @@
+#![allow(primitive_api)] # SimpleOS kernel file syscall ABI uses raw fd, errno, and address primitives
 # File Syscall Handlers — split from syscall.spl.
 # Contains _handle_file_open, _handle_file_read, _handle_file_write,
 # _handle_file_close, _handle_file_stat, _handle_file_mkdir,
@@ -6,7 +7,9 @@
 # _handle_getcwd, _handle_chdir.
 
 use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
+use os.kernel.types.task_types.{TaskId}
 use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.security.execution_context.{kernel_call_context_from_task, kernel_call_context_translate_filesystem_path}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.memory.user_copy.{user_copyout_bytes, user_copyin_bytes_validated}
 use os.kernel.text_checked.{kernel_text_checked, kernel_utf8_valid}
@@ -37,6 +40,7 @@ use os.kernel.scheduler.server_data_namespace_owner.{
 val _FS_EPERM: i64 = -1
 val _FS_ENOENT: i64 = -2
 val _FS_EBADF: i64 = -9
+val _FS_EACCES: i64 = -13
 val _FS_EFAULT: i64 = -14
 val _FS_EINVAL: i64 = -22
 val _FS_ERANGE: i64 = -34
@@ -252,6 +256,65 @@ pub fn path_resolve(task_id: u64, raw: [u8]) -> [u8]:
         i = i + 1
     _path_normalize(joined)
 
+fn _raw_path_has_dotdot(raw: [u8]) -> bool:
+    """Return true when raw path bytes contain a '..' path component."""
+    var i: u64 = 0
+    var comp_start: u64 = 0
+    var comp_len: u64 = 0
+    while i < raw.len():
+        if raw[i] == 47u8:
+            if comp_len == 2u64 and raw[comp_start] == 46u8 and raw[comp_start + 1u64] == 46u8:
+                return true
+            comp_len = 0u64
+            comp_start = i + 1u64
+        else:
+            if comp_len == 0u64:
+                comp_start = i
+            comp_len = comp_len + 1u64
+        i = i + 1u64
+    comp_len == 2u64 and raw[comp_start] == 46u8 and raw[comp_start + 1u64] == 46u8
+
+fn _container_enforce_fs_path(
+    scheduler: Scheduler,
+    task_id: TaskId,
+    raw: [u8],
+    logical_path: text
+) -> Result<text, i64>:
+    """Enforce a bound container filesystem view and translate to concrete path.
+
+    Uncontained tasks (`filesystem_view_bound == false` or synthetic kernel
+    callers absent from the scheduler) pass through unchanged. Contained tasks
+    deny `..` traversal escapes and `none`/denied views with `-EACCES` (-13),
+    and translate logical paths beneath `filesystem_root` via
+    `kernel_call_context_translate_filesystem_path`.
+    """
+    val task_opt = scheduler.get_task(task_id)
+    if task_opt.is_none():
+        return Ok(logical_path)
+    val task = task_opt.unwrap()
+    if not task.isolation.filesystem_view_bound:
+        return Ok(logical_path)
+    if task.isolation.filesystem_denied:
+        return Err(_FS_EACCES)
+    val root = task.isolation.filesystem_root
+    if root != "/" and _raw_path_has_dotdot(raw):
+        return Err(_FS_EACCES)
+    val ctx = kernel_call_context_from_task(task)
+    match kernel_call_context_translate_filesystem_path(ctx, logical_path):
+        case Ok(concrete): Ok(concrete)
+        case Err(_): Err(_FS_EACCES)
+
+pub fn container_resolve_fs_path_for_task(
+    scheduler: Scheduler,
+    task_id: TaskId,
+    raw: [u8]
+) -> Result<text, i64>:
+    """Resolve raw path bytes and apply bound container filesystem confinement."""
+    val logical: text = match kernel_text_checked(path_resolve(task_id.id, raw)):
+        case Ok(p): p
+        case Err(_): return Err(_FS_EILSEQ)
+    _container_enforce_fs_path(scheduler, task_id, raw, logical)
+
 # ============================================================================
 # File Syscall Handlers
 #
@@ -364,9 +427,12 @@ fn _handle_file_open(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
     if raw_copy == nil:
         return SyscallResult(value: _FS_EFAULT)
     val raw = raw_copy.unwrap()
-    val resolved_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     # Authorization and filesystem lookup consume this one kernel-owned
     # canonical value. Never re-read the mutable userspace path between them.
     var ipc_mgr = ipc
@@ -610,9 +676,12 @@ fn _handle_file_stat(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -
         return SyscallResult(value: _FS_EFAULT)
     serial_println("[kstat] copyin-ok")
     val raw = raw_copy.unwrap()
-    val resolved_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     serial_println("[kstat] path-ok")
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
@@ -657,9 +726,12 @@ fn _handle_file_mkdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     if raw_copy == nil:
         return SyscallResult(value: _FS_EFAULT)
     val raw = raw_copy.unwrap()
-    val resolved_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val mkdir_r = fs.mkdir_at(dev, resolved_path)
@@ -716,9 +788,12 @@ fn _handle_file_readdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager
     if raw_copy == nil:
         return SyscallResult(value: _FS_EFAULT)
     val raw = raw_copy.unwrap()
-    val resolved_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val list_r = fs.readdir_at(dev, resolved_path)
@@ -753,9 +828,12 @@ fn _handle_file_unlink(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager)
     if raw_copy == nil:
         return SyscallResult(value: _FS_EFAULT)
     val raw = raw_copy.unwrap()
-    val resolved_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val unlink_r = fs.unlink_at(dev, resolved_path)
@@ -798,12 +876,18 @@ fn _handle_file_rename(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager)
         return SyscallResult(value: _FS_EFAULT)
     val old_raw = old_copy.unwrap()
     val new_raw = new_copy.unwrap()
-    val old_resolved: text = match kernel_text_checked(path_resolve(current.id, old_raw)):
+    val old_logical: text = match kernel_text_checked(path_resolve(current.id, old_raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
-    val new_resolved: text = match kernel_text_checked(path_resolve(current.id, new_raw)):
+    val new_logical: text = match kernel_text_checked(path_resolve(current.id, new_raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val old_resolved: text = match _container_enforce_fs_path(sched, current, old_raw, old_logical):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
+    val new_resolved: text = match _container_enforce_fs_path(sched, current, new_raw, new_logical):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     val managed = server_data_namespace_path_is_managed_v1(old_resolved) or
         server_data_namespace_path_is_managed_v1(new_resolved)
     val namespace_authorized = managed and
@@ -856,9 +940,12 @@ fn _handle_file_rmdir(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) 
     if raw_copy == nil:
         return SyscallResult(value: _FS_EFAULT)
     val raw = raw_copy.unwrap()
-    val resolved_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
+    val logical_path: text = match kernel_text_checked(path_resolve(current.id, raw)):
         case Ok(p): p
         case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    val resolved_path: text = match _container_enforce_fs_path(sched, current, raw, logical_path):
+        case Ok(p): p
+        case Err(e): return SyscallResult(value: e)
     var fs = fat32_mount_fs()
     val dev = fat32_mount_dev()
     val rmdir_r = fs.rmdir_at(dev, resolved_path)
@@ -960,6 +1047,12 @@ fn _handle_chdir(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
     # path_resolve, so invalid UTF-8 must be rejected here, not stored.
     if not kernel_utf8_valid(resolved):
         return SyscallResult(value: _FS_EILSEQ)
+    val resolved_text: text = match kernel_text_checked(resolved):
+        case Ok(p): p
+        case Err(_): return SyscallResult(value: _FS_EILSEQ)
+    match _container_enforce_fs_path(sched, current, raw, resolved_text):
+        case Ok(_): pass_do_nothing
+        case Err(e): return SyscallResult(value: e)
     # NOTE: the target directory's existence is NOT verified — no FAT32
     # directory-kind probe is reachable from Simple today (stream_open opens
     # files only). The cwd state change itself is real and getcwd observes it;
@@ -975,3 +1068,4 @@ export _handle_file_open, _handle_file_read, _handle_file_write, _handle_file_cl
 export _handle_file_stat, _handle_file_mkdir, _handle_file_readdir, _handle_file_unlink
 export _handle_file_rename, _handle_file_rmdir, _handle_lseek, _handle_ftruncate
 export _handle_getcwd, _handle_chdir, _handle_file_sync
+export container_resolve_fs_path_for_task, cwd_set, cwd_get, cwd_clear, path_resolve

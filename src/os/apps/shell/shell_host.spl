@@ -15,12 +15,12 @@
 
 use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}
 use os.services.vfs.vfs.{VfsManager, Filesystem, SeekWhence}
-use std.nogc_sync_mut.binary_io.{bytes_to_string}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_delete, file_read_bytes_result, file_write,
-    file_append_text, file_size, is_dir, dir_create, dir_remove, dir_list_optional, rename_path}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_delete, file_read_bytes_result,
+    file_read_bytes_at, file_write_bytes, file_size, is_dir, dir_create, dir_remove,
+    dir_list_optional, rename_path}
 export use os.apps.shell.host_runtime.{
     SHELL_HOST_RUN_TIMEOUT_MS, SHELL_HOST_RUN_MAX_OUTPUT,
-    shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_run
+    shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_unset, shell_host_run
 }
 
 # Open-handle table (handle = index + 1). Module state, not class state:
@@ -40,17 +40,23 @@ fn _host_node(path: text) -> Result<FsNode, text>:
     Err("no such file or directory: {path}")
 
 fn _host_join(dir: text, name: text) -> text:
-    if dir.ends_with("/"): return dir + name
+    if dir.ends_with("/") or dir.ends_with("\\"): return dir + name
     dir + "/" + name
 
 fn _host_base(entry: text) -> text:
-    var last = -1
-    var i = 0
-    for ch in entry:
-        if ch == '/': last = i
+    val bs = entry.bytes()
+    var end = bs.len()
+    while end > 1 and ((bs[end - 1] as i64) == 47 or (bs[end - 1] as i64) == 92):
+        end = end - 1
+    var last: i64 = -1
+    var i: i64 = 0
+    while i < end:
+        val b = bs[i] as i64
+        if b == 47 or b == 92:
+            last = i
         i = i + 1
-    if last < 0: return entry
-    entry.slice(last + 1, entry.len())
+    if last < 0: return entry.slice(0, end)
+    entry.slice(last + 1, end)
 
 fn _host_slot(handle: u64) -> Result<i64, text>:
     val idx = handle as i64 - 1
@@ -58,7 +64,7 @@ fn _host_slot(handle: u64) -> Result<i64, text>:
         return Err("bad host file handle")
     Ok(idx)
 
-class HostFilesystem:
+pub class HostFilesystem:
     """Filesystem driver backed by the host's real filesystem (std fs)."""
     label: text
 
@@ -77,28 +83,44 @@ impl Filesystem for HostFilesystem:
         Ok(true)
 
     fn open(path: text, flags: FileFlags) -> Result<u64, text>:
+        var initial_offset: u64 = 0
         if flags.write and flags.truncate:
-            if not file_write(path, ""): return Err("cannot open for write: {path}")
+            if not file_write_bytes(path, []): return Err("cannot open for write: {path}")
         elif flags.write and flags.create and not file_exists(path):
-            if not file_write(path, ""): return Err("cannot create: {path}")
+            if not file_write_bytes(path, []): return Err("cannot create: {path}")
         elif not file_exists(path) and not is_dir(path):
             return Err("no such file or directory: {path}")
+        if flags.append and file_exists(path):
+            val sz = file_size(path)
+            if sz > 0:
+                initial_offset = sz as u64
         var slot: i64 = 0
         while slot < _host_open_paths.len():
             if _host_open_paths[slot] == "":
                 _host_open_paths[slot] = path
-                _host_open_offsets[slot] = 0
+                _host_open_offsets[slot] = initial_offset
                 return Ok((slot + 1) as u64)
             slot = slot + 1
         _host_open_paths.push(path)
-        _host_open_offsets.push(0)
+        _host_open_offsets.push(initial_offset)
         Ok(_host_open_paths.len() as u64)
 
     fn read(handle: u64, size: u64) -> Result<[u8], text>:
         val idx = _host_slot(handle)?
-        val all = file_read_bytes_result(_host_open_paths[idx])?
+        if size == 0:
+            return Ok([])
         val start = _host_open_offsets[idx] as i64
-        if start < 0 or start >= all.len(): return Ok([])
+        if start < 0:
+            return Ok([])
+        val path = _host_open_paths[idx]
+        # Ranged binary read avoids O(N^2) full-file reloads on chunked reads.
+        val ranged = file_read_bytes_at(path, start, size as i64)
+        if ranged.is_some():
+            val chunk = ranged.unwrap()
+            _host_open_offsets[idx] = (start + chunk.len()) as u64
+            return Ok(chunk)
+        val all = file_read_bytes_result(path)?
+        if start >= all.len(): return Ok([])
         val remaining = all.len() - start
         val take: i64 = if size > (remaining as u64): remaining else: size as i64
         val end = start + take
@@ -107,8 +129,37 @@ impl Filesystem for HostFilesystem:
 
     fn write(handle: u64, data: [u8]) -> Result<u64, text>:
         val idx = _host_slot(handle)?
-        if not file_append_text(_host_open_paths[idx], bytes_to_string(data)):
-            return Err("write failed: {_host_open_paths[idx]}")
+        val path = _host_open_paths[idx]
+        val offset = _host_open_offsets[idx] as i64
+        if data.len() == 0:
+            return Ok(0)
+        # Fast path: writing from offset 0 into a new/empty file needs no reload.
+        val cur_size = if file_exists(path): file_size(path) else: 0
+        if offset == 0 and cur_size == 0:
+            if not file_write_bytes(path, data):
+                return Err("write failed: {path}")
+            _host_open_offsets[idx] = data.len() as u64
+            return Ok(data.len() as u64)
+        # Binary-preserving read-modify-write at current offset.
+        var existing: [u8] = if cur_size > 0: file_read_bytes_result(path)? else: []
+        var out: [u8] = []
+        var i: i64 = 0
+        while i < offset:
+            if i < existing.len():
+                out.push(existing[i])
+            else:
+                out.push(0u8)
+            i = i + 1
+        for b in data:
+            out.push(b)
+        val tail_start = offset + data.len()
+        var t = tail_start
+        while t < existing.len():
+            out.push(existing[t])
+            t = t + 1
+        if not file_write_bytes(path, out):
+            return Err("write failed: {path}")
+        _host_open_offsets[idx] = (offset + data.len()) as u64
         Ok(data.len() as u64)
 
     fn close(handle: u64) -> Result<bool, text>:

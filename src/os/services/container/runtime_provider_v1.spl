@@ -127,6 +127,31 @@ impl SimpleOsContainerProviderV1:
             "ok", "wait", self.state, "kernel-exit-reconciled"),
             scheduler: reconciled.scheduler, ipc: reconciled.ipc)
 
+    fn active_processes(self, scheduler: Scheduler) -> u64:
+        self.runtime.active_job_processes(self.container_index, scheduler)
+
+    me cancel_in_scheduler(scheduler: Scheduler,
+            ipc: IpcManager) -> SimpleOsContainerExitV1:
+        val pid = self.runtime.runtime_pid_of(self.container_index)
+        if (self.state.phase != "running" or pid <= 0 or
+                self.state.identity.native_id != pid.to_text()):
+            return SimpleOsContainerExitV1(operation: _provider_operation_v1(
+                "rejected", "cancel", self.state, "live-task-binding-mismatch"),
+                scheduler: scheduler, ipc: ipc)
+        var runtime = self.runtime
+        val cancelled = runtime.cancel_in_scheduler(
+            self.container_index, scheduler, ipc, -15)
+        self.runtime = runtime
+        if not cancelled.accepted:
+            return SimpleOsContainerExitV1(operation: _provider_operation_v1(
+                "blocked", "cancel", self.state, "kernel-job-cancel-failed"),
+                scheduler: cancelled.scheduler, ipc: cancelled.ipc)
+        self.state = RuntimeStateV1(phase: "exited", identity: self.state.identity,
+            exit_code: -15, reason: "kernel-job-cancelled")
+        SimpleOsContainerExitV1(operation: _provider_operation_v1(
+            "ok", "cancel", self.state, "kernel-job-cancelled"),
+            scheduler: cancelled.scheduler, ipc: cancelled.ipc)
+
     fn logs(self) -> RuntimeOperationV1:
         _provider_operation_v1("rejected", "logs", self.state,
             "optional-capability-unavailable: logs")

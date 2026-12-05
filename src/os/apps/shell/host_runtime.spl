@@ -7,8 +7,8 @@
 # MDSOC: feature dimension, shell layer
 
 use std.nogc_sync_mut.io_runtime.{file_exists, file_delete, file_read_result, file_write,
-    file_size, is_dir, dir_create, dir_remove, dir_list_optional, rename_path,
-    env_set_process, cwd_process}
+    file_read_bytes_result, file_write_bytes, file_size, is_dir, dir_create, dir_remove,
+    dir_list_optional, rename_path, env_set_process, env_remove_process, cwd_process}
 use std.nogc_sync_mut.io.env_ops.{env_vars}
 use std.nogc_sync_mut.sffi.env.{env_set_cwd_raw}
 use std.nogc_sync_mut.sosix.process.{sosix_process_run_bounded}
@@ -16,21 +16,46 @@ use std.nogc_sync_mut.sosix.process.{sosix_process_run_bounded}
 pub const SHELL_HOST_RUN_TIMEOUT_MS = 600000
 pub const SHELL_HOST_RUN_MAX_OUTPUT = 16777216
 
+fn _host_normalize_slashes(path: text) -> text:
+    if not path.contains("\\"):
+        return path
+    var out = ""
+    for ch in path:
+        if ch == "\\":
+            out = "{out}/"
+        else:
+            out = "{out}{ch}"
+    out
+
+fn _host_is_win_abs(path: text) -> bool:
+    val bs = path.bytes()
+    if bs.len() < 2:
+        return false
+    val b0 = bs[0] as i64
+    val b1 = bs[1] as i64
+    val is_alpha = (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122)
+    is_alpha and b1 == 58
+
 fn _host_join(dir: text, name: text) -> text:
-    if dir.ends_with("/"):
+    if dir.ends_with("/") or dir.ends_with("\\"):
         return dir + name
     dir + "/" + name
 
 fn _host_base(entry: text) -> text:
-    var last = -1
-    var i = 0
-    for ch in entry:
-        if ch == '/':
+    val bs = entry.bytes()
+    var end = bs.len()
+    while end > 1 and ((bs[end - 1] as i64) == 47 or (bs[end - 1] as i64) == 92):
+        end = end - 1
+    var last: i64 = -1
+    var i: i64 = 0
+    while i < end:
+        val b = bs[i] as i64
+        if b == 47 or b == 92:
             last = i
         i = i + 1
     if last < 0:
-        return entry
-    entry.slice(last + 1, entry.len())
+        return entry.slice(0, end)
+    entry.slice(last + 1, end)
 
 # The host environment as shell env pairs ([] when unreadable).
 pub fn shell_host_env() -> [(text, text)]:
@@ -49,6 +74,10 @@ pub fn shell_host_chdir(path: text) -> bool:
 @allow(primitive_api)
 pub fn shell_host_export(key: text, value: text) -> bool:
     env_set_process(key, value)
+
+@allow(primitive_api)
+pub fn shell_host_unset(key: text) -> bool:
+    env_remove_process(key)
 
 # Launch a host program through the SOSIX process facade; returns
 # (stdout, stderr, exit_code). Resolution uses the host PATH.
@@ -81,12 +110,24 @@ pub fn host_fs_write_text(path: text, content: text) -> Result<bool, text>:
 
 @allow(primitive_api)
 pub fn host_fs_mkdir(path: text, recursive: bool) -> Result<bool, text>:
+    val norm = _host_normalize_slashes(path)
     if recursive:
+        val is_posix_abs = norm.starts_with("/")
+        val is_win_abs = _host_is_win_abs(norm)
         var current = ""
-        for part in path.split("/"):
+        var first_part = true
+        for part in norm.split("/"):
             if part == "":
                 continue
-            current = if current == "": "/{part}" else: "{current}/{part}"
+            if first_part and is_win_abs:
+                current = part
+                first_part = false
+                continue
+            first_part = false
+            if current == "":
+                current = if is_posix_abs: "/{part}" else: part
+            else:
+                current = "{current}/{part}"
             if is_dir(current):
                 continue
             if file_exists(current):
@@ -94,7 +135,7 @@ pub fn host_fs_mkdir(path: text, recursive: bool) -> Result<bool, text>:
             if not dir_create(current, false):
                 return Err("cannot create directory: {current}")
         return Ok(true)
-    if dir_create(path, false):
+    if dir_create(norm, false):
         return Ok(true)
     Err("cannot create directory: {path}")
 
@@ -139,8 +180,13 @@ pub fn host_fs_copy(src: text, dst: text, recursive: bool) -> Result<bool, text>
         for name in names:
             host_fs_copy(_host_join(src, name), _host_join(dst, name), true)?
         return Ok(true)
-    val content = host_fs_read_text(src)?
-    host_fs_write_text(dst, content)
+    if not file_exists(src):
+        return Err("no such file or directory: {src}")
+    val target_dst = if is_dir(dst): _host_join(dst, _host_base(src)) else: dst
+    val bytes = file_read_bytes_result(src)?
+    if file_write_bytes(target_dst, bytes):
+        return Ok(true)
+    Err("cannot write file: {target_dst}")
 
 @allow(primitive_api)
 pub fn host_fs_rename(old_path: text, new_path: text) -> Result<bool, text>:
@@ -149,6 +195,6 @@ pub fn host_fs_rename(old_path: text, new_path: text) -> Result<bool, text>:
     Err("cannot rename {old_path} -> {new_path}")
 
 export SHELL_HOST_RUN_TIMEOUT_MS, SHELL_HOST_RUN_MAX_OUTPUT
-export shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_run
+export shell_host_env, shell_host_cwd, shell_host_chdir, shell_host_export, shell_host_unset, shell_host_run
 export host_fs_is_dir, host_fs_exists, host_fs_file_size, host_fs_read_text, host_fs_write_text
 export host_fs_mkdir, host_fs_list_names, host_fs_remove, host_fs_copy, host_fs_rename

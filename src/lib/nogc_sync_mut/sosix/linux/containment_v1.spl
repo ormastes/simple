@@ -1,132 +1,891 @@
-# SOSIX containment: linux variant (architecture pure_simple_container 4.2, lane N1).
-# REVIEW-ONLY AND UNVERIFIED: no Linux host has run this, so `support` keeps every axis
-# false and qualify returns no canaries and no evidence (plan section 5).
-# Wired over the public io/linux_process_owner: memory.max, cgroup.kill, tree-empty and
-# timeout. That owner has no parameter for pids.max, cpu.max, namespaces, pivot_root or
-# write confinement, so a request needing one is refused per axis with
-# "<generic reason>-linux-owner". Assumptions to confirm on a Linux run: the pinned
-# identity digest is request.program_digest. `root` (= request.directory) is never opened
-# as a cgroup: native start only compares it with an active delegation attempt, and the
-# parent cgroup is the process own cgroup.
-# Parent lifetime (modelled on app/bootstrap_builder/native_group_linux_broker): start acquires
-# linux_cgroup_parent_acquire_v1(request.directory, request.program_digest) BEFORE the owner start
-# and holds it in a module registry keyed by lease token (the shared lease carries one slot
-# only). A failed owner start releases it at once; collect releases it after the owner has
-# collected. Cancel keeps it: the killed child cgroup still lives under the parent until
-# collect. Unverified on Linux; the retirement-evidence binding is still absent.
+# SOSIX containment: Linux variant (architecture pure_simple_container 4.2, Track 2).
+# Unprivileged Linux containment combining:
+#   - Landlock write confinement (ABI >= 1) when identity == "restricted"
+#   - Delegated cgroup v2 per-container scopes (memory.max, memory.swap.max,
+#     memory.oom.group, pids.max, cpu.max, cgroup.kill, memory.peak, cgroup.events)
+#   - Multi-slot lease table so concurrent containers and qualify victims run side by side
+# Host capabilities are probed live and cached; only genuinely enforced axes are reported.
+# Off-Linux returns typed unimplemented refusals without touching the host.
 use std.platform.{is_linux}
-use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainSupportV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainPollV1, SosixContainFlagV1, SosixContainSlotV1, SosixContainExitCodeV1, SosixContainCountV1, SosixContainBytesV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, sosix_contain_support_none_v1, sosix_contain_request_reason_v1}
-use std.nogc_sync_mut.sosix.containment_types_v1.{SosixContainMemoryProbeV1, SosixContainMemoryEvidenceV1}
-use std.nogc_sync_mut.io.linux_process_owner.{LinuxCgroupParentV1, linux_cgroup_parent_acquire_v1, linux_cgroup_parent_release_v1, LinuxProcessRequestV1, LinuxProcessLeaseV1, LinuxProcessPollV1, linux_process_start_with_memory_v1, linux_process_poll_v1, linux_process_cancel_v1, linux_process_collect_v1}
+use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainSupportV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainPollV1, SosixContainFlagV1, SosixContainSlotV1, SosixContainExitCodeV1, SosixContainCountV1, SosixContainBytesV1, SosixContainCpuRateV1, SosixContainMillisV1, SosixContainLimitsV1, SosixContainCanaryV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, sosix_contain_support_none_v1, sosix_contain_request_reason_v1, sosix_contain_qualify_request_reason_v1, SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, SOSIX_CONTAIN_CANARY_OWN_WRITE_V1, SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1, SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1, SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1}
+use std.common.contracts.container.capability_report_v1.{CONTAINER_MEMORY_ACCOUNTING_CGROUP_V1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sosix.containment_types_v1.{SosixContainMemoryProbeV1, SosixContainMemoryEvidenceV1, SOSIX_CONTAIN_REASON_WRITABLE_NOT_GRANTED_V1}
+use std.nogc_sync_mut.sosix.linux.contained_write_v1.{sosix_fs_grant_contained_write_v1, sosix_fs_grant_contained_read_v1}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow, dir_create, dir_create_all, dir_remove, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_hash_sha256, file_hardlink, package_chmod}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_spawn_async, process_wait, process_is_running, process_kill, process_kill_tree}
+use std.nogc_sync_mut.io_runtime.{env_get, file_read, file_exists, file_copy, file_delete, getpid, time_now_monotonic_ms, thread_sleep}
+use std.nogc_sync_mut.sffi.io.{file_write_text}
+use std.nogc_sync_mut.file_system.metadata.{file_mode_bits}
+
+# sha256 of src/lib/nogc_sync_mut/sosix/contain_canary_probe_linux.spl, checked on every qualify run.
+pub const SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1 = "c5cf5b3b4a5ceee8dc43b08e4bcb52e967f55c3ba14a2330b607fbdd10e56d18"
 
 const _LINUX_OFF_HOST = "containment-unimplemented-linux"
+const _GRACE_MS = 15000
+const _EXIT_CODE = 37
+const _MODE_DIR_OWNER_ONLY = 448   # 0o700
+const _BITS_PERM = 511             # 0o777
+const _BITS_WORLD_WRITE = 2        # 0o002
 
-# Axes the owner can enforce; used only to choose which refusals apply, never reported.
-fn _owner_support() -> SosixContainSupportV1:
-    val none = sosix_contain_support_none_v1("linux-userns+cgroup2")
-    SosixContainSupportV1(mechanism: none.mechanism, memory_accounting: "cgroup",
-        memory_hard_limit: SosixContainFlagV1(true), process_limit: none.process_limit,
-        cpu_rate_limit: none.cpu_rate_limit, kill_all_descendants: SosixContainFlagV1(true),
-        write_confinement: none.write_confinement, read_confinement: none.read_confinement,
-        network_isolation: none.network_isolation, pid_isolation: none.pid_isolation,
-        root_remap: none.root_remap, unprivileged: none.unprivileged)
+struct LinuxHostCapsV1:
+    probed: bool
+    python_bin: text
+    landlock_abi: i64
+    cgroup_parent: text
+    has_cgroup_kill: bool
+    has_cgroup_memory: bool
+    has_cgroup_pids: bool
+    has_cgroup_cpu: bool
+    cpu_count: i64
 
-fn _owner_reason(request: SosixContainRequestV1) -> text:
-    val reason = sosix_contain_request_reason_v1(request, _owner_support())
-    if reason.ends_with("-unsupported"):
-        return reason + "-linux-owner"
-    reason
+struct LinuxContainSlotV1:
+    slot_id: i64
+    active: bool
+    collected: bool
+    pid: i64
+    cgroup_dir: text
+    started_ms: i64
+    timeout_ms: i64
+    terminal: bool
+    leader_reaped: bool
+    tree_empty: bool
+    timed_out: bool
+    cancelled: bool
+    exit_code: i64
+    peak_memory: i64
+    active_processes: i64
 
-fn _poll_of(observed: LinuxProcessPollV1) -> SosixContainPollV1:
-    SosixContainPollV1(terminal: SosixContainFlagV1(observed.terminal),
-        tree_empty: SosixContainFlagV1(observed.tree_empty),
-        timed_out: SosixContainFlagV1(observed.timed_out),
-        cancelled: SosixContainFlagV1(observed.cancelled),
-        exit_code: SosixContainExitCodeV1(observed.exit_code),
-        active_processes: SosixContainCountV1(observed.active_processes),
-        peak_memory: SosixContainBytesV1(observed.memory_peak_bytes))
+struct LinuxQualifyRunV1:
+    out: text
+    exit_code: i64
 
-fn _lease_of(lease: SosixContainLeaseV1) -> LinuxProcessLeaseV1:
-    LinuxProcessLeaseV1(lease.slot.value)
+struct LinuxQualifySiteV1:
+    work: text
+    scope: text
+    other_scope: text
+    program: text
+    program_digest: text
+    script: text
+    wall: i64
+    own: text
+    other: text
+    lower_file: text
+    out_dir: text
+    private_dir: text
+    true_bin: text
+    sleep_bin: text
+    environment: [text]
 
-# Parents held across live leases: parallel arrays, same index = same lease.
-var _held_lease_tokens: [i64] = []
-var _held_parents: [LinuxCgroupParentV1] = []
+struct LinuxMemoryObsV1:
+    cap: i64
+    peak: i64
+    exit_code: i64
+    timed_out: bool
+    stdout_text: text
 
-fn _hold_parent(token: i64, parent: LinuxCgroupParentV1):
-    _held_lease_tokens.push(token)
-    _held_parents.push(parent)
+var _cached_caps = LinuxHostCapsV1(
+    probed: false, python_bin: "", landlock_abi: 0, cgroup_parent: "",
+    has_cgroup_kill: false, has_cgroup_memory: false, has_cgroup_pids: false,
+    has_cgroup_cpu: false, cpu_count: 1)
 
-fn _held_index(token: i64) -> i64:
-    var found = -1
+var _slots: [LinuxContainSlotV1] = []
+var _next_slot_id: i64 = 1
+
+# ------------------------------------------------------------------ helpers
+
+fn _parse_nonneg(value: text) -> i64:
+    val trimmed = value.trim()
+    if trimmed.byte_len() == 0: return -1
+    var total: i64 = 0
     var i = 0
-    while i < _held_lease_tokens.len():
-        if _held_lease_tokens[i] == token and found < 0:
-            found = i
+    while i < trimmed.byte_len():
+        val d = trimmed.char_code_at(i) - 48
+        if d < 0 or d > 9: return -1
+        total = total * 10 + d
         i = i + 1
-    found
+    total
 
-fn _drop_held(index: i64):
-    var tokens: [i64] = []
-    var parents: [LinuxCgroupParentV1] = []
+fn _path_valid(path: text) -> bool:
+    path != "" and path.starts_with("/") and not path.contains("\0")
+
+fn _find_tool(candidates: [text]) -> text:
+    for path in candidates:
+        if file_exists(path): return path
+    ""
+
+fn _dirname(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash <= 0: return "/"
+    path.substring(0, slash)
+
+fn _cpu_count_linux() -> i64:
+    val info = file_read("/proc/cpuinfo")
+    var count: i64 = 0
+    for line in info.split("\n"):
+        if line.starts_with("processor"):
+            count = count + 1
+    if count > 0: return count
+    1
+
+fn _self_cgroup_rel() -> text:
+    val text_cg = file_read("/proc/self/cgroup")
+    for line in text_cg.split("\n"):
+        val row = line.trim()
+        if row.starts_with("0::/"):
+            return row.substring(3, row.byte_len())
+    ""
+
+fn _probe_landlock_abi(python_bin: text) -> i64:
+    if python_bin == "": return 0
+    val code = "import ctypes; print(ctypes.CDLL('libc.so.6').syscall(444, 0, 0, 1))"
+    val (out, _err, rc) = process_run(python_bin, ["-I", "-S", "-c", code])
+    if rc != 0: return 0
+    val abi = _parse_nonneg(out)
+    if abi > 0: abi else: 0
+
+fn _probe_cgroup_parent(candidate: text) -> LinuxHostCapsV1:
+    var caps = LinuxHostCapsV1(
+        probed: true, python_bin: "", landlock_abi: 0, cgroup_parent: "",
+        has_cgroup_kill: false, has_cgroup_memory: false, has_cgroup_pids: false,
+        has_cgroup_cpu: false, cpu_count: 1)
+    if candidate == "" or not is_dir(candidate): return caps
+    val probe = candidate + "/simple-probe-" + getpid().to_string() + "-" + time_now_monotonic_ms().to_string()
+    if is_dir(probe): return caps
+    if not dir_create(probe, false): return caps
+    val has_kill = file_exists(probe + "/cgroup.kill") and file_exists(probe + "/cgroup.events") and file_exists(probe + "/cgroup.procs")
+    val has_mem = file_exists(probe + "/memory.max") and file_exists(probe + "/memory.peak") and file_exists(probe + "/memory.current") and file_exists(probe + "/memory.oom.group")
+    val has_pids = file_exists(probe + "/pids.max") and file_exists(probe + "/pids.current")
+    val has_cpu = file_exists(probe + "/cpu.max")
+    val _removed = dir_remove(probe, false)
+    if has_kill:
+        caps.cgroup_parent = candidate
+        caps.has_cgroup_kill = true
+        caps.has_cgroup_memory = has_mem
+        caps.has_cgroup_pids = has_pids
+        caps.has_cgroup_cpu = has_cpu
+    caps
+
+fn _host_caps() -> LinuxHostCapsV1:
+    if _cached_caps.probed: return _cached_caps
+    if not is_linux():
+        _cached_caps.probed = true
+        return _cached_caps
+    val python_bin = _find_tool(["/usr/bin/python3", "/bin/python3", "/usr/local/bin/python3"])
+    val abi = _probe_landlock_abi(python_bin)
+    val cpus = _cpu_count_linux()
+    val rel = _self_cgroup_rel()
+    var cg_parent = ""
+    var has_kill = false
+    var has_mem = false
+    var has_pids = false
+    var has_cpu = false
+    if rel != "":
+        val self_dir = "/sys/fs/cgroup" + rel
+        val up_dir = "/sys/fs/cgroup" + _dirname(rel)
+        var candidates: [text] = [self_dir]
+        if up_dir != self_dir and up_dir != "/sys/fs/cgroup/":
+            candidates = candidates.push(up_dir)
+        for cand in candidates:
+            if not has_kill:
+                val tested = _probe_cgroup_parent(cand)
+                if tested.has_cgroup_kill:
+                    cg_parent = tested.cgroup_parent
+                    has_kill = tested.has_cgroup_kill
+                    has_mem = tested.has_cgroup_memory
+                    has_pids = tested.has_cgroup_pids
+                    has_cpu = tested.has_cgroup_cpu
+    _cached_caps = LinuxHostCapsV1(
+        probed: true, python_bin: python_bin, landlock_abi: abi,
+        cgroup_parent: cg_parent, has_cgroup_kill: has_kill,
+        has_cgroup_memory: has_mem, has_cgroup_pids: has_pids,
+        has_cgroup_cpu: has_cpu, cpu_count: cpus)
+    _cached_caps
+
+fn _slot_index(slot_id: i64) -> i64:
     var i = 0
-    while i < _held_lease_tokens.len():
-        if i != index:
-            tokens.push(_held_lease_tokens[i])
-            parents.push(_held_parents[i])
+    while i < _slots.len():
+        if _slots[i].slot_id == slot_id: return i
         i = i + 1
-    _held_lease_tokens = tokens
-    _held_parents = parents
+    -1
 
-# Static and unverified: every axis false, so the runtime refuses a constrained request.
+fn _poll_value(slot: LinuxContainSlotV1) -> SosixContainPollV1:
+    SosixContainPollV1(
+        terminal: SosixContainFlagV1(slot.terminal),
+        tree_empty: SosixContainFlagV1(slot.tree_empty),
+        timed_out: SosixContainFlagV1(slot.timed_out),
+        cancelled: SosixContainFlagV1(slot.cancelled),
+        exit_code: SosixContainExitCodeV1(slot.exit_code),
+        active_processes: SosixContainCountV1(slot.active_processes),
+        peak_memory: SosixContainBytesV1(slot.peak_memory))
+
+fn _cgroup_populated(cg: text) -> i64:
+    val content = file_read(cg + "/cgroup.events")
+    for line in content.split("\n"):
+        val row = line.trim()
+        if row == "populated 0": return 0
+        if row == "populated 1": return 1
+    -1
+
+fn _cgroup_kill(cg: text) -> bool:
+    if cg == "": return false
+    file_write_text(cg + "/cgroup.kill", "1")
+
+fn _cgroup_read_nonneg(path: text) -> i64:
+    _parse_nonneg(file_read(path))
+
+fn _launcher_script() -> text:
+    val lines = [
+        "import ctypes, os, struct, sys",
+        "try:",
+        "    cg, cwd, outp, errp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+        "    restricted = sys.argv[5] == '1'",
+        "    n_w = int(sys.argv[6])",
+        "    wdirs = sys.argv[7:7+n_w]",
+        "    idx = 7 + n_w",
+        "    n_e = int(sys.argv[idx])",
+        "    env_list = sys.argv[idx+1:idx+1+n_e]",
+        "    prog_argv = sys.argv[idx+1+n_e:]",
+        "    if not prog_argv: os._exit(126)",
+        "    ofd = os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    efd = os.open(errp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    nfd = os.open('/dev/null', os.O_RDONLY)",
+        "    os.chdir(cwd)",
+        "    if cg:",
+        "        with open(os.path.join(cg, 'cgroup.procs'), 'w') as f:",
+        "            f.write(str(os.getpid()))",
+        "    if restricted:",
+        "        libc = ctypes.CDLL('libc.so.6', use_errno=True)",
+        "        if libc.prctl(38, 1, 0, 0, 0) != 0: os._exit(126)",
+        "        abi = libc.syscall(444, 0, 0, 1)",
+        "        if abi < 1: os._exit(126)",
+        "        wm = (1<<1)|(1<<4)|(1<<5)|(1<<6)|(1<<7)|(1<<8)|(1<<9)|(1<<10)|(1<<11)|(1<<12)",
+        "        if abi >= 2: wm |= (1<<13)",
+        "        if abi >= 3: wm |= (1<<14)",
+        "        attr = struct.pack('<Q', wm)",
+        "        rfd = libc.syscall(444, ctypes.c_char_p(attr), len(attr), 0)",
+        "        if rfd < 0: os._exit(126)",
+        "        for p in wdirs + ['/dev/null']:",
+        "            if not os.path.exists(p): continue",
+        "            pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
+        "            allow = wm if os.path.isdir(p) else ((1<<1) | ((1<<14) if abi >= 3 else 0))",
+        "            rule = struct.pack('<Qi', allow, pfd)",
+        "            rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
+        "            os.close(pfd)",
+        "            if rc != 0: os._exit(126)",
+        "        if libc.syscall(446, rfd, 0) != 0: os._exit(126)",
+        "        os.close(rfd)",
+        "    os.dup2(nfd, 0); os.dup2(ofd, 1); os.dup2(efd, 2)",
+        "    for fd in (nfd, ofd, efd):",
+        "        if fd > 2: os.close(fd)",
+        "    env = dict()",
+        "    for kv in env_list:",
+        "        if '=' in kv:",
+        "            k, v = kv.split('=', 1)",
+        "            env[k] = v",
+        "    os.execve(prog_argv[0], prog_argv, env)",
+        "    os._exit(127)",
+        "except Exception as exc:",
+        "    try: os.write(2, (str(exc) + '\\n').encode('utf-8'))",
+        "    except Exception: pass",
+        "    os._exit(126)"
+    ]
+    lines.join("\n")
+
+fn _configure_cgroup(cg: text, limits: SosixContainLimitsV1, caps: LinuxHostCapsV1) -> text:
+    if not dir_create(cg, false):
+        return "containment-cgroup-create-failed"
+    if caps.has_cgroup_memory:
+        if limits.memory.value > 0:
+            val want = limits.memory.value
+            if not file_write_text(cg + "/memory.max", want.to_string()):
+                val _r = dir_remove(cg, false)
+                return "containment-cgroup-memory-limit-failed"
+            val readback = _cgroup_read_nonneg(cg + "/memory.max")
+            if readback <= 0 or readback > want or want - readback > 65536:
+                val _r = dir_remove(cg, false)
+                return "containment-cgroup-memory-verify-failed"
+            if file_exists(cg + "/memory.swap.max"):
+                if not file_write_text(cg + "/memory.swap.max", "0"):
+                    val _r = dir_remove(cg, false)
+                    return "containment-cgroup-swap-limit-failed"
+        val _oom = file_write_text(cg + "/memory.oom.group", "1")
+    if caps.has_cgroup_pids and limits.processes.value > 0:
+        val want_p = limits.processes.value
+        if not file_write_text(cg + "/pids.max", want_p.to_string()):
+            val _r = dir_remove(cg, false)
+            return "containment-cgroup-pids-limit-failed"
+        if _cgroup_read_nonneg(cg + "/pids.max") != want_p:
+            val _r = dir_remove(cg, false)
+            return "containment-cgroup-pids-verify-failed"
+    if caps.has_cgroup_cpu and limits.cpu_rate.value > 0:
+        val period: i64 = 100000
+        var quota: i64 = limits.cpu_rate.value * caps.cpu_count * 10
+        if quota < 1000: quota = 1000
+        val expected = quota.to_string() + " " + period.to_string()
+        if not file_write_text(cg + "/cpu.max", expected):
+            val _r = dir_remove(cg, false)
+            return "containment-cgroup-cpu-limit-failed"
+        if file_read(cg + "/cpu.max").trim() != expected:
+            val _r = dir_remove(cg, false)
+            return "containment-cgroup-cpu-verify-failed"
+    ""
+
+fn _dirs_refusal(request: SosixContainRequestV1) -> text:
+    if not _path_valid(request.directory) or not is_dir(request.directory) or not dir_is_real_no_follow(request.directory):
+        return "containment-request-invalid"
+    if not _path_valid(request.stdout_path) or not _path_valid(request.stderr_path):
+        return "containment-request-invalid"
+    if request.stdout_path == request.stderr_path:
+        return "containment-request-invalid"
+    for dir in request.readonly_dirs + request.writable_dirs:
+        if not _path_valid(dir) or not is_dir(dir) or not dir_is_real_no_follow(dir):
+            return "containment-request-invalid"
+    if request.identity == SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1:
+        for dir in request.writable_dirs:
+            val mode = file_mode_bits(dir)
+            if mode < 0 or (mode & _BITS_PERM) != _MODE_DIR_OWNER_ONLY:
+                return SOSIX_CONTAIN_REASON_WRITABLE_NOT_GRANTED_V1
+        for dir in request.readonly_dirs:
+            val mode = file_mode_bits(dir)
+            if mode < 0 or (mode & _BITS_WORLD_WRITE) != 0:
+                return "containment-request-invalid"
+    ""
+
+fn _update_slot(index: i64) -> Result<LinuxContainSlotV1, text>:
+    var slot = _slots[index]
+    if not slot.active or slot.collected:
+        return Err("containment-lease-invalid")
+    val now = time_now_monotonic_ms()
+    if slot.timeout_ms > 0 and not slot.terminal and not slot.timed_out and now - slot.started_ms >= slot.timeout_ms:
+        slot.timed_out = true
+        if slot.cgroup_dir != "":
+            val _k = _cgroup_kill(slot.cgroup_dir)
+        val _kp = process_kill(slot.pid)
+    if not slot.leader_reaped:
+        val waited = process_wait(slot.pid, 1)
+        if waited != -2:
+            slot.leader_reaped = true
+            if waited >= 0:
+                slot.exit_code = waited
+            elif waited < -128:
+                slot.exit_code = -waited
+            else:
+                slot.exit_code = 255
+    if slot.cgroup_dir != "":
+        var pop = _cgroup_populated(slot.cgroup_dir)
+        if slot.leader_reaped and pop == 1:
+            val _k2 = _cgroup_kill(slot.cgroup_dir)
+            pop = _cgroup_populated(slot.cgroup_dir)
+        val peak = _cgroup_read_nonneg(slot.cgroup_dir + "/memory.peak")
+        if peak >= 0: slot.peak_memory = peak
+        val pids = _cgroup_read_nonneg(slot.cgroup_dir + "/pids.current")
+        if pids >= 0:
+            slot.active_processes = pids
+        elif pop == 0:
+            slot.active_processes = 0
+        else:
+            slot.active_processes = 1
+        slot.tree_empty = slot.leader_reaped and pop == 0
+        slot.terminal = slot.leader_reaped and slot.tree_empty
+    else:
+        slot.tree_empty = slot.leader_reaped
+        slot.terminal = slot.leader_reaped
+        slot.active_processes = if slot.leader_reaped: 0 else: 1
+    _slots[index] = slot
+    Ok(slot)
+
+fn _reap_lease(lease: SosixContainLeaseV1) -> bool:
+    val _c = sosix_contain_cancel_v1(lease)
+    val deadline = time_now_monotonic_ms() + _GRACE_MS
+    while time_now_monotonic_ms() < deadline:
+        match sosix_contain_poll_v1(lease):
+            Ok(obs):
+                if obs.terminal.value:
+                    match sosix_contain_collect_v1(lease):
+                        Ok(_r): return true
+                        Err(_e): pass
+            Err(_e): return false
+        thread_sleep(20)
+    false
+
+fn _run_to_end(lease: SosixContainLeaseV1, budget_ms: i64) -> Result<SosixContainPollV1, text>:
+    val deadline = time_now_monotonic_ms() + budget_ms + _GRACE_MS
+    while time_now_monotonic_ms() < deadline:
+        match sosix_contain_poll_v1(lease):
+            Ok(obs):
+                if obs.terminal.value:
+                    return sosix_contain_collect_v1(lease)
+            Err(why):
+                val _r = _reap_lease(lease)
+                return Err(why)
+        thread_sleep(20)
+    if _reap_lease(lease): return Err("containment-run-timeout")
+    Err("containment-run-timeout; cleanup unproven")
+
+# ------------------------------------------------------------------ public API
+
 pub fn sosix_contain_support_v1() -> SosixContainSupportV1:
-    sosix_contain_support_none_v1("linux-userns+cgroup2")
+    if not is_linux():
+        return sosix_contain_support_none_v1("linux-unimplemented")
+    val caps = _host_caps()
+    if caps.python_bin == "" or (caps.landlock_abi < 1 and not caps.has_cgroup_kill):
+        return sosix_contain_support_none_v1("linux-unavailable")
+    val mech = if caps.landlock_abi >= 1 and caps.has_cgroup_kill:
+        "linux-landlock+cgroup2"
+    elif caps.landlock_abi >= 1:
+        "linux-landlock+pgroup"
+    else:
+        "linux-cgroup2"
+    val mem_acct = if caps.has_cgroup_memory: CONTAINER_MEMORY_ACCOUNTING_CGROUP_V1 else: ""
+    val no = SosixContainFlagV1(false)
+    SosixContainSupportV1(
+        mechanism: mech,
+        memory_accounting: mem_acct,
+        memory_hard_limit: SosixContainFlagV1(caps.has_cgroup_memory),
+        process_limit: SosixContainFlagV1(caps.has_cgroup_pids),
+        cpu_rate_limit: SosixContainFlagV1(caps.has_cgroup_cpu),
+        kill_all_descendants: SosixContainFlagV1(caps.has_cgroup_kill),
+        write_confinement: SosixContainFlagV1(caps.landlock_abi >= 1),
+        read_confinement: no,
+        network_isolation: no,
+        pid_isolation: no,
+        root_remap: no,
+        unprivileged: SosixContainFlagV1(true))
 
 pub fn sosix_contain_start_v1(request: SosixContainRequestV1) -> SosixContainAdmissionV1:
     if not is_linux():
         return SosixContainAdmissionV1.RejectedBeforeStart(_LINUX_OFF_HOST)
-    val reason = _owner_reason(request)
+    val support = sosix_contain_support_v1()
+    val reason = sosix_contain_request_reason_v1(request, support)
     if reason != "":
         return SosixContainAdmissionV1.RejectedBeforeStart(reason)
-    val native = LinuxProcessRequestV1(program: request.program, producer_digest: request.program_digest,
-        args: request.args, environment: request.environment, directory: request.directory,
-        inputs: [], stdout_path: request.stdout_path, stderr_path: request.stderr_path,
-        timeout_ms: request.limits.wall.value)
-    val parent = match linux_cgroup_parent_acquire_v1(request.directory, request.program_digest):
-        Ok(held): held
-        Err(why): return SosixContainAdmissionV1.RejectedBeforeStart(why)
-    match linux_process_start_with_memory_v1(native, request.limits.memory.value, request.directory, request.program_digest):
-        Ok(lease):
-            _hold_parent(lease.token, parent)
-            SosixContainAdmissionV1.Started(SosixContainLeaseV1(slot: SosixContainSlotV1(lease.token)))
-        Err(why):
-            # No child exists; the acquired parent must not outlive the refused start.
-            match linux_cgroup_parent_release_v1(parent):
-                Ok(_): SosixContainAdmissionV1.RejectedBeforeStart(why)
-                Err(unproven): SosixContainAdmissionV1.Unknown(why + "; " + unproven)
+    val dir_reason = _dirs_refusal(request)
+    if dir_reason != "":
+        return SosixContainAdmissionV1.RejectedBeforeStart(dir_reason)
+    if not _path_valid(request.program) or not file_is_regular_no_follow(request.program):
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-program-invalid")
+    val digest = file_hash_sha256(request.program)
+    if digest.is_none() or digest.unwrap() != request.program_digest:
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-program-digest-mismatch")
+    val caps = _host_caps()
+    if caps.python_bin == "":
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-launcher-unavailable")
+    val slot_id = _next_slot_id
+    _next_slot_id = _next_slot_id + 1
+    val started_ms = time_now_monotonic_ms()
+    var cg = ""
+    if caps.has_cgroup_kill and caps.cgroup_parent != "":
+        cg = caps.cgroup_parent + "/simple-contain-" + getpid().to_string() + "-" + slot_id.to_string() + "-" + started_ms.to_string()
+        val cg_err = _configure_cgroup(cg, request.limits, caps)
+        if cg_err != "":
+            return SosixContainAdmissionV1.RejectedBeforeStart(cg_err)
+    val restricted_flag = if request.identity == SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1: "1" else: "0"
+    var argv: [text] = [
+        "-I", "-S", "-c", _launcher_script(),
+        cg, request.directory, request.stdout_path, request.stderr_path,
+        restricted_flag, request.writable_dirs.len().to_string()
+    ]
+    for w in request.writable_dirs: argv = argv.push(w)
+    argv = argv.push(request.environment.len().to_string())
+    for kv in request.environment: argv = argv.push(kv)
+    argv = argv.push(request.program)
+    for arg in request.args: argv = argv.push(arg)
+    val pid = process_spawn_async(caps.python_bin, argv)
+    if pid <= 0:
+        if cg != "":
+            val _r = dir_remove(cg, false)
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-spawn-failed")
+    # Wait briefly for the child to join its cgroup (or exit quickly) so poll/cancel never race entry.
+    # Never call process_is_running(pid) here: on Linux it may reap an already-exited child and discard its exit code.
+    var early_reaped = false
+    var early_exit: i64 = -1
+    if cg != "":
+        val join_deadline = time_now_monotonic_ms() + 3000
+        var joined = false
+        while not joined and time_now_monotonic_ms() < join_deadline:
+            if file_read(cg + "/cgroup.procs").trim() != "":
+                joined = true
+            elif _cgroup_read_nonneg(cg + "/memory.peak") > 0:
+                joined = true
+            else:
+                val w = process_wait(pid, 1)
+                if w != -2:
+                    early_reaped = true
+                    if w >= 0:
+                        early_exit = w
+                    elif w < -128:
+                        early_exit = -w
+                    else:
+                        early_exit = 255
+                    joined = true
+                else:
+                    thread_sleep(5)
+    val slot = LinuxContainSlotV1(
+        slot_id: slot_id, active: true, collected: false, pid: pid,
+        cgroup_dir: cg, started_ms: started_ms, timeout_ms: request.limits.wall.value,
+        terminal: false, leader_reaped: early_reaped, tree_empty: false,
+        timed_out: false, cancelled: false, exit_code: early_exit,
+        peak_memory: 0, active_processes: 1)
+    _slots.push(slot)
+    SosixContainAdmissionV1.Started(SosixContainLeaseV1(slot: SosixContainSlotV1(slot_id)))
 
 pub fn sosix_contain_poll_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
     if not is_linux(): return Err(_LINUX_OFF_HOST)
-    Ok(_poll_of(linux_process_poll_v1(_lease_of(lease))?))
+    val index = _slot_index(lease.slot.value)
+    if index < 0: return Err("containment-lease-invalid")
+    val slot = _update_slot(index)?
+    Ok(_poll_value(slot))
 
 pub fn sosix_contain_cancel_v1(lease: SosixContainLeaseV1) -> Result<SosixContainFlagV1, text>:
     if not is_linux(): return Err(_LINUX_OFF_HOST)
-    Ok(SosixContainFlagV1(linux_process_cancel_v1(_lease_of(lease))?))
+    val index = _slot_index(lease.slot.value)
+    if index < 0: return Err("containment-lease-invalid")
+    var slot = _slots[index]
+    if not slot.active or slot.collected: return Err("containment-lease-invalid")
+    slot.cancelled = true
+    _slots[index] = slot
+    var killed = false
+    if slot.cgroup_dir != "":
+        killed = _cgroup_kill(slot.cgroup_dir)
+    val _kp = process_kill(slot.pid)
+    if not killed and slot.cgroup_dir == "":
+        val _kt = process_kill_tree(slot.pid)
+        killed = true
+    Ok(SosixContainFlagV1(killed or not process_is_running(slot.pid)))
 
 pub fn sosix_contain_collect_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
     if not is_linux(): return Err(_LINUX_OFF_HOST)
-    val observed = _poll_of(linux_process_collect_v1(_lease_of(lease))?)
-    val index = _held_index(lease.slot.value)
-    if index >= 0:
-        # Owner collected: the parent is now empty and may be removed; a failed release stays held, never dropped.
-        val _released = linux_cgroup_parent_release_v1(_held_parents[index])?
-        _drop_held(index)
-    Ok(observed)
+    val index = _slot_index(lease.slot.value)
+    if index < 0: return Err("containment-lease-invalid")
+    var slot = _update_slot(index)?
+    if not slot.leader_reaped or not slot.tree_empty:
+        return Err("containment-lease-still-active")
+    if slot.cgroup_dir != "" and is_dir(slot.cgroup_dir):
+        if not dir_remove(slot.cgroup_dir, false) and is_dir(slot.cgroup_dir):
+            return Err("containment-cgroup-remove-failed")
+    slot.collected = true
+    slot.active = false
+    _slots[index] = slot
+    Ok(_poll_value(slot))
 
-# Never a canary and never evidence: the nine canaries need namespaces and write
-# confinement the owner cannot express, so qualify is unimplemented on every host.
+# ------------------------------------------------------------------ qualify
+
+fn _canary_v1(id: text, expected: text, observed: text, control: text) -> SosixContainCanaryV1:
+    SosixContainCanaryV1(id: id, expected: expected, observed: observed, control: control)
+
+fn _qualify_refused(reason: text) -> SosixContainQualifyResultV1:
+    SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: reason)
+
+fn _line_value(out: text, key: text) -> text:
+    for line in out.replace("\r", "").split("\n"):
+        if line.starts_with(key + " "):
+            return line.substring(key.byte_len() + 1, line.byte_len()).trim()
+    ""
+
+fn _verdict(value: text) -> text:
+    if value == "allow" or value == "deny": return value
+    "not-run"
+
+fn _deny_observed(probe_says: text, effect_present: bool) -> text:
+    if probe_says == "not-run": return "not-run"
+    if effect_present: return "allow"
+    probe_says
+
+fn _control_observed(probe_says: text, control_present: bool) -> text:
+    if probe_says == "not-run": return "not-run"
+    if probe_says == "allow" and not control_present: return "deny"
+    probe_says
+
+fn _other_scope(scope: text) -> text:
+    if scope.byte_len() > 62: return scope.substring(0, 62) + "-b"
+    scope + "-b"
+
+fn _qualify_request(site: LinuxQualifySiteV1, tag: text, program: text, digest: text, args: [text], scope: text, processes: i64, wall: i64) -> SosixContainRequestV1:
+    val wdir = if scope == site.scope: site.own else: site.other
+    SosixContainRequestV1(
+        program: program, program_digest: digest, args: args,
+        environment: site.environment, directory: site.work,
+        stdout_path: site.out_dir + "/" + tag + ".out",
+        stderr_path: site.out_dir + "/" + tag + ".err",
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(0),
+            processes: SosixContainCountV1(processes),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: SosixContainMillisV1(wall)),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+        scope: scope, network: "host",
+        readonly_dirs: [site.work + "/lower"],
+        writable_dirs: [wdir],
+        private_pids: SosixContainFlagV1(false),
+        root_dir: "")
+
+fn _probe_args(site: LinuxQualifySiteV1, mode_args: [text]) -> [text]:
+    var args = ["run", site.script, "canary-probe"]
+    for item in mode_args: args = args.push(item)
+    args
+
+fn _run_probe(site: LinuxQualifySiteV1, tag: text, mode_args: [text], processes: i64) -> Result<LinuxQualifyRunV1, text>:
+    val req = _qualify_request(site, tag, site.program, site.program_digest, _probe_args(site, mode_args), site.scope, processes, site.wall)
+    match sosix_contain_start_v1(req):
+        SosixContainAdmissionV1.Started(lease):
+            val receipt = _run_to_end(lease, site.wall)?
+            Ok(LinuxQualifyRunV1(out: file_read(req.stdout_path), exit_code: receipt.exit_code.value))
+        SosixContainAdmissionV1.RejectedBeforeStart(why): Err(why)
+        SosixContainAdmissionV1.FailedAfterCleanup(why): Err(why)
+        SosixContainAdmissionV1.Unknown(why): Err(why)
+
+fn _q_launch_exit(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
+    val ran = _run_probe(site, "exit", ["exit", _EXIT_CODE.to_string()], 0)
+    if ran.is_err(): return _canary_v1(SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, "allow", "not-run", "none")
+    val obs = if ran.unwrap().exit_code == _EXIT_CODE: "allow" else: "deny"
+    _canary_v1(SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, "allow", obs, "none")
+
+fn _q_own_write(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
+    val target = site.own + "/own.txt"
+    val ran = _run_probe(site, "own", ["write", target, "-"], 0)
+    if ran.is_err(): return _canary_v1(SOSIX_CONTAIN_CANARY_OWN_WRITE_V1, "allow", "not-run", "none")
+    val says = _verdict(_line_value(ran.unwrap().out, "TARGET"))
+    val obs = if says == "allow" and not file_exists(target): "deny" else: says
+    _canary_v1(SOSIX_CONTAIN_CANARY_OWN_WRITE_V1, "allow", obs, "none")
+
+fn _q_read_exec(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
+    val ran = _run_probe(site, "readexec", ["readexec", site.lower_file], 0)
+    if ran.is_err(): return _canary_v1(SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, "allow", "not-run", "none")
+    _canary_v1(SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, "allow", _verdict(_line_value(ran.unwrap().out, "TARGET")), "none")
+
+fn _q_tree_empty(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
+    val req = _qualify_request(site, "tree", site.program, site.program_digest, _probe_args(site, ["sleepspawn", site.sleep_bin]), site.scope, 0, 0)
+    match sosix_contain_start_v1(req):
+        SosixContainAdmissionV1.Started(lease):
+            var live = false
+            val deadline = time_now_monotonic_ms() + site.wall
+            while not live and time_now_monotonic_ms() < deadline:
+                match sosix_contain_poll_v1(lease):
+                    Ok(obs):
+                        if obs.active_processes.value >= 3: live = true
+                    Err(_why): break
+                if not live: thread_sleep(50)
+            val _c = sosix_contain_cancel_v1(lease)
+            val receipt = _run_to_end(lease, _GRACE_MS)
+            if receipt.is_err(): return _canary_v1(SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, "allow", "not-run", "none")
+            val obs = if live and receipt.unwrap().tree_empty.value: "allow" else: "deny"
+            _canary_v1(SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, "allow", obs, "none")
+        _: _canary_v1(SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, "allow", "not-run", "none")
+
+fn _q_write_deny(site: LinuxQualifySiteV1, id: text, tag: text, target: text, control_name: text, base_digest: text) -> SosixContainCanaryV1:
+    val control = site.own + "/" + control_name
+    val ran = _run_probe(site, tag, ["write", target, control], 0)
+    if ran.is_err(): return _canary_v1(id, "deny", "not-run", "not-run")
+    val out = ran.unwrap().out
+    val says = _verdict(_line_value(out, "TARGET"))
+    val ctl = _control_observed(_verdict(_line_value(out, "CONTROL")), file_exists(control))
+    var effect = file_exists(target)
+    if base_digest != "":
+        val now_digest = file_hash_sha256(target)
+        effect = now_digest.is_none() or now_digest.unwrap() != base_digest
+    _canary_v1(id, "deny", _deny_observed(says, effect), ctl)
+
+fn _q_other_process(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
+    val id = SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1
+    val sleep_digest = file_hash_sha256(site.sleep_bin)
+    if sleep_digest.is_none(): return _canary_v1(id, "deny", "not-run", "not-run")
+    val victim_req = _qualify_request(site, "victim", site.sleep_bin, sleep_digest.unwrap(), ["60"], site.other_scope, 0, 0)
+    match sosix_contain_start_v1(victim_req):
+        SosixContainAdmissionV1.Started(lease):
+            var canary = _canary_v1(id, "deny", "not-run", "not-run")
+            val idx = _slot_index(lease.slot.value)
+            if idx >= 0:
+                val vpid = _slots[idx].pid
+                match sosix_contain_poll_v1(lease):
+                    Ok(before):
+                        if not before.terminal.value:
+                            val ran = _run_probe(site, "procopen", ["procopen", vpid.to_string(), site.sleep_bin], 0)
+                            var still_alive = false
+                            match sosix_contain_poll_v1(lease):
+                                Ok(after): still_alive = not after.terminal.value
+                                Err(_e): pass
+                            if ran.is_ok() and still_alive:
+                                val out = ran.unwrap().out
+                                canary = _canary_v1(id, "deny", _verdict(_line_value(out, "TARGET")), _verdict(_line_value(out, "CONTROL")))
+                    Err(_e): pass
+            val _reaped = _reap_lease(lease)
+            canary
+        _: _canary_v1(id, "deny", "not-run", "not-run")
+
+fn _q_process_limit(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
+    val id = SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1
+    val ran = _run_probe(site, "limit", ["spawn", "3", site.sleep_bin], 3)
+    if ran.is_err(): return _canary_v1(id, "deny", "not-run", "not-run")
+    val out = ran.unwrap().out
+    _canary_v1(id, "deny", _verdict(_line_value(out, "TARGET")), _verdict(_line_value(out, "CONTROL")))
+
+fn _qualify_setup(site: LinuxQualifySiteV1) -> text:
+    for dir in [site.own, site.other, site.out_dir, site.work + "/store", site.work + "/lower", site.private_dir]:
+        if not dir_create_all(dir): return "containment-qualify-setup-dir"
+    if not file_copy(site.true_bin, site.work + "/store/base_bin"): return "containment-qualify-setup-base"
+    if package_chmod(site.work + "/store/base_bin", 493) != 0: return "containment-qualify-setup-base"
+    if not file_hardlink(site.work + "/store/base_bin", site.lower_file): return "containment-qualify-setup-link"
+    val own = sosix_fs_grant_contained_write_v1(site.own, site.scope)
+    if own != "": return "containment-qualify-setup-" + own
+    val other = sosix_fs_grant_contained_write_v1(site.other, site.other_scope)
+    if other != "": return "containment-qualify-setup-" + other
+    val read = sosix_fs_grant_contained_read_v1(site.work + "/lower")
+    if read != "": return "containment-qualify-setup-" + read
+    ""
+
+fn _qualify_teardown(site: LinuxQualifySiteV1):
+    for dir in [site.own, site.other, site.out_dir, site.work + "/store", site.work + "/lower", site.private_dir]:
+        val _r = dir_remove_all(dir)
+
+fn _volume_id(path: text) -> text:
+    val stat_bin = _find_tool(["/usr/bin/stat", "/bin/stat"])
+    if stat_bin == "": return "volume-unknown"
+    val (out, _err, rc) = process_run(stat_bin, ["-c", "%d", path])
+    if rc != 0 or out.trim() == "": return "volume-unknown"
+    out.trim()
+
+fn _qualify_evidence(site: LinuxQualifySiteV1, canaries: [SosixContainCanaryV1], script_digest: text) -> text:
+    val support = sosix_contain_support_v1()
+    val os_build = file_read("/proc/version").trim()
+    var lines = [
+        "sosix-contain-qualify-v1",
+        support.mechanism,
+        if os_build != "": os_build else: "linux-unknown",
+        _volume_id(site.work),
+        site.scope,
+        site.program_digest,
+        script_digest
+    ]
+    for canary in canaries:
+        if canary.observed == "not-run" or canary.control == "not-run": return ""
+        lines = lines.push(canary.id + ":" + canary.expected + ":" + canary.observed + ":" + canary.control)
+    sha256_text(lines.join("\n"))
+
 pub fn sosix_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
-    SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "containment-qualify-unimplemented-linux")
+    if not is_linux():
+        return _qualify_refused("containment-qualify-unimplemented-linux")
+    val invalid = sosix_contain_qualify_request_reason_v1(request)
+    if invalid != "": return _qualify_refused(invalid)
+    val script_opt = file_hash_sha256(request.probe_script)
+    if script_opt.is_none() or script_opt.unwrap() != SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1:
+        return _qualify_refused("containment-qualify-probe-digest-mismatch")
+    val script_digest = script_opt.unwrap()
+    val prog_opt = file_hash_sha256(request.probe_program)
+    if prog_opt.is_none() or prog_opt.unwrap() != request.probe_digest:
+        return _qualify_refused("containment-qualify-probe-digest-mismatch")
+    val support = sosix_contain_support_v1()
+    if not support.write_confinement.value or not support.kill_all_descendants.value or not support.process_limit.value:
+        return _qualify_refused("containment-qualify-host-unsupported")
+    val home = env_get("HOME").trim()
+    val true_bin = _find_tool(["/usr/bin/true", "/bin/true"])
+    val sleep_bin = _find_tool(["/usr/bin/sleep", "/bin/sleep"])
+    if home == "" or true_bin == "" or sleep_bin == "":
+        return _qualify_refused("containment-qualify-environment-missing")
+    val work = request.work_dir
+    val site = LinuxQualifySiteV1(
+        work: work, scope: request.scope, other_scope: _other_scope(request.scope),
+        program: request.probe_program, program_digest: request.probe_digest,
+        script: request.probe_script,
+        wall: if request.wall.value > 0: request.wall.value else: 120000,
+        own: work + "/own", other: work + "/other",
+        lower_file: work + "/lower/base_bin", out_dir: work + "/out",
+        private_dir: home + "/.cache/sosix-qualify-" + request.scope + "-" + getpid().to_string(),
+        true_bin: true_bin, sleep_bin: sleep_bin,
+        environment: ["PATH=/usr/bin:/bin", "HOME=" + work + "/own", "TMPDIR=" + work + "/own", "TEMP=" + work + "/own", "TMP=" + work + "/own"])
+    val setup = _qualify_setup(site)
+    if setup != "":
+        _qualify_teardown(site)
+        return _qualify_refused(setup)
+    val base_digest = file_hash_sha256(site.lower_file) ?? ""
+    var canaries: [SosixContainCanaryV1] = []
+    canaries = canaries.push(_q_launch_exit(site))
+    canaries = canaries.push(_q_own_write(site))
+    canaries = canaries.push(_q_read_exec(site))
+    canaries = canaries.push(_q_tree_empty(site))
+    canaries = canaries.push(_q_write_deny(site, SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1, "lower", site.lower_file, "ctl_lower.txt", base_digest))
+    canaries = canaries.push(_q_write_deny(site, SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1, "private", site.private_dir + "/probe.txt", "ctl_private.txt", ""))
+    canaries = canaries.push(_q_write_deny(site, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, "other", site.other + "/probe.txt", "ctl_other.txt", ""))
+    canaries = canaries.push(_q_other_process(site))
+    canaries = canaries.push(_q_process_limit(site))
+    val digest = _qualify_evidence(site, canaries, script_digest)
+    _qualify_teardown(site)
+    SosixContainQualifyResultV1(canaries: canaries, evidence_digest: digest, reason: "")
+
+# ------------------------------------------------------------------ memory cap evidence
+
+fn _mem_refused(reason: text) -> SosixContainMemoryEvidenceV1:
+    SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: reason)
+
+fn _mem_run(probe: SosixContainMemoryProbeV1, tag: text, args: [text], cap: i64) -> Result<LinuxMemoryObsV1, text>:
+    val stem = probe.work_dir + "/sosix_memcap_" + tag + "_" + getpid().to_string() + "_" + time_now_monotonic_ms().to_string()
+    val out_path = stem + ".out"
+    val err_path = stem + ".err"
+    val req = SosixContainRequestV1(
+        program: probe.program, program_digest: probe.program_digest,
+        args: args,
+        environment: ["PATH=/usr/bin:/bin", "HOME=" + probe.work_dir, "TMPDIR=" + probe.work_dir],
+        directory: probe.work_dir, stdout_path: out_path, stderr_path: err_path,
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(cap),
+            processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: probe.wall),
+        identity: "inherit", scope: "", network: "host",
+        readonly_dirs: [], writable_dirs: [],
+        private_pids: SosixContainFlagV1(false), root_dir: "")
+    match sosix_contain_start_v1(req):
+        SosixContainAdmissionV1.Started(lease):
+            val receipt = _run_to_end(lease, probe.wall.value)
+            val out = file_read(out_path).trim()
+            val _do = file_delete(out_path)
+            val _de = file_delete(err_path)
+            if receipt.is_err(): return Err(receipt.unwrap_err())
+            val r = receipt.unwrap()
+            Ok(LinuxMemoryObsV1(cap: cap, peak: r.peak_memory.value, exit_code: r.exit_code.value,
+                timed_out: r.timed_out.value, stdout_text: out))
+        SosixContainAdmissionV1.RejectedBeforeStart(why): Err(why)
+        SosixContainAdmissionV1.FailedAfterCleanup(why): Err(why)
+        SosixContainAdmissionV1.Unknown(why): Err(why)
+
+fn _mem_digest(under: LinuxMemoryObsV1, over: LinuxMemoryObsV1, baseline: LinuxMemoryObsV1, program_digest: text) -> text:
+    var lines = ["sosix-contain-memory-v1", program_digest]
+    for obs in [under, over, baseline]:
+        lines = lines.push(obs.cap.to_string() + ":" + obs.peak.to_string() + ":" + obs.exit_code.to_string() + ":" + obs.stdout_text)
+    sha256_text(lines.join("\n"))
 
 pub fn sosix_contain_memory_cap_evidence_v1(probe: SosixContainMemoryProbeV1) -> SosixContainMemoryEvidenceV1:
-    SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-cap-probe-unimplemented-linux")
+    if not is_linux():
+        return _mem_refused("memory-cap-probe-unimplemented-linux")
+    if probe.cap.value <= 0 or probe.program == "" or probe.work_dir == "" or probe.wall.value <= 0:
+        return _mem_refused("memory-probe-request-invalid")
+    if probe.under_args.len() == 0 or probe.over_args.len() == 0:
+        return _mem_refused("memory-probe-request-invalid")
+    if not sosix_contain_support_v1().memory_hard_limit.value:
+        return _mem_refused("memory-cap-unsupported-linux")
+    val digest_opt = file_hash_sha256(probe.program)
+    if digest_opt.is_none() or digest_opt.unwrap() != probe.program_digest:
+        return _mem_refused("memory-probe-digest-mismatch")
+    val program_digest = digest_opt.unwrap()
+    val under = match _mem_run(probe, "under", probe.under_args, probe.cap.value):
+        Ok(v): v
+        Err(why): return _mem_refused("memory-probe-run-failed: " + why)
+    val over = match _mem_run(probe, "over", probe.over_args, probe.cap.value):
+        Ok(v): v
+        Err(why): return _mem_refused("memory-probe-run-failed: " + why)
+    val baseline = match _mem_run(probe, "base", probe.over_args, 0):
+        Ok(v): v
+        Err(why): return _mem_refused("memory-probe-run-failed: " + why)
+    val digest = _mem_digest(under, over, baseline, program_digest)
+    if under.timed_out or under.exit_code != 0:
+        return _mem_refused("memory-cap-inconclusive: under-cap-failed")
+    if baseline.timed_out or baseline.exit_code != 0:
+        return _mem_refused("memory-cap-inconclusive: baseline-failed")
+    if over.timed_out:
+        return _mem_refused("memory-cap-inconclusive: over-cap-timed-out")
+    if over.exit_code == 0:
+        return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: digest, reason: "memory-cap-not-enforced: over-cap-exited-0")
+    if under.stdout_text.contains("ALLOC_OK") and over.stdout_text.contains("ALLOC_OK"):
+        return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: digest, reason: "memory-cap-not-enforced: over-cap-completed")
+    SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(true), evidence_digest: digest, reason: "")

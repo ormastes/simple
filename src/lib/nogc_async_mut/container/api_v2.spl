@@ -1,3 +1,4 @@
+#![allow(primitive_api)] # container API exposes host/backend flags and PIDs across provider boundary
 use std.nogc_sync_mut.container.machine_authority_v1.*
 use std.nogc_sync_mut.container.machine_fresh_epoch_cleanup_v1.machine_fresh_epoch_admission_turn_close_v1
 use std.nogc_sync_mut.io.machine_local_process_principal_v1.MachineLocalProcessPrincipalV1
@@ -31,6 +32,7 @@ use std.nogc_async_mut.container.providers.linux.workspace_root_borrow_v3.LinuxW
 use std.nogc_sync_mut.io.linux_service_native_identity_v3.LinuxServiceNativeIdentityBorrowV3
 use std.nogc_sync_mut.container.machine_fresh_epoch_record_v1.MachineFreshEpochRecordV1
 use std.nogc_async_mut.container.providers.windows.simple_container_adapter_v2.WindowsSimpleContainerAdapterV2
+use std.nogc_async_mut.container.providers.freebsd.simple_container_adapter_v2.FreebsdSimpleContainerAdapterV2
 use std.nogc_async_mut.container.pure_adapter_v1.{PureSimpleContainerAdapterV1, PureContainerOwnerPolicyV1}
 use std.common.contracts.sosix.containment_v1.{SosixContainMillisV1}
 
@@ -38,6 +40,7 @@ pub enum SimpleContainerOwnerV2:
     Linux(ContainerHostScopeV2, LinuxSimpleContainerAdapterV2)
     Windows(ContainerHostScopeV2, WindowsSimpleContainerAdapterV2)
     Pure(ContainerHostScopeV2, PureSimpleContainerAdapterV1)
+    Freebsd(ContainerHostScopeV2, FreebsdSimpleContainerAdapterV2)
 
 pub struct SimpleContainerFreshOpenV2:
     owner: Option<SimpleContainerOwnerV2> = None
@@ -193,12 +196,17 @@ pub fn simple_container_close_v2(owner: SimpleContainerOwnerV2) -> SimpleContain
     match owner:
         case SimpleContainerOwnerV2.Linux(scope, adapter):
             val closed = adapter.close_fresh_v2()
-            val pending = if closed.owner.is_some(): Some(SimpleContainerOwnerV2.Linux(scope, closed.owner.unwrap())) else: nil
+            val pending = if closed.owner.is_some(): Some(SimpleContainerOwnerV2.Linux(scope, closed.owner.unwrap())) else: None
             SimpleContainerCloseV2(pending, closed.closed, closed.error)
         case SimpleContainerOwnerV2.Windows(_, _): SimpleContainerCloseV2(Some(owner), false, "container-api-lifecycle-retained")
         case SimpleContainerOwnerV2.Pure(_, adapter):
             val unproven = adapter.unproven_cleanup_reason()
             if unproven != "": SimpleContainerCloseV2(Some(owner), false, "container-api-" + unproven) else: SimpleContainerCloseV2(nil, true, "")
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            match active.close():
+                case Ok(_): SimpleContainerCloseV2(nil, true, "")
+                case Err(reason): SimpleContainerCloseV2(Some(SimpleContainerOwnerV2.Freebsd(scope, active)), false, "container-api-" + reason)
 
 # Error reporting is decided per stage by container_fresh_cleanup_stage_v2: a refusal (owner kept) is
 # reported by that attempt only; a failure of a stage that gave up its owner is kept and still returned.
@@ -243,6 +251,9 @@ pub fn simple_container_stats_observe_v1(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Pure(_, _):
             return ContainerExecutionStatsTurnV1(owner: owner, observation: None,
                 error: "optional-capability-unavailable:stats:simple-pure")
+        case SimpleContainerOwnerV2.Freebsd(_, _):
+            return ContainerExecutionStatsTurnV1(owner: owner, observation: None,
+                error: "optional-capability-unavailable:stats:freebsd-jail")
         case SimpleContainerOwnerV2.Linux(scope, adapter):
             val started = time_sample_monotonic_nanos_or_failure()
             if started <= 0: return ContainerExecutionStatsTurnV1(owner, None, "container-stats-monotonic-clock")
@@ -354,6 +365,9 @@ pub fn simple_container_logs_capture_v1(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Pure(_, _):
             ContainerExecutionLogsCaptureTurnV1(owner: owner, capture: None, observation: None,
                 error: "optional-capability-unavailable:logs-capture:simple-pure")
+        case SimpleContainerOwnerV2.Freebsd(_, _):
+            ContainerExecutionLogsCaptureTurnV1(owner: owner, capture: None, observation: None,
+                error: "optional-capability-unavailable:logs-capture:freebsd-jail")
 
 pub fn simple_container_logs_capture_step_v1(owner: SimpleContainerOwnerV2,
         capture: ContainerExecutionLogsCaptureOwnerV1, cancel: bool = false) -> ContainerExecutionLogsCaptureTurnV1:
@@ -436,6 +450,7 @@ pub fn simple_container_observation_v2(owner: SimpleContainerOwnerV2) -> Contain
         case SimpleContainerOwnerV2.Linux(_, adapter): adapter.observation()
         case SimpleContainerOwnerV2.Windows(_, adapter): adapter.observation()
         case SimpleContainerOwnerV2.Pure(_, adapter): adapter.observation()
+        case SimpleContainerOwnerV2.Freebsd(_, adapter): adapter.observation()
 
 # Trusted owner metadata only; accessors perform no engine call or admission.
 pub fn simple_container_scope_v2(owner: SimpleContainerOwnerV2) -> ContainerHostScopeV2:
@@ -443,12 +458,14 @@ pub fn simple_container_scope_v2(owner: SimpleContainerOwnerV2) -> ContainerHost
         case SimpleContainerOwnerV2.Linux(scope, _): scope
         case SimpleContainerOwnerV2.Windows(scope, _): scope
         case SimpleContainerOwnerV2.Pure(scope, _): scope
+        case SimpleContainerOwnerV2.Freebsd(scope, _): scope
 
 pub fn simple_container_backend_v2(owner: SimpleContainerOwnerV2) -> text:
     match owner:
         case SimpleContainerOwnerV2.Linux(_, _): "linux-podman"
         case SimpleContainerOwnerV2.Windows(_, _): "windows-docker-process"
         case SimpleContainerOwnerV2.Pure(_, _): CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1
+        case SimpleContainerOwnerV2.Freebsd(_, _): CONTAINER_BACKEND_FREEBSD_JAIL_V1
 
 fn container_api_text_v2(value: text) -> bool:
     str_len(value) > 0 and str_len(value) <= 4096 and not value.contains("\0") and
@@ -506,6 +523,16 @@ pub fn simple_container_open_v2(backend: text, policy_bytes: text, state_root: t
         case ContainerBackendIdentityV1.SimplePureProcess:
             # Pure owners carry measured evidence the text policy cannot: use simple_container_open_pure_v2.
             Err("container-api-pure-typed-open-required")
+        case ContainerBackendIdentityV1.FreebsdJail:
+            val adapter = FreebsdSimpleContainerAdapterV2.open(policy_bytes, state_root, scope, expected_provider_identity_digest, timeout_ms)?
+            val observed = container_api_open_observation_v2(backend, scope, expected_provider_identity_digest, adapter.observation())?
+            Ok(SimpleContainerOwnerV2.Freebsd(scope, adapter))
+
+pub fn simple_container_open_freebsd_v2(policy_bytes: text, state_root: text,
+        scope: ContainerHostScopeV2, expected_provider_identity_digest: text,
+        timeout_ms: i64) -> Result<SimpleContainerOwnerV2, text>:
+    simple_container_open_v2(CONTAINER_BACKEND_FREEBSD_JAIL_V1, policy_bytes, state_root, scope,
+        expected_provider_identity_digest, timeout_ms)
 
 # Typed open for the pure backend: the owner policy carries the measured
 # evidence (pure_container_qualify_v1), which a text policy cannot. The same
@@ -563,6 +590,11 @@ pub fn simple_container_project_v2(owner: SimpleContainerOwnerV2,
             if not adapter.validate(request)?.value: return Err("container-api-leaf-validation-refused")
             val projection = adapter.project(request)?
             container_api_projection_v2(request, projection)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            val scoped = container_api_request_scope_v2(CONTAINER_BACKEND_FREEBSD_JAIL_V1, scope, request)?
+            if not adapter.validate(request)?: return Err("container-api-leaf-validation-refused")
+            val projection = adapter.project(request)?
+            container_api_projection_v2(request, projection)
 
 pub fn simple_container_action_project_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2) -> Result<ContainerActionProjectionV2, text>:
@@ -571,6 +603,7 @@ pub fn simple_container_action_project_v2(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Linux(_, adapter): adapter.action_project(request)?
         case SimpleContainerOwnerV2.Windows(_, adapter): adapter.action_project(request)?
         case SimpleContainerOwnerV2.Pure(_, adapter): adapter.action_project(request)?
+        case SimpleContainerOwnerV2.Freebsd(_, adapter): adapter.action_project(request)?
     if projected.argv.len() == 0 or projected.argv.len() > 4096 or projected.mounts.len() > 256 or
             not container_api_text_v2(projected.working_directory):
         return Err("container-api-action-projection-invalid")
@@ -613,6 +646,10 @@ pub fn simple_container_read_v2(owner: SimpleContainerOwnerV2, action: text,
             var active = adapter
             val operation = active.read(action, request)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Pure(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            val operation = active.read(action, request)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
 
 pub fn simple_container_apply_v2(owner: SimpleContainerOwnerV2, action: text,
         request: ContainerExecutionRequestV2, deadline: ContainerEffectDeadlineV1) -> ContainerOperationTurnV2:
@@ -638,6 +675,10 @@ pub fn simple_container_apply_v2(owner: SimpleContainerOwnerV2, action: text,
             var active = adapter
             val operation = active.apply(action, request, deadline)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Pure(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            val operation = active.apply(action, request, deadline)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
 
 # Explicit separately authorized lifecycle control. The caller verifies its
 # cleanup grant; the leaf rechecks this control window against actual time
@@ -662,6 +703,10 @@ pub fn simple_container_control_v2(owner: SimpleContainerOwnerV2, action: text,
             var active = adapter
             val operation = active.control(action, request, deadline)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Pure(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            val operation = active.control(action, request, deadline)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
 
 fn container_api_intent_v2(request: ContainerExecutionRequestV2, intent: RuntimeIntentV1) -> Result<RuntimeIntentV1, text>:
     val plan = request.plan
@@ -688,6 +733,9 @@ pub fn simple_container_intent_v2(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Pure(scope, adapter):
             val intent = adapter.intent(request)?
             container_api_intent_v2(request, intent)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            val intent = adapter.intent(request)?
+            container_api_intent_v2(request, intent)
 
 pub fn simple_container_recover_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2, intent: RuntimeIntentV1) -> ContainerOperationTurnV2:
@@ -708,6 +756,10 @@ pub fn simple_container_recover_v2(owner: SimpleContainerOwnerV2,
             var active = adapter
             val operation = active.recover(request, intent)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Pure(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            val operation = active.recover(request, intent)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
 
 fn container_api_runtime_identity_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1) -> Result<bool, text>:
@@ -760,6 +812,10 @@ pub fn simple_container_absence_v2(owner: SimpleContainerOwnerV2, request: Conta
             var active = adapter
             val result = active.absence(request, expected)
             container_api_absence_turn_v2(SimpleContainerOwnerV2.Pure(scope, active), request, expected, result)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            val result = active.absence(request, expected)
+            container_api_absence_turn_v2(SimpleContainerOwnerV2.Freebsd(scope, active), request, expected, result)
 
 fn container_api_execution_user_turn_v2(owner: SimpleContainerOwnerV2, request: ContainerExecutionRequestV2,
         expected: RuntimeIdentityV1, result: Result<ContainerExecutionUserReceiptV2, text>) -> ContainerExecutionUserTurnV2:
@@ -801,3 +857,7 @@ pub fn simple_container_execution_user_v2(owner: SimpleContainerOwnerV2, request
             var active = adapter
             val result = active.execution_user(request, expected)
             container_api_execution_user_turn_v2(SimpleContainerOwnerV2.Pure(scope, active), request, expected, result)
+        case SimpleContainerOwnerV2.Freebsd(scope, adapter):
+            var active = adapter
+            val result = active.execution_user(request, expected)
+            container_api_execution_user_turn_v2(SimpleContainerOwnerV2.Freebsd(scope, active), request, expected, result)

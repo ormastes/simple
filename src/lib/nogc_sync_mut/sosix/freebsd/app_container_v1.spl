@@ -1,11 +1,104 @@
-# SOSIX app sandbox: freebsd variant. Typed refusal until this host's lane defines its
-# mechanism; nothing here ever reports a run (architecture 4.2).
+# SOSIX app sandbox: FreeBSD variant (architecture pure_simple_container 4.2).
+#
+# On FreeBSD, performs one-shot confined execution:
+# - When jail-delegated/root: creates an ephemeral restricted jail (ip4=disable ip6=disable),
+#   runs the target inside the jail with wall deadline, and removes the jail unconditionally.
+# - When unprivileged: validates directory grants, spawns inside a dedicated process session
+#   with stripped environment, cwd bound to request.directory, and procctl/tree-kill teardown.
+# Off-FreeBSD: returns the exact typed refusal "app-sandbox-unimplemented-freebsd".
+
+use std.platform.{host_os}
 use std.common.contracts.sosix.containment_v1.{SosixContainExitCodeV1, SosixContainFlagV1}
-use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1, SosixAppSandboxResultV1, SOSIX_APP_SANDBOX_IDENTITY_V1}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{
+    SosixAppSandboxRequestV1, SosixAppSandboxResultV1, SOSIX_APP_SANDBOX_IDENTITY_V1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_monotonic_ms, thread_sleep}
+use std.nogc_sync_mut.io.process_ops.{
+    process_run_timeout, process_spawn_session, process_is_running,
+    process_wait, process_kill_tree_result}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    freebsd_scope_valid_v1, freebsd_path_safe_v1,
+    freebsd_jail_create_argv_v1, freebsd_jail_remove_argv_v1,
+    freebsd_procctl_reap_acquire_self_v1}
+use std.nogc_sync_mut.sosix.freebsd_contain_helpers_v1.{
+    freebsd_detect_host_capabilities_v1, freebsd_app_sandbox_request_reason_v1}
+
+const _FREEBSD_APP_SANDBOX_OFF_HOST = "app-sandbox-unimplemented-freebsd"
+const _SCOPE_MAX_BYTES: i64 = 48
+const _WALL_MAX_MS: i64 = 600000
+const _CMD_TIMEOUT_MS: i64 = 10000
+
+fn _refusal(reason: text) -> SosixAppSandboxResultV1:
+    SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(-1),
+        timed_out: SosixContainFlagV1(false))
+
+fn _contains_nul(values: [text]) -> bool:
+    for v in values:
+        if v.contains("\0"):
+            return true
+    false
+
+fn _sh_quote(arg: text) -> text:
+    "'" + arg.replace("'", "'\\''") + "'"
 
 pub fn sosix_app_sandbox_identity_v1() -> text:
     SOSIX_APP_SANDBOX_IDENTITY_V1
 
 pub fn sosix_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppSandboxResultV1:
-    SosixAppSandboxResultV1(reason: "app-sandbox-unimplemented-freebsd", exit_code: SosixContainExitCodeV1(-1),
-        timed_out: SosixContainFlagV1(false))
+    if host_os() != "freebsd":
+        return _refusal(_FREEBSD_APP_SANDBOX_OFF_HOST)
+    val invalid = freebsd_app_sandbox_request_reason_v1(request, true)
+    if invalid != "":
+        return _refusal(invalid)
+    val probe = freebsd_detect_host_capabilities_v1()
+    val run_tag = sha256_text("freebsd-app-sandbox-v1:" + request.scope + ":" +
+        getpid().to_text() + ":" + time_now_monotonic_ms().to_text()).substring(0, 20)
+    var jail_name = ""
+    var cmd = ""
+    if probe.jail_capable:
+        jail_name = "sosix-app-" + run_tag
+        val created = process_run_timeout("/usr/sbin/jail",
+            freebsd_jail_create_argv_v1(jail_name, "/", true), _CMD_TIMEOUT_MS)
+        if created.2 != 0:
+            return _refusal("app-sandbox-jail-create-failed")
+        var parts: [text] = ["/usr/sbin/jexec", _sh_quote(jail_name), "/usr/bin/env", "-i",
+            "PATH=/sbin:/bin:/usr/sbin:/usr/bin", _sh_quote(request.program)]
+        for arg in request.args:
+            parts.push(_sh_quote(arg))
+        cmd = "cd " + _sh_quote(request.directory) + " && exec " + parts.join(" ") +
+            " >" + _sh_quote(request.stdout_path) + " 2>" + _sh_quote(request.stderr_path)
+    else:
+        val _reap = freebsd_procctl_reap_acquire_self_v1()
+        var parts: [text] = ["/usr/bin/env", "-i", "PATH=/sbin:/bin:/usr/sbin:/usr/bin",
+            _sh_quote(request.program)]
+        for arg in request.args:
+            parts.push(_sh_quote(arg))
+        cmd = "cd " + _sh_quote(request.directory) + " && exec " + parts.join(" ") +
+            " >" + _sh_quote(request.stdout_path) + " 2>" + _sh_quote(request.stderr_path)
+
+    val spawned = process_spawn_session("/bin/sh", ["-c", cmd])
+    val pid = match spawned:
+        case Ok(p): p
+        case Err(_):
+            if jail_name != "":
+                val _rm = process_run_timeout("/usr/sbin/jail", freebsd_jail_remove_argv_v1(jail_name), _CMD_TIMEOUT_MS)
+            return _refusal("app-sandbox-spawn-failed")
+
+    val deadline = time_now_monotonic_ms() + request.wall.value
+    var timed_out = false
+    while process_is_running(pid):
+        if time_now_monotonic_ms() >= deadline:
+            timed_out = true
+            val _k = process_kill_tree_result(pid)
+            break
+        thread_sleep(20)
+    val exit_code = process_wait(pid, 5000)
+    if jail_name != "":
+        val _rm = process_run_timeout("/usr/sbin/jail", freebsd_jail_remove_argv_v1(jail_name), _CMD_TIMEOUT_MS)
+    val reason = if timed_out: "app-sandbox-timeout" else: ""
+    SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(exit_code),
+        timed_out: SosixContainFlagV1(timed_out))
+
+export sosix_app_sandbox_identity_v1, sosix_app_sandbox_run_v1

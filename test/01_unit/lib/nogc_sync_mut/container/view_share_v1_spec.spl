@@ -1,5 +1,6 @@
 # view_share_v1: one view per container, hard-linked sealed base, stop-save, remove-destroy.
-use std.spec.{describe, it, expect, only_on_windows}
+use std.spec.{describe, it, expect}
+use std.platform.{is_windows, is_linux}
 use std.common.hash.hash_policy_v1.{HASH_POLICY_V1_XXH3_128}
 use std.nogc_sync_mut.storage.storage_view_v1.{ViewBytesV1, ViewFlagV1, storage_view_v1_destroy, storage_view_v1_create, storage_view_v1_write,
     storage_view_v1_save, storage_view_v1_load, storage_view_v1_read, storage_view_v1_base_entries}
@@ -12,7 +13,7 @@ use std.nogc_sync_mut.container.view_share_v1.{container_view_create_v1, contain
     container_view_remove_v1, container_view_verify_share_v1, container_view_residue_v1, container_view_root_name_v1, container_system32_v1}
 use std.nogc_sync_mut.container.view_commit_probe_v1.{container_commit_sample_shared_v1,
     container_commit_sample_private_v1}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_exists, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_exists, file_read_regular_no_follow_bounded, package_chmod, file_seal_readonly}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
 use app.io.file_ops.{path_absolute}
 
@@ -94,7 +95,7 @@ describe "view_share_v1":
         expect(is_dir(base + "/views/c3")).to_equal(false)
         _cleanup(base)
 
-    only_on_windows "lower is the store object: same file id, read-only, write refused":
+    it "lower is the store object: same file id, read-only, write refused":
         val base = _temp("share")
         val store = _base(base, "")
         val c = container_view_create_v1(store, base + "/views", "c4", "main", ViewBytesV1(100000))
@@ -109,15 +110,19 @@ describe "view_share_v1":
         expect(container_view_remove_v1(c.view).status).to_equal("ok")
         _cleanup(base)
 
-    only_on_windows "sealed unreferenced store objects are really collected":
+    it "sealed unreferenced store objects are really collected":
+        if not is_windows() and not is_linux(): return
         val base = _temp("gc")
         val store = _base(base, "")
         val orphan = immutable_store_v1_ingest(store, "orphan-bytes".bytes(), HASH_POLICY_V1_XXH3_128)
         expect(orphan.status).to_equal("ok")
         val dest = base + "/orphan-link.bin"
         expect(immutable_store_v1_link_object(store, orphan.object_key, dest, StoreFlagV1(false)).status).to_equal("linked")
-        val sealed = process_run(container_system32_v1() + "\\attrib.exe", ["+R", dest.replace("/", "\\")])
-        expect(sealed.2).to_equal(0)
+        if is_windows():
+            val sealed = process_run(container_system32_v1() + "\\attrib.exe", ["+R", dest.replace("/", "\\")])
+            expect(sealed.2).to_equal(0)
+        else:
+            expect(file_seal_readonly(dest)).to_equal(true)
         val obj = store + "/objects/" + orphan.object_key.substring(0, 2) + "/" + orphan.object_key + ".obj"
         expect(file_exists(obj)).to_equal(true)
         val gc = immutable_store_v1_collect(store, StoreFlagV1(false))
@@ -134,10 +139,15 @@ describe "view_share_v1":
         val created = storage_view_v1_create(store, base + "/views", "u1", "main", StoreGenerationV1(1), ViewBytesV1(100000))
         expect(created.status).to_equal("ok")
         expect(rootfs_materialize_v1(created.view, ViewFlagV1(true)).status).to_equal("ok")
+        val entries = storage_view_v1_base_entries(created.view)
+        # On POSIX rootfs_materialize_v1 seals links via chmod 0444; make them writable here
+        # to construct a genuinely unsealed view and verify the proof never writes through it.
+        if not is_windows():
+            for rel in entries.paths:
+                val _ch = package_chmod(base + "/views/u1/lower/" + rel, 420)   # 0o644
         val proof = container_view_verify_share_v1(created.view)
         expect(proof.read_only.value).to_equal(0)
         expect(proof.write_refused.value).to_equal(0)
-        val entries = storage_view_v1_base_entries(created.view)
         for key in entries.keys:
             expect(immutable_store_v1_open(store, key).status).to_equal("ok")
         expect(rootfs_dematerialize_v1(created.view)).to_equal("")
@@ -173,7 +183,8 @@ describe "view_share_v1":
         expect(container_view_remove_v1(b.view).status).to_equal("ok")
         _cleanup(base)
 
-    only_on_windows "commit charge: mapped read-only vs read into heap, same linked file (numbers printed)":
+    it "commit charge: mapped read-only vs read into heap, same linked file (numbers printed)":
+        if not is_windows() and not is_linux(): return
         val base = _temp("mem")
         val big = "abcdefgh".repeat(1048576)
         val store = _base(base, big)

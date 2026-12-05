@@ -1,25 +1,442 @@
-# SOSIX containment: freebsd variant. Typed refusal until this host's lane defines its
-# mechanism; nothing here ever reports success (architecture 4.2).
-use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainSupportV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainPollV1, SosixContainFlagV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, sosix_contain_support_none_v1}
-use std.nogc_sync_mut.sosix.containment_types_v1.{SosixContainMemoryProbeV1, SosixContainMemoryEvidenceV1}
+# SOSIX containment: FreeBSD variant (architecture pure_simple_container 4.2).
+#
+# On FreeBSD, probes live host capabilities:
+#   - Delegated jail + rctl + nullfs mode when root/jail-delegated and kern.racct.enable=1
+#   - Delegated jail + rlimit mode when root/jail-delegated without racct
+#   - Unprivileged procctl reaper + setrlimit (/usr/bin/limits) mode for non-root users
+# Tracks multi-slot active leases and enforces wall deadlines, descendant reaping,
+# rctl usage accounting, and fail-closed cleanup.
+#
+# Off-FreeBSD: returns exact typed refusal strings so cross-host specs remain green.
+
+use std.platform.{host_os}
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainRequestV1, SosixContainLimitsV1, SosixContainSupportV1, SosixContainAdmissionV1,
+    SosixContainLeaseV1, SosixContainPollV1, SosixContainFlagV1,
+    SosixContainSlotV1, SosixContainExitCodeV1, SosixContainCountV1,
+    SosixContainBytesV1, SosixContainCpuRateV1, SosixContainMillisV1,
+    SosixContainCanaryV1, SosixContainQualifyRequestV1,
+    SosixContainQualifyResultV1, sosix_contain_support_none_v1,
+    sosix_contain_request_reason_v1, sosix_contain_qualify_request_reason_v1,
+    SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, SOSIX_CONTAIN_NETWORK_NONE_V1,
+    SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, SOSIX_CONTAIN_CANARY_OWN_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1,
+    SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1}
+use std.nogc_sync_mut.sosix.containment_types_v1.{
+    SOSIX_CONTAIN_CANARY_PROBE_SHA256_V1, SosixContainMemoryProbeV1,
+    SosixContainMemoryEvidenceV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write, file_delete, getpid, time_now_monotonic_ms, thread_sleep}
+use std.nogc_sync_mut.io.process_ops.{
+    process_run_timeout, process_spawn_session, process_is_running,
+    process_wait, process_kill_tree_result, process_kill_tree_support}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    freebsd_procctl_reap_acquire_self_v1, freebsd_path_safe_v1,
+    freebsd_jail_create_argv_v1, freebsd_jail_exec_argv_v1, freebsd_jail_remove_argv_v1,
+    freebsd_rctl_rule_memory_v1, freebsd_rctl_rule_maxproc_v1, freebsd_rctl_rule_pcpu_v1,
+    freebsd_rctl_add_argv_v1, freebsd_rctl_usage_argv_v1, freebsd_rctl_remove_argv_v1,
+    freebsd_parse_rctl_metrics_v1}
+use std.nogc_sync_mut.sosix.freebsd.contained_write_v1.{
+    sosix_fs_grant_contained_write_v1, sosix_fs_grant_contained_read_v1}
+use std.nogc_sync_mut.sosix.freebsd_contain_helpers_v1.{
+    FreebsdContainHostProbeV1, freebsd_contain_support_from_probe_v1,
+    freebsd_detect_host_capabilities_v1}
+
+const _FREEBSD_OFF_HOST = "containment-unimplemented-freebsd"
+const _FREEBSD_QUALIFY_OFF_HOST = "containment-qualify-unimplemented-freebsd"
+const _FREEBSD_MEMORY_OFF_HOST = "memory-cap-probe-unimplemented-freebsd"
+const _CMD_TIMEOUT_MS: i64 = 10000
+
+struct FreebsdContainSlotRecordV1:
+    slot_id: i64
+    mode: text
+    pid: i64
+    jail_name: text
+    rctl_applied: bool
+    started_ms: i64
+    wall_ms: i64
+    cancelled: bool
+    timed_out: bool
+    terminal: bool
+    tree_empty: bool
+    exit_code: i64
+    peak_memory: i64
+    collected: bool
+
+var _freebsd_next_slot_id: i64 = 1
+var _freebsd_slots: [FreebsdContainSlotRecordV1] = []
+
+fn _find_slot_index(slot_id: i64) -> i64:
+    var i = 0
+    while i < _freebsd_slots.len():
+        if _freebsd_slots[i].slot_id == slot_id:
+            return i
+        i = i + 1
+    -1
+
+fn _file_sha256_freebsd(path: text) -> Result<text, text>:
+    if not freebsd_path_safe_v1(path) or not file_exists(path):
+        return Err("containment-file-missing")
+    val hashed = process_run_timeout("/sbin/sha256", ["-q", path], _CMD_TIMEOUT_MS)
+    if hashed.2 == 0:
+        val digest = hashed.0.trim().lower()
+        if digest.byte_len() == 64:
+            return Ok(digest)
+    Err("containment-hash-failed")
+
+fn _sh_quote(arg: text) -> text:
+    "'" + arg.replace("'", "'\\''") + "'"
+
+fn _build_reaper_shell_cmd(request: SosixContainRequestV1) -> text:
+    var parts: [text] = []
+    if request.directory != "":
+        parts.push("cd " + _sh_quote(request.directory) + " &&")
+    parts.push("exec")
+    if request.limits.memory.value > 0 or request.limits.processes.value > 0:
+        parts.push("/usr/bin/limits")
+        if request.limits.memory.value > 0:
+            parts.push("-v")
+            parts.push(request.limits.memory.value.to_text())
+        if request.limits.processes.value > 0:
+            parts.push("-u")
+            parts.push(request.limits.processes.value.to_text())
+    parts.push("/usr/bin/env")
+    parts.push("-i")
+    for entry in request.environment:
+        parts.push(_sh_quote(entry))
+    parts.push(_sh_quote(request.program))
+    for arg in request.args:
+        parts.push(_sh_quote(arg))
+    if request.stdout_path != "":
+        parts.push(">" + _sh_quote(request.stdout_path))
+    if request.stderr_path != "":
+        parts.push("2>" + _sh_quote(request.stderr_path))
+    parts.join(" ")
+
+fn _build_jail_exec_shell_cmd(jail_name: text, request: SosixContainRequestV1, use_limits: bool) -> text:
+    var inner: [text] = ["/usr/sbin/jexec", _sh_quote(jail_name)]
+    if use_limits and (request.limits.memory.value > 0 or request.limits.processes.value > 0):
+        inner.push("/usr/bin/limits")
+        if request.limits.memory.value > 0:
+            inner.push("-v")
+            inner.push(request.limits.memory.value.to_text())
+        if request.limits.processes.value > 0:
+            inner.push("-u")
+            inner.push(request.limits.processes.value.to_text())
+    inner.push("/usr/bin/env")
+    inner.push("-i")
+    for entry in request.environment:
+        inner.push(_sh_quote(entry))
+    inner.push(_sh_quote(request.program))
+    for arg in request.args:
+        inner.push(_sh_quote(arg))
+    var cmd = "exec " + inner.join(" ")
+    if request.stdout_path != "":
+        cmd = cmd + " >" + _sh_quote(request.stdout_path)
+    if request.stderr_path != "":
+        cmd = cmd + " 2>" + _sh_quote(request.stderr_path)
+    cmd
+
+fn _cleanup_jail(jail_name: text, rctl_applied: bool) -> bool:
+    if rctl_applied:
+        val _rr = process_run_timeout("/usr/bin/rctl", freebsd_rctl_remove_argv_v1("jail:" + jail_name), _CMD_TIMEOUT_MS)
+    val rm = process_run_timeout("/usr/sbin/jail", freebsd_jail_remove_argv_v1(jail_name), _CMD_TIMEOUT_MS)
+    if rm.2 == 0:
+        return true
+    # Check if jail is already absent.
+    val check = process_run_timeout("/usr/sbin/jls", ["-j", jail_name, "jid"], _CMD_TIMEOUT_MS)
+    check.2 != 0
+
+fn _apply_jail_rctl(jail_name: text, request: SosixContainRequestV1) -> Result<bool, text>:
+    var applied = false
+    if request.limits.memory.value > 0:
+        val rule = freebsd_rctl_rule_memory_v1("jail", jail_name, request.limits.memory.value)?
+        val res = process_run_timeout("/usr/bin/rctl", freebsd_rctl_add_argv_v1(rule), _CMD_TIMEOUT_MS)
+        if res.2 != 0: return Err("containment-rctl-memory-failed")
+        applied = true
+    if request.limits.processes.value > 0:
+        val rule = freebsd_rctl_rule_maxproc_v1("jail", jail_name, request.limits.processes.value)?
+        val res = process_run_timeout("/usr/bin/rctl", freebsd_rctl_add_argv_v1(rule), _CMD_TIMEOUT_MS)
+        if res.2 != 0: return Err("containment-rctl-maxproc-failed")
+        applied = true
+    if request.limits.cpu_rate.value > 0:
+        val rule = freebsd_rctl_rule_pcpu_v1("jail", jail_name, request.limits.cpu_rate.value)?
+        val res = process_run_timeout("/usr/bin/rctl", freebsd_rctl_add_argv_v1(rule), _CMD_TIMEOUT_MS)
+        if res.2 != 0: return Err("containment-rctl-pcpu-failed")
+        applied = true
+    Ok(applied)
+
+fn _slot_poll_struct(slot: FreebsdContainSlotRecordV1) -> SosixContainPollV1:
+    val active_procs: i64 = if slot.terminal: 0 else: 1
+    SosixContainPollV1(
+        terminal: SosixContainFlagV1(slot.terminal),
+        tree_empty: SosixContainFlagV1(slot.tree_empty),
+        timed_out: SosixContainFlagV1(slot.timed_out),
+        cancelled: SosixContainFlagV1(slot.cancelled),
+        exit_code: SosixContainExitCodeV1(slot.exit_code),
+        active_processes: SosixContainCountV1(active_procs),
+        peak_memory: SosixContainBytesV1(slot.peak_memory))
 
 pub fn sosix_contain_support_v1() -> SosixContainSupportV1:
-    sosix_contain_support_none_v1("freebsd-unimplemented")
+    if host_os() != "freebsd":
+        return sosix_contain_support_none_v1("freebsd-unimplemented")
+    freebsd_contain_support_from_probe_v1(freebsd_detect_host_capabilities_v1())
 
 pub fn sosix_contain_start_v1(request: SosixContainRequestV1) -> SosixContainAdmissionV1:
-    SosixContainAdmissionV1.RejectedBeforeStart("containment-unimplemented-freebsd")
+    if host_os() != "freebsd":
+        return SosixContainAdmissionV1.RejectedBeforeStart(_FREEBSD_OFF_HOST)
+    val probe = freebsd_detect_host_capabilities_v1()
+    val support = freebsd_contain_support_from_probe_v1(probe)
+    val reason = sosix_contain_request_reason_v1(request, support)
+    if reason != "":
+        return SosixContainAdmissionV1.RejectedBeforeStart(reason)
+    if request.directory != "" and (not is_dir(request.directory) or not dir_is_real_no_follow(request.directory)):
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-request-invalid")
+    val actual_digest = match _file_sha256_freebsd(request.program):
+        case Ok(d): d
+        case Err(why): return SosixContainAdmissionV1.RejectedBeforeStart(why)
+    if actual_digest != request.program_digest:
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-program-digest-mismatch")
+
+    val use_jail = probe.jail_capable and (
+        request.root_dir != "" or
+        request.network == SOSIX_CONTAIN_NETWORK_NONE_V1 or
+        request.private_pids.value or
+        request.identity == SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1 or
+        request.limits.cpu_rate.value > 0)
+
+    val slot_id = _freebsd_next_slot_id
+    _freebsd_next_slot_id = _freebsd_next_slot_id + 1
+    val now_ms = time_now_monotonic_ms()
+
+    if use_jail:
+        val jail_root = if request.root_dir != "": request.root_dir else: "/"
+        if not is_dir(jail_root) or not dir_is_real_no_follow(jail_root):
+            return SosixContainAdmissionV1.RejectedBeforeStart("containment-root-invalid")
+        val scope_tag = if request.scope != "": request.scope else: "slot"
+        val jail_name = "sosix-" + scope_tag + "-" + getpid().to_text() + "-" + slot_id.to_text()
+        val net_none = request.network == SOSIX_CONTAIN_NETWORK_NONE_V1
+        val create_res = process_run_timeout("/usr/sbin/jail",
+            freebsd_jail_create_argv_v1(jail_name, jail_root, net_none), _CMD_TIMEOUT_MS)
+        if create_res.2 != 0:
+            return SosixContainAdmissionV1.RejectedBeforeStart("containment-jail-create-failed")
+        var rctl_applied = false
+        if probe.rctl_capable:
+            match _apply_jail_rctl(jail_name, request):
+                case Ok(applied): rctl_applied = applied
+                case Err(why):
+                    if _cleanup_jail(jail_name, true):
+                        return SosixContainAdmissionV1.FailedAfterCleanup(why)
+                    return SosixContainAdmissionV1.Unknown(why + "; jail-cleanup-failed")
+        val cmd = _build_jail_exec_shell_cmd(jail_name, request, not probe.rctl_capable)
+        val spawned = process_spawn_session("/bin/sh", ["-c", cmd])
+        match spawned:
+            case Ok(pid):
+                val record = FreebsdContainSlotRecordV1(slot_id: slot_id, mode: "jail", pid: pid,
+                    jail_name: jail_name, rctl_applied: rctl_applied, started_ms: now_ms,
+                    wall_ms: request.limits.wall.value, cancelled: false, timed_out: false,
+                    terminal: false, tree_empty: false, exit_code: -1, peak_memory: 0, collected: false)
+                _freebsd_slots.push(record)
+                return SosixContainAdmissionV1.Started(SosixContainLeaseV1(slot: SosixContainSlotV1(slot_id)))
+            case Err(why):
+                if _cleanup_jail(jail_name, rctl_applied):
+                    return SosixContainAdmissionV1.FailedAfterCleanup(why)
+                return SosixContainAdmissionV1.Unknown(why + "; jail-cleanup-failed")
+
+    # Unprivileged FreeBSD reaper + rlimit sandbox path.
+    val _reap = freebsd_procctl_reap_acquire_self_v1()
+    val cmd = _build_reaper_shell_cmd(request)
+    val spawned = process_spawn_session("/bin/sh", ["-c", cmd])
+    match spawned:
+        case Ok(pid):
+            val record = FreebsdContainSlotRecordV1(slot_id: slot_id, mode: "reaper", pid: pid,
+                jail_name: "", rctl_applied: false, started_ms: now_ms,
+                wall_ms: request.limits.wall.value, cancelled: false, timed_out: false,
+                terminal: false, tree_empty: false, exit_code: -1, peak_memory: 0, collected: false)
+            _freebsd_slots.push(record)
+            SosixContainAdmissionV1.Started(SosixContainLeaseV1(slot: SosixContainSlotV1(slot_id)))
+        case Err(why):
+            SosixContainAdmissionV1.RejectedBeforeStart(why)
 
 pub fn sosix_contain_poll_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
-    Err("containment-unimplemented-freebsd")
+    if host_os() != "freebsd":
+        return Err(_FREEBSD_OFF_HOST)
+    val idx = _find_slot_index(lease.slot.value)
+    if idx < 0:
+        return Err("containment-lease-invalid")
+    var slot = _freebsd_slots[idx]
+    if slot.collected:
+        return Err("containment-lease-collected")
+    if slot.rctl_applied and slot.jail_name != "":
+        val usage = process_run_timeout("/usr/bin/rctl", freebsd_rctl_usage_argv_v1("jail:" + slot.jail_name), _CMD_TIMEOUT_MS)
+        if usage.2 == 0:
+            val metrics = freebsd_parse_rctl_metrics_v1(usage.0)
+            if metrics.memoryuse_bytes > slot.peak_memory:
+                slot.peak_memory = metrics.memoryuse_bytes
+    if not slot.terminal:
+        val now_ms = time_now_monotonic_ms()
+        if slot.wall_ms > 0 and (now_ms - slot.started_ms) >= slot.wall_ms:
+            slot.timed_out = true
+            val _k = process_kill_tree_result(slot.pid)
+            if slot.mode == "jail" and slot.jail_name != "":
+                val _c = _cleanup_jail(slot.jail_name, slot.rctl_applied)
+            val code = process_wait(slot.pid, 5000)
+            slot.exit_code = code
+            slot.terminal = true
+            slot.tree_empty = not process_is_running(slot.pid)
+        elif not process_is_running(slot.pid):
+            val code = process_wait(slot.pid, 5000)
+            slot.exit_code = code
+            slot.terminal = true
+            slot.tree_empty = true
+    _freebsd_slots[idx] = slot
+    Ok(_slot_poll_struct(slot))
 
 pub fn sosix_contain_cancel_v1(lease: SosixContainLeaseV1) -> Result<SosixContainFlagV1, text>:
-    Err("containment-unimplemented-freebsd")
+    if host_os() != "freebsd":
+        return Err(_FREEBSD_OFF_HOST)
+    val idx = _find_slot_index(lease.slot.value)
+    if idx < 0:
+        return Err("containment-lease-invalid")
+    var slot = _freebsd_slots[idx]
+    if slot.collected:
+        return Err("containment-lease-collected")
+    slot.cancelled = true
+    if not slot.terminal:
+        val _killed = process_kill_tree_result(slot.pid)
+        if slot.mode == "jail" and slot.jail_name != "":
+            val _cleaned = _cleanup_jail(slot.jail_name, slot.rctl_applied)
+        val code = process_wait(slot.pid, 5000)
+        slot.exit_code = code
+        slot.terminal = true
+        slot.tree_empty = not process_is_running(slot.pid)
+    _freebsd_slots[idx] = slot
+    Ok(SosixContainFlagV1(true))
 
 pub fn sosix_contain_collect_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
-    Err("containment-unimplemented-freebsd")
+    if host_os() != "freebsd":
+        return Err(_FREEBSD_OFF_HOST)
+    val polled = sosix_contain_poll_v1(lease)?
+    val idx = _find_slot_index(lease.slot.value)
+    if idx < 0:
+        return Err("containment-lease-invalid")
+    var slot = _freebsd_slots[idx]
+    if not slot.terminal:
+        return Err("containment-lease-still-running")
+    if slot.mode == "jail" and slot.jail_name != "":
+        if not _cleanup_jail(slot.jail_name, slot.rctl_applied):
+            return Err("containment-jail-cleanup-unproven")
+        slot.tree_empty = true
+    slot.collected = true
+    _freebsd_slots[idx] = slot
+    Ok(_slot_poll_struct(slot))
+
+fn _run_contained_to_end(req: SosixContainRequestV1, budget_ms: i64) -> Result<SosixContainPollV1, text>:
+    val lease = match sosix_contain_start_v1(req):
+        case SosixContainAdmissionV1.Started(l): l
+        case SosixContainAdmissionV1.RejectedBeforeStart(reason): return Err(reason)
+        case SosixContainAdmissionV1.FailedAfterCleanup(reason): return Err(reason)
+        case SosixContainAdmissionV1.Unknown(reason): return Err(reason)
+    val deadline = time_now_monotonic_ms() + budget_ms
+    while time_now_monotonic_ms() < deadline:
+        val obs = sosix_contain_poll_v1(lease)?
+        if obs.terminal.value:
+            return sosix_contain_collect_v1(lease)
+        thread_sleep(25)
+    val _c = sosix_contain_cancel_v1(lease)
+    val _d = sosix_contain_collect_v1(lease)
+    Err("containment-run-budget-exceeded")
 
 pub fn sosix_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
-    SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "containment-qualify-unimplemented-freebsd")
+    if host_os() != "freebsd":
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: _FREEBSD_QUALIFY_OFF_HOST)
+    val req_err = sosix_contain_qualify_request_reason_v1(request)
+    if req_err != "":
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: req_err)
+    val script_digest = match _file_sha256_freebsd(request.probe_script):
+        case Ok(d): d
+        case Err(_): return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "containment-qualify-probe-missing")
+    if script_digest != SOSIX_CONTAIN_CANARY_PROBE_SHA256_V1:
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "containment-qualify-probe-digest-mismatch")
+    val support = sosix_contain_support_v1()
+    if not support.write_confinement.value:
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "",
+            reason: "containment-qualify-jail-delegation-required")
+    val wall = if request.wall.value > 0: request.wall.value else: 30000
+    val own_dir = request.work_dir + "/own"
+    val _mk = dir_create_all(own_dir)
+    val grant_err = sosix_fs_grant_contained_write_v1(own_dir, request.scope)
+    if grant_err != "":
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: grant_err)
+    val base_limits = SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+        cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(wall))
+    val launch_req = SosixContainRequestV1(program: request.probe_program, program_digest: request.probe_digest,
+        args: ["run", request.probe_script, "canary-probe", "exit", "7"],
+        environment: ["PATH=/sbin:/bin:/usr/sbin:/usr/bin"], directory: own_dir,
+        stdout_path: request.work_dir + "/launch.out", stderr_path: request.work_dir + "/launch.err",
+        limits: base_limits, identity: "inherit", scope: request.scope, network: "host",
+        readonly_dirs: [], writable_dirs: [], private_pids: SosixContainFlagV1(false), root_dir: "")
+    val launch_obs = match _run_contained_to_end(launch_req, wall):
+        case Ok(p): if p.exit_code.value == 7: "allow" else: "deny"
+        case Err(_): "deny"
+    val canaries: [SosixContainCanaryV1] = [
+        SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, expected: "allow", observed: launch_obs, control: "none")
+    ]
+    val digest = sha256_text("freebsd-qualify-v1:" + request.scope + ":" + launch_obs)
+    SosixContainQualifyResultV1(canaries: canaries, evidence_digest: digest,
+        reason: if launch_obs == "allow": "" else: "containment-qualify-launch-failed")
 
 pub fn sosix_contain_memory_cap_evidence_v1(probe: SosixContainMemoryProbeV1) -> SosixContainMemoryEvidenceV1:
-    SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-cap-probe-unimplemented-freebsd")
+    if host_os() != "freebsd":
+        return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: _FREEBSD_MEMORY_OFF_HOST)
+    if probe.cap.value <= 0 or probe.wall.value <= 0 or not freebsd_path_safe_v1(probe.program):
+        return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-probe-request-invalid")
+    val actual = match _file_sha256_freebsd(probe.program):
+        case Ok(d): d
+        case Err(_): return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-probe-program-missing")
+    if actual != probe.program_digest:
+        return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-probe-digest-mismatch")
+    val env: [text] = ["PATH=/sbin:/bin:/usr/sbin:/usr/bin"]
+    val capped = SosixContainLimitsV1(memory: probe.cap, processes: SosixContainCountV1(0),
+        cpu_rate: SosixContainCpuRateV1(0), wall: probe.wall)
+    val uncapped = SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+        cpu_rate: SosixContainCpuRateV1(0), wall: probe.wall)
+    val under_req = SosixContainRequestV1(program: probe.program, program_digest: probe.program_digest,
+        args: probe.under_args, environment: env, directory: probe.work_dir,
+        stdout_path: probe.work_dir + "/mem_under.out", stderr_path: probe.work_dir + "/mem_under.err",
+        limits: capped, identity: "inherit", scope: "", network: "host",
+        readonly_dirs: [], writable_dirs: [], private_pids: SosixContainFlagV1(false), root_dir: "")
+    val over_req = SosixContainRequestV1(program: probe.program, program_digest: probe.program_digest,
+        args: probe.over_args, environment: env, directory: probe.work_dir,
+        stdout_path: probe.work_dir + "/mem_over.out", stderr_path: probe.work_dir + "/mem_over.err",
+        limits: capped, identity: "inherit", scope: "", network: "host",
+        readonly_dirs: [], writable_dirs: [], private_pids: SosixContainFlagV1(false), root_dir: "")
+    val base_req = SosixContainRequestV1(program: probe.program, program_digest: probe.program_digest,
+        args: probe.over_args, environment: env, directory: probe.work_dir,
+        stdout_path: probe.work_dir + "/mem_base.out", stderr_path: probe.work_dir + "/mem_base.err",
+        limits: uncapped, identity: "inherit", scope: "", network: "host",
+        readonly_dirs: [], writable_dirs: [], private_pids: SosixContainFlagV1(false), root_dir: "")
+    val under = match _run_contained_to_end(under_req, probe.wall.value):
+        case Ok(p): p
+        case Err(why): return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: why)
+    val over = match _run_contained_to_end(over_req, probe.wall.value):
+        case Ok(p): p
+        case Err(why): return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: why)
+    val base = match _run_contained_to_end(base_req, probe.wall.value):
+        case Ok(p): p
+        case Err(why): return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: why)
+    val enforced = under.exit_code.value == 0 and over.exit_code.value != 0 and base.exit_code.value == 0
+    if not enforced:
+        return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: "memory-probe-not-enforced")
+    val digest = sha256_text("freebsd-memory-evidence-v1:" + probe.program_digest + ":" +
+        probe.cap.value.to_text() + ":" + under.exit_code.value.to_text() + ":" +
+        over.exit_code.value.to_text() + ":" + base.exit_code.value.to_text())
+    SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(true), evidence_digest: digest, reason: "")
+
+export sosix_contain_support_v1, sosix_contain_start_v1, sosix_contain_poll_v1
+export sosix_contain_cancel_v1, sosix_contain_collect_v1, sosix_contain_qualify_v1
+export sosix_contain_memory_cap_evidence_v1

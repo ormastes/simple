@@ -1,33 +1,73 @@
+#![allow(primitive_api)] # FreeBSD jail/rctl runtime provider wraps OS jid, pid, byte, and exit-code primitives
 # FreeBSD jail-backed Simple Container provider leaf.
 #
 # The provider owns the FreeBSD edge only. Per the cross-host architecture,
-# FreeBSD executes native FreeBSD workloads through the FreeBSD OCI runtime
-# backed by jails; no host substitutes a VM or a Linux guest. The documented
-# Podman-on-jail route requires administrator provisioning, so a launch-capable
-# probe always reports the delegated privilege route with admin_setup set;
-# a strict rootless `user` route stays unavailable on this host.
+# FreeBSD executes native FreeBSD workloads through native jails (`jail(8)`,
+# `jexec`, `jls`, `rctl`) or the FreeBSD OCI runtime (`ocijail`) backed by
+# jails; no host substitutes a VM or a Linux guest. The documented
+# Podman-on-jail / delegated-jail route requires administrator provisioning, so
+# a launch-capable probe always reports the delegated privilege route with
+# admin_setup set; a strict rootless `user` route stays unavailable on this host.
 #
-# This leaf is contract-level: it owns admission validation, probe evidence
-# translation, and exact argv construction for the native jail/OCI tools.
 # Live lifecycle execution is admitted only on a FreeBSD host with a positive
-# probe; everywhere else lifecycle operations fail closed with an explicit
-# blocked reason, never a fabricated receipt.
+# probe (or through the explicit fixture executor seam for unit tests);
+# everywhere else lifecycle operations fail closed with an explicit blocked
+# reason, never a fabricated receipt.
 
 use std.common.contracts.container.runtime_v1.{
     RuntimeIdentityV1, RuntimeCommandV1, RuntimeStateV1, RuntimeOperationV1,
     RuntimeProbeV1, RuntimeProviderContractV1, RuntimeProviderV1,
-    RUNTIME_PHASE_PREPARED, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED,
-    RUNTIME_STATUS_OK, runtime_command_empty, runtime_state_empty,
-    runtime_probe_unavailable, RUNTIME_PRIVILEGE_UNKNOWN, RUNTIME_PRIVILEGE_ROOT}
+    RuntimeExitStatusV1, runtime_transition,
+    RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_CREATED, RUNTIME_PHASE_RUNNING,
+    RUNTIME_PHASE_EXITED, RUNTIME_PHASE_STOPPED, RUNTIME_PHASE_DESTROYED,
+    RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED, RUNTIME_STATUS_OK,
+    runtime_command_empty, runtime_state_empty, runtime_probe_unavailable,
+    RUNTIME_PRIVILEGE_UNKNOWN, RUNTIME_PRIVILEGE_ROOT}
 use std.common.contracts.container.host_capability_v1.{
     ContainerHostCapabilityV1, CONTAINER_CLIENT_PRIVILEGE_DELEGATED_V1,
     CONTAINER_CLIENT_PRIVILEGE_UNAVAILABLE_V1, CONTAINER_ISOLATION_NATIVE_V1}
 use std.nogc_async_mut.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    freebsd_parse_rctl_metrics_v1}
 
 pub const FREEBSD_JAIL_ENGINE_V1 = "freebsd-jail-v1"
 pub const FREEBSD_OCI_RUNTIME_DEFAULT_V1 = "ocijail"
+pub const FREEBSD_JAIL_MODE_OCIJAIL_V1 = "ocijail"
+pub const FREEBSD_JAIL_MODE_NATIVE_JAIL_V1 = "jail"
 pub const FREEBSD_DEFAULT_TIMEOUT_MS: i64 = 30000
 pub const FREEBSD_JAIL_NAME_MAX_CHARS: i64 = 64
+
+pub struct FreebsdCommandReplyV1:
+    exit_code: i64
+    stdout: text
+    stderr: text
+
+pub struct FreebsdCommandFixtureEntryV1:
+    operation: text
+    exit_code: i64
+    stdout: text
+    stderr: text
+
+pub struct FreebsdJailInspectV1:
+    jid: i64
+    name: text
+    path: text
+    hostname: text
+    running: bool
+
+pub struct FreebsdJailRctlStatsV1:
+    jail_name: text
+    cputime_sec: i64
+    datasize_bytes: i64
+    memoryuse_bytes: i64
+    vmemoryuse_bytes: i64
+    maxproc: i64
+    pcpu: i64
+    readbps: i64
+    writebps: i64
+    readiops: i64
+    writeiops: i64
+    swapuse_bytes: i64
 
 pub fn freebsd_jail_provider_contract_v1() -> RuntimeProviderContractV1:
     RuntimeProviderContractV1(provider_id: FREEBSD_JAIL_ENGINE_V1, version: 1,
@@ -41,6 +81,9 @@ fn _token_v1(value: text) -> bool:
                 (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" or ch == "."):
             return false
     true
+
+fn _arg_safe_v1(value: text) -> bool:
+    value != "" and not value.contains("\0") and not value.contains("\n") and not value.contains("\r")
 
 fn _unavailable_v1(reason: text) -> RuntimeProbeV1:
     runtime_probe_unavailable(FREEBSD_JAIL_ENGINE_V1,
@@ -58,6 +101,81 @@ fn _operation_v1(state: RuntimeStateV1, operation: text, status: text,
     RuntimeOperationV1(status: status, operation: operation,
         command: runtime_command_empty(), state: state, exit_code: -1,
         stdout: "", stderr: "", reason: reason)
+
+fn _parse_nonneg_int_v1(raw: text) -> i64:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return -1
+    var acc: i64 = 0
+    for byte in trimmed.bytes():
+        val d = (byte as i64) - 48
+        if d < 0 or d > 9:
+            return -1
+        acc = acc * 10 + d
+    acc
+
+# Minimal field extractor for libxo JSON objects (`"key":"value"` or `"key":123`).
+fn _libxo_extract_field_v1(json_text: text, key: text) -> text:
+    val needle = "\"" + key + "\""
+    val pos = json_text.index_of(needle)
+    if pos < 0:
+        return ""
+    var idx = pos + needle.byte_len()
+    val n = json_text.byte_len()
+    while idx < n and (json_text.byte_at(idx) == 32 or json_text.byte_at(idx) == 9 or json_text.byte_at(idx) == 10 or json_text.byte_at(idx) == 13):
+        idx = idx + 1
+    if idx >= n or json_text.byte_at(idx) != 58:
+        return ""
+    idx = idx + 1
+    while idx < n and (json_text.byte_at(idx) == 32 or json_text.byte_at(idx) == 9):
+        idx = idx + 1
+    if idx >= n:
+        return ""
+    if json_text.byte_at(idx) == 34:
+        val start = idx + 1
+        var cur = start
+        while cur < n and json_text.byte_at(cur) != 34:
+            if json_text.byte_at(cur) == 92 and cur + 1 < n:
+                cur = cur + 2
+            else:
+                cur = cur + 1
+        if cur >= n:
+            return ""
+        return json_text.substring(start, cur)
+    val start = idx
+    while idx < n:
+        val b = json_text.byte_at(idx)
+        if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13:
+            break
+        idx = idx + 1
+    json_text.substring(start, idx).trim()
+
+# Pure parser for `jls -j <name> --libxo json`.
+pub fn freebsd_jls_parse_libxo_json_v1(json_text: text, expected_name: text) -> Result<FreebsdJailInspectV1, text>:
+    val trimmed = json_text.trim()
+    if trimmed == "" or not trimmed.contains("jail-information"):
+        return Err("freebsd-jls-libxo-invalid")
+    val jid_raw = _libxo_extract_field_v1(trimmed, "jid")
+    val jid = _parse_nonneg_int_v1(jid_raw)
+    if jid <= 0:
+        return Err("freebsd-jls-jid-missing")
+    val name = _libxo_extract_field_v1(trimmed, "name")
+    val path = _libxo_extract_field_v1(trimmed, "path")
+    val hostname = _libxo_extract_field_v1(trimmed, "hostname")
+    if expected_name != "" and name != "" and name != expected_name:
+        return Err("freebsd-jls-name-mismatch")
+    val effective_name = if name != "": name else: expected_name
+    Ok(FreebsdJailInspectV1(jid: jid, name: effective_name, path: path,
+        hostname: hostname, running: jid > 0))
+
+# Pure parser for `rctl -u jail:<name>` output.
+pub fn freebsd_rctl_parse_usage_v1(jail_name: text, raw: text) -> FreebsdJailRctlStatsV1:
+    val m = freebsd_parse_rctl_metrics_v1(raw)
+    FreebsdJailRctlStatsV1(jail_name: jail_name, cputime_sec: m.cputime_sec,
+        datasize_bytes: m.datasize_bytes, memoryuse_bytes: m.memoryuse_bytes,
+        vmemoryuse_bytes: m.vmemoryuse_bytes, maxproc: m.maxproc, pcpu: m.pcpu,
+        readbps: m.readbps, writebps: m.writebps, readiops: m.readiops,
+        writeiops: m.writeiops, swapuse_bytes: m.swapuse_bytes)
 
 # Request admission is pure: it validates identity, jail name, image ABI, and
 # policy before any host observation. An empty reason admits the request
@@ -83,21 +201,128 @@ pub fn freebsd_jail_request_reason_v1(identity: RuntimeIdentityV1,
         return "freebsd-jail-abi-mismatch"
     ""
 
+fn _post_create_identity_reason_v1(identity: RuntimeIdentityV1, jail_name: text) -> text:
+    if identity.pod_uid == "" or identity.attempt <= 0 or
+            identity.provider_generation <= 0 or identity.operation_id == "" or
+            identity.node_boot_id == "":
+        return "freebsd-jail-invalid-attempt-identity"
+    if identity.engine != FREEBSD_JAIL_ENGINE_V1:
+        return "freebsd-jail-engine-mismatch"
+    if not _token_v1(jail_name):
+        return "freebsd-jail-name-invalid"
+    if jail_name != identity.pod_uid and
+            not jail_name.starts_with(identity.pod_uid + "-"):
+        return "freebsd-jail-name-not-attempt-bound"
+    ""
+
+# Native FreeBSD `jail(8)` / `jexec` / `jls` command builder.
+pub fn freebsd_native_jail_command_v1(operation: text, jail_name: text,
+        root_path: text, argv: [text] = []) -> RuntimeCommandV1:
+    if not _token_v1(jail_name):
+        return runtime_command_empty()
+    if operation == "create":
+        val effective_path = if root_path != "": root_path else: "/"
+        if not _arg_safe_v1(effective_path):
+            return runtime_command_empty()
+        return RuntimeCommandV1(operation: operation, program: "jail",
+            args: ["-c", "name=" + jail_name, "path=" + effective_path, "persist"])
+    if operation == "start" or operation == "exec":
+        var args: [text] = [jail_name]
+        if argv.len() == 0:
+            args.push("/usr/bin/true")
+        else:
+            for item in argv:
+                args.push(item)
+        return RuntimeCommandV1(operation: operation, program: "jexec", args: args)
+    if operation == "inspect":
+        return RuntimeCommandV1(operation: operation, program: "jls",
+            args: ["-j", jail_name, "--libxo", "json"])
+    if operation == "wait":
+        return RuntimeCommandV1(operation: operation, program: "jls",
+            args: ["-j", jail_name, "jid"])
+    if operation == "logs":
+        val log_path = if root_path != "": root_path else: "/var/log/messages"
+        if not _arg_safe_v1(log_path):
+            return runtime_command_empty()
+        return RuntimeCommandV1(operation: operation, program: "jexec",
+            args: [jail_name, "/bin/cat", log_path])
+    if operation == "stop" or operation == "destroy":
+        return RuntimeCommandV1(operation: operation, program: "jail",
+            args: ["-r", jail_name])
+    runtime_command_empty()
+
+# OCI bundle invocation for `ocijail` (`ocijail create <id> <bundle>`, `start`, `state`, `kill`, `delete`).
+pub fn freebsd_ocijail_bundle_command_v1(operation: text, container_id: text,
+        bundle_dir: text, oci_runtime: text = "") -> RuntimeCommandV1:
+    if not _token_v1(container_id):
+        return runtime_command_empty()
+    val runtime = if oci_runtime == "": FREEBSD_OCI_RUNTIME_DEFAULT_V1 else: oci_runtime
+    if operation == "create":
+        if not _arg_safe_v1(bundle_dir):
+            return runtime_command_empty()
+        return RuntimeCommandV1(operation: operation, program: runtime,
+            args: ["create", container_id, bundle_dir])
+    if operation == "start":
+        return RuntimeCommandV1(operation: operation, program: runtime,
+            args: ["start", container_id])
+    if operation == "inspect" or operation == "state":
+        return RuntimeCommandV1(operation: operation, program: runtime,
+            args: ["state", container_id])
+    if operation == "wait":
+        return RuntimeCommandV1(operation: operation, program: "jls",
+            args: ["-j", container_id, "jid"])
+    if operation == "stop" or operation == "kill":
+        return RuntimeCommandV1(operation: operation, program: runtime,
+            args: ["kill", container_id, "TERM"])
+    if operation == "destroy" or operation == "delete":
+        return RuntimeCommandV1(operation: operation, program: runtime,
+            args: ["delete", container_id])
+    runtime_command_empty()
+
+# FreeBSD `rctl(8)` command builder (`rctl -a`, `rctl -u`, `rctl -r`, `rctl -l`).
+pub fn freebsd_rctl_command_v1(operation: text, jail_name: text,
+        rule: text = "") -> RuntimeCommandV1:
+    if not _token_v1(jail_name):
+        return runtime_command_empty()
+    val subject = "jail:" + jail_name
+    if operation == "add":
+        if not _arg_safe_v1(rule):
+            return runtime_command_empty()
+        val full = if rule.starts_with("jail:"): rule else: subject + ":" + rule
+        return RuntimeCommandV1(operation: "rctl-add", program: "rctl", args: ["-a", full])
+    if operation == "usage" or operation == "stats":
+        return RuntimeCommandV1(operation: "rctl-usage", program: "rctl", args: ["-u", subject])
+    if operation == "remove":
+        val target = if rule != "": (if rule.starts_with("jail:"): rule else: subject + ":" + rule) else: subject
+        return RuntimeCommandV1(operation: "rctl-remove", program: "rctl", args: ["-r", target])
+    if operation == "list":
+        return RuntimeCommandV1(operation: "rctl-list", program: "rctl", args: ["-l", subject])
+    runtime_command_empty()
+
 # Exact argv for one native operation. The jail name is the provider-owned
 # identity bound at create time; a user-chosen container name is never the
 # native identity. No shell is involved: argv is passed directly.
 pub fn freebsd_jail_command_v1(operation: text, jail_name: text,
         image_ref: text, oci_runtime: text) -> RuntimeCommandV1:
     val runtime = if oci_runtime == "": FREEBSD_OCI_RUNTIME_DEFAULT_V1 else: oci_runtime
+    if runtime == FREEBSD_JAIL_MODE_NATIVE_JAIL_V1:
+        return freebsd_native_jail_command_v1(operation, jail_name, image_ref, [])
     if operation == "create":
         return RuntimeCommandV1(operation: operation, program: runtime,
             args: ["create", "--name", jail_name, image_ref])
     if operation == "start":
         return RuntimeCommandV1(operation: operation, program: runtime,
             args: ["start", jail_name])
+    if operation == "inspect":
+        return RuntimeCommandV1(operation: operation, program: "jls",
+            args: ["-j", jail_name, "--libxo", "json"])
     if operation == "wait":
         return RuntimeCommandV1(operation: operation, program: "jls",
             args: ["-j", jail_name, "jid"])
+    if operation == "logs":
+        val log_path = if image_ref != "": image_ref else: "/var/log/messages"
+        return RuntimeCommandV1(operation: operation, program: "jexec",
+            args: [jail_name, "/bin/cat", log_path])
     if operation == "stop":
         return RuntimeCommandV1(operation: operation, program: runtime,
             args: ["kill", jail_name, "TERM"])
@@ -138,6 +363,9 @@ pub class FreebsdJailRuntimeProviderV1:
     scripted: bool
     scripted_launch_capable: bool
     scripted_reason: text
+    runtime_mode: text
+    fixture_executor: bool
+    fixture_replies: [FreebsdCommandFixtureEntryV1]
 
 impl FreebsdJailRuntimeProviderV1:
     pub static fn new(platform: text, oci_runtime: text, state_dir: text,
@@ -145,12 +373,15 @@ impl FreebsdJailRuntimeProviderV1:
             live_enabled: bool = true,
             timeout_ms: i64 = FREEBSD_DEFAULT_TIMEOUT_MS) -> FreebsdJailRuntimeProviderV1:
         val effective = if timeout_ms > 0: timeout_ms else: FREEBSD_DEFAULT_TIMEOUT_MS
+        val runtime = if oci_runtime == "": FREEBSD_OCI_RUNTIME_DEFAULT_V1 else: oci_runtime
+        val mode = if runtime == FREEBSD_JAIL_MODE_NATIVE_JAIL_V1: FREEBSD_JAIL_MODE_NATIVE_JAIL_V1 else: FREEBSD_JAIL_MODE_OCIJAIL_V1
         FreebsdJailRuntimeProviderV1(platform: platform,
-            oci_runtime: if oci_runtime == "": FREEBSD_OCI_RUNTIME_DEFAULT_V1 else: oci_runtime,
+            oci_runtime: runtime,
             state_dir: state_dir, node_boot_id: node_boot_id,
             provider_generation: provider_generation, timeout_ms: effective,
             live_enabled: live_enabled, scripted: false,
-            scripted_launch_capable: false, scripted_reason: "")
+            scripted_launch_capable: false, scripted_reason: "",
+            runtime_mode: mode, fixture_executor: false, fixture_replies: [])
 
     # Deterministic probe seam for contract tests: the script declares the
     # observed host verdict; nothing here infers capability from a name.
@@ -164,7 +395,23 @@ impl FreebsdJailRuntimeProviderV1:
         provider.scripted_reason = reason
         provider
 
+    # Deterministic command-execution fixture seam for unit tests on non-FreeBSD hosts.
+    pub static fn with_scripted_executor(oci_runtime: text, state_dir: text,
+            node_boot_id: text, provider_generation: i64,
+            replies: [FreebsdCommandFixtureEntryV1]) -> FreebsdJailRuntimeProviderV1:
+        var provider = FreebsdJailRuntimeProviderV1.new("freebsd",
+            oci_runtime, state_dir, node_boot_id, provider_generation, true)
+        provider.fixture_executor = true
+        provider.fixture_replies = replies
+        provider
+
     pub fn probe(self) -> RuntimeProbeV1:
+        if self.fixture_executor:
+            return RuntimeProbeV1(provider: FREEBSD_JAIL_ENGINE_V1,
+                engine: self.oci_runtime, engine_present: true,
+                healthy: true, launch_capable: true,
+                privilege: RUNTIME_PRIVILEGE_ROOT,
+                reason: "freebsd-jail-fixture-executor")
         if self.scripted:
             if self.scripted_launch_capable:
                 return RuntimeProbeV1(provider: FREEBSD_JAIL_ENGINE_V1,
@@ -179,24 +426,24 @@ impl FreebsdJailRuntimeProviderV1:
         if self.state_dir == "" or self.state_dir.contains("..") or
                 self.state_dir.contains("\n") or self.state_dir.contains("\r"):
             return _unavailable_v1("freebsd-jail-state-directory-invalid")
-        # Preflight observes the native tools only. Engine presence and a
-        # healthy version probe are not launch authority; the lifecycle
-        # operations re-check capability before any mutation.
-        val version = process_run_timeout(self.oci_runtime, ["--version"],
-            self.timeout_ms)
-        if version.2 != 0 or version.1.trim() == "":
-            return _unavailable_v1("freebsd-jail-runtime-missing")
         val jls = process_run_timeout("jls", ["-v"], self.timeout_ms)
         if jls.2 != 0:
             return _unavailable_v1("freebsd-jail-jls-unavailable")
+        if self.runtime_mode == FREEBSD_JAIL_MODE_NATIVE_JAIL_V1:
+            val jail_check = process_run_timeout("which", ["jail"], self.timeout_ms)
+            if jail_check.2 != 0:
+                return _unavailable_v1("freebsd-jail-binary-missing")
+            return RuntimeProbeV1(provider: FREEBSD_JAIL_ENGINE_V1, engine: self.oci_runtime,
+                engine_present: true, healthy: true, launch_capable: true,
+                privilege: RUNTIME_PRIVILEGE_ROOT, reason: "freebsd-native-jail-tools-present")
+        val version = process_run_timeout(self.oci_runtime, ["--version"], self.timeout_ms)
+        if version.2 != 0 or (version.0.trim() == "" and version.1.trim() == ""):
+            return _unavailable_v1("freebsd-jail-runtime-missing")
         RuntimeProbeV1(provider: FREEBSD_JAIL_ENGINE_V1, engine: self.oci_runtime,
             engine_present: true, healthy: true, launch_capable: true,
             privilege: RUNTIME_PRIVILEGE_ROOT, reason: "freebsd-jail-tools-present")
 
-    # Lifecycle requests fail closed unless the live probe is launch-capable
-    # on a FreeBSD host. This leaf performs no native mutation: the argv is
-    # returned for the live owner's executor, and a non-admitted request is
-    # blocked with its exact reason.
+    # Admission-only request check (preserves contract-level seam without mutation).
     pub fn lifecycle_request_v1(self, state: RuntimeStateV1,
             operation: text, jail_name: text, image_ref: text) -> RuntimeOperationV1:
         if operation != "create" and operation != "start" and
@@ -224,7 +471,181 @@ impl FreebsdJailRuntimeProviderV1:
             command: command, state: state, exit_code: -1, stdout: "", stderr: "",
             reason: "freebsd-jail-command-admitted")
 
+    # Runs one command through the live FreeBSD process runner or the injected test fixture.
+    pub fn execute_command_v1(self, command: RuntimeCommandV1) -> FreebsdCommandReplyV1:
+        if self.fixture_executor:
+            for entry in self.fixture_replies:
+                if entry.operation == command.operation:
+                    return FreebsdCommandReplyV1(exit_code: entry.exit_code,
+                        stdout: entry.stdout, stderr: entry.stderr)
+            return FreebsdCommandReplyV1(exit_code: 127, stdout: "",
+                stderr: "freebsd-jail-fixture-reply-missing:" + command.operation)
+        val res = process_run_timeout(command.program, command.args, self.timeout_ms)
+        FreebsdCommandReplyV1(exit_code: res.2 as i64, stdout: res.0, stderr: res.1)
+
+    fn _build_live_command_v1(self, operation: text, jail_name: text,
+            image_ref: text, argv: [text]) -> RuntimeCommandV1:
+        if self.runtime_mode == FREEBSD_JAIL_MODE_NATIVE_JAIL_V1:
+            return freebsd_native_jail_command_v1(operation, jail_name, image_ref, argv)
+        if operation == "create" and image_ref.starts_with("/"):
+            return freebsd_ocijail_bundle_command_v1(operation, jail_name, image_ref, self.oci_runtime)
+        freebsd_jail_command_v1(operation, jail_name, image_ref, self.oci_runtime)
+
+    # Real live lifecycle execution over native `jail(8)` or `ocijail`, returning real
+    # exit codes, stdout, stderr, and transitioned RuntimeStateV1.
+    pub fn execute_lifecycle_v1(self, state: RuntimeStateV1, operation: text,
+            jail_name: text, image_ref: text, argv: [text] = [],
+            force: bool = false) -> RuntimeOperationV1:
+        if operation != "create" and operation != "start" and operation != "inspect" and
+                operation != "wait" and operation != "logs" and
+                operation != "stop" and operation != "destroy":
+            return _operation_v1(state, operation, RUNTIME_STATUS_REJECTED,
+                "freebsd-jail-unsupported-operation")
+        val req_reason = if operation == "create":
+            freebsd_jail_request_reason_v1(state.identity, jail_name, image_ref, "freebsd", "freebsd")
+        else:
+            _post_create_identity_reason_v1(state.identity, jail_name)
+        if req_reason != "":
+            return _operation_v1(state, operation, RUNTIME_STATUS_REJECTED, req_reason)
+        if self.scripted and not self.fixture_executor:
+            return _operation_v1(state, operation, RUNTIME_STATUS_BLOCKED,
+                "freebsd-jail-scripted-live-execution-unavailable")
+        val probe = self.probe()
+        if not probe.launch_capable:
+            return _operation_v1(state, operation, RUNTIME_STATUS_BLOCKED,
+                if probe.reason != "": probe.reason else: "freebsd-jail-launch-unavailable")
+        val command = self._build_live_command_v1(operation, jail_name, image_ref, argv)
+        if command.program == "":
+            return _operation_v1(state, operation, RUNTIME_STATUS_REJECTED,
+                "freebsd-jail-command-unsupported")
+        val reply = self.execute_command_v1(command)
+        if operation == "inspect":
+            if reply.exit_code != 0:
+                return RuntimeOperationV1(status: RUNTIME_STATUS_BLOCKED, operation: operation,
+                    command: command, state: state, exit_code: reply.exit_code,
+                    stdout: reply.stdout, stderr: reply.stderr, reason: "freebsd-jail-inspect-failed")
+            var next_state = state
+            match freebsd_jls_parse_libxo_json_v1(reply.stdout, jail_name):
+                case Ok(info):
+                    next_state.identity.native_id = info.jid.to_text()
+                    next_state.phase = if info.running: RUNTIME_PHASE_RUNNING else: RUNTIME_PHASE_STOPPED
+                    next_state.workload_exit = if info.running: RuntimeExitStatusV1.NotExited("running") else: state.workload_exit
+                case Err(_):
+                    pass
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: operation,
+                command: command, state: next_state, exit_code: reply.exit_code,
+                stdout: reply.stdout, stderr: reply.stderr, reason: "inspected")
+        if operation == "logs":
+            val status = if reply.exit_code == 0: RUNTIME_STATUS_OK else: RUNTIME_STATUS_BLOCKED
+            val note = if reply.exit_code == 0: "logs-read" else: "freebsd-jail-logs-failed"
+            return RuntimeOperationV1(status: status, operation: operation,
+                command: command, state: state, exit_code: reply.exit_code,
+                stdout: reply.stdout, stderr: reply.stderr, reason: note)
+        if operation == "wait":
+            # `jls -j <name> jid` exits 0 with a positive jid while running, or non-zero once exited.
+            if reply.exit_code == 0 and _parse_nonneg_int_v1(reply.stdout) > 0:
+                var running_state = state
+                running_state.phase = RUNTIME_PHASE_RUNNING
+                running_state.workload_exit = RuntimeExitStatusV1.NotExited("running")
+                return RuntimeOperationV1(status: RUNTIME_STATUS_BLOCKED, operation: operation,
+                    command: command, state: running_state, exit_code: reply.exit_code,
+                    stdout: reply.stdout, stderr: reply.stderr, reason: "freebsd-jail-still-running")
+            val trans = runtime_transition(state, "wait", jail_name, 0, false)
+            var next = trans.state
+            next.workload_exit = RuntimeExitStatusV1.Exited(0)
+            return RuntimeOperationV1(status: trans.status, operation: operation,
+                command: command, state: next, exit_code: 0,
+                stdout: reply.stdout, stderr: reply.stderr, reason: trans.reason)
+        if reply.exit_code != 0:
+            return RuntimeOperationV1(status: RUNTIME_STATUS_BLOCKED, operation: operation,
+                command: command, state: state, exit_code: reply.exit_code,
+                stdout: reply.stdout, stderr: reply.stderr,
+                reason: "freebsd-jail-" + operation + "-failed")
+        val native_id = if operation == "create":
+            (if reply.stdout.trim() != "": reply.stdout.trim() else: jail_name)
+        else:
+            state.identity.native_id
+        val trans = runtime_transition(state, operation, native_id, reply.exit_code, force)
+        RuntimeOperationV1(status: trans.status, operation: operation,
+            command: command, state: trans.state, exit_code: reply.exit_code,
+            stdout: reply.stdout, stderr: reply.stderr, reason: trans.reason)
+
+    pub fn create(self, state: RuntimeStateV1, jail_name: text,
+            root_or_bundle: text) -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "create", jail_name, root_or_bundle, [], false)
+
+    pub fn start(self, state: RuntimeStateV1, jail_name: text,
+            argv: [text] = []) -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "start", jail_name, "", argv, false)
+
+    pub fn inspect(self, state: RuntimeStateV1, jail_name: text) -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "inspect", jail_name, "", [], false)
+
+    pub fn wait(self, state: RuntimeStateV1, jail_name: text) -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "wait", jail_name, "", [], false)
+
+    pub fn logs(self, state: RuntimeStateV1, jail_name: text,
+            log_path: text = "") -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "logs", jail_name, log_path, [], false)
+
+    pub fn stop(self, state: RuntimeStateV1, jail_name: text) -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "stop", jail_name, "", [], false)
+
+    pub fn destroy(self, state: RuntimeStateV1, jail_name: text,
+            force: bool = false) -> RuntimeOperationV1:
+        self.execute_lifecycle_v1(state, "destroy", jail_name, "", [], force)
+
+    pub fn stats_rctl(self, jail_name: text) -> Result<FreebsdJailRctlStatsV1, text>:
+        if not _token_v1(jail_name):
+            return Err("freebsd-jail-name-invalid")
+        if self.scripted and not self.fixture_executor:
+            return Err("freebsd-jail-scripted-live-execution-unavailable")
+        val probe = self.probe()
+        if not probe.launch_capable:
+            return Err(if probe.reason != "": probe.reason else: "freebsd-jail-launch-unavailable")
+        val cmd = freebsd_rctl_command_v1("usage", jail_name, "")
+        val reply = self.execute_command_v1(cmd)
+        if reply.exit_code != 0:
+            return Err("freebsd-jail-rctl-usage-failed")
+        Ok(freebsd_rctl_parse_usage_v1(jail_name, reply.stdout))
+
+    pub fn apply_rctl_rule(self, jail_name: text, rule: text) -> Result<bool, text>:
+        if not _token_v1(jail_name):
+            return Err("freebsd-jail-name-invalid")
+        val cmd = freebsd_rctl_command_v1("add", jail_name, rule)
+        if cmd.program == "":
+            return Err("freebsd-jail-rctl-rule-invalid")
+        if self.scripted and not self.fixture_executor:
+            return Err("freebsd-jail-scripted-live-execution-unavailable")
+        val probe = self.probe()
+        if not probe.launch_capable:
+            return Err(if probe.reason != "": probe.reason else: "freebsd-jail-launch-unavailable")
+        val reply = self.execute_command_v1(cmd)
+        if reply.exit_code != 0:
+            return Err("freebsd-jail-rctl-add-failed")
+        Ok(true)
+
+    pub fn remove_rctl_rules(self, jail_name: text) -> Result<bool, text>:
+        if not _token_v1(jail_name):
+            return Err("freebsd-jail-name-invalid")
+        val cmd = freebsd_rctl_command_v1("remove", jail_name, "")
+        if self.scripted and not self.fixture_executor:
+            return Err("freebsd-jail-scripted-live-execution-unavailable")
+        val probe = self.probe()
+        if not probe.launch_capable:
+            return Err(if probe.reason != "": probe.reason else: "freebsd-jail-launch-unavailable")
+        val reply = self.execute_command_v1(cmd)
+        if reply.exit_code != 0:
+            return Err("freebsd-jail-rctl-remove-failed")
+        Ok(true)
+
 export FreebsdJailRuntimeProviderV1, FREEBSD_JAIL_ENGINE_V1
+export FREEBSD_OCI_RUNTIME_DEFAULT_V1, FREEBSD_JAIL_MODE_OCIJAIL_V1, FREEBSD_JAIL_MODE_NATIVE_JAIL_V1
+export FREEBSD_DEFAULT_TIMEOUT_MS, FREEBSD_JAIL_NAME_MAX_CHARS
+export FreebsdCommandReplyV1, FreebsdCommandFixtureEntryV1
+export FreebsdJailInspectV1, FreebsdJailRctlStatsV1
 export freebsd_jail_provider_contract_v1, freebsd_jail_request_reason_v1
-export freebsd_jail_command_v1, freebsd_jail_capability_from_probe_v1
-export FREEBSD_OCI_RUNTIME_DEFAULT_V1
+export freebsd_jail_command_v1, freebsd_native_jail_command_v1
+export freebsd_ocijail_bundle_command_v1, freebsd_rctl_command_v1
+export freebsd_jls_parse_libxo_json_v1, freebsd_rctl_parse_usage_v1
+export freebsd_jail_capability_from_probe_v1

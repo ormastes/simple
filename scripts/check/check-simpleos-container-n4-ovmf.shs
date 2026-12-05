@@ -1,0 +1,287 @@
+#!/bin/sh
+# check-simpleos-container-n4-ovmf.shs
+#
+# Real-firmware OVMF boot harness for SimpleOS Lane N4 (pure-Simple container
+# + kernel quota/confinement enforcement).
+#
+# Boot is OVMF pflash -> GRUB-EFI (a real EFI application) -> multiboot1 kernel.
+# NEVER QEMU `-kernel`, NEVER isa-debug-exit: the same artifact must be
+# board-runnable (.claude/rules/board-runnable.md). The assembled QEMU argv is
+# self-checked for both before any VM starts.
+#
+# RUNGS (serial log):
+#   L1  "[grub-uefi] multiboot loading"        OVMF -> GRUB-EFI ran
+#   L2  "SimpleOS x86_64"                      multiboot handoff -> kernel entry
+#   L3  "[container-n4] memory-quota:deny"     memory limit enforced (-ENOMEM)
+#   L4  "[container-n4] process-limit:deny"    process limit enforced (-EAGAIN)
+#   L5  "[container-n4] fs-escape:deny"        filesystem escape denied (-EACCES)
+#   L6  "[container-n4] net-isolation:deny"    network isolation denied (allow_network=false)
+#   L7  "[container-n4] lifecycle:ok"          start -> poll -> cancel/collect clean teardown
+#
+# Usage:
+#   sh scripts/check/check-simpleos-container-n4-ovmf.shs --selftest
+#   sh scripts/check/check-simpleos-container-n4-ovmf.shs --dry-run
+#   sh scripts/check/check-simpleos-container-n4-ovmf.shs
+#
+# Verdict (last line of stdout):
+#   PASS  — ...   exit 0
+#   FAIL  — ...   exit 1
+#   ERROR — ...   exit 2
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+
+DEFAULT_QEMU_BIN="/home/yoon/.cache/simple/storage/toolchains/qemu/bin/qemu-system-x86_64"
+if [ -n "${QEMU_BIN:-}" ]; then
+    QEMU="$QEMU_BIN"
+elif [ -x "$DEFAULT_QEMU_BIN" ]; then
+    QEMU="$DEFAULT_QEMU_BIN"
+else
+    QEMU="qemu-system-x86_64"
+fi
+
+KERNEL="${KERNEL:-build/os/container_n4/simpleos_container_n4_uefi128.elf}"
+WORK="${WORK:-build/os/container_n4/lane}"
+IMG="${IMG:-$WORK/fat32-container-n4.img}"
+SERIAL="${SERIAL:-$WORK/container_n4_ovmf.serial.log}"
+ESP="$WORK/esp"
+EFIAPP="$ESP/EFI/BOOT/BOOTX64.EFI"
+CACHED_OVMF_DIR="${HOME}/.cache/simple/storage/toolchains/qemu/root/usr/share/OVMF"
+if [ -n "${OVMF_CODE:-}" ]; then
+    :
+elif [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+    OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+elif [ -f "$CACHED_OVMF_DIR/OVMF_CODE_4M.fd" ]; then
+    OVMF_CODE="$CACHED_OVMF_DIR/OVMF_CODE_4M.fd"
+else
+    OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+fi
+if [ -n "${OVMF_VARS_SRC:-}" ]; then
+    :
+elif [ -f /usr/share/OVMF/OVMF_VARS_4M.fd ]; then
+    OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd
+elif [ -f "$CACHED_OVMF_DIR/OVMF_VARS_4M.fd" ]; then
+    OVMF_VARS_SRC="$CACHED_OVMF_DIR/OVMF_VARS_4M.fd"
+else
+    OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd
+fi
+OVMF_VARS="$WORK/OVMF_VARS_4M.fd"
+QEMU_MEM="${QEMU_MEM:-2G}"
+QEMU_SMP="${QEMU_SMP:-4}"
+BOOT_WAIT="${BOOT_WAIT:-180}"
+
+fail()    { echo "FAIL — $1"; exit 1; }
+nothing() { echo "ERROR — nothing was checked: $1"; exit 2; }
+
+# ---------------------------------------------------------------------------
+# argv self-check: enforce real OVMF pflash boot, no -kernel, no isa-debug-exit.
+# ---------------------------------------------------------------------------
+assert_real_firmware_argv() {
+    case " $1 " in
+        *" -kernel "*) echo "argv uses QEMU -kernel pass semantics"; return 1 ;;
+    esac
+    case "$1" in
+        *isa-debug-exit*) echo "argv uses isa-debug-exit"; return 1 ;;
+    esac
+    case "$1" in
+        *"if=pflash"*) ;;
+        *) echo "argv has no pflash firmware"; return 1 ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# scan_rungs LOG -> prints rung table, returns 0 only when all 7 rungs pass.
+# ---------------------------------------------------------------------------
+scan_rungs() {
+    sr_log=$1
+    sr_missing=''
+    sr_checked=0
+    sr_check() {
+        sr_checked=$((sr_checked + 1))
+        if grep -qF "$2" "$sr_log" 2>/dev/null; then
+            echo "  [OK]   $1  $2"
+        else
+            echo "  [MISS] $1  $2"
+            sr_missing="$sr_missing $1"
+        fi
+    }
+    sr_check L1 '[grub-uefi] multiboot loading'
+    sr_check L2 'SimpleOS x86_64'
+    sr_check L3 '[container-n4] memory-quota:deny'
+    sr_check L4 '[container-n4] process-limit:deny'
+    sr_check L5 '[container-n4] fs-escape:deny'
+    sr_check L6 '[container-n4] net-isolation:deny'
+    sr_check L7 '[container-n4] lifecycle:ok'
+    RUNGS_CHECKED=$sr_checked
+    RUNGS_MISSING=$sr_missing
+    [ -z "$sr_missing" ]
+}
+
+assemble_qemu_argv() {
+    printf '%s' "$QEMU -no-user-config -monitor none -nographic -no-reboot \
+-machine q35 -cpu qemu64 -m $QEMU_MEM -smp $QEMU_SMP \
+-drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE \
+-drive if=pflash,format=raw,file=$OVMF_VARS \
+-drive file=fat:rw:$ESP,format=raw,id=esp,if=none \
+-device virtio-blk-pci,drive=esp,bootindex=0 \
+-serial file:$SERIAL \
+-drive file=$IMG,if=none,id=nvm,format=raw -device nvme,serial=deadbeef,drive=nvm"
+}
+
+# ---------------------------------------------------------------------------
+# --selftest — verifies rung scanner + real-firmware argv guard.
+# ---------------------------------------------------------------------------
+selftest() {
+    st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/container-n4-ovmf-selftest.XXXXXX")
+    st_fail=0
+
+    # (1) must-PASS fixture: every rung present.
+    {
+        echo '[grub-uefi] multiboot loading /boot/kernel.elf ...'
+        echo '=== SimpleOS x86_64 container-n4 (OVMF) ==='
+        echo '[container-n4] memory-quota:deny errno=-12'
+        echo '[container-n4] process-limit:deny errno=-11'
+        echo '[container-n4] fs-escape:deny errno=-13'
+        echo '[container-n4] net-isolation:deny errno=-13'
+        echo '[container-n4] lifecycle:ok'
+    } > "$st_tmp/good.log"
+    if scan_rungs "$st_tmp/good.log" >/dev/null 2>&1; then :; else
+        echo "selftest: must-PASS fixture did not pass"; st_fail=1
+    fi
+
+    # (2) must-FAIL: missing memory-quota denial rung.
+    grep -v 'memory-quota:deny' "$st_tmp/good.log" > "$st_tmp/nomem.log"
+    if scan_rungs "$st_tmp/nomem.log" >/dev/null 2>&1; then
+        echo "selftest: missing memory-quota fixture wrongly passed"; st_fail=1
+    fi
+
+    # (3) must-FAIL: missing net-isolation denial rung.
+    grep -v 'net-isolation:deny' "$st_tmp/good.log" > "$st_tmp/nonet.log"
+    if scan_rungs "$st_tmp/nonet.log" >/dev/null 2>&1; then
+        echo "selftest: missing net-isolation fixture wrongly passed"; st_fail=1
+    fi
+
+    # (4) must-FAIL: empty log.
+    : > "$st_tmp/empty.log"
+    if scan_rungs "$st_tmp/empty.log" >/dev/null 2>&1; then
+        echo "selftest: empty fixture wrongly passed"; st_fail=1
+    fi
+
+    # (5) argv self-check: must reject -kernel and isa-debug-exit, accept pflash.
+    if assert_real_firmware_argv "$QEMU -m 2G -kernel k.elf -serial file:x" >/dev/null 2>&1; then
+        echo "selftest: -kernel argv wrongly accepted"; st_fail=1
+    fi
+    if assert_real_firmware_argv "$QEMU -drive if=pflash,file=o.fd -device isa-debug-exit,iobase=0xf4" >/dev/null 2>&1; then
+        echo "selftest: isa-debug-exit argv wrongly accepted"; st_fail=1
+    fi
+    st_real_argv=$(assemble_qemu_argv)
+    if assert_real_firmware_argv "$st_real_argv" >/dev/null 2>&1; then :; else
+        echo "selftest: assembled real pflash argv wrongly rejected"; st_fail=1
+    fi
+
+    rm -rf "$st_tmp"
+    [ "$st_fail" -eq 0 ] || { echo "ERROR — nothing was checked: selftest failed"; exit 2; }
+}
+
+MODE="run"
+case "${1:-}" in
+    --selftest) MODE="selftest" ;;
+    --dry-run)  MODE="dry-run" ;;
+    "")         MODE="run" ;;
+    *)          echo "Usage: $0 [--selftest|--dry-run]"; exit 2 ;;
+esac
+
+if [ "$MODE" = "selftest" ]; then
+    selftest
+    echo "selftest OK"
+    exit 0
+fi
+
+selftest >/dev/null || exit 2
+
+QEMU_ARGV=$(assemble_qemu_argv)
+if ! ARGV_ERR=$(assert_real_firmware_argv "$QEMU_ARGV"); then
+    nothing "assembled QEMU argv violates the real-firmware rule: $ARGV_ERR"
+fi
+
+if [ "$MODE" = "dry-run" ]; then
+    echo "[container-n4] dry-run mode (OVMF real-firmware harness)"
+    echo "[container-n4] qemu=$QEMU"
+    echo "[container-n4] ovmf_code=$OVMF_CODE"
+    echo "[container-n4] ovmf_vars=$OVMF_VARS_SRC"
+    echo "[container-n4] kernel=$KERNEL"
+    echo "[container-n4] argv=$QEMU_ARGV"
+    if [ -x "$QEMU" ] || command -v "$QEMU" >/dev/null 2>&1; then
+        echo "[container-n4] qemu-present=yes"
+    else
+        echo "[container-n4] qemu-present=no"
+    fi
+    echo "DRY-RUN OK — selftest green, real-firmware pflash argv validated"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Live OVMF boot prerequisites.
+# ---------------------------------------------------------------------------
+if [ ! -x "$QEMU" ] && ! command -v "$QEMU" >/dev/null 2>&1; then
+    nothing "qemu-system-x86_64 missing ($QEMU)"
+fi
+command -v grub-mkstandalone >/dev/null 2>&1 || nothing "grub-mkstandalone missing"
+[ -f "$OVMF_CODE" ]     || nothing "OVMF_CODE missing at $OVMF_CODE"
+[ -f "$OVMF_VARS_SRC" ] || nothing "OVMF_VARS missing at $OVMF_VARS_SRC"
+[ -f "$KERNEL" ]        || nothing "container-n4 kernel ELF missing at $KERNEL (stage KERNEL=... first)"
+
+mkdir -p "$WORK"
+if [ ! -f "$IMG" ]; then
+    truncate -s 16M "$IMG"
+fi
+
+rm -rf "$ESP"
+mkdir -p "$ESP/EFI/BOOT"
+cp "$OVMF_VARS_SRC" "$OVMF_VARS"
+cat > "$WORK/grub.cfg" <<'CFG'
+set timeout=0
+set default=0
+insmod multiboot
+insmod normal
+menuentry "SimpleOS container-n4 (UEFI/multiboot)" {
+    echo "[grub-uefi] multiboot loading /boot/kernel.elf ..."
+    multiboot /boot/kernel.elf
+    boot
+}
+CFG
+grub-mkstandalone --format=x86_64-efi --output="$EFIAPP" \
+    --modules="multiboot normal echo part_gpt fat" \
+    "boot/grub/grub.cfg=$WORK/grub.cfg" "boot/kernel.elf=$KERNEL"
+[ -f "$EFIAPP" ] || fail "grub-mkstandalone produced no $EFIAPP"
+
+rm -f "$SERIAL"
+# shellcheck disable=SC2086
+$QEMU_ARGV >/dev/null 2>&1 &
+QEMU_PID=$!
+trap 'kill "$QEMU_PID" 2>/dev/null || true' EXIT
+
+i=0
+while [ "$i" -lt "$BOOT_WAIT" ]; do
+    if [ -f "$SERIAL" ] && { grep -qF '[container-n4] lifecycle:ok' "$SERIAL" 2>/dev/null \
+        || grep -qF '[container-n4] FAIL' "$SERIAL" 2>/dev/null \
+        || grep -qF 'TEST FAILED' "$SERIAL" 2>/dev/null; }; then
+        break
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+sleep 2
+kill "$QEMU_PID" 2>/dev/null || true
+[ -f "$SERIAL" ] || nothing "no serial log produced"
+
+echo "[container-n4] serial log: $SERIAL"
+RUNGS_CHECKED=0
+RUNGS_MISSING=''
+if ! scan_rungs "$SERIAL"; then
+    fail "$RUNGS_CHECKED rung(s) checked, missing:$RUNGS_MISSING (transcript: $SERIAL)"
+fi
+echo "PASS — $RUNGS_CHECKED rung(s) green under OVMF real firmware (transcript: $SERIAL)"

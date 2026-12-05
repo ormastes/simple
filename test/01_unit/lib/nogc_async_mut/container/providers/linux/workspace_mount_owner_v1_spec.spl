@@ -1,6 +1,8 @@
 # AUTHORED_NOT_RUN: pure request correspondence only, not capability fixtures.
 use std.spec.*
-use std.nogc_async_mut.container.providers.linux.workspace_mount_owner_v1.linux_workspace_source_request_match_v1
+use std.io.{file_read_text}
+use std.nogc_async_mut.container.providers.linux.workspace_mount_owner_v1.{linux_workspace_source_request_match_v1,
+    linux_workspace_source_authorized_cleanup_check_v1}
 use std.nogc_async_mut.container.providers.linux.workspace_installed_profile_v1.*
 use std.nogc_async_mut.container.providers.linux.request_v1.LinuxOciRequestV1
 use std.common.contracts.container.execution_v2.ContainerMountProjectionV2
@@ -55,3 +57,58 @@ describe "supporting workspace source request correspondence":
         request = source_request_fixture_v1()
         request.containment_profile_digest = "d".repeat(64)
         expect(linux_workspace_source_request_match_v1(source_profile_fixture_v1(), request, 1000).unwrap_err()).to_equal("workspace-source-containment-binding-mismatch")
+
+describe "authorized slot reclamation after retained or failed staging":
+    it "admits terminal native-retired-retained and unbound retained-failed slots matching the original request":
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "native-retired-retained", true, true, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "native-retired-retained").unwrap()).to_equal("agent")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "retained-failed", false, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "retained-failed").unwrap()).to_equal("agent")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            false, "", false, false, "",
+            true, "native-retired-retained", true, true, "req-build",
+            "req-build", "native-retired-retained").unwrap()).to_equal("remote-build")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            false, "", false, false, "",
+            true, "retained-failed", false, false, "req-build",
+            "req-build", "retained-failed").unwrap()).to_equal("remote-build")
+
+    it "refuses non-terminal staging phases, live bindings, missing retirement metadata, and mismatched requests":
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            false, "", false, false, "",
+            false, "", false, false, "",
+            "req", "retained-failed").unwrap_err()).to_equal("workspace-source-authorized-cleanup-no-effect")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "staged", false, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "staged").unwrap_err()).to_equal("workspace-source-authorized-cleanup-phase-unsupported")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "staged", false, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "native-retired-retained").unwrap_err()).to_equal("workspace-source-authorized-cleanup-stage-phase-mismatch")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "native-retired-retained", true, true, "req-agent",
+            false, "", false, false, "",
+            "other-req", "native-retired-retained").unwrap_err()).to_equal("workspace-source-authorized-cleanup-request-mismatch")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "native-retired-retained", true, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "native-retired-retained").unwrap_err()).to_equal("workspace-source-authorized-cleanup-retirement-metadata-missing")
+        expect(linux_workspace_source_authorized_cleanup_check_v1(
+            true, "retained-failed", true, false, "req-agent",
+            false, "", false, false, "",
+            "req-agent", "retained-failed").unwrap_err()).to_equal("workspace-source-authorized-cleanup-runtime-binding-active")
+
+    it "reclaims descriptors, exclusion, and active slot count only through close_authorized_retained_v1 while close_v1 still refuses":
+        val source = file_read_text("src/lib/nogc_async_mut/container/providers/linux/workspace_mount_owner_v1.spl")
+        val auth = source.split("    pub fn close_authorized_retained_v1(")[1].split("\n# Pure decision")[0]
+        val check_pos = auth.index_of("linux_workspace_source_authorized_cleanup_check_v1(")
+        val closing_pos = auth.index_of("workspace_source_states_v1[self.slot].phase = \"closing\"")
+        val run_pos = auth.index_of("workspace_source_states_v1[self.slot].run_directory")
+        val dec_pos = auth.index_of("workspace_source_active_v1 = workspace_source_active_v1 - 1")
+        expect(check_pos > 0 and closing_pos > check_pos and run_pos > closing_pos and dec_pos > run_pos).to_equal(true)
+

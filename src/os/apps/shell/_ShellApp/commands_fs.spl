@@ -1,6 +1,6 @@
 # ShellApp filesystem/process commands: cd/ls/pwd/cat/mkdir/rm/cp/mv/grep/find/ps/kill/run/mount + command parsing
 use os.apps.shell.shell_app.*
-use os.apps.shell.shell_app.*
+use os.apps.shell.shell_parse.{shell_find_next_chain_op}
 # Shell Application — Interactive Command Shell
 #
 # Interactive shell with built-in commands, environment variables,
@@ -85,32 +85,26 @@ use os.tools.shell.less.less_tool.{tool_less}
 impl ShellApp:
     me _execute_chain(cmd: text):
         """Execute a command chain: cmd1 && cmd2 (stop on failure) or cmd1 || cmd2 (stop on success)."""
-        # Split into segments with their operators
-        # We process left to right
         var remaining = cmd
-        var last_op = "&&"  # Start assuming && (first segment always runs)
+        var last_op = "&&"
         var first = true
-        while remaining.len() > 0:
+        while remaining.byte_len() > 0:
             var segment = remaining
             var next_op = ""
             var next_remaining = ""
-            val and_pos = _find_chain_op(remaining, " && ")
-            val or_pos = _find_chain_op(remaining, " || ")
-            if and_pos >= 0 and (or_pos < 0 or and_pos < or_pos):
-                segment = remaining.slice(0, and_pos)
-                next_op = "&&"
-                next_remaining = remaining.slice(and_pos + 4, remaining.len())
-            elif or_pos >= 0:
-                segment = remaining.slice(0, or_pos)
-                next_op = "||"
-                next_remaining = remaining.slice(or_pos + 4, remaining.len())
-            # else: segment = remaining, loop ends after
+            val (op_pos, op_str, op_len) = shell_find_next_chain_op(remaining)
+            if op_pos >= 0:
+                segment = remaining.slice(0, op_pos)
+                next_op = op_str
+                next_remaining = remaining.slice(op_pos + op_len, remaining.byte_len())
 
             val run = if first: true
                       elif last_op == "&&": self.last_exit_code == 0
                       else: self.last_exit_code != 0
             if run:
-                self.execute(segment.trim())
+                val seg_trimmed = segment.trim()
+                if seg_trimmed != "":
+                    self.execute(seg_trimmed)
             first = false
             last_op = next_op
             remaining = next_remaining
@@ -181,7 +175,19 @@ impl ShellApp:
 
     me cmd_cd(args: [text]):
         """Change directory."""
-        val target = if args.len() > 0: args[0] else: self._get_env("HOME")
+        var print_dir = false
+        var target = ""
+        if args.len() == 0:
+            target = self._get_env("HOME")
+        elif args[0] == "-":
+            target = self._get_env("OLDPWD")
+            if target == "":
+                self._write_error("cd: OLDPWD not set")
+                self.last_exit_code = 1
+                return
+            print_dir = true
+        else:
+            target = args[0]
         val resolved = self._resolve_path(target)
         # Verify directory exists via VFS if available
         if self.vfs.is_some():
@@ -196,8 +202,16 @@ impl ShellApp:
                     self._write_error("cd: not a directory: {resolved}")
                     self.last_exit_code = 1
                     return
-                shell_host_chdir(resolved)
+                if not shell_host_chdir(resolved):
+                    self._write_error("cd: cannot change directory: {resolved}")
+                    self.last_exit_code = 1
+                    return
+        val prev_cwd = self.cwd
         self.cwd = resolved
+        self._set_env("OLDPWD", prev_cwd)
+        self._set_env("PWD", resolved)
+        if print_dir:
+            self._write_line(resolved)
         self.last_exit_code = 0
 
     me cmd_ls(args: [text]):
@@ -216,8 +230,10 @@ impl ShellApp:
         for arg in args:
             if i > 0:
                 output = "{output} "
-            # Expand environment variables ($VAR)
-            output = "{output}{self._expand_vars(arg)}"
+            if self.hosted:
+                output = "{output}{arg}"
+            else:
+                output = "{output}{self._expand_vars(arg)}"
             i = i + 1
         self._write_line(output)
         self.last_exit_code = 0
@@ -228,6 +244,7 @@ impl ShellApp:
             self._write_error("cat: missing file operand")
             self.last_exit_code = 1
             return
+        self.last_exit_code = 0
         for filename in args:
             val path = self._resolve_path(filename)
             if self.vfs.is_some():
@@ -236,7 +253,7 @@ impl ShellApp:
                     self._write_error("cat: {path}: {result.unwrap_err()}")
                     self.last_exit_code = 1
                 else:
-                    self._write_line(result.unwrap())
+                    self._write_inline(result.unwrap())
             else:
                 self._write_error("cat: no filesystem mounted")
                 self.last_exit_code = 1

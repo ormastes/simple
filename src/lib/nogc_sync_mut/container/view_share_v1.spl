@@ -26,7 +26,7 @@ use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_remove_all}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use std.nogc_sync_mut.file_system.metadata.{file_mode_bits}
-use std.nogc_sync_mut.io_runtime.{env_get}
+use std.nogc_sync_mut.io_runtime.{env_get, host_os}
 
 pub unit ShareCountV1: i64
 export ShareCountV1
@@ -109,20 +109,46 @@ fn _read_only(path: text) -> bool:
     val mode = file_mode_bits(path)
     mode >= 0 and (mode & 146) == 0
 
-# Windows file id of `path` ("" when it cannot be read). `fsutil file queryfileid`
-# prints `File ID is 0x<128-bit id>`; the id is unique per volume, so two names
-# with the same id are one file.
+# File identity of `path` ("" when it cannot be read).
+# Windows: `fsutil file queryfileid` prints `File ID is 0x<128-bit id>` (unique per volume).
+# POSIX (Linux/FreeBSD/macOS): `<st_dev>:<st_ino>` via absolute `stat` binary.
+# Two names with the same id are one underlying file (hard link).
 pub fn container_file_id_v1(path: text) -> text:
-    if container_system32_v1() == "":
+    if path == "" or not file_exists(path):
         return ""
-    val ran = process_run(container_system32_v1() + "\\fsutil.exe", ["file", "queryfileid", _native(path)])
+    if host_is_windows_host():
+        if container_system32_v1() == "":
+            return ""
+        val ran = process_run(container_system32_v1() + "\\fsutil.exe", ["file", "queryfileid", _native(path)])
+        if ran.2 != 0:
+            return ""
+        val out = ran.0.trim()
+        val at = out.index_of("0x")
+        if at < 0:
+            return ""
+        return out.substring(at, out.byte_len()).trim()
+    val stat_bin = if file_exists("/usr/bin/stat"):
+        "/usr/bin/stat"
+    elif file_exists("/bin/stat"):
+        "/bin/stat"
+    else:
+        ""
+    if stat_bin == "":
+        return ""
+    val os_name = host_os()
+    val args = if os_name == "linux":
+        ["-c", "%d:%i", path]
+    elif os_name == "freebsd" or os_name == "macos" or os_name == "darwin":
+        ["-f", "%d:%i", path]
+    else:
+        return ""
+    val ran = process_run(stat_bin, args)
     if ran.2 != 0:
         return ""
     val out = ran.0.trim()
-    val at = out.index_of("0x")
-    if at < 0:
+    if not out.contains(":"):
         return ""
-    out.substring(at, out.byte_len()).trim()
+    out
 
 # Seals every lower file read-only. `file_seal_readonly` (chmod + mode read-back)
 # is the verdict; when it cannot seal (Windows chmod is a no-op) one recursive

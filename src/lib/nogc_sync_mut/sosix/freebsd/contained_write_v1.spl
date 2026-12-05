@@ -1,8 +1,140 @@
-# Contained write and read grants: freebsd variant. Typed refusal until this host's lane
-# defines its grant; a grant is never reported by default (architecture 4.4).
+# Contained write and read grants: FreeBSD variant (architecture 4.4).
+#
+# On FreeBSD:
+# - Write grant validates scope, real non-symlink empty directory, non-world-writable
+#   and non-group-writable permissions, then locks down the directory to 0700.
+# - Read grant validates a real non-symlink tree (without following symlinks) and
+#   enforces/verifies read-only permissions (0444/0555 or UF_IMMUTABLE/SF_IMMUTABLE).
+# Off-FreeBSD: returns the exact typed refusal strings so cross-host unit specs stay green.
+
+use std.platform.{host_os}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow, rt_dir_list}
+use std.nogc_sync_mut.io.file_ops.{package_chmod}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    FreebsdStatInfoV1, S_IRWXU,
+    freebsd_scope_valid_v1, freebsd_path_safe_v1,
+    freebsd_stat_mode_flags_argv_v1, freebsd_parse_stat_mode_flags_v1,
+    freebsd_mode_is_world_writable_v1, freebsd_mode_is_group_writable_v1,
+    freebsd_mode_has_any_write_v1, freebsd_flags_has_immutable_v1,
+    freebsd_chflags_argv_v1}
+use std.nogc_sync_mut.sosix.freebsd_contain_helpers_v1.{
+    freebsd_contained_write_check_stat_v1, freebsd_contained_read_check_stat_v1}
+
+const _FREEBSD_WRITE_OFF_HOST = "contained-write-unimplemented-freebsd"
+const _FREEBSD_READ_OFF_HOST = "contained-read-unimplemented-freebsd"
+const _READ_OBJECT_BOUND: i64 = 100000
+const _STAT_TIMEOUT_MS: i64 = 5000
+
+fn _join(parent: text, child: text) -> text:
+    if parent.ends_with("/"):
+        return "{parent}{child}"
+    "{parent}/{child}"
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _list_dir", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _list_dir(path: text) -> Result<[text], text>:
+    var listed: [text]? = None
+    unsafe(capabilities: [ffi]):
+        listed = rt_dir_list(path)
+    if listed.is_none():
+        return Err("grant-target-unlistable")
+    Ok(listed.unwrap())
+
+fn _stat_no_follow(path: text) -> Result<FreebsdStatInfoV1, text>:
+    val res = process_run_timeout("/usr/bin/stat", freebsd_stat_mode_flags_argv_v1(path), _STAT_TIMEOUT_MS)
+    if res.2 != 0:
+        return Err("grant-target-unreadable")
+    freebsd_parse_stat_mode_flags_v1(res.0)
 
 pub fn sosix_fs_grant_contained_write_v1(empty_dir: text, scope: text) -> text:
-    "contained-write-unimplemented-freebsd"
+    if host_os() != "freebsd":
+        return _FREEBSD_WRITE_OFF_HOST
+    if not freebsd_path_safe_v1(empty_dir):
+        return "grant-target-invalid"
+    if not freebsd_scope_valid_v1(scope):
+        return "scope-invalid"
+    if not is_dir(empty_dir) or not dir_is_real_no_follow(empty_dir):
+        return "grant-target-missing"
+    val entries = _list_dir(empty_dir)
+    if entries.is_err():
+        return entries.unwrap_err()
+    if entries.unwrap().len() != 0:
+        return "grant-target-not-empty"
+    val info = match _stat_no_follow(empty_dir):
+        case Ok(v): v
+        case Err(reason): return reason
+    val checked = freebsd_contained_write_check_stat_v1(info)
+    if checked != "":
+        return checked
+    if package_chmod(empty_dir, S_IRWXU as i32) != 0:
+        return "grant-set-failed"
+    val after = match _stat_no_follow(empty_dir):
+        case Ok(v): v
+        case Err(_): return "grant-set-failed"
+    if (after.mode & 511) != S_IRWXU:
+        return "grant-set-failed"
+    ""
+
+fn _seal_readonly_file(path: text, info: FreebsdStatInfoV1) -> text:
+    if freebsd_flags_has_immutable_v1(info.flags):
+        return ""
+    # Preserve execute bits if present (0555), otherwise 0444.
+    val target_mode: i32 = if (info.mode & 73) != 0: 365 else: 292
+    if freebsd_mode_has_any_write_v1(info.mode):
+        if package_chmod(path, target_mode) != 0:
+            return "grant-set-failed"
+    # Best-effort uchg when filesystem supports user flags; mode 0444/0555 is verified below.
+    val _flags = process_run_timeout("/bin/chflags", freebsd_chflags_argv_v1("uchg", path), _STAT_TIMEOUT_MS)
+    val verify = match _stat_no_follow(path):
+        case Ok(v): v
+        case Err(_): return "grant-target-unreadable"
+    freebsd_contained_read_check_stat_v1(verify)
 
 pub fn sosix_fs_grant_contained_read_v1(tree: text) -> text:
-    "contained-read-unimplemented-freebsd"
+    if host_os() != "freebsd":
+        return _FREEBSD_READ_OFF_HOST
+    if not freebsd_path_safe_v1(tree):
+        return "grant-target-invalid"
+    if not is_dir(tree) or not dir_is_real_no_follow(tree):
+        return "grant-target-missing"
+    var pending: [text] = [tree]
+    var visited_dirs: [text] = []
+    var visited: i64 = 0
+    while pending.len() > 0:
+        val current = pending.pop()
+        val info = match _stat_no_follow(current):
+            case Ok(v): v
+            case Err(reason): return reason
+        # Symlinks are never followed or modified.
+        if info.is_symlink:
+            continue
+        visited = visited + 1
+        if visited > _READ_OBJECT_BOUND:
+            return "grant-tree-bound-exceeded"
+        if info.is_dir:
+            if freebsd_mode_is_world_writable_v1(info.mode) or freebsd_mode_is_group_writable_v1(info.mode):
+                return "grant-target-world-writable"
+            visited_dirs.push(current)
+            val children = _list_dir(current)
+            if children.is_err():
+                return children.unwrap_err()
+            for child in children.unwrap():
+                pending.push(_join(current, child))
+        else:
+            val sealed = _seal_readonly_file(current, info)
+            if sealed != "":
+                return sealed
+    # Lock directories read-only in reverse order (children before parents) so walk never locks itself out.
+    var idx = visited_dirs.len() - 1
+    while idx >= 0:
+        val dir_path = visited_dirs[idx]
+        val dinfo = match _stat_no_follow(dir_path):
+            case Ok(v): v
+            case Err(reason): return reason
+        if not freebsd_flags_has_immutable_v1(dinfo.flags) and freebsd_mode_has_any_write_v1(dinfo.mode):
+            if package_chmod(dir_path, 365) != 0:
+                return "grant-set-failed"
+        idx = idx - 1
+    ""
+
+export sosix_fs_grant_contained_write_v1, sosix_fs_grant_contained_read_v1
