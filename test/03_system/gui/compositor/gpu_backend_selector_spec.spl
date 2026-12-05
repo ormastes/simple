@@ -1,5 +1,3 @@
-# @tag:unix
-# Reason: Runs POSIX /bin/sh -c commands for compositor GPU backend selector tests.
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-SYSTEM
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
@@ -10,43 +8,20 @@
 """
 Feature: GPU backend selector (TODO #29)
 Category: compositor / display
-Status: RED
+Status: Active
 """
 
-use std.spec.step
-
 use std.spec.*
-use app.io.mod.{process_run}
+use os.compositor.display_backend.{CompositorBackend, PlatformCaps, select_backend}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use os.drivers.virtio.virtio_gpu.{VirtioGpuDriver}
 
-fn run_selector_probe(has_gpu: bool) -> (text, text, i64):
-    val probe_path = "/tmp/gpu_backend_selector_probe_spec.spl"
-    val has_gpu_text = if has_gpu: "true" else: "false"
-    val expected_width_text = if has_gpu: "9" else: "4"
-    val expected_height_text = if has_gpu: "7" else: "3"
-    val display_import = "use os.compositor.display_backend." + "{" + "select_backend, PlatformCaps" + "}\n"
-    val fb_import = "use os.drivers.framebuffer.fb_driver." + "{" + "FramebufferDriver" + "}\n"
-    val gpu_import = "use os.drivers.virtio.virtio_gpu." + "{" + "VirtioGpuDriver" + "}\n"
-    val source =
-        "use std.spec.*\n" +
-        display_import +
-        fb_import +
-        gpu_import +
-        "describe \"probe\":\n" +
-        "    it \"invokes select_backend\":\n" +
-        "        val fb = FramebufferDriver.from_buffer(4u32, 3u32)\n" +
-        "        var gpu = VirtioGpuDriver.new()\n" +
-        "        gpu.width = 9u32\n" +
-        "        gpu.height = 7u32\n" +
-        "        val backend = select_backend(PlatformCaps(has_gpu: " + has_gpu_text + "), fb, gpu)\n" +
-        "        expect(backend.width()).to_equal(" + expected_width_text + ")\n" +
-        "        expect(backend.height()).to_equal(" + expected_height_text + ")\n" +
-        "        expect(backend.as_glass_capable() != nil).to_equal(true)\n"
-    val command =
-        "cat > " + probe_path + " <<'EOF'\n" +
-        source +
-        "EOF\n" +
-        "bin/simple test " + probe_path
-    process_run("/bin/sh", ["-c", command])
+fn make_probe_drivers() -> (FramebufferDriver, VirtioGpuDriver):
+    val fb = FramebufferDriver.from_buffer(4u32, 3u32)
+    var gpu = VirtioGpuDriver.new()
+    gpu.width = 9u32
+    gpu.height = 7u32
+    (fb, gpu)
 
 # ==========================================================================
 # GPU-present path
@@ -57,9 +32,11 @@ describe "select_backend with has_gpu=true":
     it "routes to the GPU backend contract":
         # @req REQ-SSPEC-SYSTEM
         step("routes to the GPU backend contract")
-        val (stdout, _stderr, code) = run_selector_probe(true)
-        expect(code).to_equal(0)
-        expect(stdout.contains("Passed: 1")).to_equal(true)
+        val (fb, gpu) = make_probe_drivers()
+        val backend: CompositorBackend = select_backend(PlatformCaps(has_gpu: true), fb, gpu)
+        expect(backend.width()).to_equal(9)
+        expect(backend.height()).to_equal(7)
+        expect(backend.as_glass_capable() != nil).to_equal(true)
 
 # ==========================================================================
 # No-GPU path
@@ -69,9 +46,11 @@ describe "select_backend with has_gpu=false":
     it "routes to the framebuffer fallback contract":
         # @req REQ-SSPEC-SYSTEM
         step("routes to the framebuffer fallback contract")
-        val (stdout, _stderr, code) = run_selector_probe(false)
-        expect(code).to_equal(0)
-        expect(stdout.contains("Passed: 1")).to_equal(true)
+        val (fb, gpu) = make_probe_drivers()
+        val backend: CompositorBackend = select_backend(PlatformCaps(has_gpu: false), fb, gpu)
+        expect(backend.width()).to_equal(4)
+        expect(backend.height()).to_equal(3)
+        expect(backend.as_glass_capable() != nil).to_equal(true)
 
 # ==========================================================================
 # Trait parity — both backends must honor the same interface
@@ -81,9 +60,21 @@ describe "CompositorBackend trait parity":
     it "supports the shared backend surface for both capability branches":
         # @req REQ-SSPEC-SYSTEM
         step("supports the shared backend surface for both capability branches")
-        val (gpu_stdout, _gpu_stderr, gpu_code) = run_selector_probe(true)
-        val (fb_stdout, _fb_stderr, fb_code) = run_selector_probe(false)
-        expect(gpu_code).to_equal(0)
-        expect(fb_code).to_equal(0)
-        expect(gpu_stdout.contains("Passed: 1")).to_equal(true)
-        expect(fb_stdout.contains("Passed: 1")).to_equal(true)
+        val (fb, gpu) = make_probe_drivers()
+        var gpu_backend: CompositorBackend = select_backend(PlatformCaps(has_gpu: true), fb, gpu)
+        var fb_backend: CompositorBackend = select_backend(PlatformCaps(has_gpu: false), fb, gpu)
+
+        expect(gpu_backend.width()).to_equal(9)
+        expect(gpu_backend.height()).to_equal(7)
+        expect(gpu_backend.as_glass_capable() != nil).to_equal(true)
+        gpu_backend.report_damage(0, 0, 1, 1)
+
+        expect(fb_backend.width()).to_equal(4)
+        expect(fb_backend.height()).to_equal(3)
+        expect(fb_backend.as_glass_capable() != nil).to_equal(true)
+        fb_backend.clear(0xFF102030u32)
+        fb_backend.fill_rect(1, 1, 2, 1, 0xFF405060u32)
+        fb_backend.present()
+        if val Some(glass) = fb_backend.as_glass_capable():
+            expect(glass.read_pixel(0, 0)).to_equal(0xFF102030u32)
+            expect(glass.read_pixel(1, 1)).to_equal(0xFF405060u32)

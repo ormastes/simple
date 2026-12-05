@@ -2071,6 +2071,93 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
     }
 }
 
+/// Todo 878: the text-typed loop variable `var` of a text loop is only READ
+/// in `body` -- every mention is a pure string consumer
+/// (`scan_pure_string_consumer`: scalar methods, comparisons, `+`, print),
+/// so no binding, field, container, closure or result can still hold the
+/// iteration's character string once the iteration ends. A `defer` in the
+/// body is replayed after the iteration (the seed's defer stack is
+/// function-wide), so any `defer` makes the answer false. `seen == total`
+/// rejects a mention the statement walk does not reach.
+pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
+    if stmts_have_defer(body) {
+        return false;
+    }
+    struct Scan {
+        var: usize,
+        bad: bool,
+        seen: usize,
+    }
+    impl StringReadScan for Scan {
+        fn local_ty(&self, idx: usize) -> TypeId {
+            if idx == self.var {
+                TypeId::STRING
+            } else {
+                TypeId::ANY
+            }
+        }
+        fn mark_bad(&mut self, idx: usize) {
+            if idx == self.var {
+                self.bad = true;
+            }
+        }
+        fn visit_expr(&mut self, e: &HirExpr) {
+            self.expr(e);
+        }
+    }
+    impl Scan {
+        fn expr(&mut self, e: &HirExpr) {
+            // `rt_value_to_string` hands a string argument back unchanged.
+            let identity = matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_value_to_string");
+            if !identity && scan_pure_string_consumer(self, e) {
+                return;
+            }
+            match &e.kind {
+                HirExprKind::Local(idx) => self.mark_bad(*idx),
+                HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. } => {
+                    if count_mentions_expr(e, self.var) > 0 {
+                        self.bad = true;
+                    }
+                }
+                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts, false),
+                _ => {
+                    let mut children = Vec::new();
+                    expr_children(e, &mut children);
+                    for child in children {
+                        self.expr(child);
+                    }
+                }
+            }
+        }
+        /// `count`: a top-level list; a block expression's mentions were
+        /// already counted with the expression that holds it.
+        fn stmts(&mut self, stmts: &[HirStmt], count: bool) {
+            for stmt in stmts {
+                for e in stmt_direct_exprs(stmt) {
+                    if count {
+                        self.seen += count_mentions_expr(e, self.var);
+                    }
+                    self.expr(e);
+                }
+                for child in child_stmt_lists(stmt) {
+                    self.stmts(child, count);
+                }
+            }
+        }
+    }
+    let mut scan = Scan {
+        var,
+        bad: false,
+        seen: 0,
+    };
+    scan.stmts(body, true);
+    let total: usize = body.iter().map(|s| count_mentions_stmt(s, var)).sum();
+    !scan.bad && scan.seen == total
+}
+
 fn stmts_have_defer(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| match s {
         HirStmt::Defer { .. } => true,
@@ -2326,13 +2413,69 @@ impl ReleaseScan<'_, '_> {
             && self.scalar_array_elem(value.ty) == Some(elem)
     }
 
+    /// Todo 878: `x.push(v)` as a statement on a scalar-array local at its
+    /// declared type, with a scalar `v`. The push grows the local's own
+    /// buffer in place (or stores the relocated header back into the slot),
+    /// so the slot still holds the only handle. The statement leaves the
+    /// array itself as the list value (`last_expr_value`), which flows out of
+    /// `if` arms and loop bodies into a block value or a function's implicit
+    /// return, so `stmt_list` admits a push only where that value is dead.
+    fn statement_push(&mut self, stmt: &HirStmt) -> bool {
+        let HirStmt::Expr(e) = stmt else {
+            return false;
+        };
+        let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        else {
+            return false;
+        };
+        let HirExprKind::Local(idx) = &receiver.kind else {
+            return false;
+        };
+        let admitted = self.object_mode()
+            && method == "push"
+            && args.len() == 1
+            && is_release_scalar(args[0].ty)
+            && self.typed_as_local(receiver, *idx)
+            && self.scalar_array_elem(self.a.local_ty(*idx)).is_some();
+        if admitted {
+            self.expr(&args[0]);
+        }
+        admitted
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
-        for stmt in stmts {
-            self.stmt(stmt);
+        self.stmt_list(stmts, false, false);
+    }
+
+    /// Which statement values (`last_expr_value`) are never read. A value
+    /// reaches the next `Expr` statement of its list (every `Expr` arm of
+    /// lowering replaces it) or `return` (which leaves with its own value),
+    /// or else the list end (`end_dead`: that value is never read); a
+    /// `break` / `continue` before either carries it out of the innermost
+    /// loop (`loop_dead`: that loop statement's value is never read).
+    /// Function bodies and block expressions are read.
+    fn stmt_list(&mut self, stmts: &[HirStmt], end_dead: bool, loop_dead: bool) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            let rest = &stmts[i + 1..];
+            let reset = rest
+                .iter()
+                .position(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
+            let before_reset = &rest[..reset.unwrap_or(rest.len())];
+            let exits_loop = before_reset.iter().any(stmt_has_loop_exit);
+            let dead = (reset.is_some() || end_dead) && (!exits_loop || loop_dead);
+            if dead && self.statement_push(stmt) {
+                continue;
+            }
+            self.stmt(stmt, dead, loop_dead);
         }
     }
 
-    fn stmt(&mut self, stmt: &HirStmt) {
+    /// `dead` / `loop_dead`: see `stmt_list`. An `if` arm's end value is the
+    /// statement's value; a loop body's end value and its exits are the loop
+    /// statement's.
+    fn stmt(&mut self, stmt: &HirStmt, dead: bool, loop_dead: bool) {
         match stmt {
             HirStmt::Let { local_index, value, .. } => {
                 let Some(value) = value else {
@@ -2468,9 +2611,9 @@ impl ReleaseScan<'_, '_> {
                 ..
             } => {
                 self.expr(condition);
-                self.stmts(then_block);
+                self.stmt_list(then_block, dead, loop_dead);
                 if let Some(else_block) = else_block {
-                    self.stmts(else_block);
+                    self.stmt_list(else_block, dead, loop_dead);
                 }
             }
             HirStmt::While {
@@ -2481,9 +2624,10 @@ impl ReleaseScan<'_, '_> {
             } => {
                 self.poison_clauses(invariants);
                 self.expr(condition);
-                self.stmts(body);
+                self.stmt_list(body, dead, dead);
             }
-            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => self.stmts(body),
+            HirStmt::Loop { body, .. } => self.stmt_list(body, dead, dead),
+            HirStmt::Defer { body } => self.stmts(body),
             HirStmt::For {
                 pattern_local,
                 iterable,
@@ -2496,7 +2640,7 @@ impl ReleaseScan<'_, '_> {
                     self.bad.insert(*idx);
                 }
                 self.expr(iterable);
-                self.stmts(body);
+                self.stmt_list(body, dead, dead);
             }
             _ => {
                 for e in stmt_direct_exprs(stmt) {
