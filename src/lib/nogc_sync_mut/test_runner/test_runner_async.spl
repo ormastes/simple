@@ -21,6 +21,7 @@ use std.nogc_sync_mut.io.signal_handlers.{install_signal_handlers}
 use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending}
 use std.nogc_sync_mut.io.process_governor.{proc_slot_configure_requested_workers, proc_slot_active, proc_slot_max}
 use std.nogc_sync_mut.io.process_ops.{process_is_running}
+use std.nogc_sync_mut.io.windows_redirected_process.{owned_completion_disposition}
 use std.nogc_sync_mut.sosix.test_process.{sosix_test_owned_capture, sosix_test_host_os, sosix_test_has_owned_completion, sosix_test_temp_dir, sosix_test_path_separator, sosix_test_process_failure_reason, sosix_test_process_completion}
 use std.common.task_runner.execution_schedule.{TaskExecutionScheduleV1,
     task_execution_schedule_v1, task_execution_ready_v1,
@@ -364,19 +365,21 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
         next = task_execution_block_v1(next, run.inventory_index)
     else:
         if sosix_test_has_owned_completion(run.pid):
+            val has_receipt = result.process_completion.?
+            var tree_reaped = false
             match result.process_completion:
-                case Some(completion):
-                    if not completion.tree_reaped:
-                        next.error = "owned Windows child tree is not reaped"
-                case None:
-                    val missing = "owned Windows child completion evidence is unavailable: " + sosix_test_process_failure_reason(run.pid)
-                    if process_is_running(run.pid):
-                        # Ownership of the child is unresolved: stay fail-closed.
-                        next.error = missing
-                    else:
-                        # The child is collected and its tree released; only its
-                        # receipt is missing. Fail this spec, not later admissions.
-                        evidence_error = missing
+                case Some(completion): tree_reaped = completion.tree_reaped
+                case None: pass
+            val disposition = owned_completion_disposition(has_receipt, tree_reaped, process_is_running(run.pid))
+            if disposition == "sticky":
+                # Ownership of the child is unresolved: stay fail-closed.
+                next.error = if has_receipt: "owned Windows child tree is not reaped" else: "owned Windows child completion evidence is unavailable: " + sosix_test_process_failure_reason(run.pid)
+            elif disposition == "contained":
+                # The child is collected and its tree released; only its receipt
+                # is missing. Fail this spec and keep its original verdict text.
+                # Further admission is still blocked by the spawn guard
+                # (_windows_redirected_cleanup_blocked / slot accounting), not here.
+                evidence_error = "owned Windows child completion evidence is unavailable: " + sosix_test_process_failure_reason(run.pid)
         elif process_is_running(run.pid):
             next.error = "owned child remains running after collection"
         if next.error == "":
@@ -384,8 +387,9 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
             next = task_execution_finish_v1(next, run.inventory_index,
                 if result.is_ok() and evidence_error == "": "SUCCEEDED" else: "FAILED")
     if evidence_error != "":
+        val original_error = if result.error != "": "\n" + result.error else: ""
         result = _parallel_admission_failure(run.file_path,
-            "SHARED-SCHEDULER-FAILED: " + evidence_error, result.duration_ms)
+            "OWNED-COMPLETION-MISSING: " + evidence_error + original_error, result.duration_ms)
     if next.error != "":
         result = _parallel_admission_failure(run.file_path,
             "SHARED-SCHEDULER-FAILED: " + next.error, result.duration_ms)
