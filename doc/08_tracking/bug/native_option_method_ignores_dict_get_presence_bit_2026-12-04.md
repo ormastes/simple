@@ -124,13 +124,13 @@ Not fixed, recorded:
 
 - String interpolation (`"{x}"`) rendered the raw word, so an absent value
   printed as `3`. Fixed 2026-12-05; see the follow-up below.
-- `for v in x` over an optional does not lower, even for an `i64?` param.
+- `for v in x` over an optional: FIXED 2026-12-05 (see below).
 - A float payload whose bits equal 3 is not covered. Only integer words take
   these paths.
-- An argument to a generic-class method (`Bx<i64?>.put(hit)`) is still the raw
-  word, while an `i64?` local passes its handle. These arguments do not go
-  through `lower_method_call_arg`'s typed paths; `b.put(5)` is passed unboxed
-  too. Not traced further.
+- An argument to a generic-class method (`Bx<i64?>.put(hit)`): FIXED
+  2026-12-05 (see below). `b.put(5)` (a plain literal into a `T = i64?` slot)
+  is still passed raw; that is the class-erased raw-slot ABI, not a
+  presence word, and is not changed here.
 
 Spec: `test/01_unit/compiler/50.mir/presence_word_consumers_spec.spl` has 18
 cases. Most check both a `val` and a `var` binding.
@@ -237,3 +237,61 @@ inline `d.get(k)` case. On the previous head 13/17 pass: the four `d.get` bare
 cases fail. With this change 17/17 pass. `if_val_payload_interp_type_spec`
 is 4/4 and `string_temp_drop_spec` is 12/12. These are seed MIR-shape checks
 and are diagnostic only.
+
+## 2026-12-05 — `for v in opt` and generic-class `T` arguments
+
+Causes:
+- `for v in opt` had no Optional arm. `lower_for` sent every non-range
+  iterable to `lower_for_iterator`, which emits the #143 error for anything
+  that is not an array/text. An `i64?` param arrived as MIR `Tuple`, a
+  `d.get(k)` word as `I64`; both errored.
+- A generic-class method's bare `T` slot is masked to `Error` by
+  `mask_class_erased_raw_param_types_v1`, so `lower_method_call_arg` keeps
+  the argument raw, and `adapt_class_erased_raw_operands_v1` only boxed nil
+  and text. A presence word went through as its decoded payload.
+
+Fixes:
+- `lower_for` now detects a scalar Optional iterable
+  (`for_optional_scalar_payload_v1`: a local's own HIR type, the expression
+  type, or an inline `d.get(k)` on a declared `Dict<K, V>`). It lowers the
+  iterable as the parser's `if val` desugar (`val v = opt.?` + `v != nil`)
+  and branches into a one-shot loop frame (`for_opt_body` / `for_opt_exit`),
+  so `break` / `continue` leave it. The body is lowered directly, not through
+  `lower_if`. `lower_if` returns the unit join slot, so freeing its result
+  would target the wrong local. Lowering the body directly lets the
+  discarded body tail go through `maybe_free_discarded_block_value_v1`, as
+  in `lower_while`. A float/bool binder is decoded on the present edge, the
+  same rule `lower_if` uses. HIR `for` now types the binder by the payload
+  and stamps an untyped call iterable with its settled `T?` type.
+- `adapt_class_erased_raw_operands_v1` builds the Option handle
+  (`presence_optional_value_handle`) only when the receiver instantiates
+  that `T` as Optional (`class_erased_slot_is_optional_v1`).
+  - Review fix: an ungated first version handed `Bx<i64>.put(hit)`, after a
+    nil check, an Option handle in a raw i64 slot.
+  - The receiver's DECLARED symbol type is read first. For
+    `var b: Bx<i64?> = Bx(v: nil)`, the local carries the constructor's
+    inferred `Bx` with no type arguments, and only the annotation names
+    `i64?`.
+  - Unknown type arguments and static calls keep the raw word, as on base.
+  - `if val` binders and `i64?` params are unchanged.
+
+Spec: `test/01_unit/compiler/50.mir/optional_for_and_generic_class_arg_spec.spl`
+(12 cases).
+- The for-loop cases cover `i64?`, `f64?` and `bool?` params, a call, a
+  `val`/`var` presence word, and an inline `d.get(k)`. Each checks that
+  `for v in X` makes exactly the calls `if val v = X` makes, with the same
+  presence test blocks and one `for_opt_body` / `for_opt_exit`.
+- The generic-arg cases cover `Bx<i64?>` (local and param receiver) and the
+  `Bx<i64>` negatives (local and param, after `if hit != nil`).
+
+Results:
+- Base: 7 of 9 original cases failed.
+- Ungated version: 10/11. The new `Bx<i64>` negative was red.
+- Final: 12/12.
+- 21 related 50.mir specs give identical verdicts before and after. The 3
+  pre-existing failures (`dotq_bool_slot_presence`,
+  `for_in_runtime_tuple_decode`, `try_struct_payload_field_for_in`) fail on
+  the same cases.
+
+All checks are MIR shapes on the seed (DIAGNOSTIC). There is no native run of
+a stored-3 loop yet.
