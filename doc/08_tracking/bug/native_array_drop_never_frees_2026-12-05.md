@@ -255,3 +255,22 @@ negatives were green on both). `jit_error_paths_parity` `primitive_and_pushed_ar
 
 Still open: prim `for x in r` with a non-prim-typed pattern, push into a prim array, `var r = []` with
 an inferred element type (`[any]` slot), `Option`/`Result` of arrays, text arrays.
+
+## Inferred element type `var r = []` (2026-12-05, `work/seed-array-inferred-20261205`)
+
+Finding: no lowering change is needed. HIR types `var r = []` as `[Memo]` once its pushes are checked
+(`local.ty` is not ANY), so the typed admission (`push_receivers`, `pushed_leaf_local`, requiring
+`push_arg.ty == elem_ty` and every push a struct literal or fresh-struct call) already covers the local
+form and the `fn build(): var r = []; r.push(make(i)); r` callee form. A mixed-type push (`Memo` and `i64`) or a
+pushed place frees at most the buffer. The three added test groups were green on the base, so they pin the
+shape rather than drive a fix (no red phase).
+
+Evidence (shim from above, `native-build`, 100,000 iterations of the callee and local forms, 0 unknown frees,
+`MALLOC_CHECK_=3` clean): seed `3c819352b6543cb7` (pre-#14411) 800,133 live; seed `40aafd16edd38ddc` (base
+with #14411) 13 live. Negative probe (pushed place, stored-in-global, returned; 20,000 iterations,
+`MALLOC_CHECK_=3 MALLOC_PERTURB_=165`): same result, 140,141 live (the stored and returned arrays keep theirs).
+`t4.spl` prints `scope=true a=7 n=3`.
+
+Tests: `fresh_array_local_release` 24 -> 27 passing (`inferred_pushed_*`).
+
+Still open: pushing primitives into an inferred array (typed push lanes are not confirmed at lowering).
