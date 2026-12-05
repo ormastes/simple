@@ -22,7 +22,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
@@ -2085,6 +2085,26 @@ fn _grid_whole_track_layout(sizes: [i32], gap: i32) -> GridTrackLayout:
         col = col + 1
     GridTrackLayout(sizes: sizes, start_milli: start_milli, end_milli: end_milli)
 
+# `_grid_whole_track_layout` where some tracks have an exact milli-px width
+# (`exact_w[col] >= 0`, a fractional px track): edges are exact and each
+# whole size is the difference of its snapped edges.
+fn _grid_exact_track_layout(sizes: [i32], exact_w: [i64], gap: i32) -> GridTrackLayout:
+    var out_sizes: [i32] = []
+    var start_milli: [i32] = []
+    var end_milli: [i32] = []
+    var cursor: i64 = 0
+    var col = 0
+    while col < sizes.len() as i32:
+        if col > 0:
+            cursor = cursor + (gap as i64) * 1000
+        start_milli.push(cursor as i32)
+        val start_px = _grid_snap_milli_i64(cursor)
+        cursor = cursor + (if exact_w[col] >= 0: exact_w[col] else: (sizes[col] as i64) * 1000)
+        end_milli.push(cursor as i32)
+        out_sizes.push(_grid_snap_milli_i64(cursor) - start_px)
+        col = col + 1
+    GridTrackLayout(sizes: out_sizes, start_milli: start_milli, end_milli: end_milli)
+
 fn _grid_snap_milli_i64(milli: i64) -> i32:
     val shifted = milli + 500
     (if shifted >= 0: shifted / 1000 else: 0 - ((999 - shifted) / 1000)) as i32
@@ -2100,6 +2120,10 @@ fn grid_explicit_auto_column_sizes(
     var fr: [i64] = [0; column_count]
     var fr_floor: [bool] = [false; column_count]
     var is_auto: [bool] = [false; column_count]
+    # Exact LayoutUnit width of a fractional px track (-1: whole); its
+    # `sizes` entry is the floor until the exact layout below.
+    var exact_w: [i64] = [-1; column_count]
+    var exact_frac_total: i64 = 0
     var fr_total: i64 = 0
     var auto_count = 0
     var has_explicit_fr = false
@@ -2123,6 +2147,9 @@ fn grid_explicit_auto_column_sizes(
             has_explicit_fr = true
         else:
             sizes[column] = parse_int(t)
+            exact_w[column] = grid_px_track_exact_milli(t)
+            if exact_w[column] >= 0:
+                exact_frac_total = exact_frac_total + exact_w[column] - (sizes[column] as i64) * 1000
         column = column + 1
     while column < explicit_count and column < column_count:
         is_auto[column] = true
@@ -2252,7 +2279,13 @@ fn grid_explicit_auto_column_sizes(
                 val after = free * k / auto_count
                 sizes[column] = sizes[column] + after - assigned
                 assigned = after
+                # The last stretched auto track ends at the content edge: it
+                # gives back what the fractional tracks take past their floor.
+                if k == auto_count and exact_frac_total != 0:
+                    exact_w[column] = (sizes[column] as i64) * 1000 - exact_frac_total
             column = column + 1
+    if exact_frac_total != 0:
+        return _grid_exact_track_layout(sizes, exact_w, gap)
     _grid_whole_track_layout(sizes, gap)
 
 # Column sizes of a grid with implicit columns (CSS Grid 7.6, 12.5; Chrome
@@ -3875,6 +3908,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val grid_k = layout_device_scale()
                     if grid_k > 1:
                         box_device_extra_w_record(nodes.len() as i32, grid_child, box_device_top_px(grid_right * grid_k) - box_device_top_px(grid_left * grid_k) - grid_k * grid_item_w)
+            # A form-control item pens its label / value from its exact left
+            # (a fractional track: Chrome 159 starts `Alpha` after a 99.25px
+            # track at 99.25 + frame); a whole-px item re-records 0.
+            abs_control_pen_origin_record(nodes, nodes.len() as i32, grid_child)
             # Stretch only an auto-size, non-replaced item (in one column or
             # spanning several), when block-axis auto margins do not own the
             # free space. Rows that are all FIXED are already final, so the
@@ -4805,6 +4842,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val cmr = resolve_horizontal_margin(cst.margin_r, cst.margin_r_pct, iw)
                 if flex_child_count > 0:
                     cx = cx + st.column_gap_px + justify_gap_extra
+                    # A fractional gap moves the item's exact left (Chrome 159:
+                    # `gap:0.25px` after a 99 px item starts the next at 99.25).
+                    frac_adj_milli = frac_adj_milli + st.column_gap_milli
                 cx = cx + (if cst.margin_l_auto: auto_main_margin_px else: cml)
                 if margin_frac_row:
                     frac_adj_milli = frac_adj_milli + margin_l_err_milli(cst, iw)
