@@ -196,6 +196,105 @@ val WRAPPED_ARRAY_SOURCE = [
     ""
 ].join("\n")
 
+# A user top-level `fn is_some` / `is_none` / `is_ok` / `is_err` that retains its argument. If
+# `r.is_some()` bound to it, the caller's release would leave KEEP dangling (use-after-free; seed
+# PR #14501). On a `[S]?` receiver is_ok / is_err are not optional tests and stay an escape.
+val USER_VARIANT_OPT_SOURCE = [
+    "struct P:",
+    "    x: i64",
+    "",
+    "var KEEP: [P]? = nil",
+    "",
+    "fn find(n: i64) -> [P]?:",
+    "    if n > 0:",
+    "        return Some([P(x: n), P(x: n + 1)])",
+    "    nil",
+    "",
+    "fn is_some(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    true",
+    "",
+    "fn is_none(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    false",
+    "",
+    "fn is_ok(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    true",
+    "",
+    "fn is_err(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    false",
+    "",
+    "fn probe_some(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_some()",
+    "",
+    "fn probe_none(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_none()",
+    "",
+    "fn probe_ok(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_ok()",
+    "",
+    "fn probe_err(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_err()",
+    ""
+].join("\n")
+
+val USER_VARIANT_RES_SOURCE = [
+    "struct P:",
+    "    x: i64",
+    "",
+    "var KEEP_R: Result<[P], i64> = Err(0)",
+    "var KEEP_O: Option<[P]> = None",
+    "",
+    "fn res_arr(n: i64) -> Result<[P], i64>:",
+    "    if n < 0:",
+    "        return Err(-1)",
+    "    Ok([P(x: n)])",
+    "",
+    "fn is_ok(o: Result<[P], i64>) -> bool:",
+    "    KEEP_R = o",
+    "    true",
+    "",
+    "fn is_err(o: Result<[P], i64>) -> bool:",
+    "    KEEP_R = o",
+    "    false",
+    "",
+    "fn opt_named(n: i64) -> Option<[P]>:",
+    "    if n < 0:",
+    "        return None",
+    "    Some([P(x: n)])",
+    "",
+    "fn is_some(o: Option<[P]>) -> bool:",
+    "    KEEP_O = o",
+    "    true",
+    "",
+    "fn is_none(o: Option<[P]>) -> bool:",
+    "    KEEP_O = o",
+    "    false",
+    "",
+    "fn probe_named_some(n: i64) -> bool:",
+    "    val r = opt_named(n)",
+    "    r.is_some()",
+    "",
+    "fn probe_named_none(n: i64) -> bool:",
+    "    val r = opt_named(n)",
+    "    r.is_none()",
+    "",
+    "fn probe_res_ok(n: i64) -> bool:",
+    "    val r = res_arr(n)",
+    "    r.is_ok()",
+    "",
+    "fn probe_res_err(n: i64) -> bool:",
+    "    val r = res_arr(n)",
+    "    r.is_err()",
+    ""
+].join("\n")
+
 fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
     val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, Module> = {}
@@ -336,6 +435,34 @@ fn variant_gate_verdict(mir: MirModule, mir_function_name: text) -> text:
             return "no release block"
     "missing function"
 
+fn user_calls_in(mir: MirModule, mir_function_name: text, method: text) -> i64:
+    """Calls in the named function to a user function `method` (not the `rt_` builtin)."""
+    var count = 0
+    for function in mir.functions.values():
+        if fn_matches(function, mir_function_name):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    val name = inst_call_name(inst)
+                    if name == method or name.ends_with(".{method}") or name.ends_with("__{method}"):
+                        count = count + 1
+    count
+
+var _UV_MIR: MirModule? = nil
+var _UV_RES_MIR: MirModule? = nil
+
+fn user_variant_mir() -> MirModule:
+    if not _UV_MIR.?:
+        _UV_MIR = Some(lower_source_to_mir(USER_VARIANT_OPT_SOURCE, true))
+    _UV_MIR.unwrap()
+
+fn user_variant_res_mir() -> MirModule:
+    if not _UV_RES_MIR.?:
+        _UV_RES_MIR = Some(lower_source_to_mir(USER_VARIANT_RES_SOURCE, true))
+    _UV_RES_MIR.unwrap()
+
+fn variant_probe(mir: MirModule, probe: text, method: text, builtin: text) -> text:
+    "user={user_calls_in(mir, probe, method)} builtin={calls_to_in(mir, probe, builtin)} rel={releases_in(mir, probe)}"
+
 describe "freeing dropped or variant-tested fresh Option/Result array returns":
     it "frees box, elements and buffer of a dropped fresh Option array":
         expect(releases_in(wa_mir(true), "drop_opt")).to_equal([1, 1, 1])
@@ -388,3 +515,23 @@ describe "freeing dropped or variant-tested fresh Option/Result array returns":
         val mir = wa_mir(false)
         expect(releases_in(mir, "drop_opt")).to_equal([0, 0, 0])
         expect(releases_in(mir, "test_opt")).to_equal([0, 0, 0])
+
+    it "tests `[S]?` is_some / is_none through the builtin, never a user top-level fn of that name":
+        val mir = user_variant_mir()
+        expect(variant_probe(mir, "probe_some", "is_some", "rt_is_some")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+        expect(variant_probe(mir, "probe_none", "is_none", "rt_is_none")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+
+    it "tests a named `Option<[S]>` through the builtin despite a user is_some / is_none":
+        val mir = user_variant_res_mir()
+        expect(variant_probe(mir, "probe_named_some", "is_some", "rt_is_some")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+        expect(variant_probe(mir, "probe_named_none", "is_none", "rt_is_none")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+
+    it "tests a Result through the builtin discriminant despite a user is_ok / is_err":
+        val mir = user_variant_res_mir()
+        expect(variant_probe(mir, "probe_res_ok", "is_ok", "rt_enum_discriminant")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+        expect(variant_probe(mir, "probe_res_err", "is_err", "rt_enum_discriminant")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+
+    it "keeps a `[S]?` read by is_ok / is_err (not an optional test)":
+        val mir = user_variant_mir()
+        expect(releases_in(mir, "probe_ok")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "probe_err")).to_equal([0, 0, 0])

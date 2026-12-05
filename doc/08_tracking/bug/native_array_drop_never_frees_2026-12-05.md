@@ -416,7 +416,7 @@ Separate divergence, not fixed here: three probes (capturing lambda, `r.push(a).
 `self.items.push`) show the JIT/native push value aliasing `r` while the interpreter copies it
 (lambda native `1:1` / interpreter `0:1`, chain `2:2:5` / `1:2:5`, self field `9` / `8`).
 
-## Twin: fresh `Option<[S]>` / `Result<[S], E>` (2026-12-05, `work/twin-optwrap-20261205`)
+## Twin: fresh `Option<[S]>` / `Result<[S], E>` (2026-12-05, `work/twin-optwrap2-20261205`, rebased on release/1.0.0)
 
 Pure-Simple twin of the seed's wrapped-array release
 (`work/seed-array-optwrap-20261205`: `compute_fresh_wrapped_array_returns`,
@@ -445,3 +445,11 @@ Spec: `test/01_unit/compiler/50.mir/returned_wrapped_array_free_spec.spl`
 Narrower than the seed (gaps): primitive-element payloads (no twin primitive
 fresh-array lane yet), parameter / place elements, and callees with only
 None/Err leaves are not admitted.
+
+User top-level `fn is_some` / `is_none` / `is_ok` / `is_err` (seed UAF, PR #14501): not reachable in
+the twin. Measured at MIR (spec fixtures with user fns that retain their argument): on `[S]?` and on
+a named `Option<[S]>`, `r.is_some()` / `r.is_none()` lower to `rt_is_some` / `rt_is_none`; on a
+`Result`, `r.is_ok()` / `r.is_err()` lower to `rt_enum_discriminant`; the user fn is never called.
+`is_ok` / `is_err` on a `[S]?` lower to `rt_panic` (no user call either), but the exemption is now
+keyed to the wrapper (`rsf_variant_test_count_v1(.., enum_name)`: Option -> is_some/is_none,
+Result -> is_ok/is_err), so those reads stay escapes and keep the payload. Spec now 15 examples.

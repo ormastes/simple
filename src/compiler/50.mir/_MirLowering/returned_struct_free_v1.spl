@@ -2724,9 +2724,14 @@ impl MirLowering:
                 self.fresh_wrapped_array_returns[link_name] = layouts[link_name]
                 self.fresh_wrapped_array_enum[link_name] = enums[link_name]
 
-    fn rsf_variant_test_count_v1(body: HirBlock, target_id: i64) -> i64:
-        """Mentions of `target_id` that are the bare receiver of an argumentless variant test (`is_some` /
-        `is_none` / `is_ok` / `is_err`): they read the box, never the payload (seed `variant_test_exempt`)."""
+    fn rsf_variant_test_count_v1(body: HirBlock, target_id: i64, enum_name: text) -> i64:
+        """Mentions of `target_id` that are the bare receiver of an argumentless variant test of its own wrapper
+        (`is_some` / `is_none` on an Option or `[S]?`, `is_ok` / `is_err` on a Result): they lower to the builtin
+        `rt_is_some` / `rt_is_none` / `rt_enum_discriminant`, never a user top-level fn of that name, and read the
+        box, never the payload (seed `variant_test_exempt`, #14501). `is_ok` / `is_err` on an Option is not a
+        builtin test (it lowers to `rt_panic`) and stays an escape."""
+        val first = if enum_name == "Option": "is_some" else: "is_ok"
+        val second = if enum_name == "Option": "is_none" else: "is_err"
         var count: i64 = 0
         var work: [HirNode] = hir_children_of_block(body)
         var index = 0
@@ -2738,7 +2743,7 @@ impl MirLowering:
                 case HirNode.Expr(expr):
                     match expr.kind:
                         case HirExprKind.MethodCall(receiver, method, args, _):
-                            if args.len() == 0 and (method == "is_ok" or method == "is_err" or method == "is_some" or method == "is_none"):
+                            if args.len() == 0 and (method == first or method == second):
                                 match receiver.kind:
                                     case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
                                         if symbol.id == target_id:
@@ -2766,7 +2771,7 @@ impl MirLowering:
                 case _: ()
             if not inferred and self.rsf_wrapped_array_elem_layout_v1(declared) != self.fresh_wrapped_array_returns[link]:
                 return
-        val tests = self.rsf_variant_test_count_v1(fn_.body, sid)
+        val tests = self.rsf_variant_test_count_v1(fn_.body, sid, self.fresh_wrapped_array_enum[link])
         if rsf_escape_scan_ex_v1(fn_.body, sid, sid, true, false) != tests:
             return
         val total = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
