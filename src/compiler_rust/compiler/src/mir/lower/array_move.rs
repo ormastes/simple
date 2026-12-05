@@ -671,10 +671,19 @@ impl BorrowSummary {
         self.obj_params.get(name).map(Vec::as_slice)
     }
 
-    pub(crate) fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
+    fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
         self.params
             .get(name)
-            .or_else(|| self.method_params.get(name))
+            .is_some_and(|params| params.len() == nargs && params.get(pos) == Some(&Some(elem)))
+    }
+
+    /// Todo 878: argument `pos` (`self` at 0) of every definition of the
+    /// statically bound method `T.m` is an array of `elem` it only borrows.
+    /// Asked only for a `recv.m(..)` lend, never for a direct call: a direct
+    /// `Global("T.m")` call is not confirmed by lowering (`contains`).
+    pub(crate) fn method_param_borrows(&self, key: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
+        self.method_params
+            .get(key)
             .is_some_and(|params| params.len() == nargs && params.get(pos) == Some(&Some(elem)))
     }
 }
@@ -2272,7 +2281,7 @@ impl ReleaseScan<'_, '_> {
             return false;
         };
         super::object_borrow::receiver_method_key(self.a.registry, receiver.ty, method)
-            .is_some_and(|key| self.a.borrow.is_some_and(|b| b.param_borrows(&key, pos + 1, nargs + 1, elem)))
+            .is_some_and(|key| self.a.borrow.is_some_and(|b| b.method_param_borrows(&key, pos + 1, nargs + 1, elem)))
     }
 
     /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or

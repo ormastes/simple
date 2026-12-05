@@ -898,6 +898,9 @@ const METHOD_PRELUDE: &str = "var g_keep: [u32] = [0u32]
 trait Writer:
     fn put(span: [u32]) -> i64
 
+trait Reader:
+    fn peek(span: [u32]) -> i64
+
 class Sw:
     memo: [u32]
     buf: [u32]
@@ -931,6 +934,10 @@ impl Writer for Tw:
     fn put(span: [u32]) -> i64:
         g_keep = span
         1
+
+impl Reader for Tw:
+    fn peek(span: [u32]) -> i64:
+        span.len()
 
 ";
 
@@ -979,8 +986,20 @@ fn keeps_array_lent_to_a_keeping_method() {
         "sw.read_len(memo) + sw.keep_global(memo)",
         // A summarized body never passes a parameter on to a method.
         "sw.pass_on(memo)",
+        // A direct `T.m(recv, ..)` call is not a confirmed method lend.
+        "Sw.read_len(sw, memo)",
     ] {
         let src = format!("fn f(sw: Sw, tw: Tw) -> i64:\n    val memo = sw.memo\n    {call}\n");
         assert_eq!(jit_method_frees(&src, "f"), 0, "must not release: {call}");
     }
+}
+
+/// A concrete receiver binds a trait impl's method statically (lowering
+/// confirms the `MethodCallStatic`); a trait-typed receiver does not.
+#[test]
+fn trait_impl_method_lend_follows_its_dispatch() {
+    let concrete = "fn f(sw: Sw, tw: Tw) -> i64:\n    val memo = sw.memo\n    tw.peek(memo)\n";
+    assert_eq!(jit_method_frees(concrete, "f"), 1);
+    let dynamic = "fn f(sw: Sw, rd: Reader) -> i64:\n    val memo = sw.memo\n    rd.peek(memo)\n";
+    assert_eq!(jit_method_frees(dynamic, "f"), 0);
 }

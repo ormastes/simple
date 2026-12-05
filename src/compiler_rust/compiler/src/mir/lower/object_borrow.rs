@@ -833,7 +833,7 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
             *reg == result
                 && lent
                     .iter()
-                    .all(|(pos, elem)| self.borrow_summary.param_borrows(name, *pos, nargs, *elem))
+                    .all(|(pos, elem)| self.borrow_summary.method_param_borrows(name, *pos, nargs, *elem))
         });
         if ok {
             Ok(())
