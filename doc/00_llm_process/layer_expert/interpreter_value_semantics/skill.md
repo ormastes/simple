@@ -140,3 +140,17 @@ Pinned in `interpreter_backend_cross_module_spec` ("bare-call resolution
 follows the caller's imports" and "cross-module names follow the declaring
 scope" and "aliases follow SymbolId authority"). Bug:
 `doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
+
+## 2026-12-05 — interpolating an Optional: `{x}` bare, `{x:?}` debug
+
+- `eval_interpolated_string` (`interpreter_places.spl`) renders each part
+  with `interp_value_to_string(value, debug)`. A `Value.Option` prints bare
+  under `{x}`, as the payload or `nil`. Under `{x:?}`
+  (`HirInterpolation.has_format`, `format == "?"`) it prints
+  `Option::Some(v)` / `Option::None` through `value_to_string`.
+- Do not change `value_to_string` for this. It has other callers and keeps
+  the Option form.
+- `Result.ok()` / `.err()` return `Value.Option` (`interpreter_control.spl`).
+- Specs: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`
+  ("interpreter interpolation of an Optional") and
+  `test/feature/usage/string_interpolation_optional_debug_spec.spl`.

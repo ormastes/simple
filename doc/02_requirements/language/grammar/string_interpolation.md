@@ -185,3 +185,23 @@ val regex = r"pattern: \d+"     # Backslashes not escaped, no interpolation
     Then  expect r == 1
 
 
+
+## Feature: Optional Interpolation and the `:?` Debug Form
+
+**Feature IDs:** #INTERP-021, #INTERP-022  |  *Source:* `test/feature/usage/string_interpolation_optional_debug_spec.spl`
+
+Owner decision 2026-12-05.
+
+- **#INTERP-021:** `"{x}"` prints every Optional bare: the payload when it is
+  present, and `nil` when it is absent. This covers `d.get(k)`,
+  `.ok()` / `.err()` and typed `T?`.
+- **#INTERP-022:** `"{x:?}"` prints `Option::Some(v)` / `Option::None` for
+  the same Optionals. For a non-Optional, `{x:?}` prints the same as `{x}`.
+  `:?` is the only format spec. Any other (`{x:.2}`) is not an interpolation
+  and stays literal text with W-STR-BRACE-001.
+
+**Example:** typed Optional
+    Given val v: i64? = Some(3)
+    Given val n: i64? = None
+    Then  "{v} {n}" == "3 nil"
+    Then  "{v:?} {n:?}" == "Option::Some(3) Option::None"

@@ -308,7 +308,22 @@ val count = 42
 print "Hello, {name}!"              # Hello, world!
 print "Count: {count + 1}"          # Count: 43
 print "Result: {compute()}"         # Expressions allowed
+
+# Optionals print bare: the value, or nil (Ruby-like)
+val v: i64? = Some(3)
+val n: i64? = None
+print "{v} {n}"                     # 3 nil
+print "{d.get(k)} {r.ok()}"         # stored value / payload, or nil
+
+# {x:?} is the debug form: the Option itself (Rust {:?}-like)
+print "{v:?} {n:?}"                 # Option::Some(3) Option::None
+print "{count:?}"                   # non-Optional: same as {count}
 ```
+
+`:?` is the only interpolation format spec. Others (`{x:.2}`) are not
+interpolations: they stay literal text with warning W-STR-BRACE-001. Use
+`{{`/`}}` for literal braces. The Rust bootstrap seed does not accept `:?`
+yet and still prints a typed `T?` in the Option form.
 
 ### Raw Strings (No Interpolation)
 
