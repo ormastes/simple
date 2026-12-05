@@ -28,6 +28,19 @@ identical_merge_admission() (
     trap 'rm -f "$irefs"; exit 1' INT TERM HUP
     if command -v timeout >/dev/null 2>&1; then itimeout="timeout 60"; else itimeout=; fi
     GIT_TERMINAL_PROMPT=0 $itimeout git -C "$iroot" ls-remote "$iremote" refs/heads/main 'refs/heads/release/*' > "$irefs" 2>/dev/null || exit 1
+    # have_tip SHA: the live tip SHA is a local commit, fetching it when it is
+    # missing (a shallow CI clone while main/release advance). Bounded: 120 s,
+    # and --depth=64 in a shallow repo (a full clone is never made shallow).
+    # No ref or FETCH_HEAD is written. A failed fetch returns non-zero and the
+    # ref simply does not admit (fail closed); a fetched tip only ever proves
+    # ancestry through real parent links, so it cannot create a false PASS.
+    have_tip() {
+        git -C "$iroot" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+        if [ "$(git -C "$iroot" rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then idepth=--depth=64; else idepth=; fi
+        if command -v timeout >/dev/null 2>&1; then iftimeout="timeout 120"; else iftimeout=; fi
+        GIT_TERMINAL_PROMPT=0 $iftimeout git -C "$iroot" fetch -q --no-tags --no-write-fetch-head $idepth "$iremote" "$1" >/dev/null 2>&1 || return 1
+        git -C "$iroot" cat-file -e "$1^{commit}" 2>/dev/null
+    }
     # published P: prints the admitting live ref of P (tip or ancestor of
     # main / release/<x.y>); non-zero when none admits it.
     published() {
@@ -40,7 +53,7 @@ identical_merge_admission() (
                     case $tver in .*|*.|*..*|*[!0-9.]*) continue ;; esac ;;
                 *) continue ;;
             esac
-            if [ "$tsha" = "$1" ] || GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$tsha" 2>/dev/null; then
+            if [ "$tsha" = "$1" ] || { have_tip "$tsha" && GIT_NO_LAZY_FETCH=1 git -C "$iroot" merge-base --is-ancestor "$1" "$tsha" 2>/dev/null; }; then
                 echo "$tref ($tsha)"; return 0
             fi
         done < "$irefs"

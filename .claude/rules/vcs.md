@@ -328,6 +328,12 @@ scanned as before. Note the required CI job runs the **base's**
 `scripts/check` (`run-trusted-base-gate.shs`), so a gate fix only takes effect
 on PRs opened after it lands on the base.
 
+A live tip that is not in the local clone (CI's shallow checkout while
+`main`/`release` advance mid-run; #14421 failed twice that way) is fetched,
+bounded: 120 s, `--depth=64` only when the repo is already shallow (a full
+clone is never made shallow), no ref or FETCH_HEAD written. A failed fetch
+means that ref does not admit (fail closed).
+
 ## Pre-push guards
 
 **(2026-09-28) Merging main into a stale PR branch no longer trips the 64-commit bound:** `check-push-must-pass.shs` excludes `refs/remotes/<remote>/main` from the conflict-tree union and uses the tip's merge-base with it as the per-ref range base, so only the branch's own commits count; `check-tree-size-push.shs` bands a merge against its closest parent. Missing remote main ⇒ NOTE on stderr and the old range (fail-closed); 65 genuinely new commits still FAIL. **(2026-11-17) Release lines too:** the per-ref base is the closest unique merge-base among remote main and every `refs/remotes/<remote>/release/<x.y>` (conflict-tree union already excluded advertised release tips), so merging an advanced `release/1.0.0` into a release-based PR counts only the branch's own commits (selftest: release-line merge fixture).
