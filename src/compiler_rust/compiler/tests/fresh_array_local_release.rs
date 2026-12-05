@@ -588,6 +588,86 @@ fn push_to_field(mut h: Holder, n: i64) -> i64:
     r.push(make(n))
     h.items = r
     n
+
+fn inf_local(n: i64) -> i64:
+    var r = []
+    r.push(Memo(length: n))
+    r.push(make(n))
+    r[0].length + r.len()
+
+fn inf_loop(n: i64) -> i64:
+    var r = []
+    var i = 0
+    while i < n:
+        r.push(make(i))
+        i = i + 1
+    r.len()
+
+fn inf_place_arg(m: Memo) -> i64:
+    var r = []
+    r.push(m)
+    r.len()
+
+fn inf_mixed_arg(m: Memo, n: i64) -> i64:
+    var r = []
+    r.push(Memo(length: n))
+    r.push(m)
+    r.len()
+
+fn inf_mixed_types(n: i64) -> i64:
+    var r = []
+    r.push(make(n))
+    r.push(n)
+    r.len()
+
+fn build_inf(n: i64) -> [Memo]:
+    var r = []
+    var i = 0
+    while i < n:
+        r.push(make(i))
+        i = i + 1
+    r
+
+fn drop_build_inf(n: i64) -> i64:
+    val r = build_inf(n)
+    r.len()
+
+fn build_inf_place(m: Memo) -> [Memo]:
+    var r = []
+    r.push(m)
+    r
+
+fn drop_build_inf_place(m: Memo) -> i64:
+    val r = build_inf_place(m)
+    r.len()
+
+fn inf_returned(n: i64) -> [Memo]:
+    var r = []
+    r.push(make(n))
+    r
+
+fn inf_stored(n: i64) -> i64:
+    var r = []
+    r.push(make(n))
+    KEEP_ALL.push(r)
+    n
+
+fn inf_captured(n: i64) -> i64:
+    var r = []
+    r.push(make(n))
+    val f = \: r.len()
+    f()
+
+fn inf_passed(n: i64) -> i64:
+    var r = []
+    r.push(make(n))
+    count_memos(r)
+
+fn inf_to_field(mut h: Holder, n: i64) -> i64:
+    var r = []
+    r.push(make(n))
+    h.items = r
+    n
 "#;
 
 fn counts_in(func_name: &str) -> (usize, usize) {
@@ -851,4 +931,30 @@ fn pushed_array_that_escapes_is_kept() {
 #[test]
 fn pushing_callee_frees_nothing_for_the_array_it_returns() {
     assert_eq!(counts3_in("build_pushed").0, 0);
+}
+
+// ---- arrays built by push with an INFERRED element type (`var r = []`) -------------------
+
+#[test]
+fn inferred_pushed_array_is_freed_when_every_push_is_owned() {
+    for name in ["inf_local", "inf_loop", "drop_build_inf"] {
+        assert_eq!(counts_in(name), (1, 1), "{name}");
+    }
+}
+
+#[test]
+fn inferred_pushed_place_or_mixed_types_free_the_buffer_at_most() {
+    for name in ["inf_place_arg", "inf_mixed_arg"] {
+        assert_eq!(counts_in(name), (1, 0), "{name}");
+    }
+    assert_eq!(counts_in("drop_build_inf_place"), (0, 0));
+    assert_eq!(counts_in("inf_mixed_types").1, 0);
+}
+
+#[test]
+fn inferred_pushed_array_that_escapes_is_kept() {
+    for name in ["inf_returned", "inf_stored", "inf_captured", "inf_passed", "inf_to_field"] {
+        assert_eq!(counts_in(name), (0, 0), "{name}");
+    }
+    assert_eq!(counts3_in("build_inf").0, 0);
 }
