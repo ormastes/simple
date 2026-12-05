@@ -1,0 +1,369 @@
+"""Track B2 performance & memory regression spec for borrowed byte views,
+inline ANSI terminal formatting, word frequency counting, and fixed-frame
+TCP/file I/O workloads.
+
+Verifies:
+1. Direct Dict.values() reduction + pre-reserved vocab produces the exact
+   word_freq_hash checksum (500, 90, 1829276) with zero keys()+re-lookup passes.
+2. Inline ANSI escape/decimal formatting into a single pre-reserved packed byte
+   buffer matches reference string formatting byte-for-byte across all digit-width
+   boundaries (0, 9, 10, 99, 100, 255, 999, 1000, 4999) and matches scalar rolling
+   checksum with 8-byte batched u64 reads.
+3. SWAR 8-byte lane byte summation over packed byte views matches exact scalar
+   byte-by-byte modulo 2147483647 across empty, unaligned, multi-chunk, and
+   all-0xFF high-bit inputs (proving zero 16-bit lane overflow or sign-shift bug).
+4. Packed mmap & read byte views produce identical checksums on real file I/O.
+5. Fixed 128-byte binary TCP framing roundtrips cleanly over loopback with exact
+   byte count and zero line-peeking overhead.
+6. Structural contracts on the cross-language suite fixtures remain intact.
+"""
+
+use std.spec.*
+use std.fs.{read_file}
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn_with_i64_args_id, thread_join_by_id}
+
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+extern fn rt_bytes_u64_le_at(arr: [u8], idx: i64) -> i64
+extern fn rt_file_write_bytes_array(path: text, data: [u8]) -> bool
+extern fn rt_file_mmap_read_bytes(path: text) -> [u8]?
+extern fn rt_file_read_bytes(path: text) -> [u8]?
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_io_tcp_bind(addr: text) -> i64
+extern fn rt_io_tcp_local_addr(fd: i64) -> text?
+extern fn rt_io_tcp_accept(fd: i64) -> i64
+extern fn rt_io_tcp_connect(addr: text) -> i64
+extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
+extern fn rt_io_tcp_write(fd: i64, data: [u8]) -> i64
+extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
+extern fn rt_io_tcp_set_nodelay(fd: i64, enabled: bool) -> bool
+extern fn rt_io_tcp_close(fd: i64) -> bool
+
+fn sum_bytes_swar_mod(buf: [u8]) -> i64:
+    val n = buf.len()
+    var sum: i64 = 0
+    var i: i64 = 0
+    val limit8 = n - 7
+    val mask_even: i64 = 71777214294589695
+    while i < limit8:
+        var end = i + 1016
+        if end > limit8:
+            end = limit8
+        var acc: i64 = 0
+        while i < end:
+            val w = rt_bytes_u64_le_at(buf, i)
+            acc = acc + (w & mask_even) + ((w >> 8) & mask_even)
+            i = i + 8
+        val folded = (acc & 65535) + ((acc >> 16) & 65535) + ((acc >> 32) & 65535) + ((acc >> 48) & 65535)
+        sum = (sum + folded) % 2147483647
+    while i < n:
+        sum = (sum + rt_bytes_u8_at(buf, i)) % 2147483647
+        i = i + 1
+    sum
+
+fn sum_bytes_scalar_mod(buf: [u8]) -> i64:
+    val n = buf.len()
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        sum = (sum + rt_bytes_u8_at(buf, i)) % 2147483647
+        i = i + 1
+    sum
+
+fn rolling_chk_u64(buf: [u8], pos: i64) -> i64:
+    var chk: i64 = 0
+    val limit8 = pos - 7
+    var i: i64 = 0
+    while i < limit8:
+        val w = rt_bytes_u64_le_at(buf, i)
+        chk = ((((chk * 31 + (w & 255)) * 31 + ((w >> 8) & 255)) * 31 + ((w >> 16) & 255)) * 31 + ((w >> 24) & 255)) % 1000000007
+        chk = ((((chk * 31 + ((w >> 32) & 255)) * 31 + ((w >> 40) & 255)) * 31 + ((w >> 48) & 255)) * 31 + ((w >> 56) & 255)) % 1000000007
+        i = i + 8
+    while i < pos:
+        chk = (chk * 31 + rt_bytes_u8_at(buf, i)) % 1000000007
+        i = i + 1
+    chk
+
+fn tcp_echo_server_helper(listen_fd: i64, iters: i64) -> i64:
+    val cfd = rt_io_tcp_accept(listen_fd)
+    if cfd < 0:
+        return -1
+    rt_io_tcp_set_nodelay(cfd, true)
+    var scratch = rt_byte_array_new_len(128) ?? []
+    var i = 0
+    var total = 0
+    while i < iters:
+        val first = rt_io_tcp_read(cfd, 128) ?? []
+        val got0 = first.len()
+        if got0 == 128:
+            val w = rt_io_tcp_write(cfd, first)
+            if w <= 0:
+                break
+            total = total + w
+        else:
+            if got0 == 0:
+                break
+            var off = 0
+            while off < got0:
+                scratch[off] = rt_bytes_u8_at(first, off) as u8
+                off = off + 1
+            while off < 128:
+                val chunk = rt_io_tcp_read(cfd, 128 - off) ?? []
+                val cn = chunk.len()
+                if cn == 0:
+                    break
+                var j = 0
+                while j < cn:
+                    scratch[off + j] = rt_bytes_u8_at(chunk, j) as u8
+                    j = j + 1
+                off = off + cn
+            if off < 128:
+                break
+            val w = rt_io_tcp_write(cfd, scratch)
+            if w <= 0:
+                break
+            total = total + w
+        i = i + 1
+    rt_io_tcp_close(cfd)
+    total
+
+describe "Track B2 I/O, word frequency, and ANSI terminal performance contracts":
+    it "matches exact word_freq checksum with pre-reserved vocab and direct values() iteration":
+        var vocab: [text] = []
+        vocab.reserve(500)
+        var i = 0
+        while i < 500:
+            vocab.push("word_{i}")
+            i = i + 1
+        var counts: Dict<text, i64> = {}
+        var s: i64 = 1234567
+        i = 0
+        while i < 30000:
+            s = (s * 48271) % 2147483647
+            val w = vocab[s % 500]
+            counts[w] = (counts[w] ?? 0) + 1
+            i = i + 1
+        val unique_cnt: i64 = counts.len()
+        var max_cnt: i64 = 0
+        var chk: i64 = 0
+        for c in counts.values():
+            if c > max_cnt:
+                max_cnt = c
+            chk = (chk + c * c) % 1000000007
+        expect(unique_cnt).to_equal(500)
+        expect(max_cnt).to_equal(90)
+        expect(chk).to_equal(1829276)
+
+    it "formats ANSI lines inline into a single reserved byte buffer matching reference checksum":
+        val esc = 27.chr()
+        var buf = rt_byte_array_new_len(512) ?? []
+        val samples: [i64] = [0, 9, 10, 99, 100, 255, 999, 1000, 4999]
+        var si = 0
+        while si < samples.len():
+            val idx = samples[si]
+            val r = (idx * 17) & 255
+            val g = (idx * 31) & 255
+            val b = (idx * 47) & 255
+            val expected = "{esc}[38;2;{r};{g};{b}mcell_{idx}{esc}[0m\n"
+            var pos: i64 = 0
+            buf[pos] = 27u8
+            buf[pos + 1] = 91u8
+            buf[pos + 2] = 51u8
+            buf[pos + 3] = 56u8
+            buf[pos + 4] = 59u8
+            buf[pos + 5] = 50u8
+            buf[pos + 6] = 59u8
+            pos = pos + 7
+            if r >= 100:
+                val d0 = r / 100
+                val rem = r - d0 * 100
+                val d1 = rem / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + d1) as u8
+                buf[pos + 2] = (48 + rem - d1 * 10) as u8
+                pos = pos + 3
+            elif r >= 10:
+                val d0 = r / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + r - d0 * 10) as u8
+                pos = pos + 2
+            else:
+                buf[pos] = (48 + r) as u8
+                pos = pos + 1
+            buf[pos] = 59u8
+            pos = pos + 1
+            if g >= 100:
+                val d0 = g / 100
+                val rem = g - d0 * 100
+                val d1 = rem / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + d1) as u8
+                buf[pos + 2] = (48 + rem - d1 * 10) as u8
+                pos = pos + 3
+            elif g >= 10:
+                val d0 = g / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + g - d0 * 10) as u8
+                pos = pos + 2
+            else:
+                buf[pos] = (48 + g) as u8
+                pos = pos + 1
+            buf[pos] = 59u8
+            pos = pos + 1
+            if b >= 100:
+                val d0 = b / 100
+                val rem = b - d0 * 100
+                val d1 = rem / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + d1) as u8
+                buf[pos + 2] = (48 + rem - d1 * 10) as u8
+                pos = pos + 3
+            elif b >= 10:
+                val d0 = b / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + b - d0 * 10) as u8
+                pos = pos + 2
+            else:
+                buf[pos] = (48 + b) as u8
+                pos = pos + 1
+            buf[pos] = 109u8
+            buf[pos + 1] = 99u8
+            buf[pos + 2] = 101u8
+            buf[pos + 3] = 108u8
+            buf[pos + 4] = 108u8
+            buf[pos + 5] = 95u8
+            pos = pos + 6
+            if idx >= 1000:
+                val d0 = idx / 1000
+                val r0 = idx - d0 * 1000
+                val d1 = r0 / 100
+                val r1 = r0 - d1 * 100
+                val d2 = r1 / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + d1) as u8
+                buf[pos + 2] = (48 + d2) as u8
+                buf[pos + 3] = (48 + r1 - d2 * 10) as u8
+                pos = pos + 4
+            elif idx >= 100:
+                val d0 = idx / 100
+                val rem = idx - d0 * 100
+                val d1 = rem / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + d1) as u8
+                buf[pos + 2] = (48 + rem - d1 * 10) as u8
+                pos = pos + 3
+            elif idx >= 10:
+                val d0 = idx / 10
+                buf[pos] = (48 + d0) as u8
+                buf[pos + 1] = (48 + idx - d0 * 10) as u8
+                pos = pos + 2
+            else:
+                buf[pos] = (48 + idx) as u8
+                pos = pos + 1
+            buf[pos] = 27u8
+            buf[pos + 1] = 91u8
+            buf[pos + 2] = 48u8
+            buf[pos + 3] = 109u8
+            buf[pos + 4] = 10u8
+            pos = pos + 5
+            expect(pos).to_equal(expected.byte_len())
+            var k = 0
+            while k < pos:
+                expect(rt_bytes_u8_at(buf, k)).to_equal(expected.byte_at(k))
+                k = k + 1
+            var scalar_chk: i64 = 0
+            k = 0
+            while k < pos:
+                scalar_chk = (scalar_chk * 31 + expected.byte_at(k)) % 1000000007
+                k = k + 1
+            expect(rolling_chk_u64(buf, pos)).to_equal(scalar_chk)
+            si = si + 1
+
+    it "computes exact SWAR byte sum across unaligned, multi-chunk, and all-0xFF buffers":
+        val lengths: [i64] = [0, 1, 7, 8, 9, 15, 1016, 1023, 2050]
+        var li = 0
+        while li < lengths.len():
+            val n = lengths[li]
+            var buf = rt_byte_array_new_len(n) ?? []
+            var j = 0
+            while j < n:
+                buf[j] = (255 - (j & 31)) as u8
+                j = j + 1
+            expect(sum_bytes_swar_mod(buf)).to_equal(sum_bytes_scalar_mod(buf))
+            li = li + 1
+        var sat = rt_byte_array_new_len(2048) ?? []
+        var k = 0
+        while k < 2048:
+            sat[k] = 255u8
+            k = k + 1
+        expect(sum_bytes_swar_mod(sat)).to_equal(2048 * 255)
+
+    it "reads identical packed byte views from rt_file_mmap_read_bytes and rt_file_read_bytes":
+        val path = "/tmp/simple_w3b_mmap_read_spec.dat"
+        val size: i64 = 8199
+        var payload = rt_byte_array_new_len(size) ?? []
+        var i = 0
+        while i < size:
+            payload[i] = ((i * 13 + 7) & 255) as u8
+            i = i + 1
+        val ok = rt_file_write_bytes_array(path, payload)
+        expect(ok).to_equal(true)
+        val mbuf = rt_file_mmap_read_bytes(path) ?? []
+        val rbuf = rt_file_read_bytes(path) ?? []
+        rt_file_delete(path)
+        expect(mbuf.len()).to_equal(size)
+        expect(rbuf.len()).to_equal(size)
+        val expected_sum = sum_bytes_scalar_mod(payload)
+        expect(sum_bytes_swar_mod(mbuf)).to_equal(expected_sum)
+        expect(sum_bytes_swar_mod(rbuf)).to_equal(expected_sum)
+
+    it "roundtrips fixed 128-byte binary TCP frames cleanly over loopback":
+        val iters = 32
+        val lfd = rt_io_tcp_bind("127.0.0.1:0")
+        expect(lfd).to_be_greater_than(-1)
+        val addr = rt_io_tcp_local_addr(lfd) ?? ""
+        val h = thread_spawn_with_i64_args_id(lfd, iters, \a, b: tcp_echo_server_helper(a, b))
+        val cfd = rt_io_tcp_connect(addr)
+        expect(cfd).to_be_greater_than(-1)
+        rt_io_tcp_set_nodelay(cfd, true)
+        var p = "0123456789abcdef"
+        while p.byte_len() < 127:
+            p = p + p
+        val msg = p.slice(0, 127) + "\n"
+        var acc = 0
+        var i = 0
+        while i < iters:
+            val w = rt_io_tcp_write_text(cfd, msg)
+            expect(w).to_equal(128)
+            var got = 0
+            while got < 128:
+                val chunk = rt_io_tcp_read(cfd, 128 - got) ?? []
+                val cn = chunk.len()
+                if cn == 0:
+                    break
+                got = got + cn
+            acc = acc + got
+            i = i + 1
+        rt_io_tcp_close(cfd)
+        val srv_total = thread_join_by_id(h) ?? 0
+        rt_io_tcp_close(lfd)
+        expect(acc).to_equal(iters * 128)
+        expect(srv_total).to_equal(iters * 128)
+
+    it "preserves zero-copy and reserved-buffer optimizations in cross-language fixtures":
+        val wf_src = read_file("test/05_perf/cross_language_suite/workloads/word_freq_hash/bench.spl")
+        expect(wf_src).to_contain("vocab.reserve(500)")
+        expect(wf_src).to_contain("counts.values()")
+        val ansi_src = read_file("test/05_perf/cross_language_suite/workloads/terminal_ansi_throughput/bench.spl")
+        expect(ansi_src).to_contain("rt_byte_array_new_len(262144)")
+        expect(ansi_src).to_contain("rt_bytes_u64_le_at")
+        val mmap_src = read_file("test/05_perf/cross_language_suite/workloads/file_mmap_vs_read/bench.spl")
+        expect(mmap_src).to_contain("rt_file_mmap_read_bytes")
+        expect(mmap_src).to_contain("rt_file_read_bytes")
+        expect(mmap_src).to_contain("rt_bytes_u64_le_at")
+        val tcp_src = read_file("test/05_perf/cross_language_suite/workloads/tcp_echo_loopback/bench.spl")
+        expect(tcp_src).to_contain("rt_io_tcp_read")
+        expect(tcp_src).to_contain("rt_io_tcp_write")
+        val aio_src = read_file("test/05_perf/cross_language_suite/workloads/async_file_io/bench.spl")
+        expect(aio_src).to_contain("rt_file_read_bytes")
+        expect(aio_src).to_contain("rt_bytes_u64_le_at")
