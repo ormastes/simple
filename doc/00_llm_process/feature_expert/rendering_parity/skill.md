@@ -1036,21 +1036,33 @@ separators or `..` and equal comparisons are rejected without publishing.
       loop really shrank gets an exact target: an item left at its base is
       not a flexed item (an empty sibling stays 0 px, a `flex:0 0 N` one
       keeps its automatic minimum; ACs 23-24, 3480 / 56000 -> 0 / 0).
-    - The automatic minimum is one helper (`col_flex_basis_auto_min_milli`).
-      It becomes the flex BASE only for an item that cannot flex at all
-      (`flex:0 0 10px;height:10.5px` around a 30 px child counts 10.5 and
-      the grower beside it shrinks to 10.5). For a flexible item the free
-      space is shared from the flex base and the minimum only clamps
-      (Flexbox 9.7): two `flex:1 1 20px` in 100 px are 50 / 50 even when
-      one has `height:30px` around a 54 px child (raising its base gave
-      55 / 45); in 50 px that item is frozen at 30 and the other is 20; in
-      45 px the other shrinks to 15 (ACs 27-28, 10800 / 172800 -> 0 / 0).
-      A frozen grower becomes an inflexible item at its minimum; a
-      flexible one also takes the minimum as its shrink floor. An authored
+    - The automatic minimum is one helper (`col_flex_basis_auto_min_milli`)
+      and NEVER changes the flex base. A column line that holds an item
+      with one is resolved by `col_flex_resolve_auto_min`, the Flexbox 9.7
+      loop in milli px for grow and shrink alike: hypothetical size =
+      max(base, minimum); grow or shrink chosen from the sum of the
+      hypothetical sizes; items with no factor for that direction, or
+      (shrinking) a base under their hypothetical size, frozen there;
+      then share, clamp, freeze the min violators, repeat. Every other
+      line keeps the older paths. Patching the minimum into the older
+      paths was wrong three times (raised base: 55 / 45 for two
+      `flex:1 1 20px`; a freeze pre-pass that stopped after one freeze; a
+      shrink floor that is -1 for items with element children), because
+      the caller renders an untargeted item at its minimum while the sums
+      counted its base. Measured, with A = `flex:1 1 20px;height:30px`
+      around a 54 px child and B = an empty `flex:1 1 20px`: A,B in
+      100 px 50 / 50, in 50 px 30 / 20, in 45 px 30 / 15, in 40 px
+      30 / 10, in 35 px 30 / 5; A,A,B in 70 px 30 / 30 / 10; `flex:0 1`
+      beside B in 100 px 30 / 70; `flex:1 0` beside B in 40 px 30 / 10
+      (ACs 27-30). An item gets an exact target when its used size differs
+      from its hypothetical size or when it is a grower; an inflexible
+      item at its hypothetical size is left to its own layout. An authored
       `min-height` or `min-block-size` switches the minimum off, an
-      explicit 0 included; `auto` and the CSS-wide keywords do not (read
-      from the raw geometry tokens, `!important` stripped; the style value
-      alone cannot tell 0 from auto). The trial rolls back
+      explicit 0 included; `auto`, `inherit` and the CSS-wide keywords do
+      not (read from the raw geometry tokens, `!important` stripped; the
+      style value alone cannot tell 0 from auto). Not covered: max-height
+      clamps inside the loop, and the container's own min- / max-height
+      still picks the main size from the base sum. The trial rolls back
       floats and the inline-entry state.
     - A bottom-anchored absolute box with a fractional height starts that
       fraction higher (`bottom:0;height:50%` in 61 px spans 30.5..61):
