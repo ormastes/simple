@@ -721,6 +721,29 @@ separators or `..` and equal comparisons are rejected without publishing.
   `col_targets` is set); `row-reverse` + `padding-right`; `align-content:
   stretch` rows of a fixed-height grid; a generic inline-block after a
   fractional line start at 1x (only form controls snap).
+- Inline atomic margin-left, centred block, float line start (2026-12-05,
+  inline_atomic_float_centre_layout_unit_chrome159_spec, red 0/8 -> 8/8).
+  Closes the first three residuals of the sized-button entry and the
+  generic inline-block one:
+  - An atomic inline box (inline-block, `<button>`, replaced) starts at
+    the line's exact pen PLUS its own `margin_l_err_milli`, snapped:
+    k = 1 moves the box by the carry (`offset_layout_subtree`), k > 1 adds
+    it to `box_pen_err`. The snap rest is recorded as the box's
+    `box_line_start_err`, which a sized button's centred label and the
+    box's own content read. `margin-left:10.5px` paints from 11; a
+    `width:80px;margin-left:99.25px` label pens from 99.25 + 8 + 14.953;
+    an inline-block after `padding-left:99.5px` paints from 100. Form
+    controls keep their own branch (`ctrl_origin` adds the margin rest).
+  - Centred / right lines in a plain block: `_html_draw_ir_aligned_pen_milli`
+    adds the block's `box_line_start_err + pad_l_milli` (it did only for a
+    button) and its exact content width (`_html_draw_ir_sized_block_frac64`;
+    a `width:64.5px` block is laid out 65 px while its run keeps 64).
+  - A line shortened by the last-placed left float opens at that float's
+    exact right edge (`float_line_start_err`, from `g_float_frac_err`):
+    50.09375 after a float `<button>`. Only that one float is remembered.
+  Probes (inlfrac), base 181030facd3 -> fix, px at 1x / 4x: centred div fd
+  690 / 2608 -> 0 / 0; float line fr 46 / 1153 -> 0 / 0; buttons mf 566 /
+  4319 -> 0 / 0; inline-block ib 80 / 320 -> 0 / 0.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
