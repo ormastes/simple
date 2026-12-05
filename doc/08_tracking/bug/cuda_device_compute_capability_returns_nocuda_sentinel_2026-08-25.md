@@ -157,11 +157,15 @@ failure; no driver returned -1). This lane made the no-device value agree
 across layers: the seed now returns `0` when there is no driver or no
 `cuDeviceGetAttribute` symbol, matching the `rt_cuda_device_compute_capability`
 runtime stub and the C GPU loader's unavailable value (`runtime_dynload.c`).
-`0`/negative are never a capability; `-3` is unreachable.
+`0`/negative are never a capability; on a driver-present host before `cuInit(0)`,
+`-(CUDA_ERROR_NOT_INITIALIZED)` is numerically `-3`, while a missing or
+disabled driver returns `0` across both `cuda_driver()` and
+`packed_compute_capability`.
 The query is factored into `packed_compute_capability` and covered by seed
 `cargo test -p simple-compiler compute_capability_tests` (fake driver: 86,
--3, -101, no-symbol 0; plus the real dlopen path, whose host outcome is 0 here
-and a capability on a CUDA host). Specs: unit
+-3, -101, no-symbol 0; plus the real dlopen path, which calls `rt_cuda_init_fn`
+when a driver is present and checks `cc > 0` / `bad < 0 && bad != -3` when
+devices exist, or `0` when no driver is present). Specs: unit
 `test/01_unit/lib/gc_async_mut/cuda/cuda_compute_capability_no_device_spec.spl`,
 integration `test/02_integration/lib/gc_async_mut/cuda_compute_capability_query_spec.spl`,
 acceptance no-device step in `gpu_cuda_programming_acceptance_spec.spl`.

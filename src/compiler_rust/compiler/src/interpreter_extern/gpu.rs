@@ -1514,20 +1514,32 @@ mod compute_capability_tests {
 
     /// Real dlopen query path (no fake). On a host without a driver the
     /// outcome is the no-device 0 (distinct from success, never the -3
-    /// build sentinel); with a driver it is a capability or a negative rc.
+    /// build sentinel); with a driver we initialize CUDA first so a working
+    /// device reports a positive capability and an invalid device reports a
+    /// negative non-init driver error.
     #[test]
     fn real_query_path_reports_no_device_distinct_from_success() {
-        let got = rt_cuda_device_compute_capability_fn(&[Value::Int(0)]).unwrap();
-        let Value::Int(cc) = got else { panic!("expected Int") };
         if get_cuda_dl().and_then(|f| f.device_get_attribute).is_none() {
+            let got = rt_cuda_device_compute_capability_fn(&[Value::Int(0)]).unwrap();
+            let Value::Int(cc) = got else { panic!("expected Int") };
             assert_eq!(cc, 0);
+            let bad = rt_cuda_device_compute_capability_fn(&[Value::Int(4096)]).unwrap();
+            let Value::Int(bad) = bad else { panic!("expected Int") };
+            assert_eq!(bad, 0);
         } else {
-            assert_ne!(cc, -3, "build sentinel must be unreachable with a driver");
-            assert!(cc > 0 || cc < 0, "0 means no device, not a capability");
+            let _ = rt_cuda_init_fn(&[]);
+            let got = rt_cuda_device_compute_capability_fn(&[Value::Int(0)]).unwrap();
+            let Value::Int(cc) = got else { panic!("expected Int") };
+            let bad = rt_cuda_device_compute_capability_fn(&[Value::Int(4096)]).unwrap();
+            let Value::Int(bad) = bad else { panic!("expected Int") };
+            if matches!(rt_cuda_device_count_fn(&[]), Ok(Value::Int(n)) if n > 0) {
+                assert!(cc > 0, "expected positive capability on device 0, got {cc}");
+                assert!(bad < 0 && bad != -3, "invalid device should report negative error != -3, got {bad}");
+            } else {
+                assert!(cc <= 0, "expected <= 0 when no CUDA device is usable, got {cc}");
+                assert!(bad <= 0, "invalid device never reads as a capability: {bad}");
+            }
         }
-        let bad = rt_cuda_device_compute_capability_fn(&[Value::Int(4096)]).unwrap();
-        let Value::Int(bad) = bad else { panic!("expected Int") };
-        assert!(bad <= 0, "invalid device never reads as a capability: {bad}");
     }
 }
 
