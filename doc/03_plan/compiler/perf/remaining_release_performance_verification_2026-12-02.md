@@ -384,3 +384,76 @@ Require actual worker participation, exact stdout/exit and no fallback substitut
 negative and positive controls in the modern SSpec path, retain artifact and receipt identities,
 then measure matched throughput, memory and scaling. TODO795 remains open; current producer,
 integrated SSpec and matched A16 speed are still unqualified.
+
+
+## Current-source rejected Stage2 diagnostic retention — 2026-12-06
+
+[PR #14583](https://github.com/ormastes/simple/pull/14583) landed Stage2 inspection retention.
+[Linux smoke run 47559366075](https://github.com/ormastes/simple/actions/runs/47559366075),
+attempt 1, built against source `bab8430a93a08801e2a6bfd18aff3df48e13d06b`. The full-entry
+`compiler_cli_build` task timed out with 124. Its last recognized progress phase was
+`load_sources` done 7,208/7,208, cached 0, failed 0. This proves the recorded load phase
+completed; it does **not** identify which subsequent phase stalled or whether one had started.
+The new retention route produced diagnostic artifact ID 15958578208 instead of losing all
+candidate evidence.
+
+Local retained artifact root:
+`C:/dev/wt-perf/remaining-host-bootstrap-20261202/remote-47559366075/rejected-stage2`.
+`diagnostic.sdn` declares schema linux-smoke-stage2-diagnostic-v1, status REJECTED,
+diagnostic_only true, task/status as above, source commit and source snapshot SHA-256
+`1a4ffd0464636ed739a00e9b00c29f572330c977a848ba0ba5d6d46d83288d6e`,
+seed SHA-256 `a52f0b189a6b13fd3d40dc63e42878fb2275d5b4bcdc9bff6a982461e225fb0a`,
+capsule identity SHA-256 `5aa6970116abb9b1503d25ee267817535d32fe4006946fcea0879e616790e0f7`.
+These are receipt identity claims; the retained payload contains only `simple.rejected`
+and `diagnostic.sdn`, no runtime capsule payload. Candidate file length 186,451,336 bytes;
+independent SHA-256 matched receipt
+`3d0b4d31e9888e3d9a5c1f4fcb87d3a549e92e8bbfb961f13e55eb2b269aee44`.
+
+A corrected fixed-path private WSL capability probe (controller
+`C:/dev/wt-perf/rejected-stage2-probe-47559366075.sh`, child logs
+`/dev/shm/rejected-stage2-probe-47559366075-unique/{version.log,help.log}`) confirmed
+ELF64 little-endian x86_64 EXEC unstripped. The earlier private-copy attempt did not run the
+child because of a transport/setup problem; the corrected probe actually ran both children.
+Version and help each exited 0; version printed `simple-bootstrap 1.0.0-rc.1`,
+help identified Simple Bootstrap Compiler v1.0.0-rc.1 built from Simple source via staged
+bootstrap, listed `native-build <file>.spl` and opt levels none/basic/standard/aggressive.
+A final outer-controller CRLF exit error did not change the recorded child statuses.
+This confirms bounded bootstrap CLI capability only, not full CLI admission or actual
+native-build success.
+
+Three separate actual private object-only diagnostics using the exact rejected candidate
+failed before an object or recognized compilation phase:
+
+- A01 standard one-thread exact fixture, empty cache: child exit 132 (SIGILL), no object.
+  Separate C/Rust original oracle controls gave four exact matching results; no Simple
+  timing/output claim. Evidence `C:/dev/wt-perf/rejected-stage2-a01-oracles/{source.tar,run.sh,build.rc,build.log,c.out,rust.out}`.
+- A14 object-only: child exit 132, no object. Evidence
+  `C:/dev/wt-perf/a14-rejected-stage2-20261206/{provenance.txt,result.sdn,build.log,run.sh}`.
+- Independent two-module object-only cache prime: 132 before output or phase; elapsed
+  0.07 s and process peak RSS 26,056 KiB were failed-invocation diagnostics, not compiler
+  performance. Fresh application was not invoked. Evidence
+  `C:/dev/wt-perf/rejected-stage2-private-object-cache-47559366075/{prime.status,prime.timing.txt,prime.build.log,identity.log,run.sh}`.
+
+Actual signal catch on the same A01 candidate identifies the failure:
+`rejected-stage2-a01-oracles/{a01-signal.log,a01-pc.log,sigill-environment.log}`.
+Child SIGILL code 2, PC `0x2dde178` in
+`app__cli__environment_variant_policy_sources_v1___empty_layer+0x1a8`. Disassembly bytes
+`62 f1 fd 38 db 1d 06` begin an EVEX `vpandq ...{1to4},%ymm0,%ymm3`
+requiring AVX512F+VL. The actual host reports AVX2/BMI2, not AVX512F; the ELF
+`NT_GNU_PROPERTY_TYPE_0` note declares x86-64-baseline. Thus this specific rejected
+candidate violates its declared ISA floor and cannot execute this native-build path on
+the tested host. This is not evidence of a Simple language-semantic bug or a proven
+source owner; origin of the emitted instruction remains under investigation. Do not
+repeat the same crash without new evidence or use a stronger ISA host to conceal the
+mismatch.
+
+Required verification: identify producer/target-option provenance for the offending
+object and enforce the declared portable baseline (or an explicit qualified higher-ISA
+lane), inspect actual emitted/disassembled instructions and run valid baseline-host
+negative/positive target-policy controls. Preserve exact rejected diagnostics separately.
+Obtain a normal source-aligned admitted full compiler and verify actual next phase,
+object/exit/hash receipts; never promote the rejected candidate, import unproven
+capsule/cache identity, or infer a warm full-entry speed result from these failures.
+
+TODO725 remains open. Current full self-hosted compiler, Stage3 handoff, compiler/library/MCP/LSP
+smoke, fresh-app 500ms and matched algorithm/JIT/loader qualification are still unverified.
