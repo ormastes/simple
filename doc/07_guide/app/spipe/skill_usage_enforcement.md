@@ -17,6 +17,12 @@
 | Read-only TestDB attempts | `bin/simple test query '<path>::<case>' --limit 20 --format table` |
 | Provider skill doctor | `spipe doctor skills --provider claude --exercise-child` |
 | Run skill status tree | `spipe status skills --run <run_id> --tree` |
+| Provider capability matrix | `spipe_provider_matrix` (MCP) / `spipe_mcp provider-matrix` (CLI) |
+| Versioned buffer excerpt & patch preview | `spipe_buffer_excerpt`, `spipe_buffer_patch_preview` (MCP) / `buffer-excerpt`, `buffer-patch-preview` (CLI) |
+
+## Wave 2 Domain Readers (`simple inspect`)
+
+`simple inspect <file>` statically inspects `.snb.sdn`, `.ui.sdn`, `.sdnstream` (flags incomplete trailing records as `pending`), `.spipe`, `.feature`, `.csm` (verifies `EMPTY_VALID` / `OK` / `CORRUPT` / `POLICY_MISMATCH` against `config/check/sdn_seal_policy.sdn` without resealing), `.sui`, `.simple-theme`, `.cmm`, `.t32`, `.lean`, `.tla`, `.vhd`, `rules.sdl`, `.byl`, `.saml`, and `.smf` headers without executing or modifying any file.
 
 ## Policy & Hook Enforcement Modes
 

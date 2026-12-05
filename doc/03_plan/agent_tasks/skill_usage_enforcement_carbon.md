@@ -54,3 +54,14 @@
 | `.claude/hooks/agent_routing.shs --selftest` | **PASS** | Legacy advisory routing + `SPIPE_MANAGED_SPAWN=1` least-privilege child spawn |
 | `scripts/audit/direct-env-runtime-guard.shs --working` | **PASS** | Zero direct `rt_env_get`/`rt_process_run*` violations |
 | `doc/06_spec` `*_spec.spl` layout guard | **PASS (0)** | Zero executable `.spl` files under `doc/06_spec` |
+
+## 5. Wave 2 Parallel Execution (4 Disjoint Lanes, 2026-12-06)
+
+| Parallel Lane | Role | Exclusive Files | Observed Result |
+|---|---|---|---|
+| **P1** | Domain & Buffer Reader Engineer | `src/lib/common/sdn/buffer_edit.spl`, `src/lib/nogc_sync_mut/spipe/domain_readers.spl`, `test/01_unit/lib/common/sdn/buffer_edit_spec.spl`, `test/01_unit/lib/nogc_sync_mut/spipe/domain_readers_spec.spl` | `buffer_edit_spec.spl` **PASS (7/7)**, `domain_readers_spec.spl` **PASS (7/7)** |
+| **P2** | Provider Wire Adapter Engineer | `src/lib/nogc_sync_mut/spipe/provider_hook_adapters.spl`, `test/01_unit/lib/nogc_sync_mut/spipe/provider_hook_adapters_spec.spl` | `provider_hook_adapters_spec.spl` **PASS (10/10)** |
+| **P3** | Caret Hook Bridge Engineer | `src/app/llm_caret/messaging/adapter/agent/hook_bridge.spl`, `src/app/llm_caret/observer/provider_adapters.spl`, `test/01_unit/app/llm_caret/observer/caret_spipe_hook_bridge_spec.spl` | `caret_spipe_hook_bridge_spec.spl` **PASS (3/3)** |
+| **P4** | Inspect & SPipe MCP Integrator | `src/app/inspect/domain_dispatch.spl`, `src/app/inspect/main.spl`, `src/app/spipe_mcp/skill_enforce_tools.spl`, `src/app/spipe_mcp/main.spl`, `test/02_integration/app/spipe/skill_enforcement_wave2_spec.spl` | `skill_enforcement_wave2_spec.spl` **PASS (3/3)** |
+
+Wave 2 regression & hygiene re-checks: `observer_live_spec.spl` **3/3 PASS**, `provider_skill_report_spec.spl` **4/4 PASS**, `skill_enforcement_cli_mcp_spec.spl` **4/4 PASS**, `skill_usage_enforcement_spec.spl` **9/9 PASS**, `direct-env-runtime-guard.shs --working` **PASS**, all `.spl` files `< 800` lines, `0` stubs, `0` `*_spec.spl` under `doc/06_spec`.

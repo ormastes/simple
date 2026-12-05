@@ -1,0 +1,143 @@
+# Purpose: verify static SPipe domain readers across SDN dialects, real repo fixtures, .csm sidecar verification, and binary header probing.
+# @req REQ-SUE-011
+
+use std.spec.*
+use std.io.{file_read}
+use std.nogc_sync_mut.spipe.domain_readers.{DomainInspectSummary, spipe_domain_inspect}
+
+describe "std.nogc_sync_mut.spipe.domain_readers":
+    it "inspects sdn.notebook cells by index and cell_type":
+        val nb = "title: Demo\ncells:\n  - cell_type: markdown\n    source: Intro\n  - cell_type: code\n    source: val x = 1\n"
+        val res = spipe_domain_inspect("demo.snb.sdn", "sdn.notebook", nb, "")
+        expect(res.handled).to_equal(true)
+        expect(res.status).to_equal("completed")
+        expect(res.dialect).to_equal("notebook")
+        expect(res.rows.len()).to_equal(2)
+        expect(res.rows[0][0]).to_equal("0")
+        expect(res.rows[0][1]).to_equal("markdown")
+        expect(res.rows[1][0]).to_equal("1")
+        expect(res.rows[1][1]).to_equal("code")
+
+    it "inspects sdn.ui from real fixture config/ui-locks/app.office.calc.ui.sdn":
+        val ui_text = file_read("config/ui-locks/app.office.calc.ui.sdn")
+        val res = spipe_domain_inspect("config/ui-locks/app.office.calc.ui.sdn", "", ui_text, "")
+        expect(res.handled).to_equal(true)
+        expect(res.kind).to_equal("sdn.ui")
+        expect(res.status).to_equal("completed")
+        expect(res.rows.len()).to_be_greater_than(5)
+
+    it "inspects sdn.stream real fixture and flags incomplete trailing record as pending":
+        val stream_text = file_read("test/fixtures/scenario_quality_evidence/baseline/legacy_case_events.sdnstream")
+        val ok_res = spipe_domain_inspect("legacy_case_events.sdnstream", "sdn.stream", stream_text, "")
+        expect(ok_res.handled).to_equal(true)
+        expect(ok_res.status).to_equal("completed")
+        expect(ok_res.rows.len()).to_equal(2)
+        expect(ok_res.rows[0][1]).to_equal("complete")
+        expect(ok_res.rows[1][1]).to_equal("complete")
+
+        val partial = stream_text + "\n" + "{" + "schema: \"v1\", case_name: \"partial"
+        val pend_res = spipe_domain_inspect("live.sdnstream", "sdn.stream", partial, "")
+        expect(pend_res.handled).to_equal(true)
+        expect(pend_res.status).to_equal("pending")
+        expect(pend_res.rows.len()).to_equal(3)
+        expect(pend_res.rows[2][1]).to_equal("pending")
+
+    it "inspects spipe.spec and gherkin.feature statically":
+        val spipe_src = "describe \"auth\":\n  it \"rejects expired token\":\n    expect(token_expired).to_equal(false)\n"
+        val sp_res = spipe_domain_inspect("auth.spipe", "spipe.spec", spipe_src, "")
+        expect(sp_res.status).to_equal("completed")
+        expect(sp_res.rows.len()).to_equal(2)
+        expect(sp_res.rows[0][1]).to_equal("describe")
+        expect(sp_res.rows[1][1]).to_equal("it")
+
+        val feat_src = "Feature: Checkout\n  Scenario: Empty cart\n    Given an empty cart\n"
+        val gh_res = spipe_domain_inspect("checkout.feature", "gherkin.feature", feat_src, "")
+        expect(gh_res.status).to_equal("completed")
+        expect(gh_res.rows.len()).to_equal(2)
+        expect(gh_res.rows[0][1]).to_equal("feature")
+        expect(gh_res.rows[1][1]).to_equal("scenario")
+
+    it "verifies sdn.seal_sidecar states against real sdn_seal_policy.sdn without resealing":
+        val policy = file_read("config/check/sdn_seal_policy.sdn")
+        val empty_csm = file_read("config/check/sdn_seal_policy.xxh3_a1a065b97de6e0d8.csm")
+        val empty_res = spipe_domain_inspect("config/check/sdn_seal_policy.xxh3_a1a065b97de6e0d8.csm", "sdn.seal_sidecar", empty_csm, policy)
+        expect(empty_res.handled).to_equal(true)
+        expect(empty_res.status).to_equal("EMPTY_VALID")
+
+        val ok_res = spipe_domain_inspect("doc/08_tracking/bug/bug_db.sdn.csm", "sdn.seal_sidecar", "xxh3_a1a065b97de6e0d8", policy)
+        expect(ok_res.status).to_equal("OK")
+
+        val mismatch_res = spipe_domain_inspect("doc/08_tracking/bug/bug_db.sdn.csm", "sdn.seal_sidecar", "crc32_12345678", policy)
+        expect(mismatch_res.status).to_equal("POLICY_MISMATCH")
+
+        val mismatch_path = spipe_domain_inspect("doc/08_tracking/bug/bug_db.crc32_12345678.csm", "sdn.seal_sidecar", "", policy)
+        expect(mismatch_path.status).to_equal("POLICY_MISMATCH")
+
+        val corrupt_res = spipe_domain_inspect("bad.csm", "sdn.seal_sidecar", "xxh3_nothex\x00", policy)
+        expect(corrupt_res.status).to_equal("CORRUPT")
+
+    it "inspects web.theme, policy.rules_sdl, t32, and hdl.vhdl real fixtures":
+        val theme = file_read("config/themes/aetheric.simple-theme")
+        val th_res = spipe_domain_inspect("config/themes/aetheric.simple-theme", "", theme, "")
+        expect(th_res.kind).to_equal("web.theme")
+        expect(th_res.status).to_equal("completed")
+        expect(th_res.rows.len()).to_be_greater_than(10)
+
+        val rules = file_read("rules.sdl")
+        val rl_res = spipe_domain_inspect("rules.sdl", "", rules, "")
+        expect(rl_res.kind).to_equal("policy.rules_sdl")
+        expect(rl_res.status).to_equal("completed")
+        expect(rl_res.rows.len()).to_be_greater_than(15)
+        expect(rl_res.rows[0][1]).to_equal("spec_files")
+
+        val cmm = file_read("config/t32/stm32h7_gdb_start.cmm")
+        val cmm_res = spipe_domain_inspect("config/t32/stm32h7_gdb_start.cmm", "", cmm, "")
+        expect(cmm_res.kind).to_equal("t32.practice")
+        expect(cmm_res.status).to_equal("completed")
+        expect(cmm_res.rows.len()).to_be_greater_than(3)
+
+        val t32 = file_read("config/t32/t32_rcl_only.t32")
+        val t32_res = spipe_domain_inspect("config/t32/t32_rcl_only.t32", "", t32, "")
+        expect(t32_res.kind).to_equal("t32.config")
+        expect(t32_res.status).to_equal("completed")
+        expect(t32_res.rows.len()).to_be_greater_than(4)
+
+        val vhd = file_read("examples/09_embedded/fpga_riscv/rtl/rv32_bram_soc.vhd")
+        val vhd_res = spipe_domain_inspect("examples/09_embedded/fpga_riscv/rtl/rv32_bram_soc.vhd", "", vhd, "")
+        expect(vhd_res.kind).to_equal("hdl.vhdl")
+        expect(vhd_res.status).to_equal("completed")
+        expect(vhd_res.rows.len()).to_be_greater_than(2)
+
+    it "inspects web.sui, formal.lean, formal.tla, formal.byl, saml.spec, and binary.smf statically":
+        val sui_res = spipe_domain_inspect("page.sui", "web.sui", "@section header\n<slot name=\"nav\"/>\n", "")
+        expect(sui_res.status).to_equal("completed")
+        expect(sui_res.rows.len()).to_equal(2)
+
+        val lean_res = spipe_domain_inspect("proof.lean", "formal.lean", "theorem add_zero (n : Nat) : n + 0 = n := rfl\n", "")
+        expect(lean_res.status).to_equal("completed")
+        expect(lean_res.rows[0][1]).to_equal("theorem")
+        expect(lean_res.rows[0][2]).to_equal("add_zero")
+
+        val tla_res = spipe_domain_inspect("spec.tla", "formal.tla", "---- MODULE Mutex ----\nVARIABLE lock\nInit == lock = FALSE\n", "")
+        expect(tla_res.status).to_equal("completed")
+        expect(tla_res.rows.len()).to_equal(3)
+
+        val byl_res = spipe_domain_inspect("verify.byl", "formal.byl", "lane safety:\nrule no_deadlock\n", "")
+        expect(byl_res.status).to_equal("completed")
+        expect(byl_res.rows.len()).to_equal(2)
+
+        val saml_res = spipe_domain_inspect("auth.saml", "saml.spec", "module AuthSpec\nevidence token_check\n", "")
+        expect(saml_res.status).to_equal("completed")
+        expect(saml_res.rows.len()).to_equal(2)
+
+        val smf_ok = spipe_domain_inspect("mod.smf", "binary.smf", "SMF\x00\x01\x03\x01\x01", "")
+        expect(smf_ok.status).to_equal("completed")
+        expect(smf_ok.rows[0][1]).to_equal("SMF\\0")
+        expect(smf_ok.rows[3][1]).to_equal("1.3")
+
+        val smf_bad = spipe_domain_inspect("bad.smf", "binary.smf", "ELF\x00bad", "")
+        expect(smf_bad.status).to_equal("corrupt")
+
+        val unknown = spipe_domain_inspect("file.xyz", "", "plain", "")
+        expect(unknown.handled).to_equal(false)
+        expect(unknown.status).to_equal("unhandled")

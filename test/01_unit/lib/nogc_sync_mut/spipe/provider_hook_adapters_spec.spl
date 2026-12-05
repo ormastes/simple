@@ -1,0 +1,250 @@
+# Purpose: verify SPipe provider hook inbound/outbound wire adapters and capability matrix.
+# @req REQ-SUE-008 REQ-SUE-009 REQ-SUE-010 REQ-SUE-011
+
+use std.spec.*
+use std.nogc_sync_mut.spipe.hook_event.{HookDecisionV2}
+use std.nogc_sync_mut.spipe.provider_hook_adapters.{
+    ProviderInboundEventV1, ProviderCapabilityCellV1,
+    spipe_provider_parse_inbound, spipe_provider_render_outbound,
+    spipe_provider_capability_matrix, spipe_provider_capability_matrix_json
+}
+
+fn _jpair(k: text, v: text) -> text:
+    "\"" + k + "\":\"" + v + "\""
+
+fn _jraw(k: text, v: text) -> text:
+    "\"" + k + "\":" + v
+
+fn _jobj(fields: [text]) -> text:
+    "{" + fields.join(",") + "}"
+
+fn _mk_decision(dec: text, reason: text, cmd: text) -> HookDecisionV2:
+    HookDecisionV2(
+        decision: dec,
+        access_mode: "managed",
+        file_role: "testdb",
+        matched_rule: "testdb_case_lookup",
+        policy_digest: "spipe-policy-v1-20261205",
+        required_skill: "testdb-readonly-query",
+        required_operation: "query_case_attempts",
+        replacement_command: cmd,
+        reason: reason,
+        diagnostic_only: dec == "allow" or dec == "hint"
+    )
+
+describe "spipe provider_hook_adapters inbound parsing":
+    it "parses claude PreToolUse nested tool_input fields and windowed bounds":
+        val tool_in = _jobj([
+            _jpair("file_path", "doc/08_tracking/test/test_db.sdn"),
+            _jraw("offset", "5"),
+            _jraw("limit", "10"),
+            _jpair("alias_target", "doc/08_tracking/bug/bug_db.sdn")
+        ])
+        val payload = _jobj([
+            _jpair("tool_name", "Read"),
+            _jraw("tool_input", tool_in)
+        ])
+        val parsed = spipe_provider_parse_inbound("Claude Code", "PreToolUse", payload, "run-1", "main", "child-claude-1", 2, 1, 3)
+        expect(parsed.provider).to_equal("claude")
+        expect(parsed.event.client).to_equal("claude")
+        expect(parsed.event.phase).to_equal("pre_tool")
+        expect(parsed.event.tool_name).to_equal("Read")
+        expect(parsed.event.files.len()).to_equal(1)
+        expect(parsed.event.files[0]).to_equal("doc/08_tracking/test/test_db.sdn")
+        expect(parsed.event.windowed).to_equal(true)
+        expect(parsed.event.offset).to_equal(5)
+        expect(parsed.event.limit).to_equal(10)
+        expect(parsed.event.alias_target).to_equal("doc/08_tracking/bug/bug_db.sdn")
+        expect(parsed.event.evidence_source).to_equal("diagnostic_hook")
+        expect(parsed.hook_timed_out).to_equal(false)
+        expect(parsed.child_attribution_ambiguous).to_equal(false)
+
+    it "parses codex tool_start using path fallback":
+        val payload = _jobj([
+            _jpair("tool_name", "grep"),
+            _jpair("path", "src/lib/nogc_sync_mut/spipe/hook_event.spl"),
+            _jpair("conversation_id", "conv-codex-7")
+        ])
+        val parsed = spipe_provider_parse_inbound("OpenAI Codex", "tool_start", payload, "run-2", "main", "child-codex-1", 1, 1, 1)
+        expect(parsed.provider).to_equal("codex")
+        expect(parsed.event.phase).to_equal("pre_tool")
+        expect(parsed.event.tool_name).to_equal("grep")
+        expect(parsed.event.files[0]).to_equal("src/lib/nogc_sync_mut/spipe/hook_event.spl")
+        expect(parsed.event.windowed).to_equal(false)
+        expect(parsed.event.evidence_source).to_equal("diagnostic_hook")
+        expect(parsed.hook_timed_out).to_equal(false)
+
+    it "flags kimi fail-open timeout markers and denies implicit protected access":
+        val p_timed_out = _jobj([
+            _jpair("tool_name", "Read"),
+            _jpair("file_path", "doc/08_tracking/test/test_db.sdn"),
+            _jraw("timed_out", "true")
+        ])
+        val r1 = spipe_provider_parse_inbound("Kimi Code", "pre_tool", p_timed_out, "run-3", "main", "child-kimi-1", 1, 1, 1)
+        expect(r1.provider).to_equal("kimi")
+        expect(r1.hook_timed_out).to_equal(true)
+        expect(r1.diagnostic).to_equal("kimi fail-open timeout cannot grant protected access")
+        expect(r1.event.evidence_source).to_equal("diagnostic_hook")
+
+        val p_timeout_status = _jobj([
+            _jpair("tool_name", "Read"),
+            _jpair("path", "doc/08_tracking/bug/bug_db.sdn"),
+            _jpair("status", "timeout")
+        ])
+        val r2 = spipe_provider_parse_inbound("moonshot", "pre_tool", p_timeout_status, "run-3", "main", "child-kimi-2", 1, 1, 2)
+        expect(r2.provider).to_equal("kimi")
+        expect(r2.hook_timed_out).to_equal(true)
+        expect(r2.diagnostic).to_equal("kimi fail-open timeout cannot grant protected access")
+
+        val p_ok = _jobj([
+            _jpair("tool_name", "Read"),
+            _jpair("file_path", "README.md"),
+            _jraw("timed_out", "false")
+        ])
+        val r3 = spipe_provider_parse_inbound("kimi", "pre_tool", p_ok, "run-3", "main", "child-kimi-3", 1, 1, 3)
+        expect(r3.hook_timed_out).to_equal(false)
+        expect(r3.diagnostic).to_equal("")
+
+    it "flags antigravity child attribution ambiguity when child_id missing or shared_conversation without managed bind":
+        val p_empty_child = _jobj([
+            _jpair("tool_name", "read_file"),
+            _jpair("file_path", "doc/08_tracking/test/test_db.sdn"),
+            _jpair("conversation_id", "conv-agy-1")
+        ])
+        val a1 = spipe_provider_parse_inbound("agy", "pre_tool", p_empty_child, "run-4", "main", "", 1, 1, 1)
+        expect(a1.provider).to_equal("antigravity")
+        expect(a1.child_attribution_ambiguous).to_equal(true)
+        expect(a1.diagnostic).to_equal("conversation_id alone cannot attribute concurrent children without managed launch")
+
+        val p_shared = _jobj([
+            _jpair("tool_name", "read_file"),
+            _jpair("file_path", "doc/08_tracking/test/test_db.sdn"),
+            _jpair("conversation_id", "conv-agy-2"),
+            _jraw("shared_conversation", "true")
+        ])
+        val a2 = spipe_provider_parse_inbound("Antigravity", "pre_tool", p_shared, "run-4", "main", "agy-c1", 1, 1, 2)
+        expect(a2.child_attribution_ambiguous).to_equal(true)
+        expect(a2.diagnostic).to_equal("conversation_id alone cannot attribute concurrent children without managed launch")
+
+        val p_shared_bound = _jobj([
+            _jpair("tool_name", "read_file"),
+            _jpair("file_path", "doc/08_tracking/test/test_db.sdn"),
+            _jpair("conversation_id", "conv-agy-2"),
+            _jraw("shared_conversation", "true"),
+            _jraw("managed_child_bind", "true")
+        ])
+        val a3 = spipe_provider_parse_inbound("antigravity", "pre_tool", p_shared_bound, "run-4", "main", "agy-c1", 1, 1, 3)
+        expect(a3.child_attribution_ambiguous).to_equal(false)
+
+describe "spipe provider_hook_adapters outbound rendering":
+    it "renders claude PreToolUse deny, block_conflict, hint additionalContext, and empty allow":
+        val d_deny = _mk_decision("deny", "managed_route_required", "bin/simple test query 'doc/08_tracking/test/test_db.sdn::case' --limit 20")
+        val out_deny = spipe_provider_render_outbound("claude", d_deny)
+        expect(out_deny).to_contain("\"hookSpecificOutput\"")
+        expect(out_deny).to_contain("\"hookEventName\":\"PreToolUse\"")
+        expect(out_deny).to_contain("\"permissionDecision\":\"deny\"")
+        expect(out_deny).to_contain("\"permissionDecisionReason\":\"managed_route_required")
+        expect(out_deny).to_contain("bin/simple test query")
+
+        val d_conflict = _mk_decision("block_conflict", "conflicting_rules: r1, r2", "bin/simple test query")
+        val out_conflict = spipe_provider_render_outbound("Claude", d_conflict)
+        expect(out_conflict).to_contain("\"permissionDecision\":\"deny\"")
+
+        val d_hint = _mk_decision("hint", "prefer lsp navigation", "simple inspect foo.spl --format json")
+        val out_hint = spipe_provider_render_outbound("claude", d_hint)
+        expect(out_hint).to_contain("\"hookEventName\":\"PreToolUse\"")
+        expect(out_hint).to_contain("\"additionalContext\":\"prefer lsp navigation")
+        expect(out_hint).to_contain("simple inspect foo.spl")
+
+        val d_allow = _mk_decision("allow", "ok", "")
+        val out_allow = spipe_provider_render_outbound("claude", d_allow)
+        expect(out_allow).to_equal("{" + "}")
+
+    it "renders codex structured JSON with coverage_gap_note":
+        val d = _mk_decision("deny", "managed_route_required", "bin/simple test query")
+        val out = spipe_provider_render_outbound("codex", d)
+        expect(out).to_contain("\"decision\":\"deny\"")
+        expect(out).to_contain("\"reason\":\"managed_route_required\"")
+        expect(out).to_contain("\"replacement_command\":\"bin/simple test query\"")
+        expect(out).to_contain("\"coverage_gap_note\":")
+        expect(out).to_contain("broker isolation")
+
+    it "renders antigravity block and allow wire payloads":
+        val d_deny = _mk_decision("deny", "unbound_child", "bin/simple test query")
+        val out_deny = spipe_provider_render_outbound("agy", d_deny)
+        expect(out_deny).to_contain("\"decision\":\"block\"")
+        expect(out_deny).to_contain("\"reason\":\"unbound_child")
+
+        val d_hint = _mk_decision("hint", "guided_route", "simple inspect a.md --format json")
+        val out_hint = spipe_provider_render_outbound("antigravity", d_hint)
+        expect(out_hint).to_contain("\"decision\":\"allow\"")
+        expect(out_hint).to_contain("\"reason\":\"guided_route")
+
+    it "renders kimi deny and allow context wire payloads":
+        val d_conflict = _mk_decision("block_conflict", "rule conflict", "simple sdn rows doc/08_tracking/bug/bug_db.sdn bugs")
+        val out_deny = spipe_provider_render_outbound("kimi", d_conflict)
+        expect(out_deny).to_contain("\"decision\":\"deny\"")
+        expect(out_deny).to_contain("\"reason\":\"rule conflict\"")
+        expect(out_deny).to_contain("\"replacement_command\":\"simple sdn rows")
+
+        val d_hint = _mk_decision("hint", "prefer sdn query", "simple sdn tables a.sdn --format json")
+        val out_allow = spipe_provider_render_outbound("kimi", d_hint)
+        expect(out_allow).to_contain("\"decision\":\"allow\"")
+        expect(out_allow).to_contain("\"context\":\"prefer sdn query")
+
+describe "spipe provider_hook_adapters capability matrix":
+    it "covers 4x4 provider-operation matrix with non-blanket modes and host_qualified false":
+        val cells = spipe_provider_capability_matrix()
+        expect(cells.len()).to_equal(16)
+
+        var seen_managed = 0
+        var seen_guided = 0
+        var seen_observe = 0
+        var claude_count = 0
+        var codex_count = 0
+        var agy_count = 0
+        var kimi_count = 0
+
+        for c in cells:
+            expect(c.qualified_on_host).to_equal(false)
+            expect(c.limitation.len()).to_be_greater_than(10)
+            if c.mode == "managed":
+                seen_managed = seen_managed + 1
+            elif c.mode == "hook_guided":
+                seen_guided = seen_guided + 1
+            elif c.mode == "observe_only":
+                seen_observe = seen_observe + 1
+            if c.provider == "claude":
+                claude_count = claude_count + 1
+            elif c.provider == "codex":
+                codex_count = codex_count + 1
+            elif c.provider == "antigravity":
+                agy_count = agy_count + 1
+                expect(c.mode).to_equal("observe_only")
+            elif c.provider == "kimi":
+                kimi_count = kimi_count + 1
+                expect(c.mode).to_equal("hook_guided")
+
+        expect(claude_count).to_equal(4)
+        expect(codex_count).to_equal(4)
+        expect(agy_count).to_equal(4)
+        expect(kimi_count).to_equal(4)
+        expect(seen_managed).to_be_greater_than(0)
+        expect(seen_guided).to_be_greater_than(0)
+        expect(seen_observe).to_be_greater_than(0)
+        expect(seen_managed).to_be_less_than(16)
+
+    it "renders capability matrix JSON with all providers, operations, and limitations":
+        val json_out = spipe_provider_capability_matrix_json()
+        expect(json_out).to_start_with("[")
+        expect(json_out).to_end_with("]")
+        expect(json_out).to_contain("\"provider\":\"claude\"")
+        expect(json_out).to_contain("\"provider\":\"codex\"")
+        expect(json_out).to_contain("\"provider\":\"antigravity\"")
+        expect(json_out).to_contain("\"provider\":\"kimi\"")
+        expect(json_out).to_contain("\"operation\":\"testdb_lookup\"")
+        expect(json_out).to_contain("\"operation\":\"sdn_query\"")
+        expect(json_out).to_contain("\"operation\":\"source_lsp\"")
+        expect(json_out).to_contain("\"operation\":\"markdown_outline\"")
+        expect(json_out).to_contain("\"qualified_on_host\":false")
+        expect(json_out).to_contain("\"mode\":\"observe_only\"")
