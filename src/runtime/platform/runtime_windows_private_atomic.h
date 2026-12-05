@@ -1,5 +1,5 @@
 /* Windows owner-only atomic file provider shared by core C and Rust.
- * The protected owner/System DACL is attached by CREATE_NEW, before bytes
+ * The protected current-user-only DACL is attached by CREATE_NEW, before bytes
  * exist. chmod after publication cannot provide this privacy contract. */
 #ifndef SIMPLE_RUNTIME_WINDOWS_PRIVATE_ATOMIC_H
 #define SIMPLE_RUNTIME_WINDOWS_PRIVATE_ATOMIC_H
@@ -10,6 +10,34 @@
 #include <sys/stat.h>
 #include <io.h>
 #include <fcntl.h>
+
+/* "D:P(A;;FA;;;<current user SID>)": protected (no inherited ACEs), one ACE,
+ * the calling user only. Mirrors owner_only_acl_apply_v1 in
+ * src/lib/nogc_sync_mut/sosix/windows/owner_only_acl_v1.spl. */
+static inline int rt_win_owner_only_sddl(HMODULE advapi, char *out, size_t cap) {
+    typedef BOOL (WINAPI *OpenTokenFn)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *TokenInfoFn)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    typedef BOOL (WINAPI *SidToStrFn)(PSID, LPSTR *);
+    OpenTokenFn open_token = (OpenTokenFn)GetProcAddress(advapi, "OpenProcessToken");
+    TokenInfoFn token_info = (TokenInfoFn)GetProcAddress(advapi, "GetTokenInformation");
+    SidToStrFn sid_to_str = (SidToStrFn)GetProcAddress(advapi, "ConvertSidToStringSidA");
+    if (!open_token || !token_info || !sid_to_str) return 0;
+    HANDLE token = NULL;
+    if (!open_token(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    union { TOKEN_USER user; BYTE bytes[512]; } buffer;   /* aligned for TOKEN_USER */
+    DWORD returned = 0;
+    int ok = 0;
+    if (token_info(token, TokenUser, buffer.bytes, sizeof(buffer), &returned)) {
+        LPSTR text = NULL;
+        if (sid_to_str(buffer.user.User.Sid, &text)) {
+            int n = snprintf(out, cap, "D:P(A;;FA;;;%s)", text);
+            ok = n > 0 && (size_t)n < cap;
+            LocalFree(text);
+        }
+    }
+    CloseHandle(token);
+    return ok;
+}
 
 static inline int rt_win_private_atomic_write(const char *path,
         const unsigned char *content, size_t length, int mode) {
@@ -24,7 +52,9 @@ static inline int rt_win_private_atomic_write(const char *path,
     ConvertSddlFn convert = advapi ? (ConvertSddlFn)GetProcAddress(advapi,
         "ConvertStringSecurityDescriptorToSecurityDescriptorA") : NULL;
     PSECURITY_DESCRIPTOR descriptor = NULL;
-    if (!convert || !convert("D:P(A;;FA;;;SY)(A;;FA;;;OW)", 1, &descriptor, NULL)) {
+    char sddl[160];
+    if (!convert || !rt_win_owner_only_sddl(advapi, sddl, sizeof(sddl)) ||
+            !convert(sddl, 1, &descriptor, NULL)) {
         if (advapi) FreeLibrary(advapi);
         free(temp); free(target);
         return 0;

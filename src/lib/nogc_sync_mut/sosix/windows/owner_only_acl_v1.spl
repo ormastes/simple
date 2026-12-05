@@ -1,0 +1,63 @@
+# Windows equivalent of POSIX mode 0600 for secret files: a PROTECTED DACL (no inheritance)
+# holding exactly one ACCESS_ALLOWED ACE for the calling user's SID. Built only on the
+# existing advapi32 boundary in security_abi_v1 (SetEntriesInAclW / SetNamedSecurityInfoW);
+# no new extern, no icacls.
+use std.nogc_sync_mut.sosix.windows.security_abi_v1.{sec_is_win64_v1, sec_alloc_v1, sec_free_v1, sec_local_free_v1, sec_read_ptr_v1, sec_u8_v1, sec_u16_v1, sec_close_handle_v1, sec_open_process_token_v1, sec_token_info_v1, sec_access_entry_v1, sec_set_entries_v1, sec_set_dacl_protected_v1, sec_get_dacl_v1, sec_sid_equal_v1}
+
+val OWNER_ONLY_GENERIC_ALL: i64 = 0x10000000
+val OWNER_ONLY_TOKEN_USER: i64 = 1
+val OWNER_ONLY_NO_INHERITANCE: i64 = 0
+val OWNER_ONLY_INHERITED_ACE: i64 = 0x10
+val OWNER_ONLY_SE_DACL_PROTECTED: i64 = 0x1000   # SECURITY_DESCRIPTOR.Control (u16 at +2)
+
+# Applies the owner-only protected DACL to `path`. False when not Win64, the token/SID/ACL
+# cannot be built, or the write is refused (the caller must then treat the file as unsafe).
+@allow(primitive_api)  # reason: Win64 ABI shim, raw pointer and handle slots have no domain type
+pub fn owner_only_acl_apply_v1(path: text) -> bool:
+    if not sec_is_win64_v1(): return false
+    val token = sec_open_process_token_v1()
+    if token == 0: return false
+    val user = sec_token_info_v1(token, OWNER_ONLY_TOKEN_USER)
+    val _closed = sec_close_handle_v1(token)
+    if user == 0: return false
+    val entries = sec_alloc_v1(48)
+    if entries == 0:
+        sec_free_v1(user)
+        return false
+    sec_access_entry_v1(entries, 0, OWNER_ONLY_GENERIC_ALL, OWNER_ONLY_NO_INHERITANCE, sec_read_ptr_v1(user))
+    val acl = sec_set_entries_v1(1, entries, 0)
+    var ok = false
+    if acl != 0:
+        ok = sec_set_dacl_protected_v1(path, acl)
+        sec_local_free_v1(acl)
+    sec_free_v1(entries)
+    sec_free_v1(user)
+    ok
+
+# True only when the DACL is present, has exactly one ACE, that ACE is ACCESS_ALLOWED, not
+# inherited, and its SID is the calling user's. A NULL DACL (everyone) or any extra ACE is false.
+@allow(primitive_api)  # reason: Win64 ABI shim, raw pointer and handle slots have no domain type
+pub fn owner_only_acl_check_v1(path: text) -> bool:
+    if not sec_is_win64_v1(): return false
+    val token = sec_open_process_token_v1()
+    if token == 0: return false
+    val user = sec_token_info_v1(token, OWNER_ONLY_TOKEN_USER)
+    val _closed = sec_close_handle_v1(token)
+    if user == 0: return false
+    val slot = sec_alloc_v1(8)
+    if slot == 0:
+        sec_free_v1(user)
+        return false
+    val sd = sec_get_dacl_v1(path, slot)
+    var ok = false
+    if sd != 0:
+        val dacl = sec_read_ptr_v1(slot)
+        val dacl_protected = (sec_u16_v1(sd + 2) & OWNER_ONLY_SE_DACL_PROTECTED) != 0
+        if dacl != 0 and dacl_protected and sec_u16_v1(dacl + 4) == 1:
+            val ace = dacl + 8
+            if sec_u8_v1(ace) == 0 and (sec_u8_v1(ace + 1) & OWNER_ONLY_INHERITED_ACE) == 0:
+                ok = sec_sid_equal_v1(ace + 8, sec_read_ptr_v1(user))
+        sec_local_free_v1(sd)
+    sec_free_v1(slot)
+    sec_free_v1(user)
+    ok

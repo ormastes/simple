@@ -9,6 +9,7 @@ TODO(platform-variant-migration): move here — windows_memory_v1.spl.
 
 - **FILE.md** — this manifest.
 - **security_abi_v1.spl** — advapi32 token/SID/ACL externs and bounded helpers (Win64).
+- **owner_only_acl_v1.spl** — owner-only protected DACL apply/check (Windows equivalent of POSIX 0600 for secret files).
 - **restricted_identity_v1.spl** — restricted low-integrity token and scope SID for contained children.
 - **contained_write_v1.spl** — low-label write grant and reader-SID read grant (Windows body).
 - **app_container_v1.spl** — per-scope AppContainer launch with no capabilities, grants only on listed dirs, profile deleted at teardown (identity `app-sandbox`).
