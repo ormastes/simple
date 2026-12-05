@@ -317,6 +317,36 @@ For detailed live mapping inspection, use a separate held companion with an inhe
 
 On Windows, retain the child handle long enough for supported exit/peak queries, check every API return and disclose unavailable information. A zero from a failed memory API must not become 1 KiB or another fabricated positive value. Historical receipt compatibility can retain a numeric field only with an authoritative validity/status field that consumers must honor.
 
+**Recorded Linux lifecycle observer control (2026-12-05; historical).**
+The exact M00/M10/M20/M30 binaries from the retained P1 comparison in
+[PR #14397](https://github.com/ormastes/simple/pull/14397) were staged on
+tmpfs and measured separately from timing using the existing
+`scripts/check/lib/startup_process_measure.py::gnu_time_rss` at
+`8753ababb98b739a906263826321467ecdaef42b`. GNU time `%M` is in KiB;
+each observation independently checked exit and exact stdout/stderr,
+with a five-observation median per language and fixture.
+
+| Fixture | Simple (KiB) | C (KiB) | Rust (KiB) |
+|---|---:|---:|---:|
+| M00 | 1304 | 1304 | 1336 |
+| M10 | 1300 | 1304 | 1336 |
+| M20 | 1300 | 1304 | 1336 |
+| M30 | 1300 | 1304 | 1336 |
+
+The independently run C empty native control reported 1304 KiB on all
+three calls; a 32 MiB deliberately page-touched control reported 33304
+KiB on all three. However, a static, exit-only tiny native image reported
+no admitted value (classified unavailable by the GNU time collector). A fork+wait4 experiment
+with the *same* tiny executable, differing only in the parent's touched
+memory (0 or 32 MiB), yielded 0 or 32780 KiB. This is direct evidence
+that launch history can contaminate a child lifecycle high-water.
+These results are observer-reported lifecycle maxima, **not**
+application-only or post-exec peak memory, private resident bytes, or a
+basis for subtracting launcher memory or asserting equivalent running
+size. No verified held-fixture smaps result exists. Native/current
+release memory admission remains open; retain the raw observations in
+`C:/dev/wt-perf/linux-marker-hosted-1205/{rss.log,rss-floor.log,rss.py,rss-floor.py}`.
+
 ### 7.3 Persistent algorithms and UI
 
 Measure memory at named states:
@@ -657,6 +687,86 @@ Raw local diagnostic evidence and scripts (not installed release artifacts):
 `C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202/linux-p1-array-a02-control/`
 and `C:/dev/wt-perf/a04-latest-p1-20261205/`. Full target qualification,
 allocation attribution, and clean release rerun remain pending.
+
+### 8.9 Recorded A08 UTF-8 task and packed-byte diagnostic (2026-12-05)
+
+**Historical diagnostic only.** The identical retained Linux x86-64
+pure-Simple P1 producer and genuine three-unit runtime composition from
+§8.8 compiled the exact A08 source from
+`266f622635653a174ad76b78bc5d0d48aa345119` in 3.57 s.
+Kernel source SHA-256
+`413c124c197e4b4f02de5e54009407d36b492884128d3cf42e84b0e096ba9674`;
+object SHA-256
+`3023f2202d7f430af8aca5f3345a9358f23e92451a4e78a7795ae528331c6c3a`.
+The C/Rust controls use the existing same-algorithm fixtures with input
+and formatting-output wrappers (C/Rust O3, native C runtime O2).
+
+The timed task includes allocation, corpus construction, explicit
+UTF-8 decoding/search, hash, and result formatting; excludes stdout
+and process startup. There is no independent prepared-input scan export.
+All 81 timed calls (nine rotated per language per size; one process per
+size; CPU41 affinity; one warmup) checked complete summary text against
+an independent Python Unicode-scalar oracle. Fragment counts 0–7 also
+passed one untimed observation per language. The fixed corpus contains
+only valid UTF-8; this is not malformed-byte decoder qualification.
+Median task and Simple corpus-only times:
+
+| Fragments | Simple task | C task | Rust task | Simple corpus only |
+|---:|---:|---:|---:|---:|
+| 10,000 | 1.2105 ms | 0.1101 ms | 0.1268 ms | 1.1054 ms |
+| 100,000 | 11.6592 ms | 0.9853 ms | 1.1451 ms | 10.3093 ms |
+| 1,000,000 | 135.4406 ms | 10.1993 ms | 12.3321 ms | 124.7212 ms |
+
+The exported corpus-only function was independently timed for 27
+observations, checking every returned byte and length. Corpus construction
+is the dominant demonstrated opportunity; the independent runs cannot
+be subtracted to estimate exact decoding costs. The corpus object calls
+generic `rt_array_repeat`, `rt_array_set`, array lengths and bounds
+checks; offset reads use `rt_array_get` and `rt_value_as_int_wide`.
+The task uses the checked byte getter. The generic repeated [u8] array
+uses word slots, not dense octets.
+
+**Separate explicit packed-allocation diagnostic.** An external copy of
+the exact fixture changed only its corpus allocation to the existing
+`rt_byte_array_new_len` runtime extern (not a change to the repository
+fixture or production compiler). The packed object SHA-256 is
+`11e7a123d5e921b843408c528c7792b4592aaafa3809ccb20632da4294f93eec`.
+The same full-text oracle passed all 81 task observations and 0–7 controls;
+27 separate corpus observations additionally validated the actual
+`rt_array_is_byte_packed` flag, length and every byte.
+
+| Fragments | Packed task (Simple) | Packed corpus (Simple) |
+|---:|---:|---:|
+| 10,000 | 1.0181 ms | 0.8858 ms |
+| 100,000 | 10.9497 ms | 8.8951 ms |
+| 1,000,000 | 112.8760 ms | 94.0231 ms |
+
+These independent runs suggest a storage benefit; they are not a
+controlled causal ratio or full-runtime memory measurement. The scope
+is successful allocation of valid nonnegative counts. Both generic and
+packed temporary arrays can remain allocated until their short process
+exits. No product speed or memory claim is admitted.
+
+**Current owner and safety gap.** `lower_array_repeat` in
+`src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl` uses
+the generic runtime ABI and records runtime-array identity, not packed
+representation or nonescape. In hosted C, repeat clamps negative count
+to zero, while the explicit packed allocator uses an unsigned count.
+The pure-Simple packed allocator also has its own length contract.
+The generic setter supports both layouts; the existing specialized
+`rt_bytes_u8_set` is a runtime surface, not demonstrated production
+lowering. The corpus returns across a function boundary, so a
+fresh-local-only proof cannot establish its representation invisibility.
+Before any transparent selection, require exact type/value/count proof,
+negative and zero-length parity, bounds, byte/extrema and allocation
+failure controls, alias/escape and representation-sensitive FFI checks,
+and both runtime-family/target parity. Keep the generic fixture and
+separate explicit storage lane; no benchmark-name/literal recognition.
+
+Evidence path: `C:/dev/wt-perf/a08-latest-p1-20261205/` (exact sources,
+objects, oracle, controllers, raw samples, packed variant and corpus
+checks). Formal release qualification and current compiler activation
+remain unmeasured.
 
 ## 9. JIT, loader and steady-work qualification
 
