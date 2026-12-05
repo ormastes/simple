@@ -115,6 +115,20 @@ fn plain_binding_name(pattern: &simple_parser::ast::Pattern) -> Option<&str> {
 /// `interpreter_call/block_execution.rs`).
 pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env) {
     let Some(name) = plain_binding_name(&let_stmt.pattern) else {
+        // A destructuring Let (`val (q, r) = ..`, `val [q, r] = ..`) rebinds
+        // every name it binds without a declared mark of its own: clear them.
+        fn clear_bound(pattern: &simple_parser::ast::Pattern, env: &mut Env) {
+            use simple_parser::ast::Pattern;
+            match pattern {
+                Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => {
+                    env.set_declared_int_width(n, None)
+                }
+                Pattern::Tuple(ps) | Pattern::Array(ps) => ps.iter().for_each(|p| clear_bound(p, env)),
+                Pattern::Typed { pattern, .. } => clear_bound(pattern, env),
+                _ => {}
+            }
+        }
+        clear_bound(&let_stmt.pattern, env);
         return;
     };
     let annotation: Option<&Type> = match &let_stmt.ty {

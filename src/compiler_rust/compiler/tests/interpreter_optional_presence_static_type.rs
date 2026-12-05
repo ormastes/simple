@@ -276,3 +276,45 @@ fn capability_wrapped_optional_type_tests_presence() {
     return bits");
     assert_eq!(bits, 15);
 }
+
+/// A destructuring `val`/`var` rebinds every name it binds with no declared
+/// mark of its own, so a stale `T?` mark from an earlier `val q: Maybe?` must
+/// not survive it: `q` is a plain `Maybe` and calls the user method (false).
+#[test]
+fn destructuring_rebind_clears_the_declared_optional_mark() {
+    let bits = run("    var bits = 0
+    val q: Maybe? = Maybe(has: false)
+    val (q, r) = (Maybe(has: false), 1)
+    if not q.is_some(): bits = bits + 1
+    val p: Maybe? = Maybe(has: false)
+    var (p, s) = (Maybe(has: false), 1)
+    if not p.is_some(): bits = bits + 2
+    if p.is_none(): bits = bits + 4
+    val a: Maybe? = Maybe(has: false)
+    val [a, b] = [Maybe(has: false), Maybe(has: false)]
+    if not a.is_some(): bits = bits + 8
+    val t: Maybe? = Maybe(has: false)
+    val (t, u): (Maybe, i64) = (Maybe(has: false), 1)
+    if not t.is_some(): bits = bits + 16
+    return bits");
+    assert_eq!(bits, 1 + 2 + 4 + 8 + 16);
+}
+
+#[test]
+fn module_level_destructuring_rebind_clears_the_declared_optional_mark() {
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let source = format!(
+        "{PRELUDE}
+val q: Maybe? = Maybe(has: false)
+val (q, z) = (Maybe(has: false), 1)
+val stale = q.is_some()
+fn main() -> i64:
+    if stale: return 1
+    0
+main = main()
+"
+    );
+    let module = Parser::new(&source).parse().expect("source must parse");
+    assert_eq!(interpreter::evaluate_module(&module.items).expect("source must run"), 0);
+}

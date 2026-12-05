@@ -74,3 +74,23 @@ fn main() -> i32:
         0
     );
 }
+
+#[test]
+fn destructuring_rebind_drops_the_stale_narrow_width() {
+    assert_eq!(
+        run(r#"
+trait Tr:
+    fn tag() -> i64
+impl Tr for i32:
+    fn tag() -> i64: 32
+impl Tr for i64:
+    fn tag() -> i64: 64
+fn main() -> i32:
+    val y: i32 = 1
+    val (y, z) = (2, 3)
+    if y.tag() != 64: return 1
+    0
+"#),
+        0
+    );
+}

@@ -1325,16 +1325,20 @@ pub struct CowEnv {
     /// (`35.semantics/resolve_strategies.spl`), not on a runtime tag.
     /// Consulted only by the trait-impl fallback of method dispatch for an
     /// identifier receiver; arithmetic, equality and printing never read it.
-    /// Boxed and `None` until the first narrow binding in the frame, so the
-    /// common frame pays one pointer (an inline ahash `FrameMap` is 64 bytes,
-    /// measured +1.5 MB max RSS across the retained captured envs of a
-    /// stdlib-loading run). i64 is never recorded. A `T?` / `Option<T>`
-    /// binding records [`DECLARED_OPTIONAL`] here instead of a width.
+    /// Boxed and `None` until the first narrow-int OR `T?` / `Option<T>`
+    /// binding in the frame (an inline ahash `FrameMap` is 64 bytes, measured
+    /// +1.5 MB max RSS across the retained captured envs of a stdlib-loading
+    /// run), so a frame with neither pays one pointer; a frame that declares
+    /// any `T?` binding allocates the table and pays a `String` key
+    /// insert/remove per such binding. i64 is never recorded. A `T?` /
+    /// `Option<T>` binding records [`DECLARED_OPTIONAL`] here instead of a
+    /// width.
     ///
     /// INVARIANT: an entry belongs to exactly one binding of the name. Every
     /// binder that introduces the name — `mark_local` (frame locals, function
     /// and lambda params) and `enter_block_local` (block `val`s, `for` vars,
-    /// `if val`/`while val`, match arms) — clears it, and `exit_block_local`
+    /// `if val`/`while val`, match arms; a destructuring `val (a, b)` /
+    /// `val [a, b]` Let via `record_let_declared_width`) — clears it, and `exit_block_local`
     /// restores the width the enclosing scope had, so a block-scoped
     /// `val q: i32` never leaks onto the outer `q` and a `for y in ...` never
     /// inherits the outer `y: i32`. Narrow Lets and params record AFTER that
