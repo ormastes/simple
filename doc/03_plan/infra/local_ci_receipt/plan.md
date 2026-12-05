@@ -123,3 +123,22 @@ Detached worktree -> PR. LLM wiki entries refreshed in the same change
    lack the `if: ${{ !cancelled() }}` the file's own comment at `:48` claims every gate carries.
    `.github/` is outside the 8-root `source_fingerprint`, so only the receipt's `tree` binding detects a
    workflow edit.
+
+### P6 — Host-Signed CI Check Attestation v2 (`simple.ci-host-attest/v2`, landed 2026-12-05)
+
+Concrete SDN per-host check attestation layer addressing trust, selective CI check skipping,
+and anti-LLM-mimicry:
+- **Trusted host registry (`config/check/ci_trusted_hosts.sdn`)**: SDN table binding `host_id`,
+  `principal`, `pubkey_sha256`, `ssh_pubkey`, `salt_commit_sha256`, `require_ci_salt`,
+  `allowed_checks`, `max_age_hours`, and `status`.
+- **Check command catalog (`config/check/ci_attest_checks.sdn`)**: binds each check ID
+  (`compile`, `test`, `lint`, `check`, `audit-*`, `version-check`, `lib-pack-selftest`) to exact
+  `cmd_sha256`.
+- **Closed execution-only signer (`scripts/check/ci-host-attest.shs`)**: refuses `--results`,
+  `--force-pass`, `--skip-run`, dirty trees, in-repo secrets, and loose permissions; runs each
+  check itself, hashes `stdout+stderr`, computes `salted_binding` with the host's out-of-repo salt,
+  and signs under namespace `simple-ci-host-attest-v2`.
+- **BASE-only verifier & workflow (`scripts/check/verify-ci-host-attest.shs`,
+  `.github/workflows/ci-host-attest-verify.yml`)**: reads trust/catalog from `BASE_SHA`, rejects
+  self-modifying trust/workflow PRs, checks timestamp expiry and `CI_HOST_SALT_<HOST_ID_UPPER>`
+  when `require_ci_salt=true`, and emits fail-closed `SKIP_CHECKS` decisions.

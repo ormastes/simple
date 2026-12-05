@@ -1,0 +1,109 @@
+name: CI Host Check Attestation Verify
+
+# BASE-only fail-closed verification of Host-Signed CI Check Attestation v2
+# (schema: simple.ci-host-attest/v2, trust table: config/check/ci_trusted_hosts.sdn).
+# Reads NO code from PR head; fetches git objects + refs/notes/ci-host-attest
+# into RUNNER_TEMP and evaluates with BASE verifier + BASE trust/catalog SDN.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
+    branches: [main, release/1.0.0]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-host-attest:
+    name: Verify host-signed CI check attestation (v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Decide skip_checks from BASE trusted_hosts and salted attestation
+        id: attest
+        if: ${{ !cancelled() }}
+        shell: sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+          REPO: ${{ github.repository }}
+          KILL_SWITCH: ${{ vars.SIMPLE_CI_ATTEST_DISABLED }}
+        run: |
+          set +e
+          mode=full
+          skip_checks=""
+          reason="default: no verified host attestation"
+          tmp=${RUNNER_TEMP:-/tmp}
+
+          decide() {
+              case "$KILL_SWITCH" in
+                  ''|false) : ;;
+                  *) reason="kill switch SIMPLE_CI_ATTEST_DISABLED=$KILL_SWITCH"; return 0 ;;
+              esac
+              repo=$tmp/attest-repo
+              git init -q "$repo" || { reason="git init failed"; return 0; }
+              cd "$repo" || { reason="cd failed"; return 0; }
+              git remote add origin "https://github.com/$REPO" || { reason="remote add failed"; return 0; }
+              git fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none \
+                  --depth="$(( PR_COMMITS + 1 ))" origin "$BASE_SHA" "$HEAD_SHA" || { reason="fetch endpoints failed"; return 0; }
+
+              base=$tmp/attest-base
+              mkdir -p "$base/scripts/check" "$base/config/check"
+              git show "$BASE_SHA:scripts/check/verify-ci-host-attest.shs" > "$base/scripts/check/verify-ci-host-attest.shs" || { reason="missing BASE verifier"; return 0; }
+              git show "$BASE_SHA:config/check/ci_trusted_hosts.sdn" > "$base/config/check/ci_trusted_hosts.sdn" || { reason="missing BASE ci_trusted_hosts.sdn"; return 0; }
+              git show "$BASE_SHA:config/check/ci_attest_checks.sdn" > "$base/config/check/ci_attest_checks.sdn" || { reason="missing BASE ci_attest_checks.sdn"; return 0; }
+
+              git fetch --no-tags --quiet origin 'refs/notes/ci-host-attest:refs/notes/ci-host-attest' || { reason="no refs/notes/ci-host-attest note ref"; return 0; }
+              git notes --ref=ci-host-attest show "$HEAD_SHA" > "$tmp/note.raw" 2>/dev/null || { reason="no attestation note on $HEAD_SHA"; return 0; }
+              awk '/^-----BEGIN SSH SIGNATURE-----/ { exit } { print }' "$tmp/note.raw" > "$tmp/attest.v2.sdn"
+              sed -n '/^-----BEGIN SSH SIGNATURE-----/,$p' "$tmp/note.raw" > "$tmp/attest.v2.sdn.sig"
+              [ -s "$tmp/attest.v2.sdn" ] && [ -s "$tmp/attest.v2.sdn.sig" ] || { reason="malformed note payload"; return 0; }
+
+              vout=$(sh "$base/scripts/check/verify-ci-host-attest.shs" \
+                  --root "$repo" --rev "$HEAD_SHA" --base "$BASE_SHA" \
+                  --attest "$tmp/attest.v2.sdn" --signature "$tmp/attest.v2.sdn.sig" \
+                  --trusted-hosts "$base/config/check/ci_trusted_hosts.sdn" \
+                  --checks-catalog "$base/config/check/ci_attest_checks.sdn" 2>&1)
+              vrc=$?
+              printf '%s\n' "$vout"
+              if [ "$vrc" -eq 0 ]; then
+                  sc=$(printf '%s\n' "$vout" | awk -F= '$1=="SKIP_CHECKS"{print $2; exit}')
+                  if [ -n "$sc" ]; then
+                      mode=skip_verified
+                      skip_checks="$sc"
+                      reason=$(printf '%s\n' "$vout" | tail -n 1)
+                  fi
+              else
+                  reason=$(printf '%s\n' "$vout" | tail -n 1)
+              fi
+          }
+
+          decide || true
+          mkdir -p "$tmp/attest-decision"
+          {
+              printf 'schema=simple.ci-host-attest-decision/v2\n'
+              printf 'pr=%s\n' "$PR_NUMBER"
+              printf 'head_sha=%s\n' "$HEAD_SHA"
+              printf 'base_sha=%s\n' "$BASE_SHA"
+              printf 'mode=%s\n' "$mode"
+              printf 'skip_checks=%s\n' "$skip_checks"
+              printf 'reason=%s\n' "$reason"
+          } > "$tmp/attest-decision/decision.txt"
+          cat "$tmp/attest-decision/decision.txt"
+
+      - name: Upload attestation decision
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-host-attest-decision-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/attest-decision/decision.txt
+          retention-days: 3
+          if-no-files-found: error

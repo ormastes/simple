@@ -1,0 +1,291 @@
+#!/bin/sh
+# Setup per-host signing key + anti-LLM-mimic host salt for CI Check Attestation v2.
+#
+# Subcommands:
+#   init [--host-id ID] [--principal P] [--dir DIR] [--local-config|--global-config]
+#   print-sdn-row [--host-id ID] [--principal P] [--dir DIR] [--allowed-checks LIST]
+#   --selftest
+#
+# Security guarantees:
+# - Keys and salt files MUST reside OUTSIDE any git repository working tree.
+# - Directory receives mode 0700; key & salt receive mode 0600.
+# - Raw salt is NEVER printed to stdout during `print-sdn-row`; only
+#   `salt_commit_sha256` is printed so it can be committed in `config/check/ci_trusted_hosts.sdn`.
+set -u
+export LC_ALL=C
+
+CMD=""
+HOST_ID=""
+PRINCIPAL=""
+KEY_DIR=""
+ALLOWED_CHECKS="compile+test+lint+check+audit-env+audit-sync-io+audit-primitive-api+version-check+lib-pack-selftest"
+MAX_AGE_HOURS=24
+REQUIRE_CI_SALT="true"
+LOCAL_CONFIG=1
+ROOT=""
+
+pass_verdict() {
+    printf 'PASS — %s\n' "$1"
+    exit 0
+}
+fail_verdict() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+error_verdict() {
+    printf 'ERROR — %s\n' "$1"
+    exit 2
+}
+
+sha256_of_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+sha256_text() {
+    printf '%s' "$1" | sha256_of_stdin
+}
+
+sanitize_id() {
+    printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g'
+}
+
+upper_secret_suffix() {
+    printf '%s\n' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9_]/_/g'
+}
+
+mktempdir() {
+    mktemp -d 2>/dev/null || mktemp -d -t ci-host-key
+}
+
+generate_hex_salt() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 32 2>/dev/null && return 0
+    fi
+    if [ -r /dev/urandom ]; then
+        od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \n'
+        printf '\n'
+        return 0
+    fi
+    return 1
+}
+
+ensure_outside_repo() {
+    _dir_chk=$(CDPATH= cd -- "$1" 2>/dev/null && pwd -P) || fail_verdict "cannot resolve dir $1"
+    case "$_dir_chk" in
+        */*) ;;
+        *) fail_verdict "invalid directory $_dir_chk" ;;
+    esac
+    if [ -n "${ROOT:-}" ] && [ -d "$ROOT" ]; then
+        _root_abs=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || _root_abs=""
+        if [ -n "$_root_abs" ]; then
+            case "$_dir_chk" in
+                "$_root_abs"|"$_root_abs"/*)
+                    fail_verdict "host key/salt dir $_dir_chk MUST NOT be inside repository $_root_abs"
+                    ;;
+            esac
+        fi
+    fi
+    _git_top=$(git -C "$_dir_chk" rev-parse --show-toplevel 2>/dev/null) || _git_top=""
+    if [ -n "$_git_top" ]; then
+        fail_verdict "host key/salt dir $_dir_chk is inside git repository $_git_top (refused)"
+    fi
+}
+
+resolve_defaults() {
+    if [ -z "$HOST_ID" ]; then
+        _hn=$(hostname 2>/dev/null) || _hn="host"
+        HOST_ID=$(sanitize_id "$_hn")
+    else
+        HOST_ID=$(sanitize_id "$HOST_ID")
+    fi
+    [ -n "$HOST_ID" ] || fail_verdict "empty host_id"
+    if [ -z "$KEY_DIR" ]; then
+        [ -n "${HOME:-}" ] || fail_verdict "HOME unset; pass --dir explicitly"
+        KEY_DIR="$HOME/.simple/ci-attest"
+    fi
+    if [ -z "$PRINCIPAL" ]; then
+        _user="${USER:-${LOGNAME:-builder}}"
+        PRINCIPAL="${_user}@${HOST_ID}"
+    fi
+    case "$PRINCIPAL" in
+        ''|*[!A-Za-z0-9._@+-]*) fail_verdict "invalid principal characters: $PRINCIPAL" ;;
+    esac
+}
+
+do_init() {
+    command -v ssh-keygen >/dev/null 2>&1 || error_verdict "ssh-keygen is required"
+    resolve_defaults
+    mkdir -p "$KEY_DIR" || fail_verdict "cannot create $KEY_DIR"
+    chmod 700 "$KEY_DIR" 2>/dev/null || :
+    ensure_outside_repo "$KEY_DIR"
+
+    _key_path="$KEY_DIR/${HOST_ID}.ed25519"
+    _salt_path="$KEY_DIR/${HOST_ID}.salt"
+
+    if [ -f "$_key_path" ]; then
+        [ ! -L "$_key_path" ] || fail_verdict "key path $_key_path is a symlink"
+        [ -f "${_key_path}.pub" ] || fail_verdict "missing ${_key_path}.pub"
+    else
+        ssh-keygen -q -t ed25519 -N '' -C "$PRINCIPAL" -f "$_key_path" >/dev/null 2>&1
+        _kg_rc=$?
+        [ "$_kg_rc" -eq 0 ] || fail_verdict "ssh-keygen failed (exit $_kg_rc)"
+    fi
+    chmod 600 "$_key_path" 2>/dev/null || :
+    chmod 644 "${_key_path}.pub" 2>/dev/null || :
+
+    if [ -f "$_salt_path" ]; then
+        [ ! -L "$_salt_path" ] || fail_verdict "salt path $_salt_path is a symlink"
+    else
+        _salt_val=$(generate_hex_salt) || fail_verdict "cannot generate random host salt"
+        [ "${#_salt_val}" -eq 64 ] || fail_verdict "generated salt length invalid"
+        umask 077
+        printf '%s\n' "$_salt_val" > "$_salt_path"
+        umask 022
+    fi
+    chmod 600 "$_salt_path" 2>/dev/null || :
+
+    if command -v git >/dev/null 2>&1; then
+        _cfg_root="${ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || true)}"
+        if [ "$LOCAL_CONFIG" = 1 ] && [ -n "$_cfg_root" ]; then
+            git -C "$_cfg_root" config --local simple.ciAttestHostId "$HOST_ID"
+            git -C "$_cfg_root" config --local simple.ciAttestPrincipal "$PRINCIPAL"
+            git -C "$_cfg_root" config --local simple.ciAttestKey "$_key_path"
+            git -C "$_cfg_root" config --local simple.ciAttestSalt "$_salt_path"
+        fi
+    fi
+
+    _pub_line=$(awk '{print $1 " " $2}' "${_key_path}.pub")
+    _pub_sha=$(sha256_text "$_pub_line")
+    _salt_raw=$(tr -d '\r\n' < "$_salt_path")
+    _salt_commit=$(sha256_text "simple-ci-host-salt-commit/v1:${HOST_ID}:${_salt_raw}")
+
+    printf 'host_id: %s\n' "$HOST_ID"
+    printf 'principal: %s\n' "$PRINCIPAL"
+    printf 'key_path: %s\n' "$_key_path"
+    printf 'salt_path: %s\n' "$_salt_path"
+    printf 'pubkey_sha256: %s\n' "$_pub_sha"
+    printf 'salt_commit_sha256: %s\n' "$_salt_commit"
+    printf 'github_secret_name: CI_HOST_SALT_%s\n' "$(upper_secret_suffix "$HOST_ID")"
+    pass_verdict "initialized host key and salt outside repo at $KEY_DIR (raw salt not printed)"
+}
+
+do_print_sdn_row() {
+    resolve_defaults
+    _key_path="$KEY_DIR/${HOST_ID}.ed25519"
+    _salt_path="$KEY_DIR/${HOST_ID}.salt"
+    [ -f "${_key_path}.pub" ] || fail_verdict "missing ${_key_path}.pub (run init first)"
+    [ -f "$_salt_path" ] || fail_verdict "missing $_salt_path (run init first)"
+
+    _os_raw=$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    case "$_os_raw" in
+        darwin) _os="macos" ;;
+        mingw*|msys*|cygwin*) _os="windows" ;;
+        *) _os="$_os_raw" ;;
+    esac
+    _arch=$(uname -m 2>/dev/null)
+    [ "$_arch" = "arm64" ] && _arch="aarch64"
+
+    _pub_line=$(awk '{print $1 " " $2}' "${_key_path}.pub")
+    _key_type=$(awk '{print $1}' "${_key_path}.pub")
+    _pub_sha=$(sha256_text "$_pub_line")
+    _salt_raw=$(tr -d '\r\n' < "$_salt_path")
+    _salt_commit=$(sha256_text "simple-ci-host-salt-commit/v1:${HOST_ID}:${_salt_raw}")
+
+    printf '# Add to config/check/ci_trusted_hosts.sdn via a reviewed BASE PR:\n'
+    printf '    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, active\n' \
+        "$HOST_ID" "$PRINCIPAL" "$_os" "$_arch" "$_key_type" "$_pub_sha" "$_pub_line" \
+        "$_salt_commit" "$REQUIRE_CI_SALT" "$ALLOWED_CHECKS" "$MAX_AGE_HOURS"
+    printf '# Add secret CI_HOST_SALT_%s in GitHub Settings -> Secrets -> Actions (from %s).\n' \
+        "$(upper_secret_suffix "$HOST_ID")" "$_salt_path"
+}
+
+run_selftest() {
+    command -v ssh-keygen >/dev/null 2>&1 || error_verdict "ssh-keygen required"
+    command -v git >/dev/null 2>&1 || error_verdict "git required"
+    _t=$(mktempdir) || error_verdict "cannot create temp dir"
+    trap "rm -rf '$_t'" EXIT INT TERM
+
+    _ext_dir="$_t/outside"
+    _fake_repo="$_t/repo"
+    mkdir -p "$_fake_repo"
+    git -C "$_fake_repo" init -q
+
+    # 1. Valid outside-repo init
+    _o1=$(sh "$0" init --host-id testbox1 --principal test@testbox1 --dir "$_ext_dir" --root "$_fake_repo" 2>&1)
+    _rc1=$?
+    [ "$_rc1" -eq 0 ] || fail_verdict "selftest(1) init failed: $_o1"
+    [ -f "$_ext_dir/testbox1.ed25519" ] || fail_verdict "selftest(1) key missing"
+    [ -f "$_ext_dir/testbox1.salt" ] || fail_verdict "selftest(1) salt missing"
+
+    # Raw salt must NOT appear in output
+    _raw_salt=$(tr -d '\r\n' < "$_ext_dir/testbox1.salt")
+    if printf '%s\n' "$_o1" | grep -q "$_raw_salt"; then
+        fail_verdict "selftest(2) raw salt leaked in stdout"
+    fi
+
+    # 2. print-sdn-row succeeds and contains salt_commit_sha256 without raw salt
+    _o2=$(sh "$0" print-sdn-row --host-id testbox1 --principal test@testbox1 --dir "$_ext_dir" 2>&1)
+    _rc2=$?
+    [ "$_rc2" -eq 0 ] || fail_verdict "selftest(2) print-sdn-row failed: $_o2"
+    printf '%s\n' "$_o2" | grep -q 'testbox1, test@testbox1,' || fail_verdict "selftest(2) missing SDN row"
+    if printf '%s\n' "$_o2" | grep -q "$_raw_salt"; then
+        fail_verdict "selftest(2b) raw salt leaked in print-sdn-row"
+    fi
+
+    # 3. Refuse in-repo directory
+    _in_repo_out=$(sh "$0" init --host-id badhost --principal p@h --dir "$_fake_repo/.secrets" --root "$_fake_repo" 2>&1)
+    _rc3=$?
+    [ "$_rc3" -eq 1 ] || fail_verdict "selftest(3) in-repo key dir MUST fail (got rc=$_rc3)"
+
+    pass_verdict "setup-ci-host-key selftest passed (outside-repo enforced, salt never echoed, SDN row formatted)"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        init|print-sdn-row|--selftest)
+            [ -z "$CMD" ] || error_verdict "multiple subcommands given"
+            CMD="$1"; shift ;;
+        --host-id)
+            [ $# -ge 2 ] || error_verdict "--host-id requires value"
+            HOST_ID="$2"; shift 2 ;;
+        --principal)
+            [ $# -ge 2 ] || error_verdict "--principal requires value"
+            PRINCIPAL="$2"; shift 2 ;;
+        --dir)
+            [ $# -ge 2 ] || error_verdict "--dir requires value"
+            KEY_DIR="$2"; shift 2 ;;
+        --allowed-checks)
+            [ $# -ge 2 ] || error_verdict "--allowed-checks requires value"
+            ALLOWED_CHECKS="$2"; shift 2 ;;
+        --max-age-hours)
+            [ $# -ge 2 ] || error_verdict "--max-age-hours requires value"
+            MAX_AGE_HOURS="$2"; shift 2 ;;
+        --require-ci-salt)
+            [ $# -ge 2 ] || error_verdict "--require-ci-salt requires value"
+            REQUIRE_CI_SALT="$2"; shift 2 ;;
+        --root)
+            [ $# -ge 2 ] || error_verdict "--root requires value"
+            ROOT="$2"; shift 2 ;;
+        --global-config)
+            LOCAL_CONFIG=0; shift ;;
+        --local-config)
+            LOCAL_CONFIG=1; shift ;;
+        *)
+            error_verdict "unknown option: $1" ;;
+    esac
+done
+
+[ -n "$CMD" ] || CMD="init"
+case "$CMD" in
+    init) do_init ;;
+    print-sdn-row) do_print_sdn_row ;;
+    --selftest) run_selftest ;;
+esac

@@ -93,3 +93,12 @@ Any other case is refused, and fails closed with a `LibRefusal` enum value:
 ## Ordering
 
 Static first: AC-1..AC-3, AC-9..AC-11 and AC-12a land first, followed by a Fable review. Dylib admission (AC-12b) comes after. The per-host ACs AC-13..AC-17 apply to both.
+
+## Carbon Domain Library Packs Extension (`simple.carbon-lib-packs/v1`)
+
+Added alongside single-stdlib/dylib naming (retaining all AC-1..AC-17 contracts):
+- **`config/build/lib_versioning.sdn`**: declares `lib_pack_naming: "libsimple_{pack}-{semver}-{triple}-{tier}.a"` and `lib_pack_config: "config/build/carbon_lib_packs.sdn"`.
+- **`config/build/carbon_lib_packs.sdn`**: declares the 16 packed libraries (`simple_common`, `simple_nogc_{sync,async}_{immut,mut}`, `simple_nogc_noalloc`, `simple_gc_{sync,async}_{immut,mut}`, `compiler_{front,hir,mir,codegen,interp,driver}`).
+- **`src/compiler/80.driver/libver/naming.spl`**: adds `name_lib_pack` and `parse_lib_pack_name`.
+- **`src/compiler/80.driver/libver/pack_plan.spl`**: Carbon DOD flat-SoA planner (`CarbonLibPackPlanV1`) computing wave order and `UP_TO_DATE` / `REBUILD_LIB` / `RELINK_ONLY` / `REBUILD_AND_RELINK` / `VERSION_BUMP_REQUIRED`.
+- **`scripts/build/build-carbon-libs.shs --check-versions`**: local pre-push gate verifying DAG acyclicity, semver/ABI validity, and enforcing version bumps when public interfaces change.

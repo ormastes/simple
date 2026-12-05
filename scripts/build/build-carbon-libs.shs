@@ -1,0 +1,727 @@
+#!/bin/sh
+# Carbon Versioned Library Pack builder, incremental planner, and version gate.
+# Config: config/build/carbon_lib_packs.sdn (schema: simple.carbon-lib-packs/v1)
+#
+# Subcommands:
+#   --explain                         Print topological waves and pack inventory
+#   --plan [--base REF] [opts]        Compute incremental plan (UP_TO_DATE / REBUILD_LIB / RELINK_ONLY / REBUILD_AND_RELINK / VERSION_BUMP_REQUIRED)
+#   --check-versions [--base REF]     Verify pack DAG, semver, ABI, and fail if public interface changed without semver/ABI bump
+#   --build [--lib PACK] [opts]       Rebuild only changed packs (preserving UP_TO_DATE libs) + write result.sdn & .lib.sdn sidecars
+#   --selftest                        Run isolated temp-repo tests covering cold, warm, body-edit (relink-only), iface-edit w/o bump (FAIL), iface-edit w/ bump (PASS)
+#
+# Verdict line (for --check-versions and --selftest) is ALWAYS last on stdout:
+#   PASS — ...  (exit 0)
+#   FAIL — ...  (exit 1)
+#   ERROR — ... (exit 2)
+set -u
+export LC_ALL=C
+
+CMD=""
+ROOT=""
+BASE_REF=""
+CONFIG_REL="config/build/carbon_lib_packs.sdn"
+OUT_DIR=""
+ONLY_LIB=""
+TRIPLE="${SIMPLE_HOST_TRIPLE:-x86_64-unknown-linux-gnu}"
+TIER="generic"
+SIMPLE_BIN="${SIMPLE_BIN:-}"
+
+pass_verdict() {
+    printf 'PASS — %s\n' "$1"
+    exit 0
+}
+fail_verdict() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+error_verdict() {
+    printf 'ERROR — %s\n' "$1"
+    exit 2
+}
+
+sha256_of_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+sha256_of_file() {
+    sha256_of_stdin < "$1"
+}
+
+mktempdir() {
+    mktemp -d 2>/dev/null || mktemp -d -t carbon-lib-packs
+}
+
+parse_packs_sdn() {
+    # Emits: pack<TAB>domain<TAB>kind<TAB>semver<TAB>abi_major<TAB>abi_minor<TAB>roots<TAB>deps
+    awk -F, '
+        function trim(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+        BEGIN { in_table = 0 }
+        /^[ \t]*lib_packs[ \t]*\|/ { in_table = 1; next }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        in_table && /^[ \t]+[^ \t]+,/ {
+            if (NF != 8) { printf("BADROW\t%s\n", $0); exit 0 }
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                trim($1), trim($2), trim($3), trim($4), trim($5), trim($6), trim($7), trim($8))
+            next
+        }
+        in_table && /^[^ \t]/ { in_table = 0 }
+    ' "$1"
+}
+
+valid_semver() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
+}
+
+valid_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+topo_order_packs() {
+    # Input: parsed rows TSV file. Emits wave<TAB>row per pack, or CYCLE<TAB>pack.
+    awk -F'\t' '
+        {
+            n++
+            name[n] = $1
+            line[n] = $0
+            idx[$1] = n
+            deps_raw[n] = $8
+            wave[n] = -1
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (deps_raw[i] == "" || deps_raw[i] == "none") continue
+                m = split(deps_raw[i], arr, "+")
+                for (j = 1; j <= m; j++) {
+                    d = arr[j]
+                    if (!(d in idx)) {
+                        printf("UNKNOWN_DEP\t%s\t%s\n", name[i], d)
+                        exit 0
+                    }
+                    if (d == name[i]) {
+                        printf("CYCLE\t%s\n", name[i])
+                        exit 0
+                    }
+                }
+            }
+            placed = 0
+            w = 0
+            while (placed < n && w <= n) {
+                progressed = 0
+                delete ready
+                rc = 0
+                for (i = 1; i <= n; i++) {
+                    if (wave[i] >= 0) continue
+                    ok = 1
+                    if (deps_raw[i] != "" && deps_raw[i] != "none") {
+                        m = split(deps_raw[i], arr, "+")
+                        for (j = 1; j <= m; j++) {
+                            di = idx[arr[j]]
+                            if (wave[di] < 0) { ok = 0; break }
+                        }
+                    }
+                    if (ok) { rc++; ready[rc] = i }
+                }
+                for (k = 1; k <= rc; k++) {
+                    u = ready[k]
+                    wave[u] = w
+                    placed++
+                    progressed = 1
+                    printf("%d\t%s\n", w, line[u])
+                }
+                if (!progressed) break
+                w++
+            }
+            if (placed < n) {
+                for (i = 1; i <= n; i++) {
+                    if (wave[i] < 0) { printf("CYCLE\t%s\n", name[i]); exit 0 }
+                }
+            }
+        }
+    ' "$1"
+}
+
+compute_pack_digests_fs() {
+    # Args: roots_plus sep_dir work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>"
+    _roots="$1"
+    _base_dir="$2"
+    _tmp="$3"
+    : > "$_tmp/files"
+    _saved_ifs=$IFS
+    IFS='+'
+    for _r in $_roots; do
+        [ -n "$_r" ] || continue
+        if [ -d "$_base_dir/$_r" ]; then
+            (cd "$_base_dir" && find "$_r" -type f -name '*.spl' 2>/dev/null) >> "$_tmp/files"
+        elif [ -f "$_base_dir/$_r" ]; then
+            printf '%s\n' "$_r" >> "$_tmp/files"
+        fi
+    done
+    IFS=$_saved_ifs
+    sort -u "$_tmp/files" > "$_tmp/files.sorted"
+    _fcnt=$(awk 'END {print NR+0}' "$_tmp/files.sorted")
+    if [ "$_fcnt" -eq 0 ]; then
+        _empty_sha=$(printf '' | sha256_of_stdin)
+        printf '0\t%s\t%s\n' "$_empty_sha" "$_empty_sha"
+        return 0
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$_base_dir" && xargs sha256sum < "$_tmp/files.sorted") > "$_tmp/src_stream"
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$_base_dir" && xargs shasum -a 256 < "$_tmp/files.sorted") > "$_tmp/src_stream"
+    else
+        (cd "$_base_dir" && xargs openssl dgst -sha256 -r < "$_tmp/files.sorted") > "$_tmp/src_stream"
+    fi
+    (cd "$_base_dir" && xargs awk '
+        FNR == 1 { printf("=== %s ===\n", FILENAME) }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^[ \t]*(pub[ \t]+(fn|struct|enum|trait|class|type|const)|export[ \t]+)/ {
+            line = $0
+            sub(/[ \t]*#.*$/, "", line)
+            gsub(/[ \t]+/, " ", line)
+            gsub(/^ | $/, "", line)
+            print line
+        }
+    ' < "$_tmp/files.sorted") > "$_tmp/iface_stream"
+    _ssha=$(sha256_of_file "$_tmp/src_stream") || _ssha=""
+    _isha=$(sha256_of_file "$_tmp/iface_stream") || _isha=""
+    printf '%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha"
+}
+
+compute_pack_digests_git() {
+    # Args: repo_dir git_ref roots_plus work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>"
+    _repo="$1"
+    _ref="$2"
+    _roots="$3"
+    _tmp="$4"
+    : > "$_tmp/gfiles"
+    _saved_ifs=$IFS
+    IFS='+'
+    for _r in $_roots; do
+        [ -n "$_r" ] || continue
+        git -C "$_repo" ls-tree -r --name-only "$_ref" -- "$_r" 2>/dev/null | grep '\.spl$' >> "$_tmp/gfiles" || true
+    done
+    IFS=$_saved_ifs
+    sort -u "$_tmp/gfiles" > "$_tmp/gfiles.sorted"
+    _fcnt=$(awk 'END {print NR+0}' "$_tmp/gfiles.sorted")
+    if [ "$_fcnt" -eq 0 ]; then
+        _empty_sha=$(printf '' | sha256_of_stdin)
+        printf '0\t%s\t%s\n' "$_empty_sha" "$_empty_sha"
+        return 0
+    fi
+    : > "$_tmp/gsrc_stream"
+    : > "$_tmp/giface_stream"
+    while IFS= read -r _rel; do
+        [ -n "$_rel" ] || continue
+        git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gblob" 2>/dev/null || continue
+        _fsha=$(sha256_of_file "$_tmp/gblob") || _fsha="err"
+        printf '%s  %s\n' "$_fsha" "$_rel" >> "$_tmp/gsrc_stream"
+        printf '=== %s ===\n' "$_rel" >> "$_tmp/giface_stream"
+        awk '
+            /^[ \t]*#/ || /^[ \t]*$/ { next }
+            /^[ \t]*(pub[ \t]+(fn|struct|enum|trait|class|type|const)|export[ \t]+)/ {
+                line = $0
+                sub(/[ \t]*#.*$/, "", line)
+                gsub(/[ \t]+/, " ", line)
+                gsub(/^ | $/, "", line)
+                print line
+            }
+        ' "$_tmp/gblob" >> "$_tmp/giface_stream"
+    done < "$_tmp/gfiles.sorted"
+    _ssha=$(sha256_of_file "$_tmp/gsrc_stream") || _ssha=""
+    _isha=$(sha256_of_file "$_tmp/giface_stream") || _isha=""
+    printf '%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha"
+}
+
+sidecar_field() {
+    # Args: file key
+    awk -F: -v k="$2" '
+        $1 == k {
+            v = substr($0, length($1) + 2)
+            gsub(/^[ \t]+|[ \t]+$/, "", v)
+            gsub(/^"|"$/, "", v)
+            print v
+            exit
+        }
+    ' "$1"
+}
+
+resolve_root_and_cfg() {
+    if [ -z "$ROOT" ]; then
+        ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT="$(pwd)"
+    fi
+    ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || error_verdict "cannot resolve repo root"
+    [ -f "$ROOT/$CONFIG_REL" ] || error_verdict "missing config $ROOT/$CONFIG_REL"
+    [ -n "$OUT_DIR" ] || OUT_DIR="$ROOT/build/carbon_libs/$TRIPLE/$TIER"
+    if [ -z "$SIMPLE_BIN" ]; then
+        if [ -x "$ROOT/bin/simple" ]; then
+            SIMPLE_BIN="$ROOT/bin/simple"
+        fi
+    fi
+}
+
+parse_and_order_or_fail() {
+    _cfg_file="$1"
+    _work="$2"
+    parse_packs_sdn "$_cfg_file" > "$_work/raw.tsv"
+    if grep -q '^BADROW' "$_work/raw.tsv" 2>/dev/null; then
+        _bad=$(awk -F'\t' '$1=="BADROW"{print $2; exit}' "$_work/raw.tsv")
+        fail_verdict "malformed row in $CONFIG_REL: $_bad"
+    fi
+    _nrows=$(awk 'END {print NR+0}' "$_work/raw.tsv")
+    [ "$_nrows" -gt 0 ] || fail_verdict "no lib_packs rows parsed from $CONFIG_REL"
+    _dups=$(awk -F'\t' '{c[$1]++} END{for (k in c) if (c[k]>1) print k}' "$_work/raw.tsv")
+    [ -z "$_dups" ] || fail_verdict "duplicate pack name: $_dups"
+
+    while IFS="$(printf '\t')" read -r _p _d _k _sv _amaj _amin _roots _deps; do
+        valid_semver "$_sv" || fail_verdict "invalid semver '$_sv' on pack $_p"
+        valid_uint "$_amaj" || fail_verdict "invalid abi_major '$_amaj' on pack $_p"
+        valid_uint "$_amin" || fail_verdict "invalid abi_minor '$_amin' on pack $_p"
+    done < "$_work/raw.tsv"
+
+    topo_order_packs "$_work/raw.tsv" > "$_work/ordered.tsv"
+    if grep -q '^UNKNOWN_DEP' "$_work/ordered.tsv" 2>/dev/null; then
+        _ud=$(awk -F'\t' '$1=="UNKNOWN_DEP"{print $2 " -> " $3; exit}' "$_work/ordered.tsv")
+        fail_verdict "unknown dependency in pack graph: $_ud"
+    fi
+    if grep -q '^CYCLE' "$_work/ordered.tsv" 2>/dev/null; then
+        _cy=$(awk -F'\t' '$1=="CYCLE"{print $2; exit}' "$_work/ordered.tsv")
+        fail_verdict "dependency cycle detected at pack $_cy"
+    fi
+}
+
+run_explain() {
+    resolve_root_and_cfg
+    _w=$(mktempdir) || error_verdict "cannot create temp dir"
+    trap "rm -rf '$_w'" EXIT INT TERM
+    parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
+    printf 'schema: simple-carbon-lib-packs-explain-v1\n'
+    printf 'config: "%s"\n' "$CONFIG_REL"
+    printf 'packs_count: %s\n' "$(awk 'END {print NR+0}' "$_w/ordered.tsv")"
+    printf 'waves |wave, pack, domain, kind, semver, abi, files, deps|\n'
+    while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _roots _deps; do
+        _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w")
+        _fc=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $1}')
+        printf '    %s, %s, %s, %s, %s, %s.%s, %s, %s\n' \
+            "$_wave" "$_p" "$_d" "$_k" "$_sv" "$_amaj" "$_amin" "$_fc" "$_deps"
+    done < "$_w/ordered.tsv"
+}
+
+compute_plan_table() {
+    # Uses $_w/ordered.tsv; writes $_w/plan.tsv:
+    # wave<TAB>pack<TAB>domain<TAB>kind<TAB>semver<TAB>amaj<TAB>amin<TAB>fcnt<TAB>src_sha<TAB>iface_sha<TAB>action<TAB>reason<TAB>roots<TAB>deps
+    _base_cfg_ok=0
+    if [ -n "$BASE_REF" ]; then
+        if git -C "$ROOT" show "$BASE_REF:$CONFIG_REL" > "$_w/base_cfg.sdn" 2>/dev/null; then
+            parse_packs_sdn "$_w/base_cfg.sdn" > "$_w/base_raw.tsv"
+            _base_cfg_ok=1
+        fi
+    fi
+
+    : > "$_w/plan.tsv"
+    : > "$_w/state_flags"
+    while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _roots _deps; do
+        _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w")
+        _fc=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $1}')
+        _ssha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $2}')
+        _isha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $3}')
+
+        _prev_src=""
+        _prev_iface=""
+        _prev_sv=""
+        _prev_amaj=""
+
+        # Prefer base-ref comparison when checking git history (--base), or sidecar in OUT_DIR
+        _sc="$OUT_DIR/libsimple_${_p#simple_}-${_sv}-${TRIPLE}-${TIER}.a.lib.sdn"
+        if [ -f "$_sc" ] && [ -z "$BASE_REF" ]; then
+            _prev_src=$(sidecar_field "$_sc" "source_sha256")
+            _prev_iface=$(sidecar_field "$_sc" "iface_digest")
+            _prev_sv=$(sidecar_field "$_sc" "semver")
+            _prev_amaj=$(sidecar_field "$_sc" "abi_major")
+        elif [ "$_base_cfg_ok" -eq 1 ]; then
+            _brow=$(awk -F'\t' -v p="$_p" '$1==p{print $0; exit}' "$_w/base_raw.tsv")
+            if [ -n "$_brow" ]; then
+                _prev_sv=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $4}')
+                _prev_amaj=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $5}')
+                _broots=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $7}')
+                _bdig=$(compute_pack_digests_git "$ROOT" "$BASE_REF" "$_broots" "$_w")
+                _prev_src=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $2}')
+                _prev_iface=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $3}')
+            fi
+        elif [ -f "$_sc" ]; then
+            _prev_src=$(sidecar_field "$_sc" "source_sha256")
+            _prev_iface=$(sidecar_field "$_sc" "iface_digest")
+            _prev_sv=$(sidecar_field "$_sc" "semver")
+            _prev_amaj=$(sidecar_field "$_sc" "abi_major")
+        fi
+
+        # Inspect dependency actions propagated from earlier waves
+        _dep_rebuilt=0
+        _dep_iface_chg=0
+        _dep_bump_err=0
+        if [ "$_deps" != "" ] && [ "$_deps" != "none" ]; then
+            _saved_ifs=$IFS
+            IFS='+'
+            for _dp in $_deps; do
+                _dline=$(awk -F'\t' -v p="$_dp" '$1==p{print $0; exit}' "$_w/state_flags")
+                if [ -n "$_dline" ]; then
+                    _da=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $2}')
+                    _di=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $3}')
+                    _dr=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $4}')
+                    [ "$_da" = "VERSION_BUMP_REQUIRED" ] && _dep_bump_err=1
+                    [ "$_di" = "1" ] && _dep_iface_chg=1
+                    [ "$_dr" = "1" ] && _dep_rebuilt=1
+                fi
+            done
+            IFS=$_saved_ifs
+        fi
+
+        _own_iface_chg=0
+        _own_rebuilt=0
+        if [ -z "$_prev_src" ] || [ -z "$_prev_iface" ]; then
+            if [ "$_k" = "binary" ]; then
+                _action="REBUILD_AND_RELINK"
+            else
+                _action="REBUILD_LIB"
+            fi
+            _reason="cold-build"
+            _own_rebuilt=1
+        else
+            _src_diff=0
+            _iface_diff=0
+            [ "$_ssha" != "$_prev_src" ] && _src_diff=1
+            [ "$_isha" != "$_prev_iface" ] && _iface_diff=1
+            _own_iface_chg=$_iface_diff
+
+            _unbumped=0
+            if [ "$_iface_diff" -eq 1 ] && [ "$_sv" = "$_prev_sv" ] && [ "$_amaj" = "$_prev_amaj" ]; then
+                _unbumped=1
+            fi
+
+            if [ "$_unbumped" -eq 1 ]; then
+                _action="VERSION_BUMP_REQUIRED"
+                _reason="iface-changed-without-version-bump"
+                _own_rebuilt=1
+            elif [ "$_dep_bump_err" -eq 1 ]; then
+                _action="REBUILD_AND_RELINK"
+                _reason="dep-version-bump-blocked"
+                _own_rebuilt=1
+            elif [ "$_iface_diff" -eq 1 ]; then
+                _action="REBUILD_LIB"
+                _reason="iface-changed-rebuild-dependents"
+                _own_rebuilt=1
+            elif [ "$_src_diff" -eq 1 ] && [ "$_dep_iface_chg" -eq 0 ]; then
+                if [ "$_k" = "binary" ]; then
+                    _action="REBUILD_AND_RELINK"
+                else
+                    _action="REBUILD_LIB"
+                fi
+                _reason="body-changed-relink-consumers"
+                _own_rebuilt=1
+            elif [ "$_dep_iface_chg" -eq 1 ]; then
+                _action="REBUILD_AND_RELINK"
+                _reason="dep-iface-changed"
+                _own_rebuilt=1
+            elif [ "$_dep_rebuilt" -eq 1 ]; then
+                if [ "$_k" = "binary" ]; then
+                    _action="RELINK_ONLY"
+                    _reason="dep-lib-body-rebuilt-relink-only"
+                else
+                    _action="UP_TO_DATE"
+                    _reason="dep-lib-body-rebuilt-lib-up-to-date"
+                fi
+            else
+                _action="UP_TO_DATE"
+                _reason="up-to-date"
+            fi
+        fi
+
+        # Propagate transitive body-rebuilt / iface-changed flags
+        _prop_rebuilt=$_own_rebuilt
+        [ "$_dep_rebuilt" -eq 1 ] && _prop_rebuilt=1
+        _prop_iface=$_own_iface_chg
+        [ "$_dep_iface_chg" -eq 1 ] && _prop_iface=1
+
+        printf '%s\t%s\t%s\t%s\n' "$_p" "$_action" "$_prop_iface" "$_prop_rebuilt" >> "$_w/state_flags"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_wave" "$_p" "$_d" "$_k" "$_sv" "$_amaj" "$_amin" "$_fc" "$_ssha" "$_isha" "$_action" "$_reason" "$_roots" "$_deps" >> "$_w/plan.tsv"
+    done < "$_w/ordered.tsv"
+}
+
+emit_plan_sdn() {
+    _up=$(awk -F'\t' '$11=="UP_TO_DATE"{c++} END{print c+0}' "$1")
+    _rb=$(awk -F'\t' '$11=="REBUILD_LIB"{c++} END{print c+0}' "$1")
+    _rl=$(awk -F'\t' '$11=="RELINK_ONLY"{c++} END{print c+0}' "$1")
+    _rbl=$(awk -F'\t' '$11=="REBUILD_AND_RELINK"{c++} END{print c+0}' "$1")
+    _vb=$(awk -F'\t' '$11=="VERSION_BUMP_REQUIRED"{c++} END{print c+0}' "$1")
+    printf 'schema: simple-carbon-lib-pack-plan-v1\n'
+    printf 'up_to_date: %s\n' "$_up"
+    printf 'rebuild_lib: %s\n' "$_rb"
+    printf 'relink_only: %s\n' "$_rl"
+    printf 'rebuild_and_relink: %s\n' "$_rbl"
+    printf 'version_bump_required: %s\n' "$_vb"
+    printf 'plan |wave, pack, domain, kind, semver, files, action, reason|\n'
+    awk -F'\t' '{printf("    %s, %s, %s, %s, %s, %s, %s, %s\n", $1, $2, $3, $4, $5, $8, $11, $12)}' "$1"
+}
+
+run_plan() {
+    resolve_root_and_cfg
+    _w=$(mktempdir) || error_verdict "cannot create temp dir"
+    trap "rm -rf '$_w'" EXIT INT TERM
+    parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
+    compute_plan_table
+    emit_plan_sdn "$_w/plan.tsv"
+}
+
+run_check_versions() {
+    resolve_root_and_cfg
+    _w=$(mktempdir) || error_verdict "cannot create temp dir"
+    trap "rm -rf '$_w'" EXIT INT TERM
+    parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
+    compute_plan_table
+    emit_plan_sdn "$_w/plan.tsv"
+    _bad=$(awk -F'\t' '$11=="VERSION_BUMP_REQUIRED"{printf "%s ", $2}' "$_w/plan.tsv" | sed 's/ *$//')
+    _tot=$(awk 'END{print NR+0}' "$_w/plan.tsv")
+    _rb=$(awk -F'\t' '$11=="REBUILD_LIB" || $11=="REBUILD_AND_RELINK"{c++} END{print c+0}' "$_w/plan.tsv")
+    _rl=$(awk -F'\t' '$11=="RELINK_ONLY"{c++} END{print c+0}' "$_w/plan.tsv")
+    if [ -n "$_bad" ]; then
+        fail_verdict "public interface changed without semver/abi_major bump in $CONFIG_REL: $_bad"
+    fi
+    pass_verdict "$_tot pack(s) verified (rebuild=$_rb relink_only=$_rl, 0 cycles, versions valid)"
+}
+
+write_pack_sidecar() {
+    # Args: sidecar_path pack semver amaj amin triple tier sha256 src_sha iface_sha roots deps
+    cat > "$1" <<SDN
+name: "$2"
+semver: "$3"
+abi_major: $4
+abi_minor: $5
+iface_digest: "$9"
+iface_parts: []
+producer: "carbon-lib-builder/v1"
+triple: "$6"
+cpu_tier: "$7"
+sha256: "$8"
+source_sha256: "$9"
+roots: "${10}"
+deps: "${11}"
+SDN
+}
+
+run_build() {
+    resolve_root_and_cfg
+    mkdir -p "$OUT_DIR" || error_verdict "cannot create output dir $OUT_DIR"
+    _w=$(mktempdir) || error_verdict "cannot create temp dir"
+    trap "rm -rf '$_w'" EXIT INT TERM
+    parse_and_order_or_fail "$ROOT/$CONFIG_REL" "$_w"
+    compute_plan_table
+
+    _built=0
+    _reused=0
+    _relinked=0
+    _bump_err=""
+    : > "$_w/result_rows"
+    while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _fc _ssha _isha _act _reason _roots _deps; do
+        if [ -n "$ONLY_LIB" ] && [ "$_p" != "$ONLY_LIB" ]; then
+            continue
+        fi
+        _short="${_p#simple_}"
+        _art="$OUT_DIR/libsimple_${_short}-${_sv}-${TRIPLE}-${TIER}.a"
+        _sc="$_art.lib.sdn"
+        if [ "$_act" = "VERSION_BUMP_REQUIRED" ]; then
+            _bump_err="$_p"
+            printf '    %s, %s, %s, FAILED, %s\n' "$_p" "$_sv" "$_act" "$_reason" >> "$_w/result_rows"
+            break
+        elif [ "$_act" = "UP_TO_DATE" ] && [ -f "$_art" ] && [ -f "$_sc" ]; then
+            _reused=$((_reused + 1))
+            printf '    %s, %s, %s, REUSED, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
+        elif [ "$_act" = "RELINK_ONLY" ]; then
+            _relinked=$((_relinked + 1))
+            printf '    %s, %s, %s, RELINK_ONLY, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
+        else
+            # Build archive when an entry root or pack script compiles cleanly,
+            # or emit archive metadata / stub-safe build when no native compiler
+            # is configured (for explicit --plan / fixture validation).
+            _entry=$(printf '%s\n' "$_roots" | awk -F'+' '{print $1}')
+            _built_ok=0
+            if [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ] && [ -f "$ROOT/$_entry" ]; then
+                "$SIMPLE_BIN" native-build --entry "$ROOT/$_entry" --source "$ROOT/src" \
+                    --emit-archive --no-mangle --target "$TRIPLE" --output "$_art.cand" >/dev/null 2>&1
+                _nb_rc=$?
+                if [ "$_nb_rc" -eq 0 ] && [ -s "$_art.cand" ]; then
+                    mv "$_art.cand" "$_art"
+                    _built_ok=1
+                else
+                    rm -f "$_art.cand"
+                fi
+            fi
+            if [ "$_built_ok" -eq 0 ] && [ "${SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE:-0}" = "1" ]; then
+                printf 'SIMPLE_CARBON_ARCHIVE %s %s %s\n' "$_p" "$_sv" "$_ssha" > "$_art"
+                _built_ok=1
+            fi
+            if [ "$_built_ok" -eq 0 ]; then
+                fail_verdict "native-build failed for pack $_p (set SIMPLE_BIN or SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 for fixture tests)"
+            fi
+            _asha=$(sha256_of_file "$_art") || fail_verdict "cannot hash $_art"
+            cat > "$_sc" <<SDN
+name: "$_p"
+semver: "$_sv"
+abi_major: $_amaj
+abi_minor: $_amin
+iface_digest: "$_isha"
+iface_parts: []
+producer: "carbon-lib-builder/v1"
+triple: "$TRIPLE"
+cpu_tier: "$TIER"
+sha256: "$_asha"
+source_sha256: "$_ssha"
+SDN
+            _built=$((_built + 1))
+            printf '    %s, %s, %s, REBUILT, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
+        fi
+    done < "$_w/plan.tsv"
+
+    cat > "$OUT_DIR/result.sdn" <<SDN
+schema: simple-carbon-lib-build-result-v1
+rebuilt: $_built
+reused: $_reused
+relink_only: $_relinked
+results |pack, semver, planned_action, status, artifact|
+$(cat "$_w/result_rows")
+SDN
+    cat "$OUT_DIR/result.sdn"
+    [ -z "$_bump_err" ] || fail_verdict "version bump required before rebuilding $_bump_err"
+    pass_verdict "build complete (rebuilt=$_built reused=$_reused relink_only=$_relinked)"
+}
+
+run_selftest() {
+    command -v git >/dev/null 2>&1 || error_verdict "git is required for selftest"
+    _t=$(mktempdir) || error_verdict "cannot create selftest temp dir"
+    trap "rm -rf '$_t'" EXIT INT TERM
+
+    _r="$_t/repo"
+    mkdir -p "$_r/config/build" "$_r/src/lib/common" "$_r/src/lib/nogc_sync_mut" "$_r/src/app/cli"
+    git -C "$_r" init -q
+    git -C "$_r" config user.name "selftest"
+    git -C "$_r" config user.email "selftest@invalid"
+
+    cat > "$_r/config/build/carbon_lib_packs.sdn" <<'EOF'
+schema: "simple.carbon-lib-packs/v1"
+
+lib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|
+    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none
+    simple_nogc_sync_mut, nogc, library, 1.0.0, 1, 0, src/lib/nogc_sync_mut, simple_common
+    simple_app_cli, app, binary, 1.0.0, 1, 0, src/app/cli, simple_nogc_sync_mut+simple_common
+EOF
+    printf 'pub fn base_id() -> i64: 1\n' > "$_r/src/lib/common/mod.spl"
+    printf 'pub fn helper(x: i64) -> i64:\n    x + 1\n' > "$_r/src/lib/nogc_sync_mut/sync.spl"
+    printf 'fn main() -> i64:\n    helper(1)\n' > "$_r/src/app/cli/main.spl"
+    git -C "$_r" add -A
+    git -C "$_r" commit -q -m "initial"
+
+    # 1. Cold build (synthetic archive fixture mode) -> 3 rebuilt
+    _o1=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
+    _rc1=$?
+    [ "$_rc1" -eq 0 ] || fail_verdict "selftest(1) cold build failed: $_o1"
+    printf '%s\n' "$_o1" | grep -q 'rebuilt=3 reused=0 relink_only=0' || fail_verdict "selftest(1) unexpected counts: $_o1"
+
+    # 2. Warm unchanged build -> 3 reused, 0 rebuilt
+    _o2=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
+    _rc2=$?
+    [ "$_rc2" -eq 0 ] || fail_verdict "selftest(2) warm build failed: $_o2"
+    printf '%s\n' "$_o2" | grep -q 'rebuilt=0 reused=3 relink_only=0' || fail_verdict "selftest(2) unexpected counts: $_o2"
+
+    # 3. Body-only edit in nogc_sync_mut -> rebuild ONLY nogc_sync_mut, reuse common, relink-only app!
+    printf 'pub fn helper(x: i64) -> i64:\n    x + 2\n' > "$_r/src/lib/nogc_sync_mut/sync.spl"
+    _o3=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
+    _rc3=$?
+    [ "$_rc3" -eq 0 ] || fail_verdict "selftest(3) body edit failed: $_o3"
+    printf '%s\n' "$_o3" | grep -q 'rebuilt=1 reused=1 relink_only=1' || fail_verdict "selftest(3) expected rebuilt=1 reused=1 relink_only=1: $_o3"
+
+    # Check versions against HEAD (body edit, same iface) -> PASS
+    _v3=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
+    _vrc3=$?
+    [ "$_vrc3" -eq 0 ] || fail_verdict "selftest(3b) body edit --check-versions should PASS: $_v3"
+
+    # 4. Public interface edit WITHOUT version bump -> MUST FAIL --check-versions
+    printf 'pub fn helper(x: i64, y: i64) -> i64:\n    x + y\n' > "$_r/src/lib/nogc_sync_mut/sync.spl"
+    _v4=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
+    _vrc4=$?
+    [ "$_vrc4" -eq 1 ] || fail_verdict "selftest(4) unbumped iface change MUST fail (got rc=$_vrc4): $_v4"
+
+    # 5. Bump semver to 1.0.1 in carbon_lib_packs.sdn -> PASS and consumer marked REBUILD_AND_RELINK
+    sed 's/simple_nogc_sync_mut, nogc, library, 1.0.0,/simple_nogc_sync_mut, nogc, library, 1.0.1,/' "$_r/config/build/carbon_lib_packs.sdn" > "$_r/config/build/carbon_lib_packs.sdn.new"
+    mv "$_r/config/build/carbon_lib_packs.sdn.new" "$_r/config/build/carbon_lib_packs.sdn"
+    _v5=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
+    _vrc5=$?
+    [ "$_vrc5" -eq 0 ] || fail_verdict "selftest(5) bumped iface change should PASS: $_v5"
+    printf '%s\n' "$_v5" | grep -q 'simple_app_cli, .*REBUILD_AND_RELINK, dep-iface-changed' || fail_verdict "selftest(5) app should REBUILD_AND_RELINK on dep iface change: $_v5"
+
+    # 6. Planted cycle detection -> MUST FAIL
+    sed 's/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, none/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, simple_nogc_sync_mut/' "$_r/config/build/carbon_lib_packs.sdn" > "$_r/config/build/carbon_lib_packs.sdn.cyc"
+    mv "$_r/config/build/carbon_lib_packs.sdn.cyc" "$_r/config/build/carbon_lib_packs.sdn"
+    _v6=$(sh "$0" --check-versions --root "$_r" 2>&1)
+    _vrc6=$?
+    [ "$_vrc6" -eq 1 ] || fail_verdict "selftest(6) planted cycle MUST fail (got rc=$_vrc6): $_v6"
+
+    pass_verdict "all 6 carbon lib pack selftests passed (cold, warm, body-relink-only, unbumped-iface-fail, bumped-iface-pass, cycle-fail)"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --explain|--plan|--check-versions|--build|--selftest)
+            [ -z "$CMD" ] || error_verdict "multiple commands specified"
+            CMD="$1"
+            shift
+            ;;
+        --root)
+            [ $# -ge 2 ] || error_verdict "--root requires a value"
+            ROOT="$2"; shift 2 ;;
+        --base)
+            [ $# -ge 2 ] || error_verdict "--base requires a value"
+            BASE_REF="$2"; shift 2 ;;
+        --out-dir)
+            [ $# -ge 2 ] || error_verdict "--out-dir requires a value"
+            OUT_DIR="$2"; shift 2 ;;
+        --lib)
+            [ $# -ge 2 ] || error_verdict "--lib requires a value"
+            ONLY_LIB="$2"; shift 2 ;;
+        --triple)
+            [ $# -ge 2 ] || error_verdict "--triple requires a value"
+            TRIPLE="$2"; shift 2 ;;
+        --tier)
+            [ $# -ge 2 ] || error_verdict "--tier requires a value"
+            TIER="$2"; shift 2 ;;
+        --config)
+            [ $# -ge 2 ] || error_verdict "--config requires a value"
+            CONFIG_REL="$2"; shift 2 ;;
+        --simple-bin)
+            [ $# -ge 2 ] || error_verdict "--simple-bin requires a value"
+            SIMPLE_BIN="$2"; shift 2 ;;
+        *)
+            error_verdict "unknown option: $1" ;;
+    esac
+done
+
+case "$CMD" in
+    --explain) run_explain ;;
+    --plan) run_plan ;;
+    --check-versions) run_check_versions ;;
+    --build) run_build ;;
+    --selftest) run_selftest ;;
+    *) error_verdict "specify one of --explain | --plan | --check-versions | --build | --selftest" ;;
+esac
