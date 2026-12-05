@@ -5,7 +5,11 @@ through a real protected DACL (SOSIX `secret_file_v1` / `windows/owner_only_acl_
 not POSIX mode bits. Files and the seed `rt_file_atomic_write_mode` path now do
 this; two gaps remain.
 
-## 1. Key directory is not owner-only on Windows
+## 1. Key directory is not owner-only on Windows -- FIXED 2026-12-06
+
+Fixed: `credential_key_generate` now also applies `secret_file_restrict_v1` to the
+key directory on Windows (fails closed). Pinned by `secret_file_v1_spec`
+("the owner-only DACL also locks a directory"), 6/6 on Windows.
 
 `src/lib/nogc_sync_mut/terminal/credential/store.spl` (`credential_key_generate`)
 calls `rt_package_chmod(dir_path, KEY_DIR_MODE)`. On Windows that does not
