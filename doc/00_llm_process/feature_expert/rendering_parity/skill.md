@@ -836,7 +836,7 @@ separators or `..` and equal comparisons are rejected without publishing.
 - Percent / fractional definite heights, flex-wrap fractions, device row
   share, stretched button label (2026-12-05,
   grid_flex_percent_wrap_share_layout_unit_chrome159_spec, red 0/14 ->
-  14/14). Closes the four residuals of the entry above:
+  14/14, 16/16 after the review round). Closes the four residuals of the entry above:
   - A percent height is exact: `style_with_percent_height` keeps the whole
     px in `height_px` and the 1/64 rest in `Style.height_frac_milli` (a
     used value, never authored, zeroed by `style_with_height`), and
@@ -881,6 +881,22 @@ separators or `..` and equal comparisons are rejected without publishing.
     free space is clamped at 0 (a negative share could hit the -1
     sentinel).
   - The GPU layout adapter fences a percent-height grid too.
+  - Review round (gridres/rv, 1936 / 28688 -> 0 / 0, ACs 15-16): the
+    auto-height row's free space is the exact line minus the item's own
+    LAID-OUT outer size (`flex_item_outer_millis`), never rebuilt from the
+    style (a border-box `height:32px;padding:4px` item beside 60 px sits at
+    14, a `height:10px;min-height:20px` one at 20). Centre / end offsets
+    subtract the item's own height fraction (a 10.5 px item end-aligned in
+    30.5 px starts at 20; wrap lines use `wrap_item_frac`), and at k = 1 a
+    moved fractional item re-snaps its height from its new top. A flex
+    column's definite base keeps its fraction for the growers
+    (`base_frac_sum`), and its cursor takes the px of a child ending half
+    a px or more past its box. `align-content` never falls back to the
+    whole-px share; centre / end go negative when the gap fractions
+    overflow (five 6 px lines, `row-gap:0.75px`, in 32 px start at -0.5).
+    The GPU adapter also fences any percent height, a flex container with
+    a definite height, and `align-items: center | flex-end | end`
+    (gpu_web_layout_flex_height_admission_spec, red 2/4 -> 4/4).
   Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
   1x / 4x:
 
