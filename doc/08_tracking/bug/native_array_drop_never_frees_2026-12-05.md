@@ -343,3 +343,69 @@ form) is probably not released there either; not changed here.
 Tests: `wrapped_array_return_free` (new, 5 tests; red on the base: the three positive groups failed,
 the two negative groups passed), `returned_struct_free`, `returned_result_free`,
 `fresh_array_local_release` (30), `closure_call_copy_free` (6), driver `jit_error_paths_parity` (95).
+
+## Push value escapes (2026-12-05, `work/seed-pushvalue-20261205`)
+
+`r.push(x)` evaluates to `r` (`lowering_expr_method.rs` returns `receiver_reg`). `push_receivers`
+exempted every push receiver by pointer wherever the push sat, so a push whose VALUE was returned,
+bound, stored, or was the list value (`last_expr_value`) handed the array out while the local release
+(`compute_struct_return_releases`) still freed it, and `build_leaky` (`KEEP_ALL.push(r.push(..)); r`)
+was listed as a fresh-array callee whose caller freed the stored array. Fix: `push_receivers` only
+recognises a push in `discarded_pushes`, an expression statement whose list value nothing reads, by the
+same rule as the discarded fresh calls (`collect_discarded_calls`: a later `Expr`/`Return` in the list
+ends the value; a trailing `Let`, a loop or an `if` statement passes it on; a void function's end is
+dead). Any other push is an escaping bare mention, so the array is kept.
+
+A first, purely syntactic rule ("not the last statement of a value list") was wrong: native-build
+accepts `fn f() -> [i64]: r.push(n); val k = 1` and a `-> [i64]` body ending in a `while` whose body
+ends in a push (the interpreter rejects both with "missing return"), and returns the push value, so
+the syntactic rule still freed it (rows `trailing let` / `loop tail` below, column "syntactic").
+
+MIR (`fresh_array_local_release`, `(rt_array_free, element loops)`): before, `pv_returned` (2,0),
+`pv_tail`/`pv_bound`/`pv_stored`/`pv_if_tail`/`pv_if_bound`/`pv_match_tail` (1,0),
+`pv_struct_stored`/`pv_inf_stored`/`pv_inf_bound` (1,1), `pv_inf_returned` (2,2), and callers
+`drop_build_leaky`/`drop_build_leaky_inf` (1,1), `drop_pp_build_leaky` (1,0); after, all (0,0), as are
+`pv_trailing_let`, `pv_loop_tail`, `pv_struct_trailing_let` and `pv_lit_tail` (`var r: [i64] = [n]`
+with a tail push; the `array_move.rs` scalar lane never released it). Positive pins (push ending a
+`while`/`for` body or a non-tail `if` branch, followed by another expression) are (1,1)/(1,0) before
+and after.
+
+Native probe (`native-build`, one shape per binary, 200-iteration allocation churn after the call,
+`MALLOC_CHECK_=3 MALLOC_PERTURB_=165`, `live.so` shim, 0 bad frees in every run; seeds
+`2607ec21519a4e45` before, `8402496a37982854` syntactic rule, `efb24de4b04cd5ce` final):
+
+| shape | interpreter | before | syntactic | final |
+|---|---|---|---|---|
+| `return r.push(n + 1)` | `2:10:11` | `4291940112436444850:0:0` | `2:10:11` | `2:10:11` |
+| tail `r.push(n + 1)` | `2:20:21` | `-1012856067905324526:0:0` | `2:20:21` | `2:20:21` |
+| `val q = r.push(n); q` | `1:30` | `-3703631112015639932:0` | `1:30` | `1:30` |
+| tail `if`/`else` push | `1:60` | `-7924938000256683717:0` | `1:60` | `1:60` |
+| `KEEP_INTS.push(r.push(n))` | `1:1:40` | `1:5334585166316885946:0` | `1:1:40` | `1:1:40` |
+| `KEEP_ALL.push(r.push(make(n)))` | `1:50` | `7909597379118799220:1179407409` | `1:50` | `1:50` |
+| `drop_build_leaky` (fresh callee) | `1:70` | SIGSEGV | `1:70` | `1:70` |
+| trailing let (`1:10` expected) | rejected | `-7401676769392051815:0` | `212265800982409314:0` | `1:10` |
+| loop tail (`3:1:3` expected) | rejected | `8470393485693850993:0:0` | `-6046974357387810107:0:0` | `3:1:3` |
+| `[n]` literal + tail push | `2:5:6` | `2:5:6` | `2:5:6` | `2:5:6` |
+
+Positive regression probe (100,000 iterations of a push-built `[Memo]` callee and a local `[i64]` with a
+non-tail `if` push): `s=5000449999` on interpreter, before and final; 12 -> 11 live.
+
+Still open: a void function whose last statement pushes into its local keeps the array (MIR (0,0) on the
+final seed although the value is dead) -- a leak, not a use-after-free; not investigated.
+
+Still open (known leak, review of #14496): a dead push whose list value is ended only by a tail
+`if`/`else` or tail `match` whose arms all yield values, or a chained push statement, keeps the array.
+Pinned at MIR (0,0) in `known_leak_dead_push_before_tail_if_match_or_chain_is_kept` (base freed them):
+`lk_tail_if` (`r.push(make(n)); val k = r.len(); if n > 0: k else: 0`, base (1,1)), `lk_loop_tail_if`
+(pushes in a `for`, then a tail `if`/`else`, base (1,1)), `lk_tail_match` (tail `match`, base (1,0)),
+`rv_chain` (`r.push(n).push(n + 1)` as a statement, base (1,0); the inner push is a receiver, not a
+statement). Measured natively (300,000 calls, n=8): `lk_loop_tail_if` shape maxrss 201,944 KB vs
+1,096 KB for the same body ending in a plain `k` -- about 0.67 KB leaked per call; output correct.
+Suggested fix: let a later `HirStmt::If` with an else (and the `match` form) end the value in
+`collect_discarded_calls` when every arm list ends in an `Expr`/`Return` that cannot lower to `None`
+(lowering restores the saved value when both arms leave `None`, `lowering_stmt.rs`), and accept a
+discarded chain whose innermost receiver is the local.
+
+Separate divergence, not fixed here: three probes (capturing lambda, `r.push(a).push(b)` chain,
+`self.items.push`) show the JIT/native push value aliasing `r` while the interpreter copies it
+(lambda native `1:1` / interpreter `0:1`, chain `2:2:5` / `1:2:5`, self field `9` / `8`).
