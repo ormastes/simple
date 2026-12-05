@@ -971,6 +971,7 @@ impl MirLowering:
 
     me compute_fresh_struct_returns_v1(module: HirModule):
         """Identify functions in `module` whose every result is a fresh `rt_alloc` struct."""
+        self.fresh_array_returns = {}
         self.fresh_struct_returns = {}
         self.fresh_inner_fields = {}
         self.fresh_wrapped_returns = {}
@@ -1026,6 +1027,7 @@ impl MirLowering:
         self.compute_fresh_inner_fields_v1(module)
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
+        self.compute_fresh_array_returns_v1(module)
         self.compute_entry_copy_params_v1(module)
         self.compute_literal_lend_params_v1(module)
 
@@ -2154,6 +2156,406 @@ impl MirLowering:
                     work = work.push(child)
         count
 
+    # ------------------------------------------------------------------
+    # Fresh arrays of structs (twin of seed #14275 `fresh_array_returns`,
+    # `array_locals`, `discarded_array_calls`, `emit_fresh_array_release`).
+    # A local bound to an array literal / a plain call of a fresh-array
+    # function that dies without escaping is released: the array buffer
+    # through `rt_array_free` and, when every element is provably a block
+    # the array alone holds, each element's outer block first.
+    # ------------------------------------------------------------------
+
+    fn rsf_array_value_elem_layout_v1(t: HirType) -> text:
+        """Layout key of the value-struct element of an array type, else empty."""
+        match t.kind:
+            case HirTypeKind.Array(element, _):
+                self.rsf_value_struct_layout_key_v1(element)
+            case _: ""
+
+    fn rsf_array_elem_class_v1(t: HirType) -> bool:
+        """The array's element type is a class (the buffer is freed, elements never)."""
+        match t.kind:
+            case HirTypeKind.Array(element, _):
+                match element.kind:
+                    case HirTypeKind.Named(type_symbol, type_args):
+                        if type_args.len() > 0:
+                            return false
+                        val sym_opt: HirSymbol? = self.symbols.get_symbol_raw(type_symbol.id)
+                        if val sym = sym_opt:
+                            val s: HirSymbol = sym
+                            return s.kind == SymbolKind.Class
+                        false
+                    case _: false
+            case _: false
+
+    fn rsf_expr_call_link_static_v1(expr: HirExpr, arrays: bool) -> text:
+        """Link name of a direct call to a fresh-struct (or fresh-array) function. Module-level twin of
+        `rsf_expr_call_link_in_v1` without the local-shadow check, which needs a function frame."""
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _):
+                var direct_symbol = SymbolId(id: -1)
+                var direct_name = ""
+                match callee.kind:
+                    case HirExprKind.Var(symbol):
+                        direct_symbol = symbol
+                    case HirExprKind.NamedVar(symbol, name):
+                        direct_symbol = symbol
+                        direct_name = name
+                    case _:
+                        return ""
+                if direct_symbol.id < 0:
+                    return ""
+                val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+                val resolved_name = self.provider_callable_symbol_name(direct_symbol, source_name)
+                if resolved_name != "":
+                    if arrays and self.fresh_array_returns.has(resolved_name):
+                        return resolved_name
+                    if not arrays and self.fresh_struct_returns.has(resolved_name):
+                        return resolved_name
+                ""
+            case _: ""
+
+    fn rsf_expr_array_call_link_v1(expr: HirExpr) -> text:
+        """Resolved link name if `expr` is a direct Call targeting `fresh_array_returns`."""
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _):
+                var direct_symbol = SymbolId(id: -1)
+                var direct_name = ""
+                match callee.kind:
+                    case HirExprKind.Var(symbol):
+                        direct_symbol = symbol
+                    case HirExprKind.NamedVar(symbol, name):
+                        direct_symbol = symbol
+                        direct_name = name
+                    case _:
+                        return ""
+                val sid = direct_symbol.id
+                if sid >= 0 and self.find_local(sid).id >= 0:
+                    return ""
+                val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+                val resolved_name = self.provider_callable_symbol_name(direct_symbol, source_name)
+                if resolved_name != "" and self.fresh_array_returns.has(resolved_name):
+                    return resolved_name
+                ""
+            case _: ""
+
+    fn rsf_array_elem_owned_in_def_v1(fn_def: HirFunction, el: HirExpr, layout: text) -> bool:
+        """The element of a returned array literal is a block the array alone holds: a struct literal of the
+        element type, a fresh-struct call, or a by-value parameter that keeps its entry copy (the literal
+        snapshots every mention but the last and moves the entry copy for the last)."""
+        if self.rsf_fresh_ctor_layout_key_v1(el) == layout:
+            return true
+        val link = self.rsf_expr_call_link_static_v1(el, false)
+        if link != "" and (self.fresh_struct_returns.get(link) ?? "") == layout:
+            return true
+        val psid = rsf_bare_symbol_v1(el)
+        if psid >= 0:
+            var pi = 0
+            while pi < fn_def.params.len():
+                if fn_def.params[pi].symbol.id == psid:
+                    return self.rsf_param_keeps_entry_copy_v1(fn_def, pi, layout)
+                pi = pi + 1
+        false
+
+    fn rsf_def_returns_fresh_array_v1(fn_def: HirFunction, layout: text) -> bool:
+        if not self.rsf_def_shape_eligible_v1(fn_def):
+            return false
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
+        val leaves = leaves_opt ?? []
+        if leaves.len() == 0:
+            return false
+        for leaf in leaves:
+            match leaf.kind:
+                case HirExprKind.ArrayLit(elems, _):
+                    if elems.len() == 0:
+                        return false
+                    for el in elems:
+                        if not self.rsf_array_elem_owned_in_def_v1(fn_def, el, layout):
+                            return false
+                case _:
+                    return false
+        true
+
+    me compute_fresh_array_returns_v1(module: HirModule):
+        """Functions whose every result is a fresh array literal of owned value-struct elements
+        (`[x, x]`, `[Memo(..), make(n)]`). An array built by `push`, returned from a field or global, or
+        read from a parameter is not listed: its buffer and elements may have other holders. Narrower than
+        the seed: field/global/index place elements are not admitted (their snapshot is not proven here)."""
+        self.fresh_array_returns = {}
+        val fn_values: [HirFunction] = module.functions.values()
+        var bad_names: Dict<text, bool> = {}
+        var bad_links: Dict<text, bool> = {}
+        var layouts: Dict<text, text> = {}
+        var order: [text] = []
+        var bare_of: Dict<text, text> = {}
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                if not rsf_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id):
+                    bad_names[fn_def.name] = true
+                    bad_links[link_name] = true
+                    continue
+                val layout = self.rsf_array_value_elem_layout_v1(fn_def.return_type)
+                if layout == "" or not self.rsf_def_returns_fresh_array_v1(fn_def, layout):
+                    bad_names[fn_def.name] = true
+                    bad_links[link_name] = true
+                    continue
+                if layouts.has(link_name):
+                    if layouts[link_name] != layout:
+                        bad_names[fn_def.name] = true
+                        bad_links[link_name] = true
+                else:
+                    layouts[link_name] = layout
+                    bare_of[link_name] = fn_def.name
+                    order.push(link_name)
+        for link_name in order:
+            if not bad_links.has(link_name) and not bad_names.has(bare_of[link_name]):
+                self.fresh_array_returns[link_name] = layouts[link_name]
+
+    me rsf_array_read_exempt_count_v1(body: HirBlock, sid: i64, elem_layout: text) -> i64:
+        """Mentions of the array local `sid` a release may ignore: `sid.len()` and a scalar field read (or
+        write) through an index, `sid[i].f.g`, the index not mentioning `sid`. Those read the buffer or one
+        element block in place and hand nothing out; any other mention (a bare `sid[i]`, another method, a
+        bare `sid`) stays an escape for `rsf_escape_scan_v1`. HIR field exprs carry no types, so the element
+        layout decides scalarness; class elements (empty layout) allow `.len()` only."""
+        var count: i64 = 0
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(receiver, method, args, _):
+                            if method == "len" and args.len() == 0 and rsf_bare_symbol_v1(receiver) == sid:
+                                count = count + 1
+                        case HirExprKind.Field(_, _, _):
+                            if elem_layout != "" and self.rsf_field_chain_ends_scalar_v1(expr, elem_layout):
+                                var base: HirExpr = expr
+                                var guard = 0
+                                var through_field = true
+                                while through_field and guard < 64:
+                                    guard = guard + 1
+                                    match base.kind:
+                                        case HirExprKind.Field(inner, _, _):
+                                            base = inner
+                                        case _:
+                                            through_field = false
+                                match base.kind:
+                                    case HirExprKind.Index(indexed, index_expr):
+                                        if rsf_bare_symbol_v1(indexed) == sid and rsf_count_symbol_mentions_expr_v1(index_expr, sid) == 0:
+                                            count = count + 1
+                                    case _: ()
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        count
+
+    fn rsf_array_type_mode_v1(t: HirType) -> i64:
+        """1 = array of value structs, 0 = array of classes, -1 = anything else."""
+        if self.rsf_array_value_elem_layout_v1(t) != "":
+            return 1
+        if self.rsf_array_elem_class_v1(t):
+            return 0
+        -1
+
+    fn rsf_array_param_layout_of_v1(fn_: HirFunction, el: HirExpr) -> text:
+        """Value-struct layout of a bare by-value parameter element, else empty."""
+        val psid = rsf_bare_symbol_v1(el)
+        if psid < 0:
+            return ""
+        for p in fn_.params:
+            if p.symbol.id == psid:
+                return self.rsf_value_struct_layout_key_v1(p.type_)
+        ""
+
+    fn rsf_array_lit_elem_layout_v1(fn_: HirFunction, init_expr: HirExpr, elems: [HirExpr]) -> text:
+        """Value-struct layout of a literal's elements: its own type, else the first element (struct literal,
+        typed place or parameter)."""
+        if init_expr.has_type_:
+            val typed = self.rsf_array_value_elem_layout_v1(init_expr.type_)
+            if typed != "":
+                return typed
+        val el = elems[0]
+        val ctor = self.rsf_fresh_ctor_layout_key_v1(el)
+        if ctor != "":
+            return ctor
+        if el.has_type_:
+            val placed = self.rsf_value_struct_layout_key_v1(el.type_)
+            if placed != "":
+                return placed
+        self.rsf_array_param_layout_of_v1(fn_, el)
+
+    fn rsf_array_lit_mode_v1(fn_: HirFunction, init_expr: HirExpr, elems: [HirExpr]) -> i64:
+        """Element mode of an array literal: its own type when present, else every element must be a struct
+        literal / class constructor / typed struct place of one mode (flat HIR may omit the literal's type)."""
+        if init_expr.has_type_:
+            val typed = self.rsf_array_type_mode_v1(init_expr.type_)
+            if typed >= 0:
+                return typed
+        var mode: i64 = -1
+        for el in elems:
+            var em: i64 = -1
+            if self.rsf_fresh_ctor_layout_key_v1(el) != "":
+                em = 1
+            else:
+                val csym = self.rsf_object_literal_symbol_v1(el)
+                if csym >= 0 and self.rsf_symbol_is_class_v1(csym):
+                    em = 0
+                elif self.rsf_array_param_layout_of_v1(fn_, el) != "":
+                    em = 1
+                elif el.has_type_:
+                    if self.rsf_value_struct_layout_key_v1(el.type_) != "":
+                        em = 1
+            if em < 0 or (mode >= 0 and em != mode):
+                return -1
+            mode = em
+        mode
+
+    me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr):
+        """Admit `val r = [..]` / `val r = fresh_array_fn(..)` for release at list fall-through and before
+        later returns: one `Let`, every mention after it in its own list, every mention a `.len()` or a scalar
+        field read through an index. Lowering confirms the stored register (`maybe_register_array_let_v1`)."""
+        var mode: i64 = -1
+        var elem_layout = ""
+        match init_expr.kind:
+            case HirExprKind.ArrayLit(elems, _):
+                if elems.len() == 0:
+                    return
+                mode = self.rsf_array_lit_mode_v1(fn_, init_expr, elems)
+                if mode < 0:
+                    return
+                if mode == 1:
+                    elem_layout = self.rsf_array_lit_elem_layout_v1(fn_, init_expr, elems)
+                    if elem_layout == "":
+                        return
+                if rsf_let_type_present_v1(stmt.kind):
+                    val declared: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                    val declared_mode = self.rsf_array_type_mode_v1(declared)
+                    if declared_mode >= 0 and declared_mode != mode:
+                        return
+            case HirExprKind.Call(_, _, _):
+                val link = self.rsf_expr_array_call_link_v1(init_expr)
+                if link == "":
+                    return
+                mode = 2
+                elem_layout = self.fresh_array_returns[link]
+                if rsf_let_type_present_v1(stmt.kind):
+                    val declared_call: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                    val declared_layout = self.rsf_array_value_elem_layout_v1(declared_call)
+                    if declared_layout != "" and declared_layout != elem_layout:
+                        return
+            case _:
+                return
+        if self.array_move_let_symbols.contains(sid):
+            return
+        val bare = rsf_escape_scan_v1(fn_.body, sid, sid)
+        if bare < 0 or bare != self.rsf_array_read_exempt_count_v1(fn_.body, sid, elem_layout):
+            return
+        val total = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
+        val later = rsf_count_symbol_mentions_tail_v1(blk.stmts, stmt_index + 1, blk.has, blk.value, sid)
+        if total != 1 + later:
+            return
+        self.array_release_syms[sid] = mode
+
+    fn array_binding_is_word_copy_v1(bound_local: LocalId, init_local: LocalId) -> bool:
+        """The Let stored `init_local` into `bound_local` with a plain `Copy` (the array handle word), the last
+        instruction emitted; a `maybe_copy_array_value` deep copy rebinds without it."""
+        val insts = self.builder.instructions
+        if insts.len() == 0:
+            return false
+        match insts[insts.len() - 1].kind:
+            case MirInstKind.Copy(dest, src):
+                dest.id == bound_local.id and src.id == init_local.id
+            case _: false
+
+    me maybe_register_array_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
+        """The Let of an admitted fresh array just lowered: register it with the release frame only when its
+        binding holds exactly the register the plan assumed, the `ArrayLit` aggregate this literal emitted or
+        the plain fresh-array call result (never a `maybe_copy_array_value` deep copy). Elements are freed
+        only when the plan says so (call) or lowering confirmed every literal element owned."""
+        if not self.free_returned_structs or not self.array_release_syms.has(sym_id):
+            return
+        if self.returned_struct_release_frames.len() == 0 or bound_local.id < 0 or init_local.id < 0:
+            return
+        if bound_local.id != init_local.id and not self.array_binding_is_word_copy_v1(bound_local, init_local):
+            return
+        val mode = self.array_release_syms[sym_id]
+        var owned = false
+        if mode == 2:
+            val link = self.rsf_expr_array_call_link_v1(init_expr)
+            if link == "" or self.last_plain_struct_call_local != init_local.id or self.last_plain_struct_call_name != link:
+                return
+            owned = true
+        else:
+            if not self.array_lit_owned.has(init_local.id):
+                return
+            owned = mode == 1 and self.array_lit_owned[init_local.id]
+        self.returned_struct_bound_locals[sym_id] = bound_local.id
+        self.array_release_owned[sym_id] = owned
+        val top_idx = self.returned_struct_release_frames.len() - 1
+        var top: [i64] = self.returned_struct_release_frames[top_idx]
+        top = top.push(sym_id)
+        self.returned_struct_release_frames[top_idx] = top
+
+    me emit_fresh_array_release_v1(array: LocalId, elements: bool):
+        """Free the fresh array held in `array` when it dies: with `elements`, first each element's outer block
+        (guarded; the array alone holds them), then the buffer through `rt_array_free`.
+            i = 0; head: if i < rt_array_len(array): e = rt_array_get(array, i); guarded rt_free(e); i += 1; goto head
+        Bails up front (no half loop) where `emit_guarded_struct_free_with_inner_v1` bails."""
+        var b = self.builder
+        if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.? or b.unwind_target.?:
+            return
+        if elements:
+            val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero = b.new_temp(MirType.i64())
+            b.emit_const(zero, MirConstValue.Int(0), MirType.i64())
+            b.emit_copy(counter, zero)
+            val one = b.new_temp(MirType.i64())
+            b.emit_const(one, MirConstValue.Int(1), MirType.i64())
+            val cond_block = b.new_block(Some("arrrel_cond"))
+            val body_block = b.new_block(Some("arrrel_body"))
+            val exit_block = b.new_block(Some("arrrel_exit"))
+            b.terminate_goto(cond_block)
+            b.switch_to_block(cond_block)
+            val len_opt = b.emit_call(self.rt_array_len_operand(), [mir_operand_copy(array)], MirType.i64())
+            val len_local = len_opt ?? b.emit_const_int(0)
+            val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+            b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+            b.switch_to_block(body_block)
+            val elem_opt = b.emit_call(self.rt_array_get_operand(), [mir_operand_copy(array), mir_operand_copy(counter)], MirType.i64())
+            val elem_word = elem_opt ?? b.emit_const_int(0)
+            self.builder = b
+            self.emit_guarded_struct_free_with_inner_v1(elem_word, [])
+            b = self.builder
+            val next = b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+            b.emit_copy(counter, next)
+            b.terminate_goto(cond_block)
+            b.switch_to_block(exit_block)
+        val free_array_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        val free_array_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), free_array_type), call_origin: MirCallOrigin.Runtime)
+        _ = b.emit_call(free_array_fn, [mir_operand_copy(array)], MirType.unit())
+        self.builder = b
+
+    me maybe_free_discarded_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
+        """A discarded call statement / loop-body value of a fresh-array function: nothing holds the array
+        or its elements. True when released."""
+        if not self.free_returned_structs or self.fresh_array_returns.len() == 0 or result_local.id < 0:
+            return false
+        if self.builder.current_block_has_explicit_terminator():
+            return false
+        val link = self.rsf_expr_array_call_link_v1(expr)
+        if link == "" or self.last_plain_struct_call_local != result_local.id or self.last_plain_struct_call_name != link:
+            return false
+        self.emit_fresh_array_release_v1(result_local, true)
+        true
+
     me compute_array_literal_moves_v1(fn_: HirFunction):
         """By-value struct parameters whose entry copy a returned array literal may MOVE instead of
         snapshotting again (twin of seed `array_literal_param_moves`, #14249). `fn pairc(x: Memo) -> [Memo]:
@@ -2251,6 +2653,9 @@ impl MirLowering:
         self.literal_struct_lend_count = {}
         self.literal_bind_params = {}
         self.last_struct_value_copy_local = -1
+        self.array_release_syms = {}
+        self.array_release_owned = {}
+        self.array_lit_owned = {}
         self.literal_object_release_syms = {}
         self.literal_object_owned_field_plan = {}
         self.last_literal_object_local = -1
@@ -2261,6 +2666,7 @@ impl MirLowering:
         val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_try_catch_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
         self.object_temp_enabled = scan_literals and fn_temp_ok
         val scan_struct_literals = self.free_returned_structs and self.literal_struct_releases
+        val scan_arrays = scan_struct_literals
         if not scan_returns and not scan_literals and not scan_struct_literals:
             return
         if not fn_temp_ok:
@@ -2289,6 +2695,8 @@ impl MirLowering:
                     if call_link == "" and scan_struct_literals:
                         # A struct literal bound to a local joins the release set (seed #14093 twin).
                         self.scan_literal_struct_let_v1(fn_, blk, si, stmt, sid, init_expr)
+                    if call_link == "" and scan_arrays:
+                        self.scan_array_release_let_v1(fn_, blk, si, stmt, sid, init_expr)
                     if call_link != "":
                         val expected_layout = self.fresh_struct_returns[call_link]
                         var let_type_ok = true
@@ -2501,6 +2909,8 @@ impl MirLowering:
 
     me maybe_free_discarded_call_stmt_v1(expr: HirExpr, result_local: LocalId):
         if not self.builder.current_block_has_explicit_terminator():
+            if self.maybe_free_discarded_array_call_v1(expr, result_local):
+                return
             if self.free_returned_structs and self.is_plain_fresh_struct_call_v1(expr, result_local):
                 val wrapped_link = self.rsf_expr_wrapped_call_link_v1(expr)
                 if wrapped_link != "":
@@ -2519,6 +2929,8 @@ impl MirLowering:
             if result_local.?:
                 val rv = result_local ?? LocalId(id: -1)
                 if rv.id >= 0:
+                    if self.maybe_free_discarded_array_call_v1(block.value, rv):
+                        return
                     if self.free_returned_structs and self.is_plain_fresh_struct_call_v1(block.value, rv):
                         val wrapped_link = self.rsf_expr_wrapped_call_link_v1(block.value)
                         if wrapped_link != "":
@@ -2636,6 +3048,7 @@ impl MirLowering:
         val bind_copied = self.confirm_param_bind_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_struct_let_v1(sym_id, init_local, bound_local, literal_dest, bind_copied)
+        self.maybe_register_array_let_v1(sym_id, init_expr, init_local, bound_local)
         if not self.free_returned_structs or not self.returned_struct_release_syms.has(sym_id):
             return
         # A wrapped call result is copied into its binding (the Result/Option handle word is the
@@ -3368,6 +3781,9 @@ impl MirLowering:
             return
         val lid = self.returned_struct_bound_locals[sid]
         self.object_release_emitted_syms[sid] = true
+        if self.array_release_owned.has(sid):
+            self.emit_fresh_array_release_v1(LocalId(id: lid), self.array_release_owned[sid])
+            return
         if self.returned_struct_wrapped_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
         else:
