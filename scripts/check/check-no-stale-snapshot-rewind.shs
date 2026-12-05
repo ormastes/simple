@@ -106,6 +106,11 @@
 # here learned the hard way not to trust.
 #
 #   PASS  — <n> commit(s) checked, 0 rewind(s)     exit 0   (n is ALWAYS > 0)
+#   PASS  — 0 commit(s) checked: tree-identical merge: ...   exit 0   ONLY when the
+#           range is two-dot, its tip is a merge whose tree equals its FIRST
+#           parent, and EVERY parent is
+#           published on the live main / release/<x.y> (see
+#           identical_merge_range_admission); otherwise the scan runs.
 #   FAIL  — ... naming the files and the commit    exit 1
 #   ERROR — nothing was checked (<reason>)         exit 2
 #
@@ -586,6 +591,23 @@ short() {
     ( cd "$1" && git rev-parse --short=11 "$2" 2>/dev/null ) || printf '%s' "$2"
 }
 
+# identical_merge_range_admission REPO RANGE: a TWO-dot range whose tip is a
+# merge with tree == its FIRST parent and EVERY parent published on the live
+# remote's main / release/<x.y> (scripts/check/lib/tree-identical-merge-admission.shs).
+# Then every commit in the range other than the tip is already published
+# history, and the tip adds nothing to parent 1, so nothing can be rewound.
+# Three-dot ranges are refused: their left side is never checked. Prints the
+# condition and returns 0; non-zero otherwise (the normal scan then runs).
+IMA_LIB="$(dirname "$0")/lib/tree-identical-merge-admission.shs"
+[ -r "$IMA_LIB" ] || { printf 'ERROR — nothing was checked (cannot read %s)\n' "$IMA_LIB"; exit 2; }
+. "$IMA_LIB"
+identical_merge_range_admission() {
+    case $2 in *...*) return 1 ;; *..*) ;; *) return 1 ;; esac
+    _ima_tip=${2#*..}
+    [ -n "$_ima_tip" ] || return 1
+    identical_merge_admission "$1" "$_ima_tip"
+}
+
 # ---------------------------------------------------------------------------
 # SELFTEST — fatal, runs before any real scan.
 # ---------------------------------------------------------------------------
@@ -838,6 +860,47 @@ This reverts commit $_parent_sha."
         || ! grep -q '1 rewound file' "$_st/partial_clone.out"; then
         echo "  [selftest FAIL] blob-filtered scan differs from the full-clone scan"; _fail=$((_fail + 1))
     fi
+    # --- fixture: tree-identical merge admission ---------------------------
+    # A two-dot range whose tip is a merge with tree == its FIRST parent, with
+    # EVERY parent published on the LIVE remote's main / release/<x.y>, carries
+    # no unpublished commit: PASS with 0 commits. Not admitted (the normal scan
+    # runs): an unpublished side parent, a tree equal to parent 2 only (the
+    # stale-snapshot shape), a three-dot range, a non-merge tip. The side
+    # branch shrinks a.spl, so the admitted range does contain a would-be rewind.
+    FM=$_st/identical-merge; mkfixture "$FM"; FMR=$FM/.git/zremote.git
+    mkdir -p "$FM/src"; gen_lines 60 base > "$FM/src/a.spl"; fx_commit "$FM" base
+    ( cd "$FM" && git init -q --bare "$FMR" && git remote add origin "$FMR" \
+      && git checkout -q -b rel && git checkout -q -b side \
+      && gen_lines 20 base > src/a.spl && git commit -qam shrink \
+      && git checkout -q rel && printf 'x\n' > src/b.spl && git add src/b.spl && git commit -qm ahead \
+      && git push -q origin rel:refs/heads/release/9.9 side:refs/heads/main \
+      && git checkout -q -b smuggle rel && gen_lines 10 base > src/a.spl && git commit -qam smuggle \
+      && git checkout -q -b rel2 rel && git merge -q -s ours --no-edit smuggle \
+      && git branch rel3 "$(git commit-tree 'side^{tree}' -p rel -p side -m p2-identical)" \
+      && git checkout -q rel && git merge -q -s ours --no-edit side ) >/dev/null 2>&1
+    _fm_adm() ( MUST_CHECK_PUSH_REMOTE=origin; identical_merge_range_admission "$@" )
+    _ran=$((_ran + 1))
+    if ! _fm_out=$(_fm_adm "$FM" "rel~1..rel" 2>&1); then
+        echo "  [selftest FAIL] a tree-identical merge onto published parents was not admitted ($_fm_out)"; _fail=$((_fail + 1))
+    else
+        case $_fm_out in *"tree-identical merge"*) ;; *) echo "  [selftest FAIL] admission verdict does not name the condition ($_fm_out)"; _fail=$((_fail + 1)) ;; esac
+    fi
+    if _fm_adm "$FM" "rel2~1..rel2" >/dev/null 2>&1; then
+        echo "  [selftest FAIL] a merge with an unpublished side parent was admitted"; _fail=$((_fail + 1))
+    fi
+    if ! ( cd "$FM" && git rev-parse -q --verify rel3 >/dev/null ); then
+        echo "  [selftest FAIL] parent-2-identical fixture was not built"; _fail=$((_fail + 1))
+    elif _fm_adm "$FM" "rel3~1..rel3" >/dev/null 2>&1; then
+        echo "  [selftest FAIL] a merge whose tree equals only parent 2 was admitted"; _fail=$((_fail + 1))
+    fi
+    if _fm_adm "$FM" "rel~1...rel" >/dev/null 2>&1; then
+        echo "  [selftest FAIL] a three-dot range was admitted"; _fail=$((_fail + 1))
+    fi
+    ( cd "$FM" && git commit -q --allow-empty -m empty ) >/dev/null 2>&1
+    if _fm_adm "$FM" "HEAD~1..HEAD" >/dev/null 2>&1; then
+        echo "  [selftest FAIL] an empty non-merge commit was admitted"; _fail=$((_fail + 1))
+    fi
+
     if [ "$_ran" -eq 0 ]; then
         echo "  [selftest FAIL] no fixture ran"
         return 1
@@ -960,6 +1023,11 @@ esac
 printf 'range: %s\n' "$RANGE"
 printf 'window: %s ancestor(s)  threshold: %s file(s)  min-lost: %s line(s) / %s%%\n' \
     "$WINDOW" "$THRESHOLD" "$MIN_LOST_LINES" "$MIN_LOST_PCT"
+
+if IMA_OUT=$(identical_merge_range_admission "$REPO" "$RANGE"); then
+    printf 'PASS — 0 commit(s) checked: %s; every commit in the range below the tip is published history and the tip adds no content, so nothing can be rewound\n' "$IMA_OUT"
+    exit 0
+fi
 
 scan "$REPO" "$RANGE"
 
