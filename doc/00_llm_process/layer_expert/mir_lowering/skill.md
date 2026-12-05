@@ -1559,9 +1559,8 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - An inline `.ok` in a container used to be boxed with `rt_value_int_wide`,
   as a plain int rather than an Option.
 - Still open:
-  - String interpolation has no defined Option rendering for any `i64?`. A
-    param renders as a tuple pair and the seed interpreter prints
-    `Option::Some(<enum@..>)`, even for nil. So the word is left as is.
+  - (Closed 2026-12-05, see the section below.) String interpolation of an
+    Optional.
   - `for v in opt` does not lower even for an `i64?` param.
   - Generic-class method arguments (`Bx<i64?>.put(hit)`) pass the raw word,
     not the handle. They bypass `lower_method_call_arg`'s typed paths.
@@ -1619,3 +1618,28 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   twin has none of this yet.
 - Traps: flat HIR has no `type_` on literals/fields (`has_type_` false), so modes come from elements and
   params; a `Let` carries a present-but-uninformative declared type, so compare only a resolved one.
+
+## 2026-12-05 — string interpolation of an Optional
+
+- Form: `Option::Some(<payload>)` / `Option::None`, with a text payload bare.
+  Sources: `rt_opt_value_to_string` (owner rule 2026-11-06), the seed
+  interpreter, and the f64 print-sink guide. The pure-Simple interpreter's
+  `value_to_string` now has the matching `Value.Option` arm.
+- `render_optional_interp_operand` (`expr_dispatch.spl`) handles only
+  operands whose HIR type is `Optional` with an int or text payload:
+  - int: branch on presence (the bit, else `rt_is_none`), then render the
+    payload with `rt_raw_i64_to_string` in the `interp_opt_some` arm;
+  - decoded text word: the same branch;
+  - boxed text handle: `rt_unwrap_or_self` + `rt_opt_value_to_string`.
+- Owner decision (2026-12-05): a `d.get(k)` presence word (int or decoded
+  text) renders BARE, as the payload or `nil` (`render_option_by_presence`
+  `bare`). The pure-Simple interpreter cannot tell a `d.get` result from
+  `Some(..)` and keeps the Option form.
+- Trap: a scalar Option handle stores its payload RAW. Never send an
+  unwrapped int payload to `rt_opt_value_to_string`: a present 3 is the nil
+  word and would print `Option::None`.
+- Do not render an Optional through `coerce_concat_operand`. Its MIR type is
+  the nominal `(bool, T)` tuple, but the value is one handle word.
+- Open: `bool?`, `f64?` and struct payloads. The k1 Cranelift lane binds no
+  `rt_enum_new` or `rt_unwrap_or_self`.
+- Spec: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`.
