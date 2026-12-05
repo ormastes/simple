@@ -4146,12 +4146,28 @@ impl MirLowering:
                                 case HirTypeKind.Int(_, signed):
                                     inner_kind = if signed: 1 else: 2
                                 case HirTypeKind.Str: inner_kind = 3
+                                case HirTypeKind.Bool | HirTypeKind.Float(_): inner_kind = 4
                                 case _: ()
                         case _: ()
             case None: ()
         if inner_kind == 0:
             return None
         val bare = not debug
+        if inner_kind == 4:
+            # A typed `bool?` / `f64?` Option HANDLE: the generic render read
+            # it as a (tag, payload) tuple and printed `(false, false)` for
+            # Some(true). Presence from rt_is_none, payload through the
+            # proven scalar unwrap (bitcast for floats). Only handles are
+            # taken: a `d.get(k)` word over bool/f64 is not a handle and keeps
+            # its old lowering (open gap, TODO 889).
+            if not self.option_value_locals.has(local.id) or self.presence_word_bit(local.id) >= 0:
+                return None
+            val scalar_absent = self.scalar_optional_is_none_v1(local)
+            var b_scalar = self.builder
+            val scalar_present = b_scalar.emit_unary(MirUnaryOp.Not, mir_operand_copy(scalar_absent), MirType.bool())
+            self.builder = b_scalar
+            val scalar_payload = self.option_scalar_payload_of(local)
+            return Some(mir_operand_copy(self.render_option_by_presence(scalar_present, scalar_payload, 3, bare)))
         if inner_kind == 3:
             if self.is_decoded_text_option_local(local.id):
                 var present = LocalId(id: self.presence_word_bit(local.id))
@@ -4192,7 +4208,8 @@ impl MirLowering:
     me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool) -> LocalId:
         """Fresh tagged `Option::Some(<payload>)` when `present`, else
         `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
-        signed integer, 2 = an unsigned integer (rendered in the Some arm).
+        signed integer, 2 = an unsigned integer, 3 = a typed bool/f64 payload
+        rendered by coerce_concat_operand (all rendered in the Some arm).
         `bare` (plain `{x}`, owner decision 2026-12-05): the payload alone
         when present, `nil` when absent; `{x:?}` passes bare=false. The payload is still copied
         into a fresh string, so freeing the result never frees the stored
@@ -4207,7 +4224,17 @@ impl MirLowering:
         self.builder = b
         var payload_text = mir_operand_copy(payload)
         var payload_text_id = -1
-        if payload_kind != 0:
+        if payload_kind == 3:
+            payload_text = self.coerce_concat_operand(payload)
+            match payload_text.kind:
+                case MirOperandKind.Copy(l):
+                    if l.id != payload.id:
+                        payload_text_id = l.id
+                case MirOperandKind.Move(l):
+                    if l.id != payload.id:
+                        payload_text_id = l.id
+                case _: ()
+        elif payload_kind != 0:
             val render_name = if payload_kind == 2: "rt_raw_u64_to_string" else: "rt_raw_i64_to_string"
             val render_fn = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str(render_name),
