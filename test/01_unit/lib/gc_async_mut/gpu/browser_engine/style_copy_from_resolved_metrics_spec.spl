@@ -1,0 +1,67 @@
+# Style.copy_from must carry the resolved text-run metrics.
+#
+# #14272 (b19e17a4d3c) made `_xnode_kern_pair` copy a Style instead of
+# aliasing it (`var st = ls` -> `copy_from`). copy_from skipped the nine
+# resolved metric fields (`resolved_*_milli`, `resolved_*_q20`,
+# `used_face_units`), so the kerned copy started from -1 and the run's exact
+# width was lost: on `<a>working anchor</a>.` the link text grew from 100 to
+# 135 px and the period moved 54 px right (catalog overview 0 -> 16 px vs
+# Chrome at 1x, 0 -> 140 px at 4x).
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_style.spl 1%
+# @tag: unit, browser_engine, layout, text
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    renderer_default_style
+}
+
+fn _text_box_w(html: text, want: text) -> i32:
+    val res = simple_web_layout_render_html_draw_ir_result(html, 900, 200)
+    val nodes = res.hit_index.nodes
+    var i = 0
+    while i < nodes.len():
+        if nodes[i].tag == "#text" and nodes[i].text_trimmed == want:
+            return res.hit_index.boxes.bw[i]
+        i = i + 1
+    -1
+
+describe "Style.copy_from resolved text metrics":
+
+    it "copies every resolved run metric and the used face units":
+        var src = renderer_default_style()
+        src.resolved_font_width = 100
+        src.resolved_font_width_milli = 100234
+        src.resolved_space_milli = 4453
+        src.resolved_lead_space_milli = 14234
+        src.resolved_trail_space_milli = 5001
+        src.resolved_font_width_q20 = 105102540
+        src.resolved_space_q20 = 4669312
+        src.resolved_lead_space_q20 = 14925496
+        src.resolved_trail_space_q20 = 5243928
+        src.used_face_units = [2048, 1900, -500]
+        var dst = renderer_default_style()
+        dst.copy_from(src)
+        expect(dst.resolved_font_width).to_equal(100)
+        expect(dst.resolved_font_width_milli).to_equal(100234)
+        expect(dst.resolved_space_milli).to_equal(4453)
+        expect(dst.resolved_lead_space_milli).to_equal(14234)
+        expect(dst.resolved_trail_space_milli).to_equal(5001)
+        expect(dst.resolved_font_width_q20).to_equal(105102540)
+        expect(dst.resolved_space_q20).to_equal(4669312)
+        expect(dst.resolved_lead_space_q20).to_equal(14925496)
+        expect(dst.resolved_trail_space_q20).to_equal(5243928)
+        expect(dst.used_face_units.len()).to_equal(3)
+        expect(dst.used_face_units[1]).to_equal(1900)
+
+    it "keeps a cross-node kerned link run at its unkerned width":
+        # The `r.` pair kerns across the </a> boundary; the kern is a fraction
+        # of a px, so the link text may move by at most 1 px.
+        val plain = _text_box_w("<html><body><p>and a <a href=\"#f\">working anchor</a></p></body></html>", "working anchor")
+        val kerned = _text_box_w("<html><body><p>and a <a href=\"#f\">working anchor</a>.</p></body></html>", "working anchor")
+        expect(plain).to_be_greater_than(0)
+        expect(kerned).to_be_greater_than(0)
+        expect(kerned - plain <= 1 and plain - kerned <= 1).to_equal(true)
