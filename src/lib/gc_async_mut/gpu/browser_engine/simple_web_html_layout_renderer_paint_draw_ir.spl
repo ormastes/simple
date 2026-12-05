@@ -1091,6 +1091,7 @@ var _draw_ir_pass_has_lang: bool = true
 
 fn _html_draw_ir_set_pass_flags(has_fixed: bool, has_lang: bool = true):
     _draw_ir_pass_has_fixed = has_fixed
+    _fl_ready = false
     _draw_ir_pass_has_lang = has_lang
 
 fn _html_draw_ir_fixed_gray_text(nodes: [HNode], styles: [Style], i: i32) -> bool:
@@ -1105,13 +1106,448 @@ fn _html_draw_ir_fixed_gray_text(nodes: [HNode], styles: [Style], i: i32) -> boo
         j = nodes[j].parent
     false
 
+
+# ---------------------------------------------------------------------------
+# Chrome 159 layerization of viewport-fixed boxes, for the LCD / gray choice.
+#
+# cc paints LCD text on a layer only when the layer is opaque, or its text is
+# known to be on an opaque background (ContentLayerClientImpl::
+# UpdateCcPictureLayer: SetContentsOpaque / SetContentsOpaqueForText). A
+# fixed box never merges into the scrolling contents layer (another
+# compositing boundary), so its paint chunks form their own layers, by
+# Blink's rules:
+# - PaintChunker: a chunk's text is "on opaque" when the max covered rect of
+#   the opaque rects painted before it in the SAME chunk contains the text's
+#   visual rect (enclosing px; opaque rects are enclosed / snapped px, so a
+#   51.11 px shrink-to-fit `#fff` div does not hold its 52 px text rect).
+# - A text / button `<input>` and a `<select>` paint their label in a chunk
+#   of its own (clipped), with no opaque rect; a `<button>` paints it in the
+#   box's chunk.
+# - PaintArtifactCompositor::Layerizer: each chunk tries to merge into the
+#   previous layers, newest first, and stops at the first one it overlaps.
+# - PendingLayer::CanMerge: refused when union area - both areas > 10000 px
+#   (kMergeSparsityAreaTolerance, x dpr^2 in device px), or when the merged
+#   layer would lose LCD text that either side had. The merged opaque rect
+#   is gfx::MaximumCoveredRect (the larger one, or their covered union).
+# Geometry is whole CSS px (the engine's boxes). Content the model does not
+# cover (scrollers, clips, images, tables, lists, textareas, positioned
+# content after the first fixed box, transforms, opacity) switches it off
+# for the page: `_html_draw_ir_fixed_gray_text` keeps deciding there.
+# Measured variants and the rows it does not derive:
+# doc/08_tracking/bug/fixed_position_text_lcd_vs_gray_rule_2026-12-05.md
+var _fl_ready: bool = false
+var _fl_modelled: bool = false
+var _fl_b: [[i32]] = []
+var _fl_o: [[i32]] = []
+var _fl_t: [bool] = []
+var _fl_f: [bool] = []
+var _fl_tn: [i32] = []
+var _fl_tl: [i32] = []
+
+fn _fl_area(r: [i32]) -> i64:
+    if r[2] <= r[0] or r[3] <= r[1]:
+        return 0
+    ((r[2] - r[0]) as i64) * ((r[3] - r[1]) as i64)
+
+fn _fl_contains(a: [i32], b: [i32]) -> bool:
+    b[0] >= a[0] and b[1] >= a[1] and b[2] <= a[2] and b[3] <= a[3]
+
+fn _fl_union(a: [i32], b: [i32]) -> [i32]:
+    if _fl_area(a) == 0:
+        return b
+    if _fl_area(b) == 0:
+        return a
+    [if a[0] < b[0]: a[0] else: b[0], if a[1] < b[1]: a[1] else: b[1], if a[2] > b[2]: a[2] else: b[2], if a[3] > b[3]: a[3] else: b[3]]
+
+# gfx::MaximumCoveredRect(RectF, RectF): `a` unless `b` is strictly larger,
+# or the intersection grown along one axis when that is larger still.
+fn _fl_maxcov(a: [i32], b: [i32]) -> [i32]:
+    var best = a
+    var best_area = _fl_area(a)
+    if _fl_area(b) > best_area:
+        best = b
+        best_area = _fl_area(b)
+    if _fl_area(a) == 0 or _fl_area(b) == 0:
+        return best
+    val ix0 = if a[0] > b[0]: a[0] else: b[0]
+    val iy0 = if a[1] > b[1]: a[1] else: b[1]
+    val ix1 = if a[2] < b[2]: a[2] else: b[2]
+    val iy1 = if a[3] < b[3]: a[3] else: b[3]
+    if ix0 > ix1 or iy0 > iy1 or (ix0 == ix1 and iy0 == iy1):
+        return best
+    val vert = [ix0, if a[1] < b[1]: a[1] else: b[1], ix1, if a[3] > b[3]: a[3] else: b[3]]
+    if _fl_area(vert) > best_area:
+        best = vert
+        best_area = _fl_area(vert)
+    val horiz = [if a[0] < b[0]: a[0] else: b[0], iy0, if a[2] > b[2]: a[2] else: b[2], iy1]
+    if _fl_area(horiz) > best_area:
+        best = horiz
+    best
+
+# DrawingDisplayItem::CalculateRectKnownToBeOpaque of a box's decoration: the
+# snapped box for an opaque colour, inset by 0.3 x the largest radius
+# (enclosed) for a rounded one. The native theme frame is opaque 2 px in
+# (measured: a 181x17 authored box under a 185x21 UA input is not larger, a
+# 182x17 one is).
+fn _fl_opaque(st: Style, x: i32, y: i32, w: i32, h: i32) -> [i32]:
+    var inset = -1
+    if st.native_frame != 0:
+        inset = 2
+    elif ((st.bg >> 24) & 255u32) == 255u32:
+        var r = st.border_radius_px
+        if st.border_radius_tl_px > r:
+            r = st.border_radius_tl_px
+        if st.border_radius_tr_px > r:
+            r = st.border_radius_tr_px
+        if st.border_radius_br_px > r:
+            r = st.border_radius_br_px
+        if st.border_radius_bl_px > r:
+            r = st.border_radius_bl_px
+        inset = if r > 0: (r * 3 + 9) / 10 else: 0
+    if inset < 0 or w <= 2 * inset or h <= 2 * inset:
+        return [0, 0, 0, 0]
+    [x + inset, y + inset, x + w - inset, y + h - inset]
+
+fn _fl_descends(nodes: [HNode], j: i32, root: i32) -> bool:
+    var p = nodes[j].parent
+    while p > root:  # cpu-lane-loop-ok: ancestor walk, bounded by tree depth
+        p = nodes[p].parent
+    p == root
+
+# One paint chunk joins the pending layers (Layerizer::LayerizeGroup with
+# PendingLayer::CanMerge / MightOverlap).
+fn _fl_push_chunk(bounds: [i32], opaque_in: [i32], has_text: bool, flag_in: bool, owners: [i32]):
+    if _fl_area(bounds) == 0:
+        return
+    val opq = if _fl_contains(bounds, opaque_in): opaque_in else: [0, 0, 0, 0]
+    val flag = if has_text: flag_in else: true
+    var c = (_fl_b.len() as i32) - 1
+    var target = -1
+    while c >= 0:  # cpu-lane-loop-ok: bounded by the page's fixed paint chunks
+        val hb = _fl_b[c]
+        val mb = _fl_union(hb, bounds)
+        var ok = _fl_area(mb) - _fl_area(hb) - _fl_area(bounds) <= 10000
+        if ok:
+            val mo = _fl_maxcov(_fl_o[c], opq)
+            var mf = _fl_f[c]
+            if _fl_f[c] != flag:
+                if not _fl_f[c]:
+                    if _fl_contains(mo, hb):
+                        mf = true
+                elif not _fl_contains(mo, bounds):
+                    mf = false
+            if not mf and ((_fl_t[c] and _fl_f[c]) or (has_text and flag)):
+                ok = false
+            if ok:
+                _fl_b[c] = mb
+                _fl_o[c] = mo
+                _fl_f[c] = mf
+                _fl_t[c] = _fl_t[c] or has_text
+                target = c
+                break
+        if hb[0] < bounds[2] and bounds[0] < hb[2] and hb[1] < bounds[3] and bounds[1] < hb[3]:
+            break
+        c = c - 1
+    if target < 0:
+        target = _fl_b.len() as i32
+        _fl_b.push(bounds)
+        _fl_o.push(opq)
+        _fl_t.push(has_text)
+        _fl_f.push(flag)
+    for o in owners:  # cpu-lane-loop-ok: one chunk's text runs
+        _fl_tn.push(o)
+        _fl_tl.push(target)
+
+# Whether `#text` t's visual rect lies in the opaque rect of its nearest
+# opaque ancestor up to the fixed box `f`. A text flush with the right edge
+# is held only when its exact width snaps to at least its enclosing px
+# (LayoutUnit fraction 0 or >= 1/2, in device px).
+fn _fl_text_on_opaque(nodes: [HNode], styles: [Style], boxes: LayoutResult, t: i32, f: i32) -> bool:
+    var p = nodes[t].parent
+    while p >= f:  # cpu-lane-loop-ok: ancestor walk, bounded by tree depth
+        val o = _fl_opaque(styles[p], boxes.bx[p], boxes.by[p], boxes.bw[p], boxes.bh[p])
+        if _fl_area(o) > 0:
+            # An inline box and its text fragment share the font's height;
+            # the engine's text box is the line's.
+            val inline_box = styles[p].display == "inline"
+            if boxes.bx[t] < o[0] or (not inline_box and (boxes.by[t] < o[1] or boxes.by[t] + boxes.bh[t] > o[3])):
+                return false
+            val st = styles[t]
+            val k = layout_device_scale()
+            val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+            val size_milli = font_milli_of(st.font_size, st.font_size_milli)
+            val m = resolve_font_metrics_with_language_milli(family, nodes[t].text_trimmed, size_milli, "")
+            if not m.valid or m.width_milli <= 0:
+                return boxes.bx[t] + boxes.bw[t] <= o[2]
+            # Exact text end, LayoutUnit (1/64 px) ceiled; the box edges are whole px.
+            val end_milli = (boxes.bx[t] as i64) * 1000 + (((m.width_milli as i64) * 64 + 999) / 1000) * 1000 / 64
+            val slack = (o[2] as i64) * 1000 - end_milli
+            if styles[p].width_px > 0 and styles[p].native_frame == 0:
+                return slack >= 0
+            if slack >= 1000:
+                return true
+            # An auto-width box hugs the run: its snapped right edge holds the
+            # run's enclosing px only for a device fraction of 0 or >= 1/2.
+            val md = if k > 1: resolve_font_metrics_with_language_milli(family, nodes[t].text_trimmed, size_milli * k, "") else: m
+            if not md.valid or md.width_milli <= 0:
+                return true
+            val frac64 = (((md.width_milli as i64) * 64 + 999) / 1000) % 64
+            return frac64 == 0 or frac64 >= 32
+        if p == f:
+            break
+        p = nodes[p].parent
+    false
+
+fn _fl_control_kind(nodes: [HNode], j: i32) -> i32:
+    # 0 not a control, 1 label in its own chunk (text / button input, select),
+    # 2 label in the box's chunk (button), -1 not modelled.
+    val tag = nodes[j].tag
+    if tag == "button":
+        return 2
+    if tag == "select":
+        return 1
+    if tag == "input":
+        val kind = attr_value(nodes[j].attrs_raw, "type").trim().lower()
+        if kind == "" or kind == "text" or kind == "search" or kind == "email" or kind == "url" or kind == "tel" or kind == "password" or kind == "submit" or kind == "button" or kind == "reset":
+            return 1
+        return -1
+    if tag == "textarea" or tag == "img" or tag == "svg" or tag == "canvas" or tag == "video" or tag == "audio" or tag == "iframe" or tag == "object" or tag == "embed" or tag == "table" or tag == "details" or tag == "progress" or tag == "meter" or tag == "li" or tag == "hr" or tag == "fieldset":
+        return -1
+    0
+
+fn _fl_text_descendants(nodes: [HNode], boxes: LayoutResult, root: i32) -> [i32]:
+    var out: [i32] = []
+    var j = root + 1
+    while j < (nodes.len() as i32) and _fl_descends(nodes, j, root):  # cpu-lane-loop-ok: one control's subtree
+        if nodes[j].tag == "#text" and nodes[j].text_trimmed != "" and boxes.bw[j] > 0:
+            out.push(j)
+        j = j + 1
+    out
+
+fn _fl_input_has_label(nodes: [HNode], j: i32) -> bool:
+    val kind = attr_value(nodes[j].attrs_raw, "type").trim().lower()
+    kind == "submit" or kind == "reset" or attr_value(nodes[j].attrs_raw, "value") != "" or attr_value(nodes[j].attrs_raw, "placeholder") != ""
+
+# The chunks of control `j` whose box decoration joins the chunk in
+# (`cur_b`, `cur_o`); returns the label owners painted in a chunk of their own.
+fn _fl_own_chunk_owners(nodes: [HNode], boxes: LayoutResult, j: i32) -> [i32]:
+    if nodes[j].tag == "select":
+        return _fl_text_descendants(nodes, boxes, j)
+    if _fl_input_has_label(nodes, j): [j] else: []
+
+# Bounds of a control's own label chunk: its content box, kept inside the
+# box's opaque rect (a lone fixed input, submit or select is LCD in Chrome:
+# the clipped label never reaches past the theme's opaque fill).
+fn _fl_inner_rect(st: Style, x: i32, y: i32, w: i32, h: i32) -> [i32]:
+    val inner = [x + st.border_l + st.pad_l, y + st.border_t + st.pad_t, x + w - st.border_r - st.pad_r, y + h - st.border_b - st.pad_b]
+    val o = _fl_opaque(st, x, y, w, h)
+    if _fl_area(o) == 0:
+        return inner
+    [if inner[0] > o[0]: inner[0] else: o[0], if inner[1] > o[1]: inner[1] else: o[1], if inner[2] < o[2]: inner[2] else: o[2], if inner[3] < o[3]: inner[3] else: o[3]]
+
+# Effects, stacking and compositing hints that give a box paint property
+# nodes (or layers) of its own.
+fn _fl_has_effects(st: Style) -> bool:
+    st.opacity_pct != 100 or st.transform_raw != "none" or st.z_index != 0 or st.contain_paint or (st.filter_raw != "" and st.filter_raw != "none") or (st.backdrop_filter_raw != "" and st.backdrop_filter_raw != "none") or (st.will_change != "" and st.will_change != "auto")
+
+fn _fl_unsupported_box(st: Style) -> bool:
+    _fl_has_effects(st) or st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y
+
+# A control's subtree holds only plain inline content: no positioned,
+# floated, effect, replaced or nested-control descendant.
+fn _fl_control_subtree_plain(nodes: [HNode], styles: [Style], root: i32) -> bool:
+    var j = root + 1
+    while j < (nodes.len() as i32) and _fl_descends(nodes, j, root):  # cpu-lane-loop-ok: one control's subtree
+        if nodes[j].tag != "#text":
+            val sj = styles[j]
+            if _fl_control_kind(nodes, j) != 0 or sj.position_fixed or sj.position_absolute or sj.position_relative or sj.position_sticky or sj.float_mode != 0 or _fl_unsupported_box(sj):
+                return false
+        j = j + 1
+    true
+
+# The paint chunks of fixed box `f`, pushed in paint order; false when the
+# box holds content the model does not cover.
+fn _fl_build_unit(nodes: [HNode], styles: [Style], boxes: LayoutResult, f: i32) -> bool:
+    val st = styles[f]
+    val x = boxes.bx[f]
+    val y = boxes.by[f]
+    val w = boxes.bw[f]
+    val h = boxes.bh[f]
+    val kind = _fl_control_kind(nodes, f)
+    if kind < 0 or _fl_has_effects(st):
+        return false
+    if kind > 0 and not _fl_control_subtree_plain(nodes, styles, f):
+        return false
+    if w <= 0 or h <= 0:
+        return true
+    val box = [x, y, x + w, y + h]
+    val opq = _fl_opaque(st, x, y, w, h)
+    if kind == 1:
+        _fl_push_chunk(box, opq, false, true, [])
+        val owners = _fl_own_chunk_owners(nodes, boxes, f)
+        if owners.len() > 0:
+            _fl_push_chunk(_fl_inner_rect(st, x, y, w, h), [0, 0, 0, 0], true, false, owners)
+        return true
+    if kind == 2:
+        val owners = _fl_text_descendants(nodes, boxes, f)
+        _fl_push_chunk(box, opq, owners.len() > 0, _fl_area(opq) > 0, owners)
+        return true
+    if st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y:
+        return false
+    val draws = ((st.bg >> 24) & 255u32) != 0u32 or st.border_l + st.border_r + st.border_t + st.border_b > 0
+    var cur_b: [i32] = if draws: box else: [0, 0, 0, 0]
+    var cur_o: [i32] = opq
+    var cur_text = false
+    var cur_flag = true
+    var cur_owners: [i32] = []
+    var skip_root = -1
+    var j = f + 1
+    val n = nodes.len() as i32
+    while j < n and _fl_descends(nodes, j, f):  # cpu-lane-loop-ok: one fixed box's subtree
+        if skip_root >= 0 and _fl_descends(nodes, j, skip_root):
+            j = j + 1
+            continue
+        skip_root = -1
+        val nd = nodes[j]
+        val sj = styles[j]
+        if nd.tag == "#text":
+            if nd.text_trimmed != "" and boxes.bw[j] > 0 and boxes.bh[j] > 0:
+                # A run its background does not hold: the visual rect is the
+                # enclosing px rect, one px past the whole-px box.
+                val held = _fl_text_on_opaque(nodes, styles, boxes, j, f)
+                cur_b = _fl_union(cur_b, [boxes.bx[j], boxes.by[j], boxes.bx[j] + boxes.bw[j] + (if held: 0 else: 1), boxes.by[j] + boxes.bh[j]])
+                cur_text = true
+                if not held:
+                    cur_flag = false
+                cur_owners.push(j)
+            j = j + 1
+            continue
+        if sj.display == "none" or sj.position_fixed:
+            skip_root = j
+            j = j + 1
+            continue
+        val jk = _fl_control_kind(nodes, j)
+        if jk < 0 or sj.position_absolute or sj.position_relative or sj.position_sticky or sj.float_mode != 0 or _fl_unsupported_box(sj):
+            return false
+        if jk > 0 and not _fl_control_subtree_plain(nodes, styles, j):
+            return false
+        val jbox = [boxes.bx[j], boxes.by[j], boxes.bx[j] + boxes.bw[j], boxes.by[j] + boxes.bh[j]]
+        val jo = _fl_opaque(sj, boxes.bx[j], boxes.by[j], boxes.bw[j], boxes.bh[j])
+        if jk == 1:
+            cur_b = _fl_union(cur_b, jbox)
+            cur_o = _fl_maxcov(cur_o, jo)
+            val owners = _fl_own_chunk_owners(nodes, boxes, j)
+            if owners.len() > 0:
+                _fl_push_chunk(cur_b, cur_o, cur_text, cur_flag, cur_owners)
+                _fl_push_chunk(_fl_inner_rect(sj, boxes.bx[j], boxes.by[j], boxes.bw[j], boxes.bh[j]), [0, 0, 0, 0], true, false, owners)
+                cur_b = [0, 0, 0, 0]
+                cur_o = [0, 0, 0, 0]
+                cur_text = false
+                cur_flag = true
+                cur_owners = []
+            skip_root = j
+        elif jk == 2:
+            cur_b = _fl_union(cur_b, jbox)
+            cur_o = _fl_maxcov(cur_o, jo)
+            for o in _fl_text_descendants(nodes, boxes, j):  # cpu-lane-loop-ok: one button's text runs
+                cur_text = true
+                cur_owners.push(o)
+                if _fl_area(jo) == 0:
+                    cur_flag = false
+            skip_root = j
+        else:
+            if ((sj.bg >> 24) & 255u32) != 0u32 or sj.border_l + sj.border_r + sj.border_t + sj.border_b > 0:
+                cur_b = _fl_union(cur_b, jbox)
+            if sj.display != "inline":
+                cur_o = _fl_maxcov(cur_o, jo)
+        j = j + 1
+    _fl_push_chunk(cur_b, cur_o, cur_text, cur_flag, cur_owners)
+    true
+
+fn _fl_build(nodes: [HNode], styles: [Style], boxes: LayoutResult):
+    _fl_ready = true
+    _fl_modelled = false
+    _fl_b = []
+    _fl_o = []
+    _fl_t = []
+    _fl_f = []
+    _fl_tn = []
+    _fl_tl = []
+    val n = nodes.len() as i32
+    var seen_fixed = false
+    var j = 0
+    while j < n:  # cpu-lane-loop-ok: one pass over the page per Draw IR pass with a fixed box
+        val st = styles[j]
+        if nodes[j].tag != "#text" and st.display != "none":
+            if st.position_fixed:
+                var a = nodes[j].parent
+                while a >= 0:  # cpu-lane-loop-ok: ancestor walk, bounded by tree depth
+                    if styles[a].transform_raw != "none" or styles[a].opacity_pct != 100:
+                        return
+                    a = nodes[a].parent
+                seen_fixed = true
+                if not _fl_build_unit(nodes, styles, boxes, j):
+                    return
+            elif seen_fixed and (st.position_absolute or st.position_relative or st.position_sticky or st.z_index != 0):
+                # Positioned content painted after a fixed box may layer
+                # between the fixed layers; outside the model unless it sits
+                # in a fixed box (handled, or refused, by its unit).
+                var a = nodes[j].parent
+                var in_fixed = false
+                while a >= 0:  # cpu-lane-loop-ok: ancestor walk, bounded by tree depth
+                    if styles[a].position_fixed:
+                        in_fixed = true
+                        break
+                    a = nodes[a].parent
+                if not in_fixed:
+                    return
+        j = j + 1
+    _fl_modelled = true
+
+# Whether the text owned by node `i` (a `#text`, or a control for its value /
+# label) paints grayscale: Chrome's layer of its fixed box is not opaque for
+# text. Text outside any fixed box, and pages outside the model, keep
+# `_html_draw_ir_fixed_gray_text`.
+fn _html_draw_ir_fixed_layer_gray_text(nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32) -> bool:
+    if not _draw_ir_pass_has_fixed:
+        return false
+    # Above Skia's LCD cutoff (48 device px) Chrome has no LCD text at all and
+    # the run takes the exact-area gray cells; `text-lcd:0` would take them
+    # away (a fixed label at k = 4: 0 -> 415 px).
+    if font_milli_of(styles[i].font_size, styles[i].font_size_milli) * layout_device_scale() > 48000:
+        return false
+    var a = i
+    var under_fixed = false
+    while a >= 0:  # cpu-lane-loop-ok: ancestor walk, bounded by tree depth
+        if styles[a].position_fixed:
+            under_fixed = true
+            break
+        a = nodes[a].parent
+    if not under_fixed:
+        return false
+    if not _fl_ready:
+        _fl_build(nodes, styles, boxes)
+    if _fl_modelled:
+        var q = 0
+        while q < (_fl_tn.len() as i32):  # cpu-lane-loop-ok: bounded by the page's fixed text runs
+            if _fl_tn[q] == i:
+                val l = _fl_tl[q]
+                val opaque_layer = _fl_area(_fl_o[l]) > 0 and _fl_contains(_fl_o[l], _fl_b[l])
+                return not (opaque_layer or _fl_f[l])
+            q = q + 1
+    # Outside the model: a `#text` keeps the opaque-ancestor rule; a control
+    # value never carried `text-lcd` and stays LCD.
+    if nodes[i].tag != "#text":
+        return false
+    _html_draw_ir_fixed_gray_text(nodes, styles, i)
+
 # The glyph-raster props of `#text` run `i`, appended to `props`; every line
 # command of the run carries them (a wrapped textarea's second line was drawn
 # at 13 px, not 13.333, without them).
-fn _html_draw_ir_text_raster_props(nodes: [HNode], styles: [Style], i: i32, props: [DrawIrStyleProp]) -> [DrawIrStyleProp]:
+fn _html_draw_ir_text_raster_props(nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32, props: [DrawIrStyleProp]) -> [DrawIrStyleProp]:
     val st = styles[i]
     var out = props
-    if _html_draw_ir_fixed_gray_text(nodes, styles, i):
+    if _html_draw_ir_fixed_layer_gray_text(nodes, styles, boxes, i):
         out.push(draw_ir_style_prop("text-lcd", "0"))
     # A fractional computed size (UA h3 18.72 px): the glyph raster takes
     # the float size. Whole-px runs carry no prop.
@@ -1305,7 +1741,7 @@ fn _html_draw_ir_command(
         val select_device_clip_x = _html_draw_ir_select_label_device_clip_x(nodes, styles, boxes, i, clip_rect)
         if select_device_clip_x != "":
             computed_style.push(draw_ir_style_prop("device-clip-x", select_device_clip_x))
-        computed_style = _html_draw_ir_text_raster_props(nodes, styles, i, computed_style)
+        computed_style = _html_draw_ir_text_raster_props(nodes, styles, boxes, i, computed_style)
         # `_html_draw_ir_command` is the only text-command builder reachable
         # from the Draw IR tree; `ellipsize_text_for_width` is otherwise only
         # wired into the CPU-framebuffer raster loops above, so a Draw IR text
@@ -1656,7 +2092,7 @@ fn _html_draw_ir_wrap_extra_line_commands(
     val clip_rect = draw_ir_rect_bounds(
         clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0
     )
-    var computed_style = _html_draw_ir_text_raster_props(nodes, styles, i, _html_draw_ir_style_props(node, st))
+    var computed_style = _html_draw_ir_text_raster_props(nodes, styles, boxes, i, _html_draw_ir_style_props(node, st))
     # Every line of a textarea's value starts at the control box's exact pen
     # (the first line takes it in `_html_draw_ir_command`); other runs' lines
     # 2..n start at the line box edge's own sub-pixel pen
@@ -2413,6 +2849,13 @@ fn _html_draw_ir_input_value_command(
         resolved.computed_style.push(draw_ir_style_prop("font-size-milli", "{size_milli}"))
         if st.font_size_nano > 0:
             resolved.computed_style.push(draw_ir_style_prop("font-size-nano", "{st.font_size_nano}"))
+    # Exact fractional letter/word spacing, as a `#text` run carries it
+    # (`_html_draw_ir_text_raster_props`): the advances hold its rounded pens,
+    # the glyph raster takes the exact pen phase from these.
+    if st.letter_spacing_milli != 0:
+        resolved.computed_style.push(draw_ir_style_prop("letter-spacing-milli", "{st.letter_spacing_milli}"))
+    if st.word_spacing_milli != 0:
+        resolved.computed_style.push(draw_ir_style_prop("word-spacing-milli", "{st.word_spacing_milli}"))
     # Device scale k > 1: the line is centred in the DEVICE content box and
     # hangs from the device strut baseline (`input_value_line_device_dy`).
     # A fallback-font value already carries its own offset; the two add.
@@ -2477,9 +2920,10 @@ fn _html_draw_ir_input_value_align_milli(node: HNode, st: Style, plan: InputText
     val m = resolve_font_metrics_with_language_milli(family, plan.text_value, font_milli_of(st.font_size, st.font_size_milli) * (k as i32), "")
     if not m.valid or m.width_milli <= 0:
         return 0
-    # Letter- and word-spacing are part of the aligned width.
-    val exact_milli = m.width_milli + spaced_extra_milli(text_codepoints(plan.text_value), st.letter_spacing_milli * (k as i32), st.word_spacing_milli * (k as i32))
-    val w64 = (exact_milli * 64 + 961) / 1000
+    # Blink adds letter-spacing to every glyph advance (the last one too) and
+    # word-spacing to each space: the aligned width is the spaced one.
+    val spaced_milli = (m.width_milli as i64) + (spaced_extra_milli(text_codepoints(plan.text_value), st.letter_spacing_milli * (k as i32), st.word_spacing_milli * (k as i32)) as i64)
+    val w64 = (spaced_milli * 64 + 961) / 1000
     val free64 = ((content_w as i64) * k + (if k > 1: extra_w else: 0)) * 64 - w64
     val slack64 = if right: free64 else: free64 / 2
     val d_dev = slack64 * 1000 / 64 - (engine_dx as i64) * k * 1000
