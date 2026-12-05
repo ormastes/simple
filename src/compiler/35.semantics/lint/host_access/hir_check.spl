@@ -1,0 +1,91 @@
+# HIR-level Host-Access Checker (SoSIX and HAL)
+#
+# Read-only HIR pass over lowered HirModule extern declarations and imports.
+# Evaluates against compiler.common.host_access.policy without pulling in
+# 90.tools or verification/proof modules.
+# Architecture: doc/04_architecture/runtime/rt_api/host_access_sosix_hal.md
+
+use compiler.hir.hir_types.{HirModule}
+use compiler.common.host_access.policy.{
+    HostAccessPolicy, HostAccessRequest,
+    default_host_access_policy, classify_native_origin,
+    evaluate_host_access_grant
+}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+# reason: HIR host-access finding DTO carries rule code, symbol, module, origin, status, and diagnostic message
+@allow(primitive_api)
+pub struct HostAccessHirFinding:
+    code: text
+    symbol: text
+    module_path: text
+    origin_kind: text
+    decision_status: text
+    message: text
+
+# reason: environment kill-switch toggle returns bool matching frontend_diag_enabled convention
+@allow(primitive_api)
+pub fn host_access_hir_check_enabled() -> bool:
+    env_get("SIMPLE_HOST_ACCESS_HIR_CHECK") != "0"
+
+fn _hir_is_hal_origin(origin: text) -> bool:
+    origin == "hal_mmio" or origin == "hal_port_io" or origin == "hal_asm_syscall"
+
+fn _hir_is_host_access_native_origin(origin: text) -> bool:
+    origin == "sosix_intrinsic" or _hir_is_hal_origin(origin) or origin == "libc_os_sffi" or origin == "dynamic_lookup"
+
+fn _hir_evaluate_symbol(mod_path: text, symbol: text, is_extern: bool, policy: HostAccessPolicy) -> HostAccessHirFinding?:
+    val origin = classify_native_origin(symbol, is_extern, false, false)
+    if not _hir_is_host_access_native_origin(origin):
+        return None
+    val req = HostAccessRequest(
+        module_binding: mod_path,
+        symbol: symbol,
+        origin_kind: origin,
+        execution_domain: "target_runtime",
+        target: "*",
+        phase: "runtime",
+        entry: "",
+        declared_tag_id: "",
+        today_iso: "2026-12-02"
+    )
+    val dec = evaluate_host_access_grant(policy, req)
+    if dec.status == "Approved":
+        return None
+    val code = if _hir_is_hal_origin(origin): "HOST-ACCESS-002" elif dec.rule_id != "": dec.rule_id else: "HOST-ACCESS-001"
+    Some(HostAccessHirFinding(
+        code: code,
+        symbol: symbol,
+        module_path: mod_path,
+        origin_kind: origin,
+        decision_status: dec.status,
+        message: dec.reason
+    ))
+
+pub fn run_hir_host_access_check_with_policy(m: HirModule, policy: HostAccessPolicy) -> [HostAccessHirFinding]:
+    """Walk lowered HIR extern declarations and imports against the active host-access policy."""
+    var findings: [HostAccessHirFinding] = []
+    val mod_path = if m.path != "": m.path else: m.name
+
+    for f in m.functions.values():
+        if not f.is_extern:
+            continue
+        match _hir_evaluate_symbol(mod_path, f.name, true, policy):
+            case Some(finding):
+                findings.push(finding)
+            case None:
+                pass
+
+    for imp in m.imports:
+        for item in imp.items:
+            match _hir_evaluate_symbol(mod_path, item.name, false, policy):
+                case Some(finding):
+                    findings.push(finding)
+                case None:
+                    pass
+
+    findings
+
+pub fn run_hir_host_access_check(m: HirModule) -> [HostAccessHirFinding]:
+    """Convenience entry point evaluating HirModule against the default root host-access policy."""
+    run_hir_host_access_check_with_policy(m, default_host_access_policy())

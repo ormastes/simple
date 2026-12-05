@@ -9,6 +9,7 @@ use compiler.common.host_access.policy.{
     HostAccessPolicy, HostAccessRequest, HostAccessDecision,
     classify_native_origin, evaluate_host_access_grant
 }
+use compiler.semantics.lint.host_access.checker.{check_host_access}
 
 # reason: analytic call graph edge carries target_known and boundary metadata flags
 @allow(primitive_api)
@@ -351,3 +352,101 @@ pub fn format_analytic_report_sdn(report: AnalyticHostAccessReport) -> text:
     "  cache_key: \"{report.cache_key}\"\n" +
     "  findings_count: {report.findings_count}\n" +
     "  incomplete_count: {report.incomplete_count}\n"
+
+fn _haa_is_hex_or_dec(s: text) -> bool:
+    val t = if s.starts_with("0x") or s.starts_with("0X"): s.substring(2, s.byte_len()) else: s
+    val blen = t.byte_len()
+    if blen == 0:
+        return false
+    var i = 0
+    while i < blen:
+        val ch = t.substring(i, i + 1)
+        val is_hex = ((ch >= "0" and ch <= "9") or
+                      (ch >= "a" and ch <= "f") or
+                      (ch >= "A" and ch <= "F"))
+        if not is_hex:
+            return false
+        i = i + 1
+    true
+
+fn _haa_split_ws(line: text) -> [text]:
+    var tokens: [text] = []
+    val normalized = line.replace("\t", " ")
+    for part in normalized.split(" "):
+        val p = part.trim()
+        if p != "":
+            tokens.push(p)
+    tokens
+
+fn _haa_extract_dump_symbol(raw_line: text) -> text:
+    val line = raw_line.trim()
+    if line == "" or line.starts_with("#") or line.ends_with(":"):
+        return ""
+    if line.starts_with("SYMBOL TABLE") or line.starts_with("DYNAMIC SYMBOL TABLE") or
+       line.starts_with("Import Tables") or line.starts_with("DLL Name") or
+       line.starts_with("Ordinal") or line.starts_with("vma "):
+        return ""
+    val tokens = _haa_split_ws(line)
+    if tokens.len() == 0:
+        return ""
+    if tokens.len() >= 2 and (tokens[0] == "U" or tokens[0] == "u" or tokens[0] == "w" or tokens[0] == "W"):
+        return tokens[1]
+    if tokens.len() >= 3 and (tokens[1] == "U" or tokens[1] == "u" or tokens[1] == "w" or tokens[1] == "W"):
+        return tokens[2]
+    if line.contains("*UND*") and tokens.len() >= 2:
+        return tokens[tokens.len() - 1]
+    if tokens.len() == 1:
+        val tok = tokens[0]
+        if not _haa_is_hex_or_dec(tok):
+            return tok
+        return ""
+    if _haa_is_hex_or_dec(tokens[0]):
+        val last = tokens[tokens.len() - 1]
+        if not _haa_is_hex_or_dec(last):
+            return last
+    ""
+
+pub fn parse_native_symbol_dump(artifact_kind: text, target_abi: text, module_owner: text, dump_text: text) -> [NativeImportRecord]:
+    """Parse nm -u / objdump / PE import dump lines into NativeImportRecord rows."""
+    var records: [NativeImportRecord] = []
+    for raw_line in dump_text.split("\n"):
+        val sym = _haa_extract_dump_symbol(raw_line)
+        if sym == "":
+            continue
+        records.push(NativeImportRecord(
+            artifact_kind: artifact_kind,
+            target_abi: target_abi,
+            raw_symbol: sym,
+            module_owner: module_owner,
+            is_opaque_archive: false,
+            has_inline_asm_or_mmio: false,
+            has_origin_trust_evidence: false
+        ))
+    records
+
+pub fn compute_site_fingerprints_for_source(source: text, file_path: text, policy: HostAccessPolicy) -> [text]:
+    """Return deduplicated sorted host-access site fingerprints for one source module."""
+    val findings = check_host_access(
+        source,
+        file_path,
+        policy,
+        "target_runtime",
+        "x86_64-linux-gnu",
+        "runtime",
+        "",
+        "2026-12-02"
+    )
+    var fps: [text] = []
+    for f in findings:
+        if not _haa_list_contains(fps, f.fingerprint):
+            fps.push(f.fingerprint)
+    var i = 1
+    while i < fps.len():
+        var j = i
+        while j > 0 and fps[j - 1] > fps[j]:
+            val tmp = fps[j - 1]
+            fps[j - 1] = fps[j]
+            fps[j] = tmp
+            j = j - 1
+        i = i + 1
+    fps
