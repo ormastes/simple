@@ -585,6 +585,9 @@ impl HmInferContext:
                         match self.check_arrow_update(target, target_ty, value):
                             case Err(e): return Err(e)
                             case Ok(_): pass
+                        match self.check_unguarded_option_assign(value, target_ty):
+                            case Err(e): return Err(e)
+                            case Ok(_): pass
                         match self.check_expr(value, target_ty):
                             case Ok(_):
                                 Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
@@ -596,6 +599,43 @@ impl HmInferContext:
 
             case _:
                 Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
+
+    me check_unguarded_option_assign(value: HirExpr, target_ty: HirType) -> Result<(), TypeInferError>:
+        """E-OPTION-UNGUARDED-ASSIGN: `slot = opt` where `opt` is an immutable
+        `T?` local that no guard (`!= nil`, `.is_none()` early return, ...) has
+        narrowed, and `slot` is a non-optional named type. Native lowering would
+        otherwise unwrap it and trap on None at runtime. Mutable (`var`) locals
+        are never narrowed (unsound), so they are not flagged here."""
+        var sym_id = -1
+        match value.kind:
+            case Var(symbol): sym_id = symbol.id
+            case NamedVar(symbol, _): sym_id = symbol.id
+            case _: return Ok(())
+        val is_mutable = self.mutable_symbols.get(sym_id)
+        if is_mutable.? and is_mutable.unwrap():
+            return Ok(())
+        val target = self.resolve(target_ty)
+        match target.kind:
+            case Named(_, _): pass
+            case DynTrait(_): pass
+            case _: return Ok(())
+        match self.synthesize_expr(value):
+            case Ok(value_ty):
+                val resolved = self.resolve(value_ty)
+                match resolved.kind:
+                    case Optional(inner):
+                        val inner_resolved = self.resolve(inner)
+                        match inner_resolved.kind:
+                            case Named(_, _) | DynTrait(_):
+                                val val_name = self.nil_compare_type_name(resolved)
+                                val target_name = self.nil_compare_type_name(target)
+                                return Err(TypeInferError.Other(
+                                    "E-OPTION-UNGUARDED-ASSIGN: optional value of type '{val_name}' assigned to the non-optional type '{target_name}' without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()`",
+                                    value.span))
+                            case _: pass
+                    case _: pass
+                Ok(())
+            case Err(_): Ok(())
 
     me check_arrow_update(target: HirExpr, target_ty: HirType, value: HirExpr) -> Result<(), TypeInferError>:
         """E-ARROW-UPDATE-MISMATCH: `x->m()` (desugared `x = x.m()`) whose
