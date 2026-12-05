@@ -131,3 +131,56 @@ describe "HIR origin table resolves let-copy alias chains":
             expect(c.root_origin).to_equal("extern_return")
         else:
             expect("c row").to_equal("missing")
+
+# Wrapper chain: outer -> mid -> inner -> extern, declared in reverse order so a
+# single source-order pass cannot resolve it. `tame` is an ffi adapter and breaks the chain.
+val HOP_SRC = "extern fn c_read() -> i32\nfn outer() -> i32:\n    mid()\nfn mid() -> i32:\n    val m = inner()\n    m\nfn inner() -> i32:\n    val r = c_read()\n    r\nfn consumer() -> i32:\n    val a = outer()\n    val b = a\n    b\n"
+val HOP_BREAK_SRC = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame() -> i32:\n    val r = c_read()\n    r\nfn wrap() -> i32:\n    tame()\nfn consumer() -> i32:\n    val a = wrap()\n    a\n"
+val HOP_CYCLE_SRC = "extern fn c_read() -> i32\nfn ping(n: i64) -> i32:\n    if n > 0:\n        return pong(n - 1)\n    c_read()\nfn pong(n: i64) -> i32:\n    ping(n)\nfn consumer() -> i32:\n    val a = pong(3)\n    a\n"
+val HOP_PLAIN_SRC = "fn plain() -> i32:\n    7\nfn wrap() -> i32:\n    plain()\nfn consumer() -> i32:\n    val a = wrap()\n    a\n"
+
+describe "HIR origin table follows multi-hop function return summaries":
+    """A call to a wrapper keeps the foreign root through any number of hops."""
+
+    it "resolves a three-hop wrapper chain declared in reverse order":
+        # @req: REQ-DIAG-POLICY-001
+        step("outer -> mid -> inner -> extern: consumer's a/b are extern_return")
+        val t = table_of(HOP_SRC)
+        if val a = row_of(t, "a"):
+            expect(a.origin).to_equal("call")
+            expect(a.root_origin).to_equal("extern_return")
+        else:
+            expect("a row").to_equal("missing")
+        if val b = row_of(t, "b"):
+            expect(b.root_origin).to_equal("extern_return")
+        else:
+            expect("b row").to_equal("missing")
+
+    it "keeps the text-level agreement on the surface origin":
+        # @req: REQ-DIAG-POLICY-001
+        step("Surface origin stays call; only root_origin is deeper")
+        expect_agree(HOP_SRC)
+
+    it "stops at an ffi adapter":
+        # @req: REQ-DIAG-POLICY-001
+        step("tame is the boundary, so wrap/consumer are not foreign")
+        if val a = row_of(table_of(HOP_BREAK_SRC), "a"):
+            expect(a.root_origin).to_equal("call")
+        else:
+            expect("a row").to_equal("missing")
+
+    it "terminates on mutual recursion and still finds the foreign root":
+        # @req: REQ-DIAG-POLICY-001
+        step("ping <-> pong with an extern exit")
+        if val a = row_of(table_of(HOP_CYCLE_SRC), "a"):
+            expect(a.root_origin).to_equal("extern_return")
+        else:
+            expect("a row").to_equal("missing")
+
+    it "does not invent foreign origin for a plain wrapper chain":
+        # @req: REQ-DIAG-POLICY-001
+        step("No extern anywhere: root stays call")
+        if val a = row_of(table_of(HOP_PLAIN_SRC), "a"):
+            expect(a.root_origin).to_equal("call")
+        else:
+            expect("a row").to_equal("missing")

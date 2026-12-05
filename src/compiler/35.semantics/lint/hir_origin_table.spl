@@ -71,6 +71,9 @@ struct _HotFill:
     order: [i64]
     # hidden tuple-destructure temps, by symbol id
     tuple_tmp: Dict<i64, ValueSemanticOrigin>
+    # function symbol id -> root origin of its returned value, only when that
+    # origin is foreign (`extern_return`). Multi-hop summary, see hir_origin_table_for_module.
+    fn_ret: Dict<i64, text>
 
 fn _hot_name(hir: HirModule, id: i64) -> text:
     if val s = hir.symbols.symbols.get(id):
@@ -149,7 +152,7 @@ fn _hot_push(st: _HotFill, f: ValueSemanticOrigin) -> _HotFill:
     by_expr[f.expr_id] = f
     var sym_root = st.sym_root
     sym_root[f.symbol_id] = f.root_origin
-    _HotFill(hir: st.hir, externs: st.externs, sym_root: sym_root, by_expr: by_expr, order: order, tuple_tmp: st.tuple_tmp)
+    _HotFill(hir: st.hir, externs: st.externs, sym_root: sym_root, by_expr: by_expr, order: order, tuple_tmp: st.tuple_tmp, fn_ret: st.fn_ret)
 
 fn _hot_let(st: _HotFill, fn_name: text, boundary: bool, line: i64, symbol: i64, init: HirExpr) -> _HotFill:
     val name = _hot_name(st.hir, symbol)
@@ -173,6 +176,15 @@ fn _hot_let(st: _HotFill, fn_name: text, boundary: bool, line: i64, symbol: i64,
         val src = _hot_var_symbol(init)
         if val r = st.sym_root.get(src):
             root = r
+    if origin == "call":
+        # Typed-HIR summary: a call to a function whose returned value is foreign
+        # keeps the foreign root through any number of wrapper hops.
+        match init.kind:
+            case HirExprKind.Call(callee, _, _):
+                if val r = st.fn_ret.get(_hot_callee_symbol(callee)):
+                    root = r
+            case _:
+                ()
     var expr_id = init.span.start
     if st.by_expr.contains_key(expr_id):
         expr_id = hir_decl_expr_id(symbol)
@@ -180,7 +192,7 @@ fn _hot_let(st: _HotFill, fn_name: text, boundary: bool, line: i64, symbol: i64,
     if name.starts_with("__tuple_destr"):
         var tuple_tmp = st.tuple_tmp
         tuple_tmp[symbol] = row
-        return _HotFill(hir: st.hir, externs: st.externs, sym_root: st.sym_root, by_expr: st.by_expr, order: st.order, tuple_tmp: tuple_tmp)
+        return _HotFill(hir: st.hir, externs: st.externs, sym_root: st.sym_root, by_expr: st.by_expr, order: st.order, tuple_tmp: tuple_tmp, fn_ret: st.fn_ret)
     _hot_push(st, row)
 
 fn _hot_block(st0: _HotFill, fn_name: text, boundary: bool, block: HirBlock) -> _HotFill:
@@ -227,6 +239,48 @@ fn _hot_expr(st0: _HotFill, fn_name: text, boundary: bool, e: HirExpr) -> _HotFi
             ()
     st
 
+# Root origin of an expression when it is foreign, else "".
+fn _hot_foreign_root(st: _HotFill, e: HirExpr) -> text:
+    match e.kind:
+        case HirExprKind.Call(callee, _, _):
+            val sym = _hot_callee_symbol(callee)
+            if st.externs.contains_key(sym):
+                return "extern_return"
+            if val r = st.fn_ret.get(sym):
+                return r
+            ""
+        case HirExprKind.NamedVar(_, _):
+            if val r = st.sym_root.get(_hot_var_symbol(e)):
+                if r == "extern_return":
+                    return r
+            ""
+        case HirExprKind.Var(_):
+            if val r = st.sym_root.get(_hot_var_symbol(e)):
+                if r == "extern_return":
+                    return r
+            ""
+        case _:
+            ""
+
+# A non-boundary function whose tail value or top-level `return` is foreign
+# returns a foreign value; an ffi adapter is the boundary and breaks the chain.
+fn _hot_returns_foreign(st: _HotFill, f: HirFunction) -> bool:
+    if f.body.has and _hot_foreign_root(st, f.body.value) == "extern_return":
+        return true
+    for stmt in f.body.stmts:
+        match stmt.kind:
+            case HirStmtKind.Expr(e):
+                match e.kind:
+                    case HirExprKind.Return(v):
+                        if val rv = v:
+                            if _hot_foreign_root(st, rv) == "extern_return":
+                                return true
+                    case _:
+                        ()
+            case _:
+                ()
+    false
+
 # Fill the origin side table for one lowered file (semantics phase).
 pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
     var externs: Dict<i64, bool> = {}
@@ -245,18 +299,32 @@ pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
             fns[j] = tmp
             j = j - 1
         i = i + 1
-    var st = _HotFill(hir: hir, externs: externs, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {})
+    # Multi-hop function summaries: re-run the fill until the set of foreign-returning
+    # functions stops growing (at most one new function per round, so fns.len()+1 rounds;
+    # monotone, hence cycle-safe).
+    var fn_ret: Dict<i64, text> = {}
+    var round = 0
+    var st = _HotFill(hir: hir, externs: externs, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {}, fn_ret: fn_ret)
     var permits: [BoundaryPermit] = []
-    for f in fns:
-        if f.is_extern:
-            st = _hot_push(st, ValueSemanticOrigin(line_num: f.span.line, function: "", subject: f.name, origin: "extern_decl", boundary: false, expr_id: hir_decl_expr_id(f.symbol.id), symbol_id: f.symbol.id, root_origin: "extern_decl"))
-            continue
-        val boundary = _hot_has_ffi(f.unsafe_caps)
-        if boundary:
-            permits.push(BoundaryPermit(line_num: f.span.line, function: f.name, boundary: true, reason: f.unsafe_reason, capabilities: f.unsafe_caps))
-        for p in f.params:
-            if p.name == "self":
+    while round <= fns.len():
+        round = round + 1
+        st = _HotFill(hir: hir, externs: externs, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {}, fn_ret: fn_ret)
+        permits = []
+        val before = fn_ret.len()
+        for f in fns:
+            if f.is_extern:
+                st = _hot_push(st, ValueSemanticOrigin(line_num: f.span.line, function: "", subject: f.name, origin: "extern_decl", boundary: false, expr_id: hir_decl_expr_id(f.symbol.id), symbol_id: f.symbol.id, root_origin: "extern_decl"))
                 continue
-            st = _hot_push(st, ValueSemanticOrigin(line_num: f.span.line, function: f.name, subject: p.name, origin: "param", boundary: boundary, expr_id: hir_decl_expr_id(p.symbol.id), symbol_id: p.symbol.id, root_origin: "param"))
-        st = _hot_block(st, f.name, boundary, f.body)
+            val boundary = _hot_has_ffi(f.unsafe_caps)
+            if boundary:
+                permits.push(BoundaryPermit(line_num: f.span.line, function: f.name, boundary: true, reason: f.unsafe_reason, capabilities: f.unsafe_caps))
+            for p in f.params:
+                if p.name == "self":
+                    continue
+                st = _hot_push(st, ValueSemanticOrigin(line_num: f.span.line, function: f.name, subject: p.name, origin: "param", boundary: boundary, expr_id: hir_decl_expr_id(p.symbol.id), symbol_id: p.symbol.id, root_origin: "param"))
+            st = _hot_block(st, f.name, boundary, f.body)
+            if not boundary and _hot_returns_foreign(st, f):
+                fn_ret[f.symbol.id] = "extern_return"
+        if fn_ret.len() == before:
+            break
     HirOriginTable(by_expr: st.by_expr, order: st.order, permits: permits)
