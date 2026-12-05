@@ -2,29 +2,47 @@ use std.nogc_sync_mut.concurrent.thread.{thread_spawn_with_i64_args_id, thread_j
 
 extern fn rt_env_get(key: text) -> text?
 extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
-extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_read_bytes(path: text) -> [u8]?
 extern fn rt_file_delete(path: text) -> bool
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+extern fn rt_bytes_u64_le_at(arr: [u8], idx: i64) -> i64
+
+fn sum_bytes(buf: [u8]) -> i64:
+    val n = buf.len()
+    var sum: i64 = 0
+    var i: i64 = 0
+    val limit8 = n - 7
+    val mask_even: i64 = 71777214294589695
+    while i < limit8:
+        var end = i + 1016
+        if end > limit8:
+            end = limit8
+        var acc: i64 = 0
+        while i < end:
+            val w = rt_bytes_u64_le_at(buf, i)
+            acc = acc + (w & mask_even) + ((w >> 8) & mask_even)
+            i = i + 8
+        sum = sum + (acc & 65535) + ((acc >> 16) & 65535) + ((acc >> 32) & 65535) + ((acc >> 48) & 65535)
+    while i < n:
+        sum = sum + rt_bytes_u8_at(buf, i)
+        i = i + 1
+    sum
 
 fn io_worker(wid: i64, chunks: i64) -> i64:
     var dir = rt_env_get("BENCH_ASYNC_DIR") ?? ""
     if dir.byte_len() == 0:
         dir = "/tmp"
     val path = "{dir}/async_io_w{wid}.dat"
-    rt_file_delete(path)
-    var payload = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    while payload.byte_len() < 1024 * chunks:
+    val target_len = 1024 * chunks
+    var payload = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    while payload.byte_len() < target_len:
         payload = payload + payload
-    payload = payload.slice(0, 1024 * chunks)
+    if payload.byte_len() > target_len:
+        payload = payload.slice(0, target_len)
     rt_file_write_text_at(path, 0, payload)
-    val txt = rt_file_read_text(path) ?? ""
+    val data = rt_file_read_bytes(path) ?? []
     rt_file_delete(path)
-    var sum: i64 = 0
-    var i = 0
-    val n = txt.byte_len()
-    while i < n:
-        sum = sum + txt.byte_at(i)
-        i = i + 1
-    sum
+    sum_bytes(data)
 
 fn main():
     val chunks = 16

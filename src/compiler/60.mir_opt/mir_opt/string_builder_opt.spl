@@ -115,8 +115,12 @@ impl StringBuilderOpt:
         for block in func.blocks:
             val in_loop = loop_set.has(block.id.id)
             val insts = block.instructions
+            var owned_drops: Dict<i64, bool> = {}
             var i = 0
             while i < insts.len():
+                if owned_drops.has(i):
+                    i = i + 1
+                    continue
                 # A concat pair or left-assoc chain for s in the loop is the sanctioned use.
                 if in_loop and i + 1 < insts.len():
                     val chain = sb_match_concat_chain(block, i)
@@ -124,6 +128,8 @@ impl StringBuilderOpt:
                         if ch.s_id == c.s_id:
                             if not self.chain_is_safe(func, ch):
                                 return false
+                            if ch.overwrite_drop_index >= 0:
+                                owned_drops[ch.overwrite_drop_index] = true
                             i = ch.copy_back_index + 1
                             continue
                 if in_loop and sb_inst_mentions(insts[i], c.s_id):
@@ -142,6 +148,12 @@ impl StringBuilderOpt:
         for step in c.steps:
             if sb_operand_mentions(step.suffix, c.s_id):
                 return false
+            if c.load_tmp_id >= 0 and sb_operand_mentions(step.suffix, c.load_tmp_id):
+                return false
+            if c.overwrite_old_id >= 0 and sb_operand_mentions(step.suffix, c.overwrite_old_id):
+                return false
+            if c.overwrite_drop_dest_id >= 0 and sb_operand_mentions(step.suffix, c.overwrite_drop_dest_id):
+                return false
             for other in c.steps:
                 if sb_operand_mentions(step.suffix, other.tmp_id):
                     return false
@@ -150,14 +162,21 @@ impl StringBuilderOpt:
                     return false
         self.chain_is_private(func, c)
 
-    # Every chain temp c1..ck is defined at its concat step, read only by the
-    # next step (or final copy-back), optionally freed once after consumption,
+    # Every chain temp c1..ck (plus any private copy-load or overwrite-drop temp)
+    # is defined at its chain step, read only by the next step (or final
+    # copy-back / overwrite drop), optionally freed once after consumption,
     # and mentioned nowhere else in the function or terminators.
     fn chain_is_private(func: MirFunction, c: SbCandidate) -> bool:
         for block in func.blocks:
             var i = 0
             for inst in block.instructions:
                 if not sb_chain_owns_index(c, block.id.id, i):
+                    if c.load_tmp_id >= 0 and sb_inst_mentions(inst, c.load_tmp_id):
+                        return false
+                    if c.overwrite_old_id >= 0 and sb_inst_mentions(inst, c.overwrite_old_id):
+                        return false
+                    if c.overwrite_drop_dest_id >= 0 and sb_inst_mentions(inst, c.overwrite_drop_dest_id):
+                        return false
                     for step in c.steps:
                         if sb_inst_mentions(inst, step.tmp_id):
                             return false
@@ -165,6 +184,12 @@ impl StringBuilderOpt:
                         if f.dest_id >= 0 and sb_inst_mentions(inst, f.dest_id):
                             return false
                 i = i + 1
+            if c.load_tmp_id >= 0 and sb_terminator_mentions(block.terminator, c.load_tmp_id):
+                return false
+            if c.overwrite_old_id >= 0 and sb_terminator_mentions(block.terminator, c.overwrite_old_id):
+                return false
+            if c.overwrite_drop_dest_id >= 0 and sb_terminator_mentions(block.terminator, c.overwrite_drop_dest_id):
+                return false
             for step in c.steps:
                 if sb_terminator_mentions(block.terminator, step.tmp_id):
                     return false
@@ -229,12 +254,18 @@ impl StringBuilderOpt:
             if exits.contains(bid):
                 insts.push(MirInst(kind: MirInstKind.Call(Some(s_local), sb_fn_operand(SB_FINISH_FN, sb_str_type()), [sb_op]), span: None))
             val src = block.instructions
+            var skip_drops: Dict<i64, bool> = {}
             var i = 0
             while i < src.len():
+                if skip_drops.has(i):
+                    i = i + 1
+                    continue
                 if loop_set.has(bid) and i + 1 < src.len():
                     val chain = sb_match_concat_chain(block, i)
                     if val ch = chain:
                         if ch.s_id == c.s_id:
+                            if ch.overwrite_drop_index >= 0:
+                                skip_drops[ch.overwrite_drop_index] = true
                             var k = ch.start_index
                             var step_pos = 0
                             var free_pos = 0
@@ -246,7 +277,7 @@ impl StringBuilderOpt:
                                     step_pos = step_pos + 1
                                 elif free_pos < ch.frees.len() and k == ch.frees[free_pos].inst_index:
                                     free_pos = free_pos + 1
-                                elif k == ch.copy_back_index:
+                                elif k == ch.copy_back_index or (ch.load_copy_index >= 0 and k == ch.load_copy_index) or (ch.overwrite_copy_index >= 0 and k == ch.overwrite_copy_index):
                                     ()
                                 else:
                                     insts.push(src[k])
@@ -283,6 +314,12 @@ struct SbCandidate:
     copy_back_index: i64
     steps: [SbConcatStep]
     frees: [SbChainFree]
+    load_copy_index: i64
+    load_tmp_id: i64
+    overwrite_copy_index: i64
+    overwrite_old_id: i64
+    overwrite_drop_index: i64
+    overwrite_drop_dest_id: i64
 
 struct SbPairMatch:
     s_id: i64
@@ -370,10 +407,13 @@ struct SbConcatCall:
     dest_id: i64
     suffix: MirOperand
 
+fn sb_is_concat_callee(name: text) -> bool:
+    name == SB_CONCAT_FN or name == "rt_string_concat"
+
 fn sb_match_concat_call(inst: MirInst) -> SbConcatCall?:
     match inst.kind:
         case Call(dest, func, args):
-            if sb_callee_name(func) != SB_CONCAT_FN or args.len() != 2:
+            if not sb_is_concat_callee(sb_callee_name(func)) or args.len() != 2:
                 return None
             match dest:
                 case Some(tmp):
@@ -393,6 +433,12 @@ fn sb_is_copy_back(inst: MirInst, s_id: i64, tmp_id: i64) -> bool:
         case Move(md, ms): md.id == s_id and ms.id == tmp_id
         case _: false
 
+fn sb_copy_from_pair(inst: MirInst) -> (i64, i64):
+    match inst.kind:
+        case Copy(cd, cs): (cd.id, cs.id)
+        case Move(md, ms): (md.id, ms.id)
+        case _: (-1, -1)
+
 fn sb_match_concat_pair(first: MirInst, second: MirInst) -> SbPairMatch?:
     match sb_match_concat_call(first):
         case Some(call):
@@ -406,6 +452,12 @@ fn sb_chain_owns_index(c: SbCandidate, block_id: i64, index: i64) -> bool:
         return false
     if index == c.copy_back_index:
         return true
+    if c.load_copy_index >= 0 and index == c.load_copy_index:
+        return true
+    if c.overwrite_copy_index >= 0 and index == c.overwrite_copy_index:
+        return true
+    if c.overwrite_drop_index >= 0 and index == c.overwrite_drop_index:
+        return true
     for step in c.steps:
         if step.inst_index == index:
             return true
@@ -413,6 +465,30 @@ fn sb_chain_owns_index(c: SbCandidate, block_id: i64, index: i64) -> bool:
         if f.inst_index == index:
             return true
     false
+
+fn sb_find_overwrite_drop(insts: [MirInst], after_idx: i64, s_id: i64, old_id: i64, load_tmp_id: i64, tmp_set: Dict<i64, bool>, free_dest_set: Dict<i64, bool>) -> (i64, i64):
+    var di = after_idx + 1
+    while di < insts.len():
+        val inst = insts[di]
+        match inst.kind:
+            case Drop(local):
+                if local.id == old_id:
+                    return (di, -1)
+            case Call(dest, func, args):
+                if sb_callee_name(func) == "rt_string_free" and args.len() == 1 and sb_operand_local(args[0]) == old_id:
+                    var drop_dest_id = -1
+                    match dest:
+                        case Some(fd):
+                            if fd.id == s_id or fd.id == old_id or fd.id == load_tmp_id or tmp_set.has(fd.id) or free_dest_set.has(fd.id):
+                                return (-1, -1)
+                            drop_dest_id = fd.id
+                        case None: ()
+                    return (di, drop_dest_id)
+            case _: ()
+        if sb_inst_mentions(inst, old_id) or sb_inst_mentions(inst, s_id):
+            return (-1, -1)
+        di = di + 1
+    (-1, -1)
 
 fn sb_match_concat_chain(block: MirBlock, start_idx: i64) -> SbCandidate?:
     val insts = block.instructions
@@ -422,6 +498,9 @@ fn sb_match_concat_chain(block: MirBlock, start_idx: i64) -> SbCandidate?:
     var cur_tmp = -1
     var steps: [SbConcatStep] = []
     var tmp_set: Dict<i64, bool> = {}
+    var load_copy_index = -1
+    var load_tmp_id = -1
+    var idx = start_idx + 1
     match sb_match_concat_call(insts[start_idx]):
         case Some(root):
             s_id = root.lhs_id
@@ -429,29 +508,73 @@ fn sb_match_concat_chain(block: MirBlock, start_idx: i64) -> SbCandidate?:
             tmp_set[cur_tmp] = true
             steps.push(SbConcatStep(inst_index: start_idx, tmp_id: cur_tmp, suffix: root.suffix))
         case None:
-            return None
+            # PR #14231 parity: allow a single-use copy-load `v = Copy(s)` feeding
+            # the first concat call `c1 = rt_strcat_tagged/rt_string_concat(v, x)`.
+            val copy_pair = sb_copy_from_pair(insts[start_idx])
+            val copied_dest = copy_pair.0
+            val copied_src = copy_pair.1
+            if copied_dest < 0 or copied_src < 0 or copied_dest == copied_src:
+                return None
+            var scan = start_idx + 1
+            var found_root = false
+            while scan < insts.len():
+                match sb_match_concat_call(insts[scan]):
+                    case Some(root):
+                        if root.lhs_id == copied_dest:
+                            if root.dest_id == copied_src or root.dest_id == copied_dest:
+                                return None
+                            s_id = copied_src
+                            load_copy_index = start_idx
+                            load_tmp_id = copied_dest
+                            cur_tmp = root.dest_id
+                            tmp_set[cur_tmp] = true
+                            steps.push(SbConcatStep(inst_index: scan, tmp_id: cur_tmp, suffix: root.suffix))
+                            idx = scan + 1
+                            found_root = true
+                            break
+                    case None: ()
+                if sb_inst_mentions(insts[scan], copied_src) or sb_inst_mentions(insts[scan], copied_dest):
+                    return None
+                scan = scan + 1
+            if not found_root:
+                return None
 
     var frees: [SbChainFree] = []
     var freed_set: Dict<i64, bool> = {}
     var free_dest_set: Dict<i64, bool> = {}
-    var idx = start_idx + 1
+    var overwrite_copy_index = -1
+    var overwrite_old_id = -1
     while idx < insts.len():
         val inst = insts[idx]
         if sb_is_copy_back(inst, s_id, cur_tmp):
+            var overwrite_drop_index = -1
+            var overwrite_drop_dest_id = -1
+            if overwrite_old_id >= 0:
+                val drop_hit = sb_find_overwrite_drop(insts, idx, s_id, overwrite_old_id, load_tmp_id, tmp_set, free_dest_set)
+                if drop_hit.0 < 0:
+                    return None
+                overwrite_drop_index = drop_hit.0
+                overwrite_drop_dest_id = drop_hit.1
             return Some(SbCandidate(
                 block_id: block.id.id,
                 s_id: s_id,
                 start_index: start_idx,
                 copy_back_index: idx,
                 steps: steps,
-                frees: frees
+                frees: frees,
+                load_copy_index: load_copy_index,
+                load_tmp_id: load_tmp_id,
+                overwrite_copy_index: overwrite_copy_index,
+                overwrite_old_id: overwrite_old_id,
+                overwrite_drop_index: overwrite_drop_index,
+                overwrite_drop_dest_id: overwrite_drop_dest_id
             ))
 
         var matched_step = false
         match sb_match_concat_call(inst):
             case Some(step_call):
                 if step_call.lhs_id == cur_tmp:
-                    if step_call.dest_id == s_id or tmp_set.has(step_call.dest_id) or free_dest_set.has(step_call.dest_id):
+                    if step_call.dest_id == s_id or step_call.dest_id == load_tmp_id or step_call.dest_id == overwrite_old_id or tmp_set.has(step_call.dest_id) or free_dest_set.has(step_call.dest_id):
                         return None
                     steps.push(SbConcatStep(inst_index: idx, tmp_id: step_call.dest_id, suffix: step_call.suffix))
                     tmp_set[step_call.dest_id] = true
@@ -477,7 +600,7 @@ fn sb_match_concat_chain(block: MirBlock, start_idx: i64) -> SbCandidate?:
                         var free_dest_id = -1
                         match dest:
                             case Some(fd):
-                                if fd.id == s_id or tmp_set.has(fd.id) or free_dest_set.has(fd.id):
+                                if fd.id == s_id or fd.id == load_tmp_id or fd.id == overwrite_old_id or tmp_set.has(fd.id) or free_dest_set.has(fd.id):
                                     return None
                                 free_dest_id = fd.id
                                 free_dest_set[free_dest_id] = true
@@ -490,7 +613,24 @@ fn sb_match_concat_chain(block: MirBlock, start_idx: i64) -> SbCandidate?:
             idx = idx + 1
             continue
 
+        # PR #14231 string_accum.rs parity: ownership-lowering overwrite-drop
+        # pair (`old = Copy(s)` before copy-back + `Drop(old)` / `rt_string_free(old)`
+        # after copy-back). Matched only if the post-copy-back drop is found above.
+        if overwrite_old_id < 0:
+            val ow_pair = sb_copy_from_pair(inst)
+            val ow_dest = ow_pair.0
+            val ow_src = ow_pair.1
+            if ow_src == s_id and ow_dest >= 0 and ow_dest != s_id and ow_dest != load_tmp_id and not tmp_set.has(ow_dest) and not free_dest_set.has(ow_dest):
+                overwrite_copy_index = idx
+                overwrite_old_id = ow_dest
+                idx = idx + 1
+                continue
+
         if sb_inst_mentions(inst, s_id):
+            return None
+        if load_tmp_id >= 0 and sb_inst_mentions(inst, load_tmp_id):
+            return None
+        if overwrite_old_id >= 0 and sb_inst_mentions(inst, overwrite_old_id):
             return None
         for step in steps:
             if sb_inst_mentions(inst, step.tmp_id):

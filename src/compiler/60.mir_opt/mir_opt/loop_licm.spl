@@ -1,10 +1,261 @@
-# Loop-Invariant Code Motion Skeleton
+# Loop-Invariant Code Motion (LICM)
 #
-# LICM is Disabled. A future transform requires a canonical preheader,
-# dominance, memory/effect versions, speculatability, and zero-trip safety.
+# Dominance-scoped, canonical-preheader, effect-safe, zero-trip-safe LICM.
+# Only hoists into an existing unique Goto(header) preheader when destination
+# locals are single-definition (zero-trip clobber free), operands are proven
+# loop-invariant, and execution cannot introduce a new trap or reorder effects.
 
 use compiler.mir.mir_instructions.{MirFunction, MirBlock}
-use compiler.mir_opt.loop_detect.{LoopInfo}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{
+    MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, MirTerminator
+}
+use compiler.mir.mir_types.{LocalKind, MirConstValue}
+use compiler.mir_opt.loop_detect.{LoopDetector, LoopInfo}
+use compiler.mir_opt.perf_facts.{
+    perf_fact_request_verification, perf_facts_build_requested,
+    perf_facts_dominates, perf_facts_terminator_successors,
+    perf_instruction_access, perf_terminator_access
+}
+
+# ============================================================================
+# Private LICM safety and classification helpers
+# ============================================================================
+
+fn _licm_runtime_call_name(callee: MirOperand) -> text:
+    if callee.call_origin != MirCallOrigin.Runtime:
+        return ""
+    match callee.kind:
+        case MirOperandKind.Const(MirConstValue.Str(name), _): name
+        case _: ""
+
+fn _licm_is_array_alloc_runtime(name: text) -> bool:
+    (name == "rt_array_new" or
+     name == "rt_array_new_with_cap" or
+     name == "rt_array_new_with_cap_i64" or
+     name == "rt_array_new_with_cap_u64" or
+     name == "rt_array_new_with_cap_f64" or
+     name == "rt_array_new_with_cap_bool" or
+     name == "rt_array_new_with_cap_text" or
+     name == "rt_f64_array_new" or
+     name == "rt_i64_array_new")
+
+fn _licm_is_invariant_array_metadata_call(name: text) -> bool:
+    (name == "rt_array_len" or
+     name == "rt_f64_array_len" or
+     name == "rt_i64_array_len" or
+     name == "rt_string_len" or
+     name == "rt_dict_len" or
+     name == "rt_array_data_ptr" or
+     name == "rt_f64_array_data" or
+     name == "rt_i64_array_data" or
+     name == "rt_typed_bytes_u8_data_ptr" or
+     name == "rt_typed_words_u32_data_ptr" or
+     name == "rt_typed_words_u64_data_ptr")
+
+fn _licm_is_structure_preserving_runtime(name: text) -> bool:
+    if _licm_is_invariant_array_metadata_call(name):
+        return true
+    (name == "rt_array_get" or
+     name == "rt_f64_array_get" or
+     name == "rt_i64_array_get" or
+     name == "rt_bytes_u8_at" or
+     name == "rt_typed_bytes_u8_at" or
+     name == "rt_typed_words_u32_at" or
+     name == "rt_typed_words_u64_at" or
+     name == "rt_array_set" or
+     name == "rt_f64_array_set" or
+     name == "rt_i64_array_set" or
+     name == "rt_typed_words_u32_set" or
+     name == "rt_typed_words_u64_set" or
+     name == "bounds_check" or
+     name == "array_bounds_check" or
+     name == "rt_bounds_check" or
+     name == "__simple_bounds_check")
+
+fn _licm_is_pure_binop(op: MirBinOp) -> bool:
+    match op:
+        case MirBinOp.Add | MirBinOp.Sub | MirBinOp.Mul: true
+        case MirBinOp.BitAnd | MirBinOp.BitOr | MirBinOp.BitXor: true
+        case MirBinOp.Eq | MirBinOp.Ne | MirBinOp.Lt | MirBinOp.Le | MirBinOp.Gt | MirBinOp.Ge: true
+        case _: false
+
+fn _licm_is_shift_binop(op: MirBinOp) -> bool:
+    match op:
+        case MirBinOp.Shl | MirBinOp.Shr: true
+        case _: false
+
+fn _licm_inst_mutates_array_structure(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            val rt_name = _licm_runtime_call_name(callee)
+            if rt_name != "" and _licm_is_structure_preserving_runtime(rt_name):
+                return false
+            true
+        case MirInstKind.CallIndirect(_, _, _, _): true
+        case MirInstKind.InlineAsm(_, _, _, _, _, _, _): true
+        case MirInstKind.StoreGlobal(_, _): true
+        case MirInstKind.SetField(_, _, _): true
+        case MirInstKind.CommitUpdates(_, _, _): true
+        case MirInstKind.TransferOut(_, _, _, _, _, _): true
+        case MirInstKind.Drop(_): true
+        case MirInstKind.Await(_, _): true
+        case MirInstKind.Yield(_): true
+        case MirInstKind.Spawn(_, _, _): true
+        case MirInstKind.Send(_, _, _): true
+        case MirInstKind.Receive(_, _): true
+        case MirInstKind.PipeForward(_, _, _): true
+        case MirInstKind.Compose(_, _, _, _): true
+        case MirInstKind.Parallel(_, _): true
+        case MirInstKind.LayerConnect(_, _, _): true
+        case MirInstKind.Intrinsic(_, name, _):
+            not (name == "bounds_check" or name == "array_bounds_check" or
+                 name == "rt_bounds_check" or name == "__simple_bounds_check")
+        case _:
+            false
+
+fn _licm_inst_may_trap(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Const(_, _, _): false
+        case MirInstKind.Copy(_, _): false
+        case MirInstKind.Move(_, _): false
+        case MirInstKind.UnaryOp(_, _, _): false
+        case MirInstKind.Cast(_, _, _): false
+        case MirInstKind.Bitcast(_, _, _): false
+        case MirInstKind.GetElementPtr(_, _, _): false
+        case MirInstKind.DebugValue(_, _): false
+        case MirInstKind.Nop: false
+        case MirInstKind.BinOp(_, op, _, right):
+            if _licm_is_pure_binop(op):
+                return false
+            if _licm_is_shift_binop(op):
+                match right.kind:
+                    case MirOperandKind.Const(MirConstValue.Int(v), _):
+                        return not (v >= 0 and v < 64)
+                    case _:
+                        return true
+            true
+        case _:
+            true
+
+fn _licm_operand_is_invariant_copy_or_const(
+    op: MirOperand,
+    loop_defs: Dict<i64, i64>,
+    hoisted_locals: Dict<i64, bool>
+) -> bool:
+    match op.kind:
+        case MirOperandKind.Const(_, _):
+            true
+        case MirOperandKind.Copy(l):
+            (not loop_defs.has(l.id)) or hoisted_locals.has(l.id)
+        case MirOperandKind.Move(_):
+            false
+
+fn _licm_is_pure_non_trapping_hoistable(
+    inst: MirInst,
+    loop_defs: Dict<i64, i64>,
+    hoisted_locals: Dict<i64, bool>
+) -> i64:
+    # Returns destination local id (>= 0) if this is a pure, non-trapping
+    # instruction whose operands are all loop-invariant, else -1.
+    match inst.kind:
+        case MirInstKind.Const(dest, _, _):
+            dest.id
+        case MirInstKind.Copy(dest, src):
+            if (not loop_defs.has(src.id)) or hoisted_locals.has(src.id):
+                return dest.id
+            -1
+        case MirInstKind.BinOp(dest, op, left, right):
+            var safe_op = _licm_is_pure_binop(op)
+            if not safe_op and _licm_is_shift_binop(op):
+                match right.kind:
+                    case MirOperandKind.Const(MirConstValue.Int(v), _):
+                        safe_op = v >= 0 and v < 64
+                    case _:
+                        safe_op = false
+            if not safe_op:
+                return -1
+            if (_licm_operand_is_invariant_copy_or_const(left, loop_defs, hoisted_locals) and
+                _licm_operand_is_invariant_copy_or_const(right, loop_defs, hoisted_locals)):
+                return dest.id
+            -1
+        case MirInstKind.UnaryOp(dest, _, operand):
+            if _licm_operand_is_invariant_copy_or_const(operand, loop_defs, hoisted_locals):
+                return dest.id
+            -1
+        case MirInstKind.Cast(dest, operand, _) | MirInstKind.Bitcast(dest, operand, _):
+            if _licm_operand_is_invariant_copy_or_const(operand, loop_defs, hoisted_locals):
+                return dest.id
+            -1
+        case MirInstKind.GetElementPtr(dest, base, indices):
+            if not _licm_operand_is_invariant_copy_or_const(base, loop_defs, hoisted_locals):
+                return -1
+            for idx in indices:
+                if not _licm_operand_is_invariant_copy_or_const(idx, loop_defs, hoisted_locals):
+                    return -1
+            dest.id
+        case _:
+            -1
+
+fn _licm_metadata_call_dest_and_receiver(
+    inst: MirInst,
+    loop_defs: Dict<i64, i64>,
+    hoisted_locals: Dict<i64, bool>,
+    loop_mutates_structure: bool
+) -> [i64]:
+    # Returns [dest_id, receiver_id] when inst is a hoistable Runtime array
+    # metadata read (`rt_array_len`, `rt_f64_array_data`, etc.) on an invariant
+    # receiver in a structure-preserving loop; otherwise [].
+    if loop_mutates_structure:
+        return []
+    match inst.kind:
+        case MirInstKind.Call(dest, callee, args):
+            if not dest.? or args.len() != 1:
+                return []
+            val rt_name = _licm_runtime_call_name(callee)
+            if rt_name == "" or not _licm_is_invariant_array_metadata_call(rt_name):
+                return []
+            match args[0].kind:
+                case MirOperandKind.Copy(recv):
+                    if (not loop_defs.has(recv.id)) or hoisted_locals.has(recv.id):
+                        return [dest.unwrap().id, recv.id]
+                    []
+                case _:
+                    []
+        case _:
+            []
+
+fn _licm_can_hoist_dest(
+    dest_id: i64,
+    arg_locals: Dict<i64, bool>,
+    func_def_counts: Dict<i64, i64>,
+    loop_def_counts: Dict<i64, i64>
+) -> bool:
+    if dest_id < 0:
+        return false
+    if arg_locals.has(dest_id):
+        return false
+    # Single-definition in the entire function guarantees hoisting into the
+    # preheader cannot clobber any prior value on a zero-trip loop exit.
+    (func_def_counts[dest_id] ?? 0) == 1 and (loop_def_counts[dest_id] ?? 0) == 1
+
+fn _licm_sort_loops_innermost_first(loops: [LoopInfo]) -> [LoopInfo]:
+    # Insertion sort on loop count (typically 1-16 loops per function).
+    var ordered: [LoopInfo] = []
+    for lp in loops:
+        ordered.push(lp)
+    var i = 1
+    while i < ordered.len():
+        val key = ordered[i]
+        val key_size = 1 + key.body.len()
+        var j = i - 1
+        while j >= 0 and (1 + ordered[j].body.len()) > key_size:
+            ordered[j + 1] = ordered[j]
+            j = j - 1
+        ordered[j + 1] = key
+        i = i + 1
+    ordered
 
 class LoopInvariantMotion:
     hoisted_count: i64
@@ -14,13 +265,294 @@ impl LoopInvariantMotion:
         LoopInvariantMotion(hoisted_count: 0)
 
     me optimize_function(func: MirFunction) -> MirFunction:
-        func
+        if func.blocks.is_empty():
+            return func
+        val facts = perf_facts_build_requested(func, perf_fact_request_verification())
+        if not facts.cfg_complete or not facts.dominators_complete or not facts.def_use_complete:
+            return func
+
+        var detector = LoopDetector.new()
+        detector.detect_loops(func)
+        if detector.loops.is_empty():
+            return func
+
+        var arg_locals: Dict<i64, bool> = {}
+        for local in func.locals:
+            match local.kind:
+                case LocalKind.Arg(_): arg_locals[local.id.id] = true
+                case _: pass_do_nothing
+
+        # Collect single-def function definition counts and locally allocated
+        # runtime arrays in one O(I) pass.
+        var func_def_counts: Dict<i64, i64> = {}
+        var alloc_array_block: Dict<i64, MirBlock> = {}
+        for block in func.blocks:
+            for inst in block.instructions:
+                val acc = perf_instruction_access(inst)
+                for d in acc.defs:
+                    func_def_counts[d.id] = (func_def_counts[d.id] ?? 0) + 1
+                match inst.kind:
+                    case MirInstKind.Call(dest, callee, _):
+                        if val d = dest:
+                            val rt_name = _licm_runtime_call_name(callee)
+                            if rt_name != "" and _licm_is_array_alloc_runtime(rt_name):
+                                alloc_array_block[d.id] = block
+                    case _:
+                        pass_do_nothing
+            val tacc = perf_terminator_access(block.terminator)
+            for d in tacc.defs:
+                func_def_counts[d.id] = (func_def_counts[d.id] ?? 0) + 1
+
+        val ordered_loops = _licm_sort_loops_innermost_first(detector.loops)
+        var current_blocks = func.blocks
+        val before_hoisted = self.hoisted_count
+
+        for lp in ordered_loops:
+            if lp.header.id == func.entry_block.id:
+                continue
+            # Determine arrays proven non-null/valid before this loop via
+            # dominating runtime allocation.
+            var pre_validated_arrays: Dict<i64, bool> = {}
+            for arr_id in alloc_array_block.keys():
+                if (func_def_counts[arr_id] ?? 0) == 1:
+                    val ablk = alloc_array_block[arr_id]
+                    if ablk.id.id != lp.header.id:
+                        if perf_facts_dominates(facts, ablk.id, lp.header):
+                            pre_validated_arrays[arr_id] = true
+            current_blocks = self._hoist_loop_blocks(
+                current_blocks, lp, arg_locals, func_def_counts, pre_validated_arrays
+            )
+
+        if self.hoisted_count > before_hoisted:
+            MirFunction.with_blocks(func, current_blocks)
+        else:
+            func
 
     me hoist_invariants(
         blocks: [MirBlock], the_loop: LoopInfo
     ) -> [MirBlock]:
-        # Compatibility entrypoint must not bypass Disabled status.
-        blocks
+        if blocks.is_empty():
+            return blocks
+        var func_def_counts: Dict<i64, i64> = {}
+        var empty_args: Dict<i64, bool> = {}
+        var pre_validated: Dict<i64, bool> = {}
+        for block in blocks:
+            for inst in block.instructions:
+                val acc = perf_instruction_access(inst)
+                for d in acc.defs:
+                    func_def_counts[d.id] = (func_def_counts[d.id] ?? 0) + 1
+            val tacc = perf_terminator_access(block.terminator)
+            for d in tacc.defs:
+                func_def_counts[d.id] = (func_def_counts[d.id] ?? 0) + 1
+        self._hoist_loop_blocks(blocks, the_loop, empty_args, func_def_counts, pre_validated)
+
+    me _hoist_loop_blocks(
+        blocks: [MirBlock],
+        the_loop: LoopInfo,
+        arg_locals: Dict<i64, bool>,
+        func_def_counts: Dict<i64, i64>,
+        pre_validated_arrays: Dict<i64, bool>
+    ) -> [MirBlock]:
+        # Build O(1) loop membership and block-index maps.
+        var loop_block_set: Dict<i64, bool> = {}
+        loop_block_set[the_loop.header.id] = true
+        for bid in the_loop.body:
+            loop_block_set[bid.id] = true
+
+        var block_idx_by_id: Dict<i64, i64> = {}
+        var idx = 0
+        while idx < blocks.len():
+            block_idx_by_id[blocks[idx].id.id] = idx
+            idx = idx + 1
+
+        if not block_idx_by_id.has(the_loop.header.id):
+            return blocks
+
+        # Find all outside-loop predecessors of the header. Require a unique
+        # canonical preheader whose terminator is Goto(header).
+        var preheader_id = -1
+        var outside_pred_count = 0
+        for block in blocks:
+            if loop_block_set.has(block.id.id):
+                continue
+            val succs = perf_facts_terminator_successors(block.terminator)
+            var reaches_header = false
+            for s in succs:
+                if s.id == the_loop.header.id:
+                    reaches_header = true
+                    break
+            if reaches_header:
+                outside_pred_count = outside_pred_count + 1
+                preheader_id = block.id.id
+
+        if outside_pred_count != 1 or preheader_id < 0 or not block_idx_by_id.has(preheader_id):
+            return blocks
+
+        val preheader_block = blocks[block_idx_by_id[preheader_id]]
+        val is_canonical_goto = match preheader_block.terminator:
+            case MirTerminator.Goto(target): target.id == the_loop.header.id
+            case _: false
+        if not is_canonical_goto:
+            return blocks
+
+        # Collect in-loop definitions and structural-mutation status in one O(I_loop) pass.
+        var loop_def_counts: Dict<i64, i64> = {}
+        var loop_mutates_structure = false
+        for block in blocks:
+            if not loop_block_set.has(block.id.id):
+                continue
+            for inst in block.instructions:
+                if _licm_inst_mutates_array_structure(inst):
+                    loop_mutates_structure = true
+                val acc = perf_instruction_access(inst)
+                for d in acc.defs:
+                    loop_def_counts[d.id] = (loop_def_counts[d.id] ?? 0) + 1
+            val tacc = perf_terminator_access(block.terminator)
+            for d in tacc.defs:
+                loop_def_counts[d.id] = (loop_def_counts[d.id] ?? 0) + 1
+
+        # Also mark arrays created or queried by rt_array_len in the preheader as validated.
+        var validated_arrays: Dict<i64, bool> = {}
+        for k in pre_validated_arrays.keys():
+            validated_arrays[k] = true
+        for pinst in preheader_block.instructions:
+            match pinst.kind:
+                case MirInstKind.Call(dest, callee, args):
+                    val rt_name = _licm_runtime_call_name(callee)
+                    if rt_name != "":
+                        if _licm_is_array_alloc_runtime(rt_name):
+                            if val d = dest:
+                                validated_arrays[d.id] = true
+                        elif _licm_is_invariant_array_metadata_call(rt_name) and args.len() == 1:
+                            match args[0].kind:
+                                case MirOperandKind.Copy(recv):
+                                    validated_arrays[recv.id] = true
+                                case _:
+                                    pass_do_nothing
+                case _:
+                    pass_do_nothing
+
+        # Ordered list of blocks to scan: header first, then body blocks in block order.
+        var scan_block_ids: [i64] = [the_loop.header.id]
+        for block in blocks:
+            if block.id.id != the_loop.header.id and loop_block_set.has(block.id.id):
+                scan_block_ids.push(block.id.id)
+
+        # Iterative fixed-point selection (bounded to avoid pathological loops).
+        var hoisted_insts: [MirInst] = []
+        var hoisted_locals: Dict<i64, bool> = {}
+        var removed_by_block: Dict<i64, Dict<i64, bool>> = {}
+
+        var pass_num = 0
+        var changed = true
+        while changed and pass_num < 4:
+            changed = false
+            pass_num = pass_num + 1
+            for bid in scan_block_ids:
+                val blk = blocks[block_idx_by_id[bid]]
+                val is_header = bid == the_loop.header.id
+                var removed_in_blk: Dict<i64, bool> = if removed_by_block.has(bid):
+                    removed_by_block[bid]
+                else:
+                    {}
+                var saw_header_trap = false
+                var ii = 0
+                while ii < blk.instructions.len():
+                    if removed_in_blk.has(ii):
+                        ii = ii + 1
+                        continue
+                    val inst = blk.instructions[ii]
+                    var hoist_dest = -1
+                    var hoist_now = false
+
+                    # 1. Pure non-trapping scalar / GEP instruction.
+                    val pure_dest = _licm_is_pure_non_trapping_hoistable(inst, loop_def_counts, hoisted_locals)
+                    if pure_dest >= 0 and _licm_can_hoist_dest(pure_dest, arg_locals, func_def_counts, loop_def_counts):
+                        hoist_dest = pure_dest
+                        hoist_now = true
+
+                    # 2. Invariant runtime array metadata query (`rt_array_len`, `rt_f64_array_data`, ...).
+                    if not hoist_now:
+                        val meta = _licm_metadata_call_dest_and_receiver(
+                            inst, loop_def_counts, hoisted_locals, loop_mutates_structure
+                        )
+                        if meta.len() == 2:
+                            val mdest = meta[0]
+                            val mrecv = meta[1]
+                            if _licm_can_hoist_dest(mdest, arg_locals, func_def_counts, loop_def_counts):
+                                # Zero-trip safety:
+                                # - Header instructions before any trapping op always execute on entry.
+                                # - Body metadata reads only hoist if the array handle is already validated.
+                                if (is_header and not saw_header_trap) or validated_arrays.has(mrecv):
+                                    hoist_dest = mdest
+                                    hoist_now = true
+                                    validated_arrays[mrecv] = true
+
+                    if hoist_now:
+                        hoisted_insts.push(inst)
+                        hoisted_locals[hoist_dest] = true
+                        removed_in_blk[ii] = true
+                        changed = true
+                    else:
+                        if is_header and not saw_header_trap:
+                            # Even an unhoisted header rt_array_len validates its receiver for body uses.
+                            match inst.kind:
+                                case MirInstKind.Call(_, callee, args):
+                                    val rt_name = _licm_runtime_call_name(callee)
+                                    if rt_name != "" and _licm_is_invariant_array_metadata_call(rt_name) and args.len() == 1:
+                                        match args[0].kind:
+                                            case MirOperandKind.Copy(recv):
+                                                if not loop_def_counts.has(recv.id):
+                                                    validated_arrays[recv.id] = true
+                                            case _:
+                                                pass_do_nothing
+                                case _:
+                                    pass_do_nothing
+                            if _licm_inst_may_trap(inst):
+                                saw_header_trap = true
+                    ii = ii + 1
+                removed_by_block[bid] = removed_in_blk
+
+        if hoisted_insts.is_empty():
+            return blocks
+
+        self.hoisted_count = self.hoisted_count + hoisted_insts.len()
+
+        var new_blocks: [MirBlock] = []
+        for block in blocks:
+            if block.id.id == preheader_id:
+                var combined: [MirInst] = []
+                for pi in block.instructions:
+                    combined.push(pi)
+                for hi in hoisted_insts:
+                    combined.push(hi)
+                new_blocks.push(MirBlock(
+                    id: block.id,
+                    label: block.label,
+                    instructions: combined,
+                    terminator: block.terminator
+                ))
+            elif removed_by_block.has(block.id.id):
+                val rem = removed_by_block[block.id.id]
+                if rem.len() == 0:
+                    new_blocks.push(block)
+                else:
+                    var kept: [MirInst] = []
+                    var ki = 0
+                    while ki < block.instructions.len():
+                        if not rem.has(ki):
+                            kept.push(block.instructions[ki])
+                        ki = ki + 1
+                    new_blocks.push(MirBlock(
+                        id: block.id,
+                        label: block.label,
+                        instructions: kept,
+                        terminator: block.terminator
+                    ))
+            else:
+                new_blocks.push(block)
+
+        new_blocks
 
     fn stats_summary() -> text:
         "LICM: hoisted {self.hoisted_count} instructions"

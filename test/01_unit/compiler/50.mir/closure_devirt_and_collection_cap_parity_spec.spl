@@ -1,0 +1,174 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Self-hosted 50.mir parity with PR #14231
+
+Verifies:
+1. Closure devirtualization folds known-target `emit_function_value_call`
+   diamonds into direct `Call`s (eliminating `rt_closure_func_ptr` +
+   `CallIndirect` + `Alloc`/`Store`/`Load`) for both non-capturing and
+   capturing locally bound lambdas.
+2. Dead closure elimination removes unused `rt_closure_new` +
+   `rt_closure_set_capture` calls (e.g. beta-reduced `val add_k = \\v: v + k;
+   add_k(10)`) while preserving escaping closures and parameter indirect calls.
+3. Collection literal / map pre-sizing passes `entries.len()` to `rt_dict_new`
+   and `len_local` to `rt_array_new` in `arr.map(...)`.
+4. `box_runtime_value(i64)` no longer emits dead `Shl` instructions alongside
+   `rt_value_int_wide`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_serialization.{serialize_mir_function}
+
+fn c1_lower_module(src: text) -> MirModule:
+    val ast = parse_full_frontend(src, "c1_parity.spl", "c1_parity", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("c1_parity.spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    mir
+
+fn c1_find_fn(mir: MirModule, name: text) -> MirFunction:
+    for f in mir.functions.values():
+        if f.name == name or f.name.ends_with("." + name):
+            return f
+    panic("missing lowered function: " + name)
+
+fn c1_count_calls(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(Str(name), _):
+                            if name == target or (target.ends_with("*") and name.contains(target.slice(0, target.len() - 1))):
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn c1_count_indirect_calls(f: MirFunction) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case CallIndirect(_, _, _, _):
+                    count = count + 1
+                case _: ()
+    count
+
+fn c1_count_shl(f: MirFunction) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.BinOp(_, op, _, _):
+                    match op:
+                        case MirBinOp.Shl:
+                            count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn c1_dict_new_cap_arg(f: MirFunction) -> i64:
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    match callee.kind:
+                        case Const(Str("rt_dict_new"), _):
+                            if args.len() == 1:
+                                match args[0].kind:
+                                    case Const(Int(cap), _): return cap
+                                    case _: return -2
+                        case _: ()
+                case _: ()
+    -1
+
+fn c1_array_new_arg_is_local(f: MirFunction) -> bool:
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    match callee.kind:
+                        case Const(Str("rt_array_new"), _):
+                            if args.len() == 1:
+                                match args[0].kind:
+                                    case Copy(cap_loc) | Move(cap_loc):
+                                        # Verify cap_loc is defined by rt_array_len, not Const(0).
+                                        for b2 in f.blocks:
+                                            for i2 in b2.instructions:
+                                                match i2.kind:
+                                                    case Call(Some(d), c2, _):
+                                                        if d.id == cap_loc.id:
+                                                            match c2.kind:
+                                                                case Const(Str("rt_array_len"), _): return true
+                                                                case _: ()
+                                                    case _: ()
+                                    case _: ()
+                        case _: ()
+                case _: ()
+    false
+
+describe "50.mir closure devirtualization and dead closure elimination":
+    it "devirtualizes a non-capturing closure value alias into a direct lifted call":
+        val src = "fn run(x: i64) -> i64:\n    val f: fn(i64) -> i64 = \\v: v + 1\n    val g: fn(i64) -> i64 = f\n    g(x)\n"
+        val f = c1_find_fn(c1_lower_module(src), "run")
+        expect(c1_count_calls(f, "rt_closure_func_ptr")).to_equal(0)
+        expect(c1_count_indirect_calls(f)).to_equal(0)
+        expect(c1_count_calls(f, "__lambda_lift_*")).to_equal(1)
+
+    it "devirtualizes a capturing closure value alias into a direct lifted call":
+        val src = "fn run(k: i64, x: i64) -> i64:\n    val f: fn(i64) -> i64 = \\v: v + k\n    val g: fn(i64) -> i64 = f\n    g(x)\n"
+        val f = c1_find_fn(c1_lower_module(src), "run")
+        expect(c1_count_calls(f, "rt_closure_func_ptr")).to_equal(0)
+        expect(c1_count_indirect_calls(f)).to_equal(0)
+        expect(c1_count_calls(f, "__lambda_lift_*")).to_equal(1)
+        expect(c1_count_calls(f, "rt_closure_new")).to_equal(1)
+
+    it "eliminates dead rt_closure_new and rt_closure_set_capture after beta-reduction":
+        val src = "fn run(k: i64) -> i64:\n    val add_k = \\v: v + k\n    add_k(10)\n"
+        val f = c1_find_fn(c1_lower_module(src), "run")
+        expect(c1_count_calls(f, "rt_closure_new")).to_equal(0)
+        expect(c1_count_calls(f, "rt_closure_set_capture")).to_equal(0)
+
+    it "preserves escaping closures returned from functions":
+        val src = "fn make_adder(k: i64) -> fn(i64) -> i64:\n    \\v: v + k\n"
+        val f = c1_find_fn(c1_lower_module(src), "make_adder")
+        expect(c1_count_calls(f, "rt_closure_new")).to_equal(1)
+        expect(c1_count_calls(f, "rt_closure_set_capture")).to_equal(1)
+
+    it "preserves indirect dispatch for function-typed parameters":
+        val src = "fn apply(f: fn(i64) -> i64, x: i64) -> i64:\n    f(x)\n"
+        val f = c1_find_fn(c1_lower_module(src), "apply")
+        expect(c1_count_calls(f, "rt_closure_func_ptr")).to_equal(1)
+        expect(c1_count_indirect_calls(f)).to_equal(2)
+
+describe "50.mir collection pre-sizing and i64 boxing cleanup":
+    it "passes entry count as cap_hint to rt_dict_new for dict literals":
+        val src = "fn mk() -> Dict<text, i64>:\n    {{\"a\": 1, \"b\": 2, \"c\": 3}}\n"
+        val f = c1_find_fn(c1_lower_module(src), "mk")
+        expect(c1_dict_new_cap_arg(f)).to_equal(3)
+
+    it "pre-sizes rt_array_new with source length in arr.map":
+        val src = "fn bump(xs: [i64]) -> [i64]:\n    xs.map(\\x: x + 1)\n"
+        val f = c1_find_fn(c1_lower_module(src), "bump")
+        expect(c1_array_new_arg_is_local(f)).to_equal(true)
+
+    it "does not emit dead Shl instructions when boxing i64 via rt_value_int_wide":
+        val src = "fn box_it(xs: [i64], x: i64) -> [i64]:\n    xs.push(x)\n    xs\n"
+        val f = c1_find_fn(c1_lower_module(src), "box_it")
+        expect(c1_count_calls(f, "rt_value_int_wide")).to_equal(1)
+        expect(serialize_mir_function(f).contains("\"Shl\"")).to_equal(false)
+        expect(c1_count_shl(f)).to_equal(0)

@@ -1,0 +1,764 @@
+# @manual_section: Dense numeric workload parity
+# @tag: perf, cross-language, numeric, parity
+# @req PERF-A03 PERF-A11 PERF-A13 PERF-A14
+"""
+# Dense Numeric Workload Parity Regression Spec
+
+Verifies exact small-N deterministic checksum parity against C/Rust peer oracles
+for the §3 dense numeric workloads and their packed/specialized companions:
+- N-body (register-hoisted + fused position update)
+- Matmul (packed [f64] i,k,j + blocked 16x16 A14)
+- Dot-f64 (packed [f64] A13)
+- Sieve (packed [u8], odd-only bitset, and A03 sieve_u8 digest)
+- Fannkuch (pre-allocated arrays + two-pointer swaps)
+- Spectral norm (inlined incremental triangular denominator)
+- Queens (packed [u8] flags + bitmask solver companion)
+- CSR BFS (pre-allocated offsets/targets/distances/queue + hoisted next_dist)
+- SHA-256 (streaming block schedule i64 and u8/u32 companion, 64B and 128B tails)
+- Sort-int64 (pre-allocated in-place sort)
+"""
+
+use std.spec.{describe, it, step, expect}
+
+extern fn rt_math_sqrt(x: f64) -> f64
+
+fn nbody_hoisted_energy_scaled(steps: i64) -> i64:
+    val pi = 3.141592653589793
+    val solar_mass = 4.0 * pi * pi
+    val days_per_year = 365.24
+
+    var px: [f64] = [
+        0.0,
+        4.84143144246472090e+00,
+        8.34336671824457987e+00,
+        1.28943695621391310e+01,
+        1.53796971148509165e+01
+    ]
+    var py: [f64] = [
+        0.0,
+        -1.16032004402742839e+00,
+        4.12479856412430479e+00,
+        -1.51111514016986312e+01,
+        -2.59193146099879641e+01
+    ]
+    var pz: [f64] = [
+        0.0,
+        -1.03622044471123109e-01,
+        -4.03523417114321381e-01,
+        -2.23307578892655734e-01,
+        1.79258772950371181e-01
+    ]
+    var vx: [f64] = [
+        0.0,
+        1.66007664274403694e-03 * days_per_year,
+        -2.76742510726862411e-03 * days_per_year,
+        2.96460137564761618e-03 * days_per_year,
+        2.68067772490389322e-03 * days_per_year
+    ]
+    var vy: [f64] = [
+        0.0,
+        7.69901118419740425e-03 * days_per_year,
+        4.99852801234917238e-03 * days_per_year,
+        2.37847173959480950e-03 * days_per_year,
+        1.62824170038242295e-03 * days_per_year
+    ]
+    var vz: [f64] = [
+        0.0,
+        -6.90460016972063023e-05 * days_per_year,
+        2.30417297573763929e-05 * days_per_year,
+        -2.96589568540237556e-05 * days_per_year,
+        -9.51592254519715870e-05 * days_per_year
+    ]
+    val mass: [f64] = [
+        solar_mass,
+        9.54791938424326609e-04 * solar_mass,
+        2.85885980666130812e-04 * solar_mass,
+        4.36624404335156298e-05 * solar_mass,
+        5.15138902046611451e-05 * solar_mass
+    ]
+
+    var ox = 0.0
+    var oy = 0.0
+    var oz = 0.0
+    var k = 0
+    while k < 5:
+        val mk = mass[k]
+        ox = ox + vx[k] * mk
+        oy = oy + vy[k] * mk
+        oz = oz + vz[k] * mk
+        k = k + 1
+    vx[0] = (0.0 - ox) / solar_mass
+    vy[0] = (0.0 - oy) / solar_mass
+    vz[0] = (0.0 - oz) / solar_mass
+
+    val dt = 0.01
+    var step_i = 0
+    while step_i < steps:
+        var i = 0
+        while i < 4:
+            val pxi = px[i]
+            val pyi = py[i]
+            val pzi = pz[i]
+            val mi_base = mass[i]
+            var vxi = vx[i]
+            var vyi = vy[i]
+            var vzi = vz[i]
+            var j = i + 1
+            while j < 5:
+                val dx = pxi - px[j]
+                val dy = pyi - py[j]
+                val dz = pzi - pz[j]
+                val d2 = dx * dx + dy * dy + dz * dz
+                val dist = rt_math_sqrt(d2)
+                val mag = dt / (d2 * dist)
+                val mi = mi_base * mag
+                val mj = mass[j] * mag
+                vxi = vxi - dx * mj
+                vyi = vyi - dy * mj
+                vzi = vzi - dz * mj
+                vx[j] = vx[j] + dx * mi
+                vy[j] = vy[j] + dy * mi
+                vz[j] = vz[j] + dz * mi
+                j = j + 1
+            vx[i] = vxi
+            vy[i] = vyi
+            vz[i] = vzi
+            px[i] = pxi + dt * vxi
+            py[i] = pyi + dt * vyi
+            pz[i] = pzi + dt * vzi
+            i = i + 1
+        px[4] = px[4] + dt * vx[4]
+        py[4] = py[4] + dt * vy[4]
+        pz[4] = pz[4] + dt * vz[4]
+        step_i = step_i + 1
+
+    var e = 0.0
+    var i = 0
+    while i < 5:
+        val pxi = px[i]
+        val pyi = py[i]
+        val pzi = pz[i]
+        val vxi = vx[i]
+        val vyi = vy[i]
+        val vzi = vz[i]
+        val mi = mass[i]
+        e = e + 0.5 * mi * (vxi * vxi + vyi * vyi + vzi * vzi)
+        var j = i + 1
+        while j < 5:
+            val dx = pxi - px[j]
+            val dy = pyi - py[j]
+            val dz = pzi - pz[j]
+            val dist = rt_math_sqrt(dx * dx + dy * dy + dz * dz)
+            e = e - (mi * mass[j]) / dist
+            j = j + 1
+        i = i + 1
+    (e * 1000000.0) as i64
+
+fn matmul_ikj_scaled(n: i64) -> i64:
+    val nn = n * n
+    var a: [f64] = []
+    var b: [f64] = []
+    var c: [f64] = []
+    val tmp = 1.0 / (n as f64) / (n as f64)
+    var i = 0
+    while i < n:
+        var j = 0
+        while j < n:
+            val s = (i + j) as f64
+            a.push(tmp * ((i - j) as f64) * s)
+            b.push(tmp * ((j - i) as f64 + 1.0) * (s + 1.0))
+            c.push(0.0)
+            j = j + 1
+        i = i + 1
+    i = 0
+    while i < n:
+        val row = i * n
+        val row_end = row + n
+        var k = 0
+        while k < n:
+            val aik = a[row + k]
+            var ci = row
+            var bi = k * n
+            while ci < row_end:
+                c[ci] = c[ci] + aik * b[bi]
+                ci = ci + 1
+                bi = bi + 1
+            k = k + 1
+        i = i + 1
+    var sum = 0.0
+    i = 0
+    while i < nn:
+        sum = sum + c[i]
+        i = i + 1
+    (sum * 1000.0) as i64
+
+fn matmul_blocked_digest(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var a: [f64] = []
+    var b: [f64] = []
+    var c: [f64] = []
+    var i = 0
+    while i < n:
+        var j = 0
+        while j < n:
+            a.push((((i * 5 + j * 3) % 17 - 8) as f64) * 0.125)
+            b.push((((i * 7 + j * 11) % 19 - 9) as f64) * 0.125)
+            c.push(0.0)
+            j = j + 1
+        i = i + 1
+    var ii = 0
+    while ii < n:
+        var i_end = ii + 16
+        if i_end > n:
+            i_end = n
+        var kk = 0
+        while kk < n:
+            var k_end = kk + 16
+            if k_end > n:
+                k_end = n
+            var jj = 0
+            while jj < n:
+                var j_end = jj + 16
+                if j_end > n:
+                    j_end = n
+                i = ii
+                while i < i_end:
+                    val row = i * n
+                    val ci_end = row + j_end
+                    var k = kk
+                    while k < k_end:
+                        val av = a[row + k]
+                        var ci = row + jj
+                        var bi = k * n + jj
+                        while ci < ci_end:
+                            c[ci] = c[ci] + av * b[bi]
+                            ci = ci + 1
+                            bi = bi + 1
+                        k = k + 1
+                    i = i + 1
+                jj = jj + 16
+            kk = kk + 16
+        ii = ii + 16
+    var h: i64 = 0
+    val nn = n * n
+    i = 0
+    while i < nn:
+        val scaled = (c[i] * 64.0) as i64
+        h = (h * 131 + scaled + 40000) % 1000000007
+        i = i + 1
+    h
+
+fn dot_f64_packed_scaled(count: i64) -> i64:
+    if count <= 0:
+        return 0
+    var left: [f64] = []
+    var right: [f64] = []
+    var i = 0
+    while i < count:
+        left.push(((i % 31 - 15) as f64) / 8.0)
+        right.push(((i * 7 % 29 - 14) as f64) / 16.0)
+        i = i + 1
+    var total: f64 = 0.0
+    i = 0
+    while i < count:
+        total = total + left[i] * right[i]
+        i = i + 1
+    (total * 128.0) as i64
+
+fn sieve_u8_rounds(limit: i64, rounds: i64) -> (i64, i64, i64):
+    var total_cnt = 0
+    var last_prime = 0
+    var last_digest = 0
+    var round = 0
+    while round < rounds:
+        var flags: [u8] = [1u8; limit + 1]
+        flags[0] = 0u8
+        if limit >= 1:
+            flags[1] = 0u8
+        var p = 2
+        while p * p <= limit:
+            if flags[p] == 1u8:
+                var m = p * p
+                while m <= limit:
+                    flags[m] = 0u8
+                    m = m + p
+            p = p + 1
+        var cnt = 0
+        var last = 0
+        var digest = 0
+        var i = 0
+        while i <= limit:
+            if flags[i] == 1u8:
+                digest = (digest * 131 + 1) % 1000000007
+                cnt = cnt + 1
+                last = i
+            else:
+                digest = (digest * 131) % 1000000007
+            i = i + 1
+        total_cnt = total_cnt + cnt
+        last_prime = last
+        last_digest = digest
+        round = round + 1
+    (total_cnt, last_prime, last_digest)
+
+fn sieve_bitset_rounds(limit: i64, rounds: i64) -> (i64, i64):
+    val words = (limit >> 6) + 1
+    var total_cnt = 0
+    var last_prime = 0
+    var round = 0
+    while round < rounds:
+        var comp: [i64] = [0; words]
+        var p = 3
+        while p * p <= limit:
+            if ((comp[p >> 6] >> (p & 63)) & 1) == 0:
+                val step_p = p + p
+                var m = p * p
+                while m <= limit:
+                    val w = m >> 6
+                    comp[w] = comp[w] | (1 << (m & 63))
+                    m = m + step_p
+            p = p + 2
+        var cnt = 1
+        var last = 2
+        var i = 3
+        while i <= limit:
+            if ((comp[i >> 6] >> (i & 63)) & 1) == 0:
+                cnt = cnt + 1
+                last = i
+            i = i + 2
+        total_cnt = total_cnt + cnt
+        last_prime = last
+        round = round + 1
+    (total_cnt, last_prime)
+
+fn fannkuch_opt(n: i64) -> (i64, i64):
+    var perm: [i64] = [0; n]
+    var perm1: [i64] = [0; n]
+    var count: [i64] = [0; n]
+    var i = 0
+    while i < n:
+        perm1[i] = i
+        i = i + 1
+    var max_flips = 0
+    var checksum = 0
+    var perm_count = 0
+    var r = n
+    while true:
+        while r != 1:
+            count[r - 1] = r
+            r = r - 1
+        var k = 0
+        while k < n:
+            perm[k] = perm1[k]
+            k = k + 1
+        var flips = 0
+        var p0 = perm[0]
+        while p0 != 0:
+            var lo = 0
+            var hi = p0
+            while lo < hi:
+                val t = perm[lo]
+                perm[lo] = perm[hi]
+                perm[hi] = t
+                lo = lo + 1
+                hi = hi - 1
+            flips = flips + 1
+            p0 = perm[0]
+        if flips > max_flips:
+            max_flips = flips
+        if (perm_count & 1) == 0:
+            checksum = checksum + flips
+        else:
+            checksum = checksum - flips
+        perm_count = perm_count + 1
+        while true:
+            if r == n:
+                return (checksum, max_flips)
+            val p10 = perm1[0]
+            var j = 0
+            while j < r:
+                perm1[j] = perm1[j + 1]
+                j = j + 1
+            perm1[r] = p10
+            val cr = count[r] - 1
+            count[r] = cr
+            if cr > 0:
+                break
+            r = r + 1
+    (checksum, max_flips)
+
+fn spectral_norm_scaled(n: i64) -> i64:
+    var u: [f64] = []
+    var v: [f64] = []
+    var tmp: [f64] = []
+    var i = 0
+    while i < n:
+        u.push(1.0)
+        v.push(0.0)
+        tmp.push(0.0)
+        i = i + 1
+    var it = 0
+    while it < 10:
+        # mult_av(u -> tmp)
+        i = 0
+        while i < n:
+            var s = 0.0
+            var denom = ((i * (i + 1)) >> 1) + i + 1
+            var st = i + 1
+            var j = 0
+            while j < n:
+                s = s + (1.0 / (denom as f64)) * u[j]
+                denom = denom + st
+                st = st + 1
+                j = j + 1
+            tmp[i] = s
+            i = i + 1
+        # mult_atv(tmp -> v)
+        i = 0
+        while i < n:
+            var s = 0.0
+            var denom = ((i * (i + 1)) >> 1) + 1
+            var st = i + 2
+            var j = 0
+            while j < n:
+                s = s + (1.0 / (denom as f64)) * tmp[j]
+                denom = denom + st
+                st = st + 1
+                j = j + 1
+            v[i] = s
+            i = i + 1
+        # mult_av(v -> tmp)
+        i = 0
+        while i < n:
+            var s = 0.0
+            var denom = ((i * (i + 1)) >> 1) + i + 1
+            var st = i + 1
+            var j = 0
+            while j < n:
+                s = s + (1.0 / (denom as f64)) * v[j]
+                denom = denom + st
+                st = st + 1
+                j = j + 1
+            tmp[i] = s
+            i = i + 1
+        # mult_atv(tmp -> u)
+        i = 0
+        while i < n:
+            var s = 0.0
+            var denom = ((i * (i + 1)) >> 1) + 1
+            var st = i + 2
+            var j = 0
+            while j < n:
+                s = s + (1.0 / (denom as f64)) * tmp[j]
+                denom = denom + st
+                st = st + 1
+                j = j + 1
+            u[i] = s
+            i = i + 1
+        it = it + 1
+    var vbv = 0.0
+    var vv = 0.0
+    i = 0
+    while i < n:
+        val vi = v[i]
+        vbv = vbv + u[i] * vi
+        vv = vv + vi * vi
+        i = i + 1
+    (rt_math_sqrt(vbv / vv) * 1000000.0) as i64
+
+fn solve_queens_u8(row: i64, n: i64, cols: [u8], diag1: [u8], diag2: [u8]) -> i64:
+    if row == n:
+        return 1
+    var total = 0
+    val base1 = row + n - 1
+    var c = 0
+    while c < n:
+        if cols[c] == 0u8:
+            val d1 = base1 - c
+            if diag1[d1] == 0u8:
+                val d2 = row + c
+                if diag2[d2] == 0u8:
+                    cols[c] = 1u8
+                    diag1[d1] = 1u8
+                    diag2[d2] = 1u8
+                    total = total + solve_queens_u8(row + 1, n, cols, diag1, diag2)
+                    cols[c] = 0u8
+                    diag1[d1] = 0u8
+                    diag2[d2] = 0u8
+        c = c + 1
+    total
+
+fn solve_queens_mask(all_mask: i64, cols: i64, d1: i64, d2: i64) -> i64:
+    if cols == all_mask:
+        return 1
+    var total = 0
+    var avail = all_mask & (~(cols | d1 | d2))
+    while avail != 0:
+        val bit = avail & (0 - avail)
+        avail = avail - bit
+        total = total + solve_queens_mask(all_mask, cols | bit, (d1 | bit) << 1, (d2 | bit) >> 1)
+    total
+
+fn csr_bfs_packed(n: i64, degree: i64) -> (i64, i64, i64):
+    val active = n - n / 8
+    var offsets: [i64] = [0; n + 1]
+    var targets: [i64] = [0; n * degree]
+    var state: i64 = 1234567
+    var u = 0
+    while u < n:
+        val base = u * degree
+        offsets[u] = base
+        var lo = 0
+        var hi = active
+        if u >= active:
+            lo = active
+            hi = n
+        val span = hi - lo
+        var j = 0
+        while j < degree:
+            state = (state * 48271) % 2147483647
+            var v = lo + state % span
+            if j == 0:
+                v = lo + (u - lo + 1) % span
+            targets[base + j] = v
+            j = j + 1
+        u = u + 1
+    offsets[n] = n * degree
+
+    var distances: [i64] = [-1; n]
+    var queue: [i64] = [0; n]
+    distances[0] = 0
+    queue[0] = 0
+    var head = 0
+    var tail = 1
+    while head < tail:
+        val cur = queue[head]
+        head = head + 1
+        val next_dist = distances[cur] + 1
+        var e = offsets[cur]
+        val end = offsets[cur + 1]
+        while e < end:
+            val v = targets[e]
+            if distances[v] == -1:
+                distances[v] = next_dist
+                queue[tail] = v
+                tail = tail + 1
+            e = e + 1
+
+    var digest: i64 = 0
+    var reachable: i64 = 0
+    var farthest: i64 = 0
+    var idx = 0
+    while idx < n:
+        val d = distances[idx]
+        digest = (digest * 131 + d + 1) % 1000000007
+        if d >= 0:
+            reachable = reachable + 1
+        if d > farthest:
+            farthest = d
+        idx = idx + 1
+    (digest, reachable, farthest)
+
+fn sha256_streaming_i64(n: i64, rounds: i64) -> (i64, i64):
+    val k_table: [i64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+    var buf: [i64] = [0; n]
+    var i = 0
+    while i < n:
+        buf[i] = (i * 17 + 31) & 0xff
+        i = i + 1
+    var w: [i64] = [0; 64]
+    var tail: [i64] = [0; 128]
+    var acc0: i64 = 0
+    var acc1: i64 = 0
+    var r = 0
+    while r < rounds:
+        var h0 = 0x6a09e667
+        var h1 = 0xbb67ae85
+        var h2 = 0x3c6ef372
+        var h3 = 0xa54ff53a
+        var h4 = 0x510e527f
+        var h5 = 0x9b05688c
+        var h6 = 0x1f83d9ab
+        var h7 = 0x5be0cd19
+        val full_len = n & (~63)
+        val rem = n - full_len
+        val tail_len = if rem < 56: 64 else: 128
+        var t_i = 0
+        while t_i < rem:
+            tail[t_i] = buf[full_len + t_i]
+            t_i = t_i + 1
+        tail[rem] = 0x80
+        t_i = rem + 1
+        while t_i < tail_len - 8:
+            tail[t_i] = 0
+            t_i = t_i + 1
+        val bit_len = n * 8
+        var s = 56
+        var b_pos = tail_len - 8
+        while s >= 0:
+            tail[b_pos] = (bit_len >> s) & 0xff
+            b_pos = b_pos + 1
+            s = s - 8
+        val full_blocks = full_len >> 6
+        val total_blocks = full_blocks + (tail_len >> 6)
+        var blk = 0
+        while blk < total_blocks:
+            i = 0
+            if blk < full_blocks:
+                var p = blk << 6
+                while i < 16:
+                    w[i] = (buf[p] << 24) | (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3]
+                    p = p + 4
+                    i = i + 1
+            else:
+                var p = (blk - full_blocks) << 6
+                while i < 16:
+                    w[i] = (tail[p] << 24) | (tail[p + 1] << 16) | (tail[p + 2] << 8) | tail[p + 3]
+                    p = p + 4
+                    i = i + 1
+            i = 16
+            while i < 64:
+                val w15 = w[i - 15]
+                val w2 = w[i - 2]
+                val s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & 0xffffffff
+                val s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & 0xffffffff
+                w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff
+                i = i + 1
+            var a = h0; var b = h1; var c = h2; var d = h3
+            var e = h4; var f = h5; var g = h6; var h = h7
+            i = 0
+            while i < 64:
+                val S1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & 0xffffffff
+                val ch = (e & f) ^ ((e ^ 0xffffffff) & g)
+                val temp1 = (h + S1 + ch + k_table[i] + w[i]) & 0xffffffff
+                val S0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & 0xffffffff
+                val maj = (a & b) ^ (a & c) ^ (b & c)
+                val temp2 = (S0 + maj) & 0xffffffff
+                h = g; g = f; f = e; e = (d + temp1) & 0xffffffff
+                d = c; c = b; b = a; a = (temp1 + temp2) & 0xffffffff
+                i = i + 1
+            h0 = (h0 + a) & 0xffffffff; h1 = (h1 + b) & 0xffffffff
+            h2 = (h2 + c) & 0xffffffff; h3 = (h3 + d) & 0xffffffff
+            h4 = (h4 + e) & 0xffffffff; h5 = (h5 + f) & 0xffffffff
+            h6 = (h6 + g) & 0xffffffff; h7 = (h7 + h) & 0xffffffff
+            blk = blk + 1
+        acc0 = acc0 ^ h0
+        acc1 = (acc1 + (h1 ^ h7)) & 0xffffffff
+        buf[0] = (buf[0] + 1) & 0xff
+        r = r + 1
+    (acc0, acc1)
+
+fn sort_int64_checksum(n: i64) -> i64:
+    var arr: [i64] = [0; n]
+    var s: i64 = 1234567
+    var i = 0
+    while i < n:
+        s = (s * 48271) % 2147483647
+        arr[i] = s
+        i = i + 1
+    arr.sort()
+    var chk: i64 = 0
+    i = 0
+    while i < n:
+        chk = (chk * 131 + arr[i]) % 1000000007
+        i = i + 1
+    chk
+
+describe("Dense numeric workload parity against C/Rust oracles"):
+    it("matches N-body small-N C oracle with register-hoisted fused update"):
+        step("Run 100 and 1000 solar-system integration steps and check scaled energy")
+        expect(nbody_hoisted_energy_scaled(100)).to_equal(-169050)
+        expect(nbody_hoisted_energy_scaled(1000)).to_equal(-169087)
+
+    it("matches Matmul i,k,j and blocked 16x16 A14 C/Rust oracles"):
+        step("Verify packed [f64] i,k,j checksums at N=16 and N=24")
+        expect(matmul_ikj_scaled(16)).to_equal(321140)
+        expect(matmul_ikj_scaled(24)).to_equal(1132297)
+        step("Verify blocked 16x16 A14 digests across non-multiple (N=17) and exact (N=32) tiles")
+        expect(matmul_blocked_digest(17)).to_equal(914254697)
+        expect(matmul_blocked_digest(32)).to_equal(52531990)
+
+    it("matches Dot-f64 A13 exact dyadic oracle with packed [f64] arrays"):
+        step("Verify empty, tiny (4), and 16 KiB (1024) scaled dot products")
+        expect(dot_f64_packed_scaled(0)).to_equal(0)
+        expect(dot_f64_packed_scaled(4)).to_equal(224)
+        expect(dot_f64_packed_scaled(1024)).to_equal(-1486)
+
+    it("matches Sieve packed [u8], bitset companion, and A03 sieve_u8 oracles"):
+        step("Verify packed [u8] 3-round sieve agrees with odd-only bitset companion")
+        val (u8_cnt, u8_last, _) = sieve_u8_rounds(1000, 3)
+        val (bs_cnt, bs_last) = sieve_bitset_rounds(1000, 3)
+        expect(u8_cnt).to_equal(504)
+        expect(u8_last).to_equal(997)
+        expect(bs_cnt).to_equal(u8_cnt)
+        expect(bs_last).to_equal(u8_last)
+        step("Verify A03 sieve_u8 10000 count, last prime, and digest oracle")
+        val (cnt10k, last10k, dig10k) = sieve_u8_rounds(10000, 1)
+        expect(cnt10k).to_equal(1229)
+        expect(last10k).to_equal(9973)
+        expect(dig10k).to_equal(205314527)
+
+    it("matches Fannkuch C/Rust oracle for N=5, N=6, and N=7"):
+        step("Check alternating checksum and maximum flip count with pre-allocated arrays")
+        val (c5, m5) = fannkuch_opt(5)
+        expect(c5).to_equal(11)
+        expect(m5).to_equal(7)
+        val (c6, m6) = fannkuch_opt(6)
+        expect(c6).to_equal(49)
+        expect(m6).to_equal(10)
+        val (c7, m7) = fannkuch_opt(7)
+        expect(c7).to_equal(228)
+        expect(m7).to_equal(16)
+
+    it("matches Spectral norm C/Rust oracle with inlined triangular denominator"):
+        step("Check scaled spectral norm at N=16 and N=20")
+        expect(spectral_norm_scaled(16)).to_equal(1273525)
+        expect(spectral_norm_scaled(20)).to_equal(1273839)
+
+    it("matches Queens packed [u8] and bitmask companion exact counts"):
+        step("Verify N=6, N=8, and N=9 counts agree between packed [u8] and bitmask solvers")
+        var cols8: [u8] = [0u8; 8]
+        var d1_8: [u8] = [0u8; 16]
+        var d2_8: [u8] = [0u8; 16]
+        val q8_u8 = solve_queens_u8(0, 8, cols8, d1_8, d2_8)
+        val q8_mask = solve_queens_mask((1 << 8) - 1, 0, 0, 0)
+        expect(q8_u8).to_equal(92)
+        expect(q8_mask).to_equal(92)
+        var cols9: [u8] = [0u8; 9]
+        var d1_9: [u8] = [0u8; 18]
+        var d2_9: [u8] = [0u8; 18]
+        val q9_u8 = solve_queens_u8(0, 9, cols9, d1_9, d2_9)
+        val q9_mask = solve_queens_mask((1 << 9) - 1, 0, 0, 0)
+        expect(q9_u8).to_equal(352)
+        expect(q9_mask).to_equal(352)
+
+    it("matches CSR BFS A11 oracle with pre-allocated graph and queue arrays"):
+        step("Verify 1000-vertex degree-8 CSR BFS digest, reachable count, and farthest distance")
+        val (digest, reachable, farthest) = csr_bfs_packed(1000, 8)
+        expect(digest).to_equal(150583494)
+        expect(reachable).to_equal(875)
+        expect(farthest).to_equal(5)
+
+    it("matches SHA-256 streaming schedule C/Rust oracle for 64B and 128B padding tails"):
+        step("Verify 256-byte (1-block tail) and 60-byte (2-block tail) streaming SHA-256")
+        val (a0, a1) = sha256_streaming_i64(256, 2)
+        expect(a0).to_equal(4176999282)
+        expect(a1).to_equal(3209421668)
+        val (b0, b1) = sha256_streaming_i64(60, 1)
+        expect(b0).to_equal(2175501450)
+        expect(b1).to_equal(2197900475)
+
+    it("matches Sort-int64 C/Rust LCG checksum oracle with pre-allocated in-place sort"):
+        step("Verify sorted LCG modular checksums at N=500 and N=2000")
+        expect(sort_int64_checksum(500)).to_equal(455211013)
+        expect(sort_int64_checksum(2000)).to_equal(407218389)

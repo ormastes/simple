@@ -545,7 +545,12 @@ fn link_native_unix_with_engine(object_files: [text], output: text, config: Nati
         args.push("-dynamic-linker")
         args.push(crt.dynamic_linker)
 
+    val direct_no_gc = config.extra_flags.contains("-Wl,--no-gc-sections") or config.extra_flags.contains("--no-gc-sections")
     for flag in native_direct_platform_flags(os, linker_type.to_string(), config.strip_output):
+        if direct_no_gc and flag == "--gc-sections":
+            continue
+        if config.debug and flag.starts_with("--icf="):
+            continue
         args.push(flag)
     if os == "macos" or os == "darwin":
         for flag in native_darwin_stack_reserve_ld_args(config.extra_flags):
@@ -889,6 +894,7 @@ fn internal_elf_unsupported_config_field(config: NativeLinkConfig) -> text:
 fn internal_elf_runpath(extra_flags: [text]) -> Result<text, text>:
     """Consume modeled internal-ELF flags and return the requested RUNPATH."""
     var paths: [text] = []
+    var paths_seen: {text: bool} = {}
     var i: i64 = 0
     while i < extra_flags.len():
         val flag = extra_flags[i]
@@ -937,7 +943,9 @@ fn internal_elf_runpath(extra_flags: [text]) -> Result<text, text>:
             return Err("unsupported internal ELF linker flag '{flag}'")
         if path == "" or path.contains("\0"):
             return Err("internal ELF RUNPATH entry is empty or contains NUL")
-        if not paths.contains(path): paths = paths.push(path)
+        if not paths_seen.has(path):
+            paths_seen[path] = true
+            paths = paths.push(path)
     Ok(paths.join(":"))
 
 fn internal_elf_hash_style(extra_flags: [text]) -> Result<text, text>:
@@ -1566,11 +1574,16 @@ fn internal_link_simpleos(object_files: [text], output: text, target: text,
     if runtime_dir == "": runtime_dir = find_runtime_lib_dir()
     var archive_paths = native_runtime_archive_inputs(runtime_dir,
         config.runtime_bundle)
+    var archive_seen: {text: bool} = {}
+    for ap in archive_paths:
+        archive_seen[ap] = true
     for library in config.libraries:
         val resolved = internal_simpleos_archive_file(library, config.library_paths)
         if resolved == "":
             return Err("internal engine: SimpleOS static library '{library}' was not found")
-        if not archive_paths.contains(resolved): archive_paths = archive_paths.push(resolved)
+        if not archive_seen.has(resolved):
+            archive_seen[resolved] = true
+            archive_paths = archive_paths.push(resolved)
     var archives: [[i64]] = []
     for path in archive_paths:
         if internal_elf_library_kind(path) != 1:
@@ -1767,17 +1780,21 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
         adapted.runtime_bundle = ""
     var sdk = darwin_sdk_path()
     var lib_paths: [text] = []
+    var lib_paths_seen: {text: bool} = {}
     for p in config.library_paths:
-        if p != "" and not lib_paths.contains(p):
+        if p != "" and not lib_paths_seen.has(p):
+            lib_paths_seen[p] = true
             lib_paths.push(p)
     var raw_libs: [text] = []
     for lib in config.libraries:
         if lib != "":
             raw_libs.push(lib)
     var extra: [text] = ["--macho-hosted-darwin-abi"]
-    var rpaths_seen: [text] = []
+    var rpaths_seen: {text: bool} = {}
     var frameworks: [text] = []
+    var frameworks_seen: {text: bool} = {}
     var weak_undefs: [text] = []
+    var weak_undefs_seen: {text: bool} = {}
     var stack_size_val = ""
     var sign_id = ""
     var want_dead_strip = false
@@ -1789,13 +1806,14 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
             idx = idx + 2
         elif flag == "-framework" and idx + 1 < config.extra_flags.len():
             val fw = config.extra_flags[idx + 1]
-            if fw != "" and not frameworks.contains(fw):
+            if fw != "" and not frameworks_seen.has(fw):
+                frameworks_seen[fw] = true
                 frameworks.push(fw)
             idx = idx + 2
         elif flag == "-rpath" and idx + 1 < config.extra_flags.len():
             val rp = config.extra_flags[idx + 1]
-            if rp != "" and not rpaths_seen.contains(rp):
-                rpaths_seen.push(rp)
+            if rp != "" and not rpaths_seen.has(rp):
+                rpaths_seen[rp] = true
                 extra.push("-rpath")
                 extra.push(rp)
             idx = idx + 2
@@ -1807,7 +1825,8 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
             idx = idx + 1
         elif flag == "-U" and idx + 1 < config.extra_flags.len():
             val sym = config.extra_flags[idx + 1]
-            if sym != "" and not weak_undefs.contains(sym):
+            if sym != "" and not weak_undefs_seen.has(sym):
+                weak_undefs_seen[sym] = true
                 weak_undefs.push(sym)
             idx = idx + 2
         elif flag == "-undefined" and idx + 1 < config.extra_flags.len():
@@ -1821,14 +1840,15 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
                     wi = wi + 1
                 elif wp == "-rpath" and wi + 1 < wl_parts.len():
                     val rp = wl_parts[wi + 1]
-                    if rp != "" and not rpaths_seen.contains(rp):
-                        rpaths_seen.push(rp)
+                    if rp != "" and not rpaths_seen.has(rp):
+                        rpaths_seen[rp] = true
                         extra.push("-rpath")
                         extra.push(rp)
                     wi = wi + 2
                 elif wp == "-framework" and wi + 1 < wl_parts.len():
                     val fw = wl_parts[wi + 1]
-                    if fw != "" and not frameworks.contains(fw):
+                    if fw != "" and not frameworks_seen.has(fw):
+                        frameworks_seen[fw] = true
                         frameworks.push(fw)
                     wi = wi + 2
                 elif wp == "-e" and wi + 1 < wl_parts.len():
@@ -1843,7 +1863,8 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
                     wi = wi + 1
                 elif wp == "-U" and wi + 1 < wl_parts.len():
                     val sym = wl_parts[wi + 1]
-                    if sym != "" and not weak_undefs.contains(sym):
+                    if sym != "" and not weak_undefs_seen.has(sym):
+                        weak_undefs_seen[sym] = true
                         weak_undefs.push(sym)
                     wi = wi + 2
                 elif (wp == "-syslibroot" or wp == "-isysroot") and wi + 1 < wl_parts.len():
@@ -1853,7 +1874,8 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
                     wi = wi + 2
                 elif wp.starts_with("-L") and wp.byte_len() > 2:
                     val lp = wp.substring(2)
-                    if not lib_paths.contains(lp):
+                    if not lib_paths_seen.has(lp):
+                        lib_paths_seen[lp] = true
                         lib_paths.push(lp)
                     wi = wi + 1
                 elif wp.starts_with("-l") and wp.byte_len() > 2:
@@ -1870,12 +1892,14 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
             idx = idx + 1
         elif flag == "-L" and idx + 1 < config.extra_flags.len():
             val lp = config.extra_flags[idx + 1]
-            if lp != "" and not lib_paths.contains(lp):
+            if lp != "" and not lib_paths_seen.has(lp):
+                lib_paths_seen[lp] = true
                 lib_paths.push(lp)
             idx = idx + 2
         elif flag.starts_with("-L") and flag.byte_len() > 2:
             val lp = flag.substring(2)
-            if not lib_paths.contains(lp):
+            if not lib_paths_seen.has(lp):
+                lib_paths_seen[lp] = true
                 lib_paths.push(lp)
             idx = idx + 1
         elif flag == "-l" and idx + 1 < config.extra_flags.len():
@@ -1921,24 +1945,30 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
             extra.push(fw)
     if sdk != "":
         val sdk_usr_lib = sdk + "/usr/lib"
-        if not lib_paths.contains(sdk_usr_lib):
+        if not lib_paths_seen.has(sdk_usr_lib):
+            lib_paths_seen[sdk_usr_lib] = true
             lib_paths.push(sdk_usr_lib)
         val sdk_sys_lib = sdk + "/usr/lib/system"
-        if not lib_paths.contains(sdk_sys_lib):
+        if not lib_paths_seen.has(sdk_sys_lib):
+            lib_paths_seen[sdk_sys_lib] = true
             lib_paths.push(sdk_sys_lib)
         extra.push("-syslibroot")
         extra.push(sdk)
-    if file_exists("/opt/homebrew/lib") and not lib_paths.contains("/opt/homebrew/lib"):
+    if file_exists("/opt/homebrew/lib") and not lib_paths_seen.has("/opt/homebrew/lib"):
+        lib_paths_seen["/opt/homebrew/lib"] = true
         lib_paths.push("/opt/homebrew/lib")
     var libs: [text] = []
+    var libs_seen: {text: bool} = {}
     var has_system = false
     for lib in raw_libs:
         val clean_lib = if lib.starts_with("-l"): lib.substring(2) else: lib
         if clean_lib == "System" or clean_lib == "c" or clean_lib == "m" or clean_lib == "pthread" or clean_lib == "dl":
             if not has_system:
                 has_system = true
+                libs_seen["System"] = true
                 libs.push("System")
-        elif clean_lib != "" and not libs.contains(clean_lib):
+        elif clean_lib != "" and not libs_seen.has(clean_lib):
+            libs_seen[clean_lib] = true
             libs.push(clean_lib)
     if not has_system:
         libs.push("System")
@@ -2069,11 +2099,18 @@ fn _internal_link_native_with_operations_impl(os: text, arch: text, config: Nati
             if file_exists(math): optional_system_math = math
         interpreter = crt.dynamic_linker
         system_paths = crt.lib_dirs
-        if not system_paths.contains(libdir): system_paths.push(libdir)
+        var sys_paths_seen: {text: bool} = {}
+        for sp in system_paths:
+            sys_paths_seen[sp] = true
+        if not sys_paths_seen.has(libdir):
+            sys_paths_seen[libdir] = true
+            system_paths.push(libdir)
         val nonshared = "{libdir}/libc_nonshared.a"
         if file_exists(nonshared): system_archives.push(nonshared)
         for directory in hosted.lib_dirs:
-            if not system_paths.contains(directory): system_paths.push(directory)
+            if not sys_paths_seen.has(directory):
+                sys_paths_seen[directory] = true
+                system_paths.push(directory)
     elf_link_trace("inputs: read start")
     # Inputs stay packed `[u8]` all the way into the engine. Widening them per
     # byte to `[i64]` cost 8x the input size and OOM-killed full-CLI links.
@@ -2096,9 +2133,14 @@ fn _internal_link_native_with_operations_impl(os: text, arch: text, config: Nati
             return Err("internal engine: runtime library '{path}' is not an ar archive")
         archives.push(loaded.bytes)
     var library_paths: [text] = []
-    for directory in config.library_paths: library_paths.push(directory)
+    var lib_paths_seen: {text: bool} = {}
+    for directory in config.library_paths:
+        library_paths.push(directory)
+        lib_paths_seen[directory] = true
     for directory in system_paths:
-        if not library_paths.contains(directory): library_paths.push(directory)
+        if not lib_paths_seen.has(directory):
+            lib_paths_seen[directory] = true
+            library_paths.push(directory)
     var shared: [[u8]] = []
     var shared_names: [text] = []
     for path in system_shared:
@@ -2480,30 +2522,30 @@ fn cc_fallback_object_args(object_files: [text]) -> [text]:
 fn native_msvc_runtime_libraries(configured: [text], selected: [text]) -> [text]:
     """Append selected MSVC providers once, comparing normalized basenames."""
     var result = configured
+    var seen: {text: bool} = {}
+    for existing in result:
+        val existing_normalized = existing.replace("\\", "/")
+        val existing_parts = existing_normalized.split("/")
+        seen[existing_parts[existing_parts.len() - 1].lower()] = true
     for archive in selected:
         val normalized = archive.replace("\\", "/")
         val parts = normalized.split("/")
         val name = parts[parts.len() - 1].lower()
-        var present = false
-        for existing in result:
-            val existing_normalized = existing.replace("\\", "/")
-            val existing_parts = existing_normalized.split("/")
-            if existing_parts[existing_parts.len() - 1].lower() == name:
-                present = true
-        if not present:
+        if not seen.has(name):
+            seen[name] = true
             result.push(archive)
     result
 
 fn native_msvc_configured_libraries(existing: [text], configured: [text]) -> [text]:
     """Preserve configured paths/case; append .lib only when truly absent."""
-    var rendered = existing
+    var values: [text] = []
     for library in configured:
         val value = if library.lower().ends_with(".lib"):
             library
         else:
             library + ".lib"
-        rendered = native_msvc_runtime_libraries(rendered, [value])
-    rendered
+        values.push(value)
+    native_msvc_runtime_libraries(existing, values)
 
 fn native_msvc_runtime_selection(runtime_bundle: text, archives: [text]) -> [text]:
     """Render MSVC providers without Unix archive rescans."""
@@ -2966,10 +3008,14 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
             args.push(flag)
         if config.allow_duplicate_definitions:
             args.push("-Wl,--allow-multiple-definition")
+        args.push("-Wl,-z,relro")
+        args.push("-Wl,-z,now")
         if not config.extra_flags.contains("-Wl,--no-gc-sections") and not config.extra_flags.contains("--no-gc-sections"):
             args.push("-Wl,--gc-sections")
         if config.strip_output:
             args.push("-Wl,--strip-all")
+        if not config.debug and native_cc_icf_safe_supported(requested_fuse_ld, false):
+            args.push("-Wl,--icf=safe")
         args.push("-o")
         args.push(output)
         record_link_command(output, cc, args, config.verbose)
@@ -3024,6 +3070,9 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         # doc/08_tracking/bug/linux_native_link_unconditional_lsdl2_2026-09-06.md
         if config.allow_duplicate_definitions:
             args.push("-Wl,--allow-multiple-definition")
+        if link_os == "linux" or link_os == "freebsd":
+            args.push("-Wl,-z,relro")
+            args.push("-Wl,-z,now")
         # An explicit `-Wl,--no-gc-sections` in extra_flags must not be undone
         # by this later default (last flag wins in lld). This also applies to a
         # USER `--linker-flags -Wl,--no-gc-sections` on a normal cc link, which
@@ -3038,8 +3087,9 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         # --icf is an lld/mold/gold extension; GNU bfd rejects it outright.
         # Managed authority uses an absolute selector (for example
         # -fuse-ld=/usr/bin/x86_64-linux-gnu-ld.bfd), so decide from the
-        # selected engine rather than one exact named spelling.
-        if native_cc_icf_safe_supported(requested_fuse_ld, hosted_cross):
+        # selected engine rather than one exact named spelling. Keep ICF off
+        # on debug builds so distinct function addresses/stack frames survive.
+        if not config.debug and native_cc_icf_safe_supported(requested_fuse_ld, hosted_cross):
             args.push("-Wl,--icf=safe")
         args.push("-o")
         args.push(output)
@@ -3180,18 +3230,27 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
             if internal_coff_is_archive(bytes): archives = archives.push(bytes)
             else: objects = objects.push(bytes)
         var search_paths: [text] = []
-        for path in config.library_paths: search_paths.push(path)
+        var search_paths_seen: {text: bool} = {}
+        for path in config.library_paths:
+            search_paths.push(path)
+            search_paths_seen[path] = true
         for path in _find_msvc_lib_paths_for_arch(target_arch):
-            if not search_paths.contains(path): search_paths.push(path)
+            if not search_paths_seen.has(path):
+                search_paths_seen[path] = true
+                search_paths.push(path)
         var runtime_dir = config.runtime_path
         if runtime_dir == "": runtime_dir = find_runtime_lib_dir()
-        if runtime_dir != "" and runtime_dir != "none" and not search_paths.contains(runtime_dir):
+        if runtime_dir != "" and runtime_dir != "none" and not search_paths_seen.has(runtime_dir):
+            search_paths_seen[runtime_dir] = true
             search_paths.push(runtime_dir)
         var library_files: [text] = []
+        var library_files_seen: {text: bool} = {}
         for library in config.libraries:
             val path = internal_coff_library_file(library, search_paths)
             if path == "": return Err("internal engine: COFF library '{library}' was not found")
-            if not library_files.contains(path): library_files = library_files.push(path)
+            if not library_files_seen.has(path):
+                library_files_seen[path] = true
+                library_files = library_files.push(path)
         val runtime_msvc = internal_coff_runtime_is_msvc(
             native_effective_link_os(host_os(), config.target_triple, config.linker_abi),
             _is_mingw_link(config))
@@ -3200,25 +3259,35 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
         if runtime_msvc:
             runtime_archives = native_msvc_llvm_runtime_inputs(runtime_archives, runtime_dir, config)?
         for path in runtime_archives:
-            if not library_files.contains(path): library_files = library_files.push(path)
+            if not library_files_seen.has(path):
+                library_files_seen[path] = true
+                library_files = library_files.push(path)
         var support_inputs = object_files
         for path in runtime_archives: support_inputs.push(path)
         if runtime_msvc:
             val with_llvm = native_msvc_llvm_all_inputs(library_files, object_files, runtime_archives, runtime_dir, config)?
             if native_all_input_present(with_llvm):
                 val llvm = with_llvm[with_llvm.len() - 1]
-                if not library_files.contains(llvm): library_files.push(llvm)
+                if not library_files_seen.has(llvm):
+                    library_files_seen[llvm] = true
+                    library_files.push(llvm)
         var support_libraries: [text] = ["kernel32.lib", "ws2_32.lib", "mswsock.lib", "bcrypt.lib",
             "userenv.lib", "ntdll.lib", "advapi32.lib", "shell32.lib", "ole32.lib", "d3d11.lib", "dxgi.lib"]
+        var support_libs_seen: {text: bool} = {}
+        for slib in support_libraries:
+            support_libs_seen[slib] = true
         for library in native_all_msvc_support_libraries(support_inputs):
-            if not support_libraries.contains(library): support_libraries.push(library)
+            if not support_libs_seen.has(library):
+                support_libs_seen[library] = true
+                support_libraries.push(library)
         # Do not make an unused SDK library an unconditional prerequisite.
         # Adding every library found is safe because archive closure extracts
         # members only for currently unresolved symbols; a genuinely missing
         # import remains a named unresolved external below.
         for library in support_libraries:
             val path = internal_coff_library_file(library, search_paths)
-            if path != "" and not library_files.contains(path):
+            if path != "" and not library_files_seen.has(path):
+                library_files_seen[path] = true
                 library_files = library_files.push(path)
         for path in library_files:
             val bytes = file_read_bytes(path)
@@ -3227,6 +3296,7 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
             archives = archives.push(bytes)
         val explicit_archives = archives
         var default_library_files: [text] = []
+        var default_library_seen: {text: bool} = {}
         var default_library_iterations: i64 = 0
         var default_libraries_changed = true
         while default_libraries_changed:
@@ -3245,21 +3315,26 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
             if dependencies.is_err():
                 return Err("internal engine: {dependencies.unwrap_err()}")
             var desired_default_files: [text] = []
+            var desired_default_seen: {text: bool} = {}
             val desired_default_libraries = internal_coff_selected_default_libraries(
                 coff_flags, dependencies.unwrap())
             for library in desired_default_libraries:
                 val path = internal_coff_library_file(library, search_paths)
                 if path == "":
                     return Err("internal engine: COFF /DEFAULTLIB '{library}' was not found")
-                if not library_files.contains(path) and not desired_default_files.contains(path):
+                if not library_files_seen.has(path) and not desired_default_seen.has(path):
+                    desired_default_seen[path] = true
                     desired_default_files = desired_default_files.push(path)
             if desired_default_files.len() != default_library_files.len():
                 default_libraries_changed = true
             else:
                 for path in desired_default_files:
-                    if not default_library_files.contains(path): default_libraries_changed = true
+                    if not default_library_seen.has(path):
+                        default_libraries_changed = true
+                        break
             if default_libraries_changed:
                 default_library_files = desired_default_files
+                default_library_seen = desired_default_seen
                 archives = explicit_archives
                 for path in default_library_files:
                     val bytes = file_read_bytes(path)
@@ -3334,11 +3409,16 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
     # only on the Windows/MSVC link path; Linux, macOS and mingw are
     # byte-unaffected.
     val win_libs: [text] = ["kernel32.lib", "ws2_32.lib", "mswsock.lib", "bcrypt.lib", "userenv.lib", "ntdll.lib", "advapi32.lib", "shell32.lib", "ole32.lib", "d3d11.lib", "dxgi.lib"]
+    var lib_seen: {text: bool} = {}
+    for el in msvc_config.libs:
+        lib_seen[el] = true
     for wlib in win_libs:
-        if not msvc_config.libs.contains(wlib):
+        if not lib_seen.has(wlib):
+            lib_seen[wlib] = true
             msvc_config.libs.push(wlib)
     for wlib in native_all_msvc_support_libraries(object_files):
-        if not msvc_config.libs.contains(wlib):
+        if not lib_seen.has(wlib):
+            lib_seen[wlib] = true
             msvc_config.libs.push(wlib)
     # Auto-detect runtime library
     var runtime_dir = config.runtime_path
@@ -3347,7 +3427,9 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
     val explicit_inputs = native_msvc_llvm_all_inputs(msvc_config.libs, object_files, [], runtime_dir, config)?
     if native_all_input_present(explicit_inputs):
         val dependency = explicit_inputs[explicit_inputs.len() - 1]
-        if not msvc_config.libs.contains(dependency): msvc_config.libs.push(dependency)
+        if not lib_seen.has(dependency):
+            lib_seen[dependency] = true
+            msvc_config.libs.push(dependency)
     if runtime_dir != "" and runtime_dir != "none":
         var runtime_archives = native_runtime_archive_inputs_for_platform(
             runtime_dir, config.runtime_bundle, true)
@@ -3359,8 +3441,11 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
             config.runtime_bundle, runtime_archives)
         msvc_config.libs = native_msvc_runtime_libraries(
             msvc_config.libs, selected_runtime_libs)
+        for el in msvc_config.libs:
+            lib_seen[el] = true
         for wlib in native_all_msvc_support_libraries(msvc_config.libs):
-            if not msvc_config.libs.contains(wlib):
+            if not lib_seen.has(wlib):
+                lib_seen[wlib] = true
                 msvc_config.libs.push(wlib)
 
     # Extra flags. `-rpath <value>` is meaningful only to ELF/Mach-O linkers.

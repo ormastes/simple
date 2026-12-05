@@ -4,24 +4,72 @@ extern fn rt_io_tcp_bind(addr: text) -> i64
 extern fn rt_io_tcp_local_addr(fd: i64) -> text?
 extern fn rt_io_tcp_accept(fd: i64) -> i64
 extern fn rt_io_tcp_connect(addr: text) -> i64
-extern fn rt_io_tcp_read_line(fd: i64) -> text?
+extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
+extern fn rt_io_tcp_write(fd: i64, data: [u8]) -> i64
 extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
 extern fn rt_io_tcp_set_nodelay(fd: i64, enabled: bool) -> bool
 extern fn rt_io_tcp_close(fd: i64) -> bool
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+
+fn write_all_rest(fd: i64, buf: [u8], sent0: i64, total_len: i64) -> i64:
+    var sent = sent0
+    while sent < total_len:
+        val rem = total_len - sent
+        var slice_buf = rt_byte_array_new_len(rem) ?? []
+        var j = 0
+        while j < rem:
+            slice_buf[j] = rt_bytes_u8_at(buf, sent + j) as u8
+            j = j + 1
+        val w = rt_io_tcp_write(fd, slice_buf)
+        if w <= 0:
+            return -1
+        sent = sent + w
+    sent
 
 fn server_worker(listen_fd: i64, iters: i64) -> i64:
     val cfd = rt_io_tcp_accept(listen_fd)
     if cfd < 0:
         return -1
     rt_io_tcp_set_nodelay(cfd, true)
+    var scratch = rt_byte_array_new_len(128) ?? []
     var i = 0
     var total = 0
     while i < iters:
-        val line = rt_io_tcp_read_line(cfd) ?? ""
-        if line.byte_len() == 0:
-            break
-        val w = rt_io_tcp_write_text(cfd, line)
-        total = total + w
+        val first = rt_io_tcp_read(cfd, 128) ?? []
+        val got0 = first.len()
+        if got0 == 128:
+            var w = rt_io_tcp_write(cfd, first)
+            if w > 0 and w < 128:
+                w = write_all_rest(cfd, first, w, 128)
+            if w <= 0:
+                break
+            total = total + w
+        else:
+            if got0 == 0:
+                break
+            var off = 0
+            while off < got0:
+                scratch[off] = rt_bytes_u8_at(first, off) as u8
+                off = off + 1
+            while off < 128:
+                val chunk = rt_io_tcp_read(cfd, 128 - off) ?? []
+                val cn = chunk.len()
+                if cn == 0:
+                    break
+                var j = 0
+                while j < cn:
+                    scratch[off + j] = rt_bytes_u8_at(chunk, j) as u8
+                    j = j + 1
+                off = off + cn
+            if off < 128:
+                break
+            var w = rt_io_tcp_write(cfd, scratch)
+            if w > 0 and w < 128:
+                w = write_all_rest(cfd, scratch, w, 128)
+            if w <= 0:
+                break
+            total = total + w
         i = i + 1
     rt_io_tcp_close(cfd)
     total
@@ -44,8 +92,14 @@ fn main():
     var i = 0
     while i < iters:
         val _w = rt_io_tcp_write_text(cfd, msg)
-        val reply = rt_io_tcp_read_line(cfd) ?? ""
-        acc = acc + reply.byte_len()
+        var got = 0
+        while got < 128:
+            val chunk = rt_io_tcp_read(cfd, 128 - got) ?? []
+            val cn = chunk.len()
+            if cn == 0:
+                break
+            got = got + cn
+        acc = acc + got
         i = i + 1
     rt_io_tcp_close(cfd)
     val _srv = thread_join_by_id(h) ?? 0

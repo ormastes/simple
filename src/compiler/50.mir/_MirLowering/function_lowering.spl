@@ -1642,6 +1642,9 @@ impl MirLowering:
         # TODO 510: free the replaced value of a proven-unique text
         # accumulator at each `out = out + ...` copy-back (no-op otherwise).
         fn_result = text_accum_release_v1(fn_result)
+        # PR #14231 parity: devirtualize known-target closure call diamonds and
+        # eliminate provably-dead rt_closure_new + rt_closure_set_capture pairs.
+        fn_result = _mir_optimize_closures_v1(fn_result)
         # Seed #14468 twin: free a text loop's per-iteration character string that is only read. Same
         # opt-in as the other twin releases (AOT LLVM).
         if self.free_returned_structs:
@@ -2996,3 +2999,655 @@ fn _simd_req_level_text(level: OptimizationReqLevel) -> text:
 fn _simd_req_backend_text(backend: OptimizationBackend) -> text:
     """Stable wire text for the requested backend; "" means none/unknown."""
     optimization_backend_wire_name(backend)
+
+# ============================================================================
+# Closure Devirtualization & Dead Closure Elimination (PR #14231 parity)
+# ============================================================================
+
+fn _mir_clo_op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn _mir_clo_callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn _mir_clo_op_func_sig(op: MirOperand) -> MirSignature?:
+    match op.kind:
+        case Const(value, ty):
+            match value:
+                case Str(name):
+                    if name == "":
+                        return None
+                    match ty.kind:
+                        case FuncPtr(sig): Some(sig)
+                        case _: None
+                case _: None
+        case _: None
+
+fn _mir_clo_types_equal(a: MirType, b: MirType) -> bool:
+    match (a.kind, b.kind):
+        case (I64, I64) | (I32, I32) | (I16, I16) | (I8, I8): true
+        case (U64, U64) | (U32, U32) | (U16, U16) | (U8, U8): true
+        case (F64, F64) | (F32, F32) | (Bool, Bool) | (Unit, Unit) | (Never, Never): true
+        case (Opaque(na), Opaque(nb)): na == nb
+        case (Struct(sa), Struct(sb)): sa.id == sb.id
+        case (Enum(ea), Enum(eb)): ea.id == eb.id
+        case (Ptr(pa, ma), Ptr(pb, mb)): ma == mb and _mir_clo_types_equal(pa, pb)
+        case (Array(ea, la), Array(eb, lb)): la == lb and _mir_clo_types_equal(ea, eb)
+        case (Slice(ea), Slice(eb)): _mir_clo_types_equal(ea, eb)
+        case (Dict(ka, va), Dict(kb, vb)): _mir_clo_types_equal(ka, kb) and _mir_clo_types_equal(va, vb)
+        case (Tuple(ta), Tuple(tb)):
+            if ta.len() != tb.len():
+                return false
+            var i = 0
+            while i < ta.len():
+                if not _mir_clo_types_equal(ta[i], tb[i]):
+                    return false
+                i = i + 1
+            true
+        case (FuncPtr(sa), FuncPtr(sb)):
+            _mir_clo_sigs_equal(sa, sb)
+        case _: false
+
+fn _mir_clo_sigs_equal(a: MirSignature, b: MirSignature) -> bool:
+    if a.is_variadic != b.is_variadic or a.params.len() != b.params.len():
+        return false
+    if not _mir_clo_types_equal(a.return_type, b.return_type):
+        return false
+    var i = 0
+    while i < a.params.len():
+        if not _mir_clo_types_equal(a.params[i], b.params[i]):
+            return false
+        i = i + 1
+    true
+
+fn _mir_clo_inc(map: Dict<i64, i64>, id: i64) -> Dict<i64, i64>:
+    var out = map
+    if id >= 0:
+        val cur = out.get(id) ?? 0
+        out[id] = cur + 1
+    out
+
+fn _mir_clo_count_op(uses: Dict<i64, i64>, op: MirOperand) -> Dict<i64, i64>:
+    val lid = _mir_clo_op_local(op)
+    if lid >= 0:
+        return _mir_clo_inc(uses, lid)
+    uses
+
+fn _mir_clo_count_ops(uses: Dict<i64, i64>, ops: [MirOperand]) -> Dict<i64, i64>:
+    var out = uses
+    var i = 0
+    while i < ops.len():
+        out = _mir_clo_count_op(out, ops[i])
+        i = i + 1
+    out
+
+struct _MirCloUsage:
+    ok: bool
+    defs: Dict<i64, i64>
+    uses: Dict<i64, i64>
+
+fn _mir_clo_collect_usage(func: MirFunction) -> _MirCloUsage:
+    var defs: Dict<i64, i64> = {}
+    var uses: Dict<i64, i64> = {}
+    for loc in func.locals:
+        match loc.kind:
+            case LocalKind.Arg(_):
+                defs = _mir_clo_inc(defs, loc.id.id)
+            case _: ()
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Const(dest, _, _):
+                    defs = _mir_clo_inc(defs, dest.id)
+                case Copy(dest, src):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_inc(uses, src.id)
+                case Move(dest, src):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_inc(uses, src.id)
+                case Drop(local):
+                    uses = _mir_clo_inc(uses, local.id)
+                case BinOp(dest, _, l, r):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, l)
+                    uses = _mir_clo_count_op(uses, r)
+                case CheckedBinOp(dest, _, l, r):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, l)
+                    uses = _mir_clo_count_op(uses, r)
+                case UnaryOp(dest, _, o):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, o)
+                case Alloc(dest, _):
+                    defs = _mir_clo_inc(defs, dest.id)
+                case Load(dest, ptr):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, ptr)
+                case Store(ptr, value):
+                    uses = _mir_clo_count_op(uses, ptr)
+                    uses = _mir_clo_count_op(uses, value)
+                case GetElementPtr(dest, base, indices):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, base)
+                    uses = _mir_clo_count_ops(uses, indices)
+                case LoadGlobal(dest, _):
+                    defs = _mir_clo_inc(defs, dest.id)
+                case StoreGlobal(_, value):
+                    uses = _mir_clo_count_op(uses, value)
+                case Aggregate(dest, _, operands):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_ops(uses, operands)
+                case GetField(dest, base, _):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, base)
+                case SetField(base, _, value):
+                    uses = _mir_clo_count_op(uses, base)
+                    uses = _mir_clo_count_op(uses, value)
+                case Cast(dest, operand, _):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, operand)
+                case Bitcast(dest, operand, _):
+                    defs = _mir_clo_inc(defs, dest.id)
+                    uses = _mir_clo_count_op(uses, operand)
+                case Call(dest, f, args):
+                    if val d = dest:
+                        defs = _mir_clo_inc(defs, d.id)
+                    uses = _mir_clo_count_op(uses, f)
+                    uses = _mir_clo_count_ops(uses, args)
+                case CallIndirect(dest, ptr, args, _):
+                    if val d = dest:
+                        defs = _mir_clo_inc(defs, d.id)
+                    uses = _mir_clo_count_op(uses, ptr)
+                    uses = _mir_clo_count_ops(uses, args)
+                case Intrinsic(dest, _, args):
+                    if val d = dest:
+                        defs = _mir_clo_inc(defs, d.id)
+                    uses = _mir_clo_count_ops(uses, args)
+                case DebugValue(local, _):
+                    uses = _mir_clo_inc(uses, local.id)
+                case Nop: ()
+                case _:
+                    return _MirCloUsage(ok: false, defs: defs, uses: uses)
+        match block.terminator:
+            case Goto(_): ()
+            case Unreachable: ()
+            case Abort(_): ()
+            case Ret(value):
+                if val v = value:
+                    uses = _mir_clo_count_op(uses, v)
+            case If(cond, _, _):
+                uses = _mir_clo_count_op(uses, cond)
+            case Switch(value, _, _):
+                uses = _mir_clo_count_op(uses, value)
+            case _:
+                return _MirCloUsage(ok: false, defs: defs, uses: uses)
+    _MirCloUsage(ok: true, defs: defs, uses: uses)
+
+fn _mir_clo_term_succs(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(t): [t.id]
+        case If(_, a, b): [a.id, b.id]
+        case Switch(_, cases, d):
+            var out: [i64] = []
+            for sc in cases:
+                out.push(sc.target.id)
+            out.push(d.id)
+            out
+        case _: []
+
+fn _mir_clo_find_block_idx(blocks: [MirBlock], bid: i64) -> i64:
+    var i = 0
+    while i < blocks.len():
+        if blocks[i].id.id == bid:
+            return i
+        i = i + 1
+    -1
+
+struct _MirCloResolved:
+    kind: i64          # 0 = none, 1 = direct fnptr, 2 = capturing rt_closure_new
+    fn_op: MirOperand
+
+fn _mir_clo_resolve_target(
+    start_id: i64,
+    defs: Dict<i64, i64>,
+    copy_src: Dict<i64, i64>,
+    direct_fn: Dict<i64, MirOperand>,
+    capturing_fn: Dict<i64, MirOperand>
+) -> _MirCloResolved:
+    val empty_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))
+    var cur = start_id
+    var step = 0
+    while step < 16:
+        if (defs.get(cur) ?? 0) != 1:
+            return _MirCloResolved(kind: 0, fn_op: empty_op)
+        if capturing_fn.has(cur):
+            return _MirCloResolved(kind: 2, fn_op: capturing_fn[cur])
+        if direct_fn.has(cur):
+            return _MirCloResolved(kind: 1, fn_op: direct_fn[cur])
+        if copy_src.has(cur):
+            val next_id = copy_src[cur]
+            if next_id == cur:
+                return _MirCloResolved(kind: 0, fn_op: empty_op)
+            cur = next_id
+            step = step + 1
+            continue
+        return _MirCloResolved(kind: 0, fn_op: empty_op)
+    _MirCloResolved(kind: 0, fn_op: empty_op)
+
+fn _mir_devirtualize_closure_calls_v1(func: MirFunction) -> MirFunction:
+    var current = func
+    var iter = 0
+    while iter < 64:
+        val usage = _mir_clo_collect_usage(current)
+        if not usage.ok:
+            return current
+        var copy_src: Dict<i64, i64> = {}
+        var direct_fn: Dict<i64, MirOperand> = {}
+        var capturing_fn: Dict<i64, MirOperand> = {}
+        var pred_count: Dict<i64, i64> = {}
+        for block in current.blocks:
+            for succ in _mir_clo_term_succs(block.terminator):
+                pred_count = _mir_clo_inc(pred_count, succ)
+            for inst in block.instructions:
+                match inst.kind:
+                    case Copy(dest, src):
+                        copy_src[dest.id] = src.id
+                    case Move(dest, src):
+                        copy_src[dest.id] = src.id
+                    case Const(dest, value, ty):
+                        val op = MirOperand(kind: MirOperandKind.Const(value, ty))
+                        if _mir_clo_op_func_sig(op).?:
+                            direct_fn[dest.id] = op
+                    case Cast(dest, operand, _):
+                        val src_id = _mir_clo_op_local(operand)
+                        if src_id >= 0:
+                            copy_src[dest.id] = src_id
+                        elif _mir_clo_op_func_sig(operand).?:
+                            direct_fn[dest.id] = operand
+                    case Call(dest, callee, args):
+                        if val d = dest:
+                            if _mir_clo_callee_name(callee) == "rt_closure_new" and args.len() >= 1:
+                                if _mir_clo_op_func_sig(args[0]).?:
+                                    capturing_fn[d.id] = args[0]
+                    case _: ()
+
+        var did_rewrite = false
+        var bi = 0
+        while bi < current.blocks.len():
+            val blk = current.blocks[bi]
+            var cond_id = -1
+            var clo_bid = -1
+            var raw_bid = -1
+            match blk.terminator:
+                case If(cond_op, t_bid, f_bid):
+                    cond_id = _mir_clo_op_local(cond_op)
+                    clo_bid = t_bid.id
+                    raw_bid = f_bid.id
+                case _: ()
+            if cond_id < 0 or clo_bid == raw_bid or clo_bid == current.entry_block.id or raw_bid == current.entry_block.id:
+                bi = bi + 1
+                continue
+            if (pred_count.get(clo_bid) ?? 0) != 1 or (pred_count.get(raw_bid) ?? 0) != 1:
+                bi = bi + 1
+                continue
+            val insts = blk.instructions
+            val n = insts.len()
+            if n < 3:
+                bi = bi + 1
+                continue
+            var has_slot = false
+            var slot_id = -1
+            var tail_base = n - 3
+            match insts[n - 1].kind:
+                case Alloc(slot_local, _):
+                    if n >= 4:
+                        has_slot = true
+                        slot_id = slot_local.id
+                        tail_base = n - 4
+                case _: ()
+            # Match: target = rt_closure_func_ptr(callee); zero = 0; is_clo = (target != zero)
+            var target_id = -1
+            var callee_id = -1
+            match insts[tail_base].kind:
+                case Call(dest, f, args):
+                    if _mir_clo_callee_name(f) == "rt_closure_func_ptr" and args.len() == 1:
+                        if val td = dest:
+                            target_id = td.id
+                            callee_id = _mir_clo_op_local(args[0])
+                case _: ()
+            var zero_id = -1
+            match insts[tail_base + 1].kind:
+                case Const(zd, MirConstValue.Int(zv), _):
+                    if zv == 0:
+                        zero_id = zd.id
+                case _: ()
+            var ne_ok = false
+            match insts[tail_base + 2].kind:
+                case BinOp(nd, bin_op, l, r):
+                    val is_ne = match bin_op:
+                        case MirBinOp.Ne: true
+                        case _: false
+                    if is_ne and nd.id == cond_id and _mir_clo_op_local(l) == target_id and _mir_clo_op_local(r) == zero_id:
+                        ne_ok = true
+                case _: ()
+            if target_id < 0 or callee_id < 0 or zero_id < 0 or not ne_ok:
+                bi = bi + 1
+                continue
+            if (usage.uses.get(target_id) ?? 0) != 2 or (usage.uses.get(zero_id) ?? 0) != 1 or (usage.uses.get(cond_id) ?? 0) != 1:
+                bi = bi + 1
+                continue
+            if has_slot and (usage.uses.get(slot_id) ?? 0) != 3:
+                bi = bi + 1
+                continue
+            val resolved = _mir_clo_resolve_target(callee_id, usage.defs, copy_src, direct_fn, capturing_fn)
+            if resolved.kind == 0:
+                bi = bi + 1
+                continue
+            val clo_idx = _mir_clo_find_block_idx(current.blocks, clo_bid)
+            val raw_idx = _mir_clo_find_block_idx(current.blocks, raw_bid)
+            if clo_idx < 0 or raw_idx < 0:
+                bi = bi + 1
+                continue
+            val clo_blk = current.blocks[clo_idx]
+            val raw_blk = current.blocks[raw_idx]
+            var merge_bid = -1
+            var raw_merge_bid = -2
+            match clo_blk.terminator:
+                case Goto(mb): merge_bid = mb.id
+                case _: ()
+            match raw_blk.terminator:
+                case Goto(mb): raw_merge_bid = mb.id
+                case _: ()
+            if merge_bid < 0 or merge_bid != raw_merge_bid or merge_bid == blk.id.id or merge_bid == clo_bid or merge_bid == raw_bid or merge_bid == current.entry_block.id:
+                bi = bi + 1
+                continue
+            if (pred_count.get(merge_bid) ?? 0) != 2:
+                bi = bi + 1
+                continue
+            val merge_idx = _mir_clo_find_block_idx(current.blocks, merge_bid)
+            if merge_idx < 0:
+                bi = bi + 1
+                continue
+            val merge_blk = current.blocks[merge_idx]
+
+            # Validate closure_block shape
+            val expected_clo_len = if has_slot: 3 else: 2
+            val expected_raw_len = if has_slot: 2 else: 1
+            if clo_blk.instructions.len() != expected_clo_len or raw_blk.instructions.len() != expected_raw_len:
+                bi = bi + 1
+                continue
+            var env_local_id = -1
+            var env_cast_ok = false
+            match clo_blk.instructions[0].kind:
+                case Cast(ed, eop, ety):
+                    if _mir_clo_op_local(eop) == callee_id and ety.kind == MirTypeKind.I64:
+                        env_local_id = ed.id
+                        env_cast_ok = true
+                case _: ()
+            if not env_cast_ok or (usage.uses.get(env_local_id) ?? 0) != 1:
+                bi = bi + 1
+                continue
+
+            var clo_call_ok = false
+            var clo_res_id = -1
+            var clo_args: [MirOperand] = []
+            var clo_sig = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)
+            match clo_blk.instructions[1].kind:
+                case CallIndirect(cdest, cptr, cargs, csig):
+                    if _mir_clo_op_local(cptr) == target_id and cargs.len() >= 1 and _mir_clo_op_local(cargs[0]) == env_local_id:
+                        if has_slot:
+                            if val cr = cdest:
+                                clo_res_id = cr.id
+                                clo_args = cargs
+                                clo_sig = csig
+                                clo_call_ok = true
+                        else:
+                            if cdest == None:
+                                clo_args = cargs
+                                clo_sig = csig
+                                clo_call_ok = true
+                case _: ()
+            if not clo_call_ok:
+                bi = bi + 1
+                continue
+
+            var raw_call_ok = false
+            var raw_res_id = -1
+            var raw_args: [MirOperand] = []
+            var raw_sig = MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)
+            match raw_blk.instructions[0].kind:
+                case CallIndirect(rdest, rptr, rargs, rsig):
+                    if _mir_clo_op_local(rptr) == callee_id:
+                        if has_slot:
+                            if val rr = rdest:
+                                raw_res_id = rr.id
+                                raw_args = rargs
+                                raw_sig = rsig
+                                raw_call_ok = true
+                        else:
+                            if rdest == None:
+                                raw_args = rargs
+                                raw_sig = rsig
+                                raw_call_ok = true
+                case _: ()
+            if not raw_call_ok:
+                bi = bi + 1
+                continue
+
+            var merged_dest: LocalId? = None
+            var merge_tail_start = 0
+            if has_slot:
+                var clo_store_ok = false
+                match clo_blk.instructions[2].kind:
+                    case Store(sp, sv):
+                        if _mir_clo_op_local(sp) == slot_id and _mir_clo_op_local(sv) == clo_res_id:
+                            clo_store_ok = true
+                    case _: ()
+                var raw_store_ok = false
+                match raw_blk.instructions[1].kind:
+                    case Store(sp, sv):
+                        if _mir_clo_op_local(sp) == slot_id and _mir_clo_op_local(sv) == raw_res_id:
+                            raw_store_ok = true
+                    case _: ()
+                if not clo_store_ok or not raw_store_ok:
+                    bi = bi + 1
+                    continue
+                if (usage.uses.get(clo_res_id) ?? 0) != 1 or (usage.uses.get(raw_res_id) ?? 0) != 1:
+                    bi = bi + 1
+                    continue
+                if merge_blk.instructions.len() < 1:
+                    bi = bi + 1
+                    continue
+                match merge_blk.instructions[0].kind:
+                    case Load(md, lp):
+                        if _mir_clo_op_local(lp) == slot_id:
+                            merged_dest = Some(md)
+                            merge_tail_start = 1
+                    case _: ()
+                if merged_dest == None:
+                    bi = bi + 1
+                    continue
+
+            # Verify callee signature matches the lifted function's exact signature
+            val fn_sig_opt = _mir_clo_op_func_sig(resolved.fn_op)
+            if fn_sig_opt == None:
+                bi = bi + 1
+                continue
+            val fn_sig = fn_sig_opt.unwrap()
+            val sig_ok = if resolved.kind == 2:
+                fn_sig.params.len() == clo_args.len() and _mir_clo_sigs_equal(fn_sig, clo_sig)
+            else:
+                fn_sig.params.len() == raw_args.len() and _mir_clo_sigs_equal(fn_sig, raw_sig)
+            if not sig_ok:
+                bi = bi + 1
+                continue
+
+            # Fold diamond into blk with a direct Call to the resolved lifted function
+            var new_insts: [MirInst] = []
+            var k = 0
+            while k < tail_base:
+                new_insts.push(insts[k])
+                k = k + 1
+            if resolved.kind == 2:
+                new_insts.push(clo_blk.instructions[0])
+                new_insts.push(MirInst(
+                    kind: MirInstKind.Call(merged_dest, resolved.fn_op, clo_args),
+                    span: clo_blk.instructions[1].span
+                ))
+            else:
+                new_insts.push(MirInst(
+                    kind: MirInstKind.Call(merged_dest, resolved.fn_op, raw_args),
+                    span: raw_blk.instructions[0].span
+                ))
+            var mk = merge_tail_start
+            while mk < merge_blk.instructions.len():
+                new_insts.push(merge_blk.instructions[mk])
+                mk = mk + 1
+            var new_blocks: [MirBlock] = []
+            var bj = 0
+            while bj < current.blocks.len():
+                val cur_b = current.blocks[bj]
+                if bj == bi:
+                    new_blocks.push(MirBlock(
+                        id: cur_b.id,
+                        label: cur_b.label,
+                        instructions: new_insts,
+                        terminator: merge_blk.terminator
+                    ))
+                elif cur_b.id.id != clo_bid and cur_b.id.id != raw_bid and cur_b.id.id != merge_bid:
+                    new_blocks.push(cur_b)
+                bj = bj + 1
+            current = MirFunction(..current, blocks: new_blocks)
+            did_rewrite = true
+            break
+        if not did_rewrite:
+            break
+        iter = iter + 1
+    current
+
+fn _mir_eliminate_dead_closures_v1(func: MirFunction) -> MirFunction:
+    var current = func
+    var pass_idx = 0
+    while pass_idx < 4:
+        val usage = _mir_clo_collect_usage(current)
+        if not usage.ok:
+            return current
+        var non_arg_locals: Dict<i64, bool> = {}
+        for loc in current.locals:
+            match loc.kind:
+                case LocalKind.Temp | LocalKind.Var:
+                    non_arg_locals[loc.id.id] = true
+                case _: ()
+        var clo_locals: Dict<i64, bool> = {}
+        var set_cap_uses: Dict<i64, i64> = {}
+        for block in current.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(dest, f, args):
+                        val cname = _mir_clo_callee_name(f)
+                        if cname == "rt_closure_new":
+                            if val d = dest:
+                                if (usage.defs.get(d.id) ?? 0) == 1 and non_arg_locals.has(d.id):
+                                    clo_locals[d.id] = true
+                        elif cname == "rt_closure_set_capture" and args.len() == 3:
+                            val target_clo = _mir_clo_op_local(args[0])
+                            val dest_unused = match dest:
+                                case Some(sd): (usage.uses.get(sd.id) ?? 0) == 0
+                                case None: true
+                            if target_clo >= 0 and dest_unused and _mir_clo_op_local(args[1]) != target_clo and _mir_clo_op_local(args[2]) != target_clo:
+                                set_cap_uses = _mir_clo_inc(set_cap_uses, target_clo)
+                    case _: ()
+
+        var dead_clos: Dict<i64, bool> = {}
+        var any_dead = false
+        for block in current.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(dest, f, _):
+                        if _mir_clo_callee_name(f) == "rt_closure_new":
+                            if val d = dest:
+                                if clo_locals.has(d.id):
+                                    val total_uses = usage.uses.get(d.id) ?? 0
+                                    val cap_uses = set_cap_uses.get(d.id) ?? 0
+                                    if total_uses == cap_uses:
+                                        dead_clos[d.id] = true
+                                        any_dead = true
+                    case Copy(dest, src):
+                        if (usage.uses.get(dest.id) ?? 0) == 0 and (usage.defs.get(dest.id) ?? 0) == 1 and non_arg_locals.has(dest.id) and clo_locals.has(src.id):
+                            any_dead = true
+                    case Move(dest, src):
+                        if (usage.uses.get(dest.id) ?? 0) == 0 and (usage.defs.get(dest.id) ?? 0) == 1 and non_arg_locals.has(dest.id) and clo_locals.has(src.id):
+                            any_dead = true
+                    case Cast(dest, op, _):
+                        val src_id = _mir_clo_op_local(op)
+                        if (usage.uses.get(dest.id) ?? 0) == 0 and (usage.defs.get(dest.id) ?? 0) == 1 and non_arg_locals.has(dest.id) and src_id >= 0 and clo_locals.has(src_id):
+                            any_dead = true
+                    case _: ()
+        if not any_dead:
+            break
+
+        var changed = false
+        var new_blocks: [MirBlock] = []
+        for block in current.blocks:
+            var new_insts: [MirInst] = []
+            for inst in block.instructions:
+                var drop_inst = false
+                match inst.kind:
+                    case Call(dest, f, args):
+                        val cname = _mir_clo_callee_name(f)
+                        if cname == "rt_closure_new":
+                            if val d = dest:
+                                if dead_clos.has(d.id):
+                                    drop_inst = true
+                        elif cname == "rt_closure_set_capture" and args.len() == 3:
+                            val target_clo = _mir_clo_op_local(args[0])
+                            if dead_clos.has(target_clo):
+                                drop_inst = true
+                    case Copy(dest, src):
+                        if (usage.uses.get(dest.id) ?? 0) == 0 and (usage.defs.get(dest.id) ?? 0) == 1 and non_arg_locals.has(dest.id) and clo_locals.has(src.id):
+                            drop_inst = true
+                    case Move(dest, src):
+                        if (usage.uses.get(dest.id) ?? 0) == 0 and (usage.defs.get(dest.id) ?? 0) == 1 and non_arg_locals.has(dest.id) and clo_locals.has(src.id):
+                            drop_inst = true
+                    case Cast(dest, op, _):
+                        val src_id = _mir_clo_op_local(op)
+                        if (usage.uses.get(dest.id) ?? 0) == 0 and (usage.defs.get(dest.id) ?? 0) == 1 and non_arg_locals.has(dest.id) and src_id >= 0 and clo_locals.has(src_id):
+                            drop_inst = true
+                    case _: ()
+                if drop_inst:
+                    changed = true
+                else:
+                    new_insts.push(inst)
+            new_blocks.push(MirBlock(id: block.id, label: block.label, instructions: new_insts, terminator: block.terminator))
+        if not changed:
+            break
+        current = MirFunction(..current, blocks: new_blocks)
+        pass_idx = pass_idx + 1
+    current
+
+fn _mir_optimize_closures_v1(func: MirFunction) -> MirFunction:
+    var has_closure_activity = false
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, f, _):
+                    val name = _mir_clo_callee_name(f)
+                    if name == "rt_closure_new" or name == "rt_closure_func_ptr":
+                        has_closure_activity = true
+                case _: ()
+            if has_closure_activity:
+                break
+        if has_closure_activity:
+            break
+    if not has_closure_activity:
+        return func
+    val devirted = _mir_devirtualize_closure_calls_v1(func)
+    _mir_eliminate_dead_closures_v1(devirted)

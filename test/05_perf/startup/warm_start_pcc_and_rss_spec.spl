@@ -1,0 +1,154 @@
+# Warm-start persistent code cache & private-RSS attribution specification.
+# Covers Wave 3 Track E2:
+#   - Persistent code cache 2,000-word warm-start parity and fail-closed validation
+#   - Linux /proc/<pid>/smaps_rollup + /proc/<pid>/smaps private-RSS attribution
+#     in SDN (default) and JSON (--format json) modes
+# @req REQ-PERF-WARM-START-PCC-RSS-001
+# plan: doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use compiler.driver.cache.persistent_code_cache.{PccKey, PccLoad, pcc_key_new, pcc_store, pcc_load, pcc_evict, pcc_words_encode, pcc_words_decode}
+
+extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
+
+val SMAPS_SCRIPT: text = "scripts/perf/measure-smaps-private-rss.shs"
+
+fn fresh_pcc_root(tag: text) -> text:
+    "build/tmp/warm_start_pcc_spec/{tag}-{rt_getpid()}-{rt_time_now_unix_micros()}"
+
+fn build_2000_words() -> [i64]:
+    var words: [i64] = []
+    words.push(0)
+    words.push(-1)
+    words.push(1)
+    words.push(-9007199254740991)
+    words.push(9007199254740991)
+    var i = 5
+    while i < 2000:
+        words.push((i * 7919) - 1000000)
+        i = i + 1
+    words
+
+fn count_mismatches(a: [i64], b: [i64]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var bad = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+fn run_shell(command: text) -> (text, i64):
+    val res = process_run("sh", ["-c", command + " 2>&1"])
+    (res.0, res.2)
+
+describe "persistent code cache warm-start 2000-word parity":
+    it "round-trips a 2000-word mixed-sign payload with exact warm-start parity":
+        # @req REQ-PERF-WARM-START-PCC-RSS-001
+        step("Build 2000-word prepared payload and verify cold miss")
+        val root = fresh_pcc_root("parity")
+        val key = pcc_key_new("perf/warm_start_2k", "form-hash-2k-v1", "dep-fold-2k-v1")
+        val words = build_2000_words()
+        expect(words.len()).to_equal(2000)
+
+        val cold = pcc_load(root, key)
+        expect(cold.hit).to_be(false)
+        expect(cold.reason).to_equal("absent")
+
+        step("Store 2000-word payload and reload on warm start")
+        val stored = pcc_store(root, key, words)
+        expect(stored).to_be(true)
+
+        val warm = pcc_load(root, key)
+        expect(warm.hit).to_be(true)
+        expect(warm.reason).to_equal("")
+        expect(warm.words.len()).to_equal(2000)
+        expect(count_mismatches(words, warm.words)).to_equal(0)
+
+        step("Verify direct pcc_words_encode / pcc_words_decode round-trip parity")
+        val encoded = pcc_words_encode(words)
+        expect(encoded.byte_len()).to_be_greater_than(10000)
+        val decoded = pcc_words_decode(encoded, 2000)
+        expect(decoded.is_some()).to_be(true)
+        expect(count_mismatches(words, decoded!)).to_equal(0)
+
+    it "rejects malformed tokens, plus-prefixed tokens, and wrong counts fail-closed":
+        # @req REQ-PERF-WARM-START-PCC-RSS-001
+        step("Validate strict fail-closed decoding rules")
+        expect(pcc_words_decode("", 0).is_some()).to_be(true)
+        expect(pcc_words_decode("", 1).is_none()).to_be(true)
+        expect(pcc_words_decode("+1,2", 2).is_none()).to_be(true)
+        expect(pcc_words_decode("1, +2", 2).is_none()).to_be(true)
+        expect(pcc_words_decode("1,,2", 3).is_none()).to_be(true)
+        expect(pcc_words_decode("1,x", 2).is_none()).to_be(true)
+        expect(pcc_words_decode("1,2,3", 2).is_none()).to_be(true)
+        expect(pcc_words_decode(" -42 , 99 ", 2).is_some()).to_be(true)
+
+        step("Verify explicit eviction restores cold miss")
+        val root = fresh_pcc_root("evict")
+        val key = pcc_key_new("perf/evict_2k", "form-evict", "dep-evict")
+        expect(pcc_store(root, key, build_2000_words())).to_be(true)
+        expect(pcc_load(root, key).hit).to_be(true)
+        expect(pcc_evict(root, key)).to_be(true)
+        val after = pcc_load(root, key)
+        expect(after.hit).to_be(false)
+        expect(after.reason).to_equal("absent")
+
+    it "isolates 2000-word cache entries across key axes":
+        # @req REQ-PERF-WARM-START-PCC-RSS-001
+        step("Store under baseline key and probe distinct optimization profile and CPU features")
+        val root = fresh_pcc_root("axes")
+        val base = pcc_key_new("perf/axes_2k", "form-axes", "dep-axes")
+        val other_opt = PccKey(base.unit_id, base.form_hash, base.dep_iface_fold, base.target_triple, ["neon", "crc"], base.runtime_abi, base.backend_version, "opt/aggressive", base.aspect_identity, base.security_policy)
+        val words = build_2000_words()
+
+        expect(pcc_store(root, base, words)).to_be(true)
+        expect(pcc_load(root, other_opt).hit).to_be(false)
+
+        val hit_base = pcc_load(root, base)
+        expect(hit_base.hit).to_be(true)
+        expect(count_mismatches(words, hit_base.words)).to_equal(0)
+
+describe "measure-smaps-private-rss.shs attribution tooling":
+    it "passes its POSIX selftest on live Linux /proc smaps_rollup":
+        # @req REQ-PERF-WARM-START-PCC-RSS-001
+        step("Execute measure-smaps-private-rss.shs --selftest")
+        val (out, code) = run_shell("sh " + SMAPS_SCRIPT + " --selftest")
+        expect(code).to_equal(0)
+        expect(out).to_contain("selftest: PASS")
+
+    it "emits SDN by default with private-RSS and mapping attribution tables":
+        # @req REQ-PERF-WARM-START-PCC-RSS-001
+        step("Run measure-smaps-private-rss.shs in default SDN mode")
+        val (out, code) = run_shell("sh " + SMAPS_SCRIPT + " --label sdn_probe -- sh -c 'i=0; while [ $i -lt 500 ]; do i=$((i+1)); done'")
+        expect(code).to_equal(0)
+        expect(out).to_start_with("smaps_private_rss_receipt |schema, label, method,")
+        expect(out).to_contain("\"smaps_private_rss_v1\", \"sdn_probe\", \"proc_smaps_rollup\"")
+        expect(out).to_contain("private_clean_kib, private_dirty_kib, private_total_kib")
+        expect(out).to_contain("anonymous_kib, file_backed_kib, rss_anon_kib, rss_file_kib")
+        expect(out).to_contain("smaps_mapping_attribution |label, category,")
+
+    it "emits valid JSON when --format json is explicitly requested":
+        # @req REQ-PERF-WARM-START-PCC-RSS-001
+        step("Run measure-smaps-private-rss.shs with --format json")
+        val (out, code) = run_shell("sh " + SMAPS_SCRIPT + " --label json_probe --format json -- sh -c 'i=0; while [ $i -lt 500 ]; do i=$((i+1)); done'")
+        val trimmed = out.trim()
+        expect(code).to_equal(0)
+        expect(trimmed).to_start_with("{")
+        expect(trimmed).to_end_with("}")
+        expect(trimmed).to_contain("\"schema\": \"smaps_private_rss_v1\"")
+        expect(trimmed).to_contain("\"label\": \"json_probe\"")
+        expect(trimmed).to_contain("\"method\": \"proc_smaps_rollup\"")
+        expect(trimmed).to_contain("\"private_clean_kib\":")
+        expect(trimmed).to_contain("\"private_dirty_kib\":")
+        expect(trimmed).to_contain("\"private_total_kib\":")
+        expect(trimmed).to_contain("\"rss_kib\":")
+        expect(trimmed).to_contain("\"pss_kib\":")
+        expect(trimmed).to_contain("\"anonymous_kib\":")
+        expect(trimmed).to_contain("\"file_backed_kib\":")
+        expect(trimmed).to_contain("\"mappings\": [")

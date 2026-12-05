@@ -319,14 +319,18 @@ impl SegmentMapper:
         self.segments = self.segments.remove(receipt.mapping_key)
         self.record_generations = self.record_generations.remove(
             receipt.mapping_key)
-        var dead_symbols: [text] = []
-        for name in self.symbols.keys():
-            val symbol = self.symbols[name]
-            if symbol.owner_id == receipt.owner_id and
-                    symbol.section_index == segment.section_index:
-                dead_symbols.push(name)
-        for name in dead_symbols:
-            self.symbols = self.symbols.remove(name)
+        if self.symbols.len() > 0:
+            var kept_symbols: Dict<text, SegmentSymbol> = {}
+            var removed_syms: i64 = 0
+            for name in self.symbols.keys():
+                val symbol = self.symbols[name]
+                if symbol.owner_id == receipt.owner_id and
+                        symbol.section_index == segment.section_index:
+                    removed_syms = removed_syms + 1
+                else:
+                    kept_symbols[name] = symbol
+            if removed_syms > 0:
+                self.symbols = kept_symbols
         self._record_released_receipt_v1(receipt)
         self._release_result_v1(
             receipt, ExecutableMappingReleaseOutcomeV1.Released,
@@ -460,26 +464,33 @@ impl SegmentMapper:
 
     """One munmap per segment, never per symbol."""
     me unmap_owner(owner_id: text) -> i32:
-        var keys: [text] = []
-        for key in self.segments.keys():
-            if self.segments[key].owner_id == owner_id:
-                keys.push(key)
-
+        var kept_segments: Dict<text, MappedSegment> = {}
+        var kept_generations: Dict<text, i64> = {}
         var removed = 0
-        for key in keys:
+        for key in self.segments.keys():
             val seg = self.segments[key]
-            if native_free_exec_memory(seg.base, seg.size):
+            if seg.owner_id == owner_id and native_free_exec_memory(seg.base, seg.size):
                 self.bytes_mapped = self.bytes_mapped - seg.size
-                self.segments = self.segments.remove(key)
-                self.record_generations = self.record_generations.remove(key)
                 removed = removed + 1
+            else:
+                kept_segments[key] = seg
+                if self.record_generations.has(key):
+                    kept_generations[key] = self.record_generations[key]
+        if removed > 0:
+            self.segments = kept_segments
+            self.record_generations = kept_generations
 
-        var dead: [text] = []
-        for name in self.symbols.keys():
-            if self.symbols[name].owner_id == owner_id:
-                dead.push(name)
-        for name in dead:
-            self.symbols = self.symbols.remove(name)
+        if self.symbols.len() > 0:
+            var kept_symbols: Dict<text, SegmentSymbol> = {}
+            var dead_count: i64 = 0
+            for name in self.symbols.keys():
+                val sym = self.symbols[name]
+                if sym.owner_id == owner_id:
+                    dead_count = dead_count + 1
+                else:
+                    kept_symbols[name] = sym
+            if dead_count > 0:
+                self.symbols = kept_symbols
 
         removed
 
@@ -523,6 +534,9 @@ impl SegmentMapper:
 
         # Match the old ordering: owners by first segment occurrence, then all
         # of that owner's segment keys in the source dictionary traversal.
+        # Rebuild surviving dicts once instead of O(N^2) per-key .remove().
+        var remaining_segments: Dict<text, MappedSegment> = {}
+        var remaining_generations: Dict<text, i64> = {}
         var owner_slot: i64 = 0
         while owner_slot < owner_heads.len():
             var key_slot = owner_heads[owner_slot]
@@ -531,18 +545,30 @@ impl SegmentMapper:
                 val seg = self.segments[key]
                 if free_segment(seg.base, seg.size):
                     self.bytes_mapped = self.bytes_mapped - seg.size
-                    self.segments = self.segments.remove(key)
-                    self.record_generations = self.record_generations.remove(key)
+                else:
+                    remaining_segments[key] = seg
+                    if self.record_generations.has(key):
+                        remaining_generations[key] = self.record_generations[key]
                 key_slot = next_key[key_slot]
             owner_slot = owner_slot + 1
+        self.segments = remaining_segments
+        self.record_generations = remaining_generations
 
         # `unmap_owner` removed symbols even when a native free failed, but it
         # never removed symbols for owners absent from `segments`.  Preserve
         # both edge cases with one symbol scan over the snapshotted names.
         val symbol_names = self.symbols.keys()
-        for name in symbol_names:
-            if owner_index.has(self.symbols[name].owner_id):
-                self.symbols = self.symbols.remove(name)
+        if symbol_names.len() > 0:
+            var remaining_symbols: Dict<text, SegmentSymbol> = {}
+            var removed_syms: i64 = 0
+            for name in symbol_names:
+                val sym = self.symbols[name]
+                if owner_index.has(sym.owner_id):
+                    removed_syms = removed_syms + 1
+                else:
+                    remaining_symbols[name] = sym
+            if removed_syms > 0:
+                self.symbols = remaining_symbols
 
     fn stats() -> SegmentMapperStats:
         SegmentMapperStats(
