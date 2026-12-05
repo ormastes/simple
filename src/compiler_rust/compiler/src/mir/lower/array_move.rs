@@ -2071,6 +2071,86 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
     }
 }
 
+/// Todo 878: the text-typed loop variable `var` of a text loop is only READ
+/// in `body` -- every mention is a pure string consumer
+/// (`scan_pure_string_consumer`: scalar methods, comparisons, `+`, print),
+/// so no binding, field, container, closure or result can still hold the
+/// iteration's character string once the iteration ends. Mentions the walk
+/// cannot see (an unmodelled statement kind) make the answer false.
+pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
+    struct Scan {
+        var: usize,
+        bad: bool,
+        seen: usize,
+    }
+    impl StringReadScan for Scan {
+        fn local_ty(&self, idx: usize) -> TypeId {
+            if idx == self.var {
+                TypeId::STRING
+            } else {
+                TypeId::ANY
+            }
+        }
+        fn mark_bad(&mut self, idx: usize) {
+            if idx == self.var {
+                self.bad = true;
+            }
+        }
+        fn visit_expr(&mut self, e: &HirExpr) {
+            self.expr(e);
+        }
+    }
+    impl Scan {
+        fn expr(&mut self, e: &HirExpr) {
+            if scan_pure_string_consumer(self, e) {
+                return;
+            }
+            match &e.kind {
+                HirExprKind::Local(idx) => self.mark_bad(*idx),
+                HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. } => {
+                    if count_mentions_expr(e, self.var) > 0 {
+                        self.bad = true;
+                    }
+                }
+                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts, false),
+                _ => {
+                    let mut children = Vec::new();
+                    expr_children(e, &mut children);
+                    for child in children {
+                        self.expr(child);
+                    }
+                }
+            }
+        }
+        /// `count`: a top-level list; a block expression's mentions were
+        /// already counted with the expression that holds it.
+        fn stmts(&mut self, stmts: &[HirStmt], count: bool) {
+            for stmt in stmts {
+                for e in stmt_direct_exprs(stmt) {
+                    if count {
+                        self.seen += count_mentions_expr(e, self.var);
+                    }
+                    self.expr(e);
+                }
+                for child in child_stmt_lists(stmt) {
+                    self.stmts(child, count);
+                }
+            }
+        }
+    }
+    let mut scan = Scan {
+        var,
+        bad: false,
+        seen: 0,
+    };
+    scan.stmts(body, true);
+    let total: usize = body.iter().map(|s| count_mentions_stmt(s, var)).sum();
+    !scan.bad && scan.seen == total
+}
+
 fn stmts_have_defer(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| match s {
         HirStmt::Defer { .. } => true,

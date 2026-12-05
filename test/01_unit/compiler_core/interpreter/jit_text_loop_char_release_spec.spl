@@ -1,0 +1,153 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S1)
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878)
+#
+# A text loop (`for ch in s.chars()` / `for ch in s`) frees each iteration's
+# character string when the loop variable is only read. Single-byte
+# characters are shared cache entries; multi-byte ones are heap strings that
+# stayed live before todo 878 (one per non-ASCII character per call).
+#
+# Positive examples: 1,000 calls over 5 non-ASCII characters leave at most
+# 10 live strings. Negative examples: the character is pushed, stored or
+# returned, so every holder still reads its own character.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+val WIDE: text = "éàüöß"
+
+var g_last: text = ""
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+# Reuses freed blocks with other strings, so a read of a wrongly freed
+# character shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_len(s: text) -> i64:
+    var n = 0
+    for ch in s.chars():
+        n = n + ch.len()
+    n
+
+fn p_eq(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        if ch == "ü":
+            n = n + 1
+    n
+
+fn p_concat(s: text) -> i64:
+    var t = ""
+    for ch in s.chars():
+        t = t + ch
+    t.len()
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_pushed(s: text) -> [text]:
+    var out: [text] = []
+    for ch in s.chars():
+        out.push(ch)
+    out
+
+fn n_stored(s: text) -> i64:
+    for ch in s.chars():
+        g_last = ch
+    g_last.len()
+
+fn n_returned(s: text) -> text:
+    for ch in s.chars():
+        if ch == "ö":
+            return ch
+    ""
+
+describe "seed JIT frees a read-only text-loop character":
+    it "for ch in s.chars(): ch.len()":
+        step("Verify: 1,000 calls leave the live-string count flat")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_len(WIDE)
+            i = i + 1
+        expect(acc).to_equal(10000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "for ch in s: ch == literal":
+        step("Verify: compared characters are freed")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_eq(WIDE)
+            i = i + 1
+        expect(acc).to_equal(1000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "concatenated characters (the result is a new string)":
+        step("Verify: the built string is correct and characters are freed")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_concat(WIDE)
+            i = i + 1
+        expect(acc).to_equal(10000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: pushed into an array":
+        step("Verify: every pushed character keeps its bytes")
+        var rows: [[text]] = []
+        var i = 0
+        while i < 200:
+            rows.push(n_pushed(WIDE))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 200:
+            if rows[j].len() != 5 or rows[j][0] != "é" or rows[j][4] != "ß":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: stored into a global":
+        step("Verify: the global keeps the last character")
+        var i = 0
+        while i < 1000:
+            n_stored(WIDE)
+            i = i + 1
+        churn()
+        expect(g_last).to_equal("ß")
+
+    it "negative: returned from inside the loop":
+        step("Verify: every returned character keeps its bytes")
+        var got: [text] = []
+        var i = 0
+        while i < 500:
+            got.push(n_returned(WIDE))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 500:
+            if got[j] != "ö":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)

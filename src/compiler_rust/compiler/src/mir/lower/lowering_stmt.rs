@@ -2613,6 +2613,19 @@ impl<'a> MirLowerer<'a> {
                 } else {
                     None
                 };
+                // Todo 878: the character strings of an owned text-loop array.
+                // A loop variable that is only read (`text_loop_var_only_read`)
+                // leaves no holder of the iteration's string, so the iteration
+                // frees it when it completes or continues. Single-byte
+                // characters are shared cache entries, which `rt_string_free`
+                // leaves alone. A `break` / `return` skips that iteration's
+                // free (one string), never frees early.
+                let drop_char_local = pattern_local.as_ref().filter(|idx| {
+                    !body_may_change_iterable
+                        && self.block_array_release
+                        && iterable_is_text
+                        && super::array_move::text_loop_var_only_read(body, **idx)
+                });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
                     self.for_entry_snapshots.push((snapshot, self.lambda_frames.len()));
@@ -2966,6 +2979,26 @@ impl<'a> MirLowerer<'a> {
 
                 // Increment block: increment index, then jump back to header
                 self.set_current_block(increment_id)?;
+                if let Some(&char_local) = drop_char_local {
+                    self.with_func(|func, current_block| {
+                        let addr = func.new_vreg();
+                        let value = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::LocalAddr {
+                            dest: addr,
+                            local_index: char_local,
+                        });
+                        block.instructions.push(MirInst::Load {
+                            dest: value,
+                            addr,
+                            ty: TypeId::STRING,
+                        });
+                        block.instructions.push(MirInst::Drop {
+                            value,
+                            ty: TypeId::STRING,
+                        });
+                    })?;
+                }
                 self.with_func(|func, current_block| {
                     // Allocate all vregs first
                     let addr = func.new_vreg();
