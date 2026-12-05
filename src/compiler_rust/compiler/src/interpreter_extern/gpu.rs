@@ -1452,23 +1452,94 @@ pub fn rt_cuda_device_compute_capability_fn(args: &[Value]) -> Result<Value, Com
         // externs; the -3 build sentinel must survive only where no driver
         // path exists, and a host with a working driver must report its
         // packed capability (major*10+minor, e.g. 86 for sm_86).
-        if let Some(fns) = get_cuda_dl() {
-            if let Some(get_attr) = fns.device_get_attribute {
-                let mut major = 0i32;
-                let mut minor = 0i32;
-                let r_major = unsafe { get_attr(&mut major, 75, device as i32) };
-                let r_minor = unsafe { get_attr(&mut minor, 76, device as i32) };
-                if r_major == 0 && r_minor == 0 {
-                    return Ok(Value::Int((major * 10 + minor) as i64));
-                }
-                // CUresult codes are POSITIVE (3 = NOT_INITIALIZED, 101 =
-                // INVALID_DEVICE); returned raw they read as a plausible
-                // capability. Negate so every failure is <= 0.
-                let rc = if r_major != 0 { r_major } else { r_minor };
-                return Ok(Value::Int(-(rc as i64)));
+        let get_attr = get_cuda_dl().and_then(|fns| fns.device_get_attribute);
+        Ok(Value::Int(packed_compute_capability(get_attr, device)))
+    }
+}
+
+/// Packed capability (major*10+minor) via `cuDeviceGetAttribute`. A failing
+/// driver call reports `-(CUresult)` (CUresult codes are positive, so a raw
+/// code would read as a plausible capability); no driver or no symbol reports
+/// 0, the same "no device" value the runtime stub and the C GPU loader return,
+/// so the seed and the native runtime agree and 0 never reads as success.
+#[cfg(not(feature = "cuda"))]
+fn packed_compute_capability(
+    get_attr: Option<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>,
+    device: i64,
+) -> i64 {
+    let Some(get_attr) = get_attr else {
+        return 0;
+    };
+    let mut major = 0i32;
+    let mut minor = 0i32;
+    let r_major = unsafe { get_attr(&mut major, 75, device as i32) };
+    let r_minor = unsafe { get_attr(&mut minor, 76, device as i32) };
+    if r_major == 0 && r_minor == 0 {
+        return (major * 10 + minor) as i64;
+    }
+    let rc = if r_major != 0 { r_major } else { r_minor };
+    -(rc as i64)
+}
+
+#[cfg(all(test, not(feature = "cuda")))]
+mod compute_capability_tests {
+    use super::*;
+
+    unsafe extern "C" fn fake_sm86(out: *mut i32, attr: i32, _dev: i32) -> i32 {
+        *out = if attr == 75 { 8 } else { 6 };
+        0
+    }
+    unsafe extern "C" fn fake_not_initialized(_out: *mut i32, _attr: i32, _dev: i32) -> i32 {
+        3
+    }
+    unsafe extern "C" fn fake_invalid_device(_out: *mut i32, _attr: i32, _dev: i32) -> i32 {
+        101
+    }
+
+    #[test]
+    fn packs_major_minor() {
+        assert_eq!(packed_compute_capability(Some(fake_sm86), 0), 86);
+    }
+
+    #[test]
+    fn driver_failures_are_negative_never_a_capability() {
+        assert_eq!(packed_compute_capability(Some(fake_not_initialized), 0), -3);
+        assert_eq!(packed_compute_capability(Some(fake_invalid_device), 99), -101);
+    }
+
+    #[test]
+    fn no_driver_symbol_is_zero_matching_runtime_stub() {
+        assert_eq!(packed_compute_capability(None, 0), 0);
+    }
+
+    /// Real dlopen query path (no fake). On a host without a driver the
+    /// outcome is the no-device 0 (distinct from success, never the -3
+    /// build sentinel); with a driver we initialize CUDA first so a working
+    /// device reports a positive capability and an invalid device reports a
+    /// negative non-init driver error.
+    #[test]
+    fn real_query_path_reports_no_device_distinct_from_success() {
+        if get_cuda_dl().and_then(|f| f.device_get_attribute).is_none() {
+            let got = rt_cuda_device_compute_capability_fn(&[Value::Int(0)]).unwrap();
+            let Value::Int(cc) = got else { panic!("expected Int") };
+            assert_eq!(cc, 0);
+            let bad = rt_cuda_device_compute_capability_fn(&[Value::Int(4096)]).unwrap();
+            let Value::Int(bad) = bad else { panic!("expected Int") };
+            assert_eq!(bad, 0);
+        } else {
+            let _ = rt_cuda_init_fn(&[]);
+            let got = rt_cuda_device_compute_capability_fn(&[Value::Int(0)]).unwrap();
+            let Value::Int(cc) = got else { panic!("expected Int") };
+            let bad = rt_cuda_device_compute_capability_fn(&[Value::Int(4096)]).unwrap();
+            let Value::Int(bad) = bad else { panic!("expected Int") };
+            if matches!(rt_cuda_device_count_fn(&[]), Ok(Value::Int(n)) if n > 0) {
+                assert!(cc > 0, "expected positive capability on device 0, got {cc}");
+                assert!(bad < 0 && bad != -3, "invalid device should report negative error != -3, got {bad}");
+            } else {
+                assert!(cc <= 0, "expected <= 0 when no CUDA device is usable, got {cc}");
+                assert!(bad <= 0, "invalid device never reads as a capability: {bad}");
             }
         }
-        Ok(Value::Int(-1))
     }
 }
 
