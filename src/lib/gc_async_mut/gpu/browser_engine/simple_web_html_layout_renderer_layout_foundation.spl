@@ -1755,6 +1755,7 @@ fn style_with_width_without_height_metadata(
 
 fn style_with_width(st: Style, width_px: i32) -> Style:
     val out = style_with_width_without_height_metadata(st, width_px)
+    out.height_frac_milli = st.height_frac_milli
     # The clone above predates the Grid fields: restore them so a grid container
     # or item whose percent padding / margin / min-max was resolved stays one.
     out.grid_template_columns = st.grid_template_columns
@@ -3923,6 +3924,20 @@ fn resolve_percent_height_px(height_px: i32, containing_h: i32) -> i32:
         return containing_h * (0 - height_px) / 100
     height_px
 
+# A percent height resolved on Chrome's LayoutUnit grid: the whole px go to
+# `height_px` and the 1/64 rest to `height_frac_milli`, which
+# `authored_height_frac_milli` reports like an authored `30.5px` (Chrome 159:
+# `height:50%` of a 61 px block is 30.5 px, painted 0..31; the next sibling
+# starts at 30.5). `height_px` is the whole px `resolve_percent_height_px` gave.
+fn style_with_percent_height(st: Style, height_px: i32, containing_h: i32) -> Style:
+    val out = style_with_height(st, height_px)
+    if st.height_px < 0 and containing_h > 0:
+        val lu = (containing_h as i64) * ((0 - st.height_px) as i64) * 64 / 100
+        val rest = (lu * 1000 / 64 - (height_px as i64) * 1000) as i32
+        if rest > 0 and rest < 1000:
+            out.height_frac_milli = rest
+    out
+
 fn resolve_vertical_margin_px(margin_px: i32, viewport_h: i32) -> i32:
     # margin_px <= -1000 is the vh-percentage sentinel (see margin_token_vh_px);
     # anything else, including -999..-1, is a literal (possibly negative) px
@@ -4754,6 +4769,8 @@ pub fn layout_root_font_px(nodes: [HNode], styles: [Style]) -> i32:
 # reason: style in, milli CSS px out; both are layout scalars.
 # @allow(primitive_api)
 pub fn authored_height_frac_milli(st: Style, root_font_px: i32) -> i32:
+    if st.height_px > 0 and st.height_frac_milli > 0:
+        return st.height_frac_milli
     if st.height_auto or st.height_px < 0 or st.box_geometry_raw_tokens.len() == 0:
         return 0
     var raw = ""

@@ -1,0 +1,160 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 paints grid and flex boxes whose DEFINITE
+height is a fraction of a px, and the fractions `align-content`, line
+centring and the stretched-row share leave. Chrome keeps every edge on its
+LayoutUnit grid (1/64 device px) and pixel-snaps only the painted box:
+
+- a percent height is exact (`height:50%` of 61 px is 30.5 px, painted
+  0..31, the next sibling from 30.5), for a block, a grid, a flex row, a
+  flex column and a flex-wrap container; an authored `height:30.5px` on a
+  grid or flex container behaves the same. The engine resolved a percent to
+  whole px before layout, and the grid / flex paths dropped the fraction of
+  any definite height;
+- grid rows stretch into the exact free space (minus the row-gap fractions
+  and a border-box height's padding fractions); a flex row centres, ends
+  and stretches its items in the exact cross size; `flex:1` column items
+  share the exact main size;
+- flex-wrap: `align-content` (center, end, space-between / -around /
+  -evenly, stretch) shares the exact free space, and a definite-height item
+  is centred or end-aligned on its exact offset in the line (a 10 px item
+  in a 21 px line starts 5.5 down), in a wrap line and in an auto-height
+  single-line row. The engine used whole px for both;
+- the stretched-row share is truncated on a DEVICE LayoutUnit (1/(64 k) CSS
+  px), and the LayoutUnits the division leaves go one each to the LAST rows
+  (six rows of an 11 px grid put their third edge at 5.484, painted 5;
+  fifty rows of a 49 px grid still end on 49). The engine truncated on a
+  CSS 1/64 and dropped the remainder;
+- a `<button>` stretched by a grid track centres its label in the slack
+  from its exact left (99.25 + 8 + 14.953125 = 122.203), like a sized one.
+  The engine added the line-start error to the whole-px centre (122.25),
+  which moved the `l` a quarter-px phase.
+Audience: web renderer layout (grid, flex) and paint (button label pen).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, window 400 wide, k = 1 and 4). Probes are
+the first and last pixel of each row band where the base (release
+b9701455790 plus #14449 and #14450) differed from Chrome; the expected
+(r,g,b) is Chrome's at that device pixel. Tolerance 8 per channel (the
+catalog's mismatch threshold).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | percent heights: grid, flex row / column, block (7 rows) | 3050 / 29640 |
+| 3-4 | authored 30.5px containers, percent + padding (7 rows) | 5650 / 46720 |
+| 5-6 | stretch / flex-end / row-gap / column / wrap extras (7 rows) | 3350 / 30240 |
+| 7-8 | flex-wrap line centring and align-content (6 rows) | 960 / 10080 |
+| 9 | stretched-row share on the device LayoutUnit (6 rows, 4x) | 0 / 3000 |
+| 10-11 | share remainder to the last rows (6 rows) | 400 / 12400 |
+| 12 | grid-stretched `<button>` label in a 99.25 px track (1x) | 27 / 0 |
+| 13-14 | auto-height flex row, centred / end-aligned definite items (3 rows) | 180 / 1920 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-004 — percent and fractional definite heights of grid / flex containers, flex-wrap align-content and line centring, the device-LayoutUnit stretched-row share with its remainder, and a grid-stretched button label stay on Chrome's 1/(64 k) LayoutUnit grid; boxes snap from the exact edge.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+
+val PAGE_PCT: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}} .i{{width:30px}}</style></head><body><div class=w style=\"height:61px\"><div class=k style=\"display:grid;height:50%;grid-template-columns:50px\"><div class=a></div><div class=b></div></div></div><div class=w style=\"height:51px\"><div class=k style=\"display:grid;height:50%;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:grid;height:25%;grid-template-columns:50px 50px\"><div class=a></div><div class=b></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:flex;height:50%;align-items:center\"><div class=\"a i\" style=\"height:10px\"></div><div class=\"b i\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:flex;flex-direction:column;height:50%\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"height:50%\"></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:grid;height:50%;align-items:center;grid-template-columns:50px 50px\"><div class=b style=\"height:11px\"></div><div class=c style=\"height:12px\"></div></div></div></body></html>"
+
+val PAGE_AUTH: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}} .i{{width:30px}}</style></head><body><div class=w style=\"height:61px\"><div class=k style=\"display:grid;height:30.5px;grid-template-columns:50px\"><div class=a></div><div class=b></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:flex;height:30.5px;align-items:center\"><div class=\"a i\" style=\"height:10px\"></div><div class=\"b i\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:flex;flex-direction:column;height:30.5px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:flex;flex-wrap:wrap;height:30.5px;align-items:center\"><div class=\"a i\" style=\"height:10px\"></div><div class=\"b i\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:flex;flex-wrap:wrap;height:50%;align-items:center\"><div class=\"a i\" style=\"height:10px\"></div><div class=\"b i\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:grid;height:50%;padding-top:2.25px;grid-template-columns:50px\"><div class=a></div><div class=b></div></div><div class=c style=\"height:10px\"></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:grid;box-sizing:border-box;height:50%;padding-top:2.25px;grid-template-columns:50px\"><div class=a></div><div class=b></div></div><div class=c style=\"height:10px\"></div></div></body></html>"
+
+val PAGE_MIX: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:61px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}} .i{{width:30px}}</style></head><body><div class=w><div class=k style=\"display:flex;height:30.5px\"><div class=\"a i\"></div><div class=\"b i\" style=\"height:10px\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w><div class=k style=\"display:flex;height:50%;align-items:flex-end\"><div class=\"a i\" style=\"height:10px\"></div><div class=\"b i\" style=\"height:15px\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w><div class=k style=\"display:grid;height:50px;row-gap:0.5px;grid-template-columns:50px\"><div class=a></div><div class=b></div></div><div class=c style=\"height:10px\"></div></div><div class=w><div class=k style=\"display:flex;flex-direction:column;height:30.5px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div><div class=c style=\"flex:1\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-content:space-between;width:100px;height:55px\"><div class=a style=\"width:60px;height:10px\"></div><div class=b style=\"width:60px;height:10px\"></div><div class=c style=\"width:60px;height:10px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-content:center;height:50%\"><div class=\"a i\" style=\"height:10px\"></div></div><div class=c style=\"height:10px\"></div></div><div class=w><div class=k style=\"display:flex;box-sizing:border-box;height:50px;padding-top:0.5px;align-items:center\"><div class=\"a i\" style=\"height:21px\"></div></div></div></body></html>"
+
+val PAGE_WRAP: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}} .i{{width:30px}}</style></head><body><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-items:center;width:100px\"><div class=a style=\"width:60px;height:21px\"></div><div class=b style=\"width:30px;height:10px\"></div><div class=c style=\"width:60px;height:20px\"></div><div class=a style=\"width:30px;height:15px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-content:center;width:100px;height:55px\"><div class=a style=\"width:60px;height:20px\"></div><div class=b style=\"width:60px;height:20px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-content:center;align-items:center;width:100px;height:56px\"><div class=a style=\"width:60px;height:21px\"></div><div class=b style=\"width:30px;height:10px\"></div><div class=c style=\"width:60px;height:20px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-items:center;height:50px\"><div class=a style=\"width:60px;height:21px\"></div><div class=b style=\"width:30px;height:20px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-content:space-around;width:100px;height:55px\"><div class=a style=\"width:60px;height:20px\"></div><div class=b style=\"width:60px;height:20px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-wrap:wrap;align-content:flex-end;align-items:center;width:100px;height:55px\"><div class=a style=\"width:60px;height:21px\"></div><div class=b style=\"width:30px;height:10px\"></div></div></div></body></html>"
+
+val PAGE_SHARE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}} .i{{width:30px}}</style></head><body><div class=w><div class=k style=\"display:grid;height:25px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div></div><div class=w><div class=k style=\"display:grid;height:34px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div></div><div class=w><div class=k style=\"display:grid;height:26px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div></div></div><div class=w><div class=k style=\"display:grid;height:40px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div></div></div><div class=w><div class=k style=\"display:grid;height:43px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div></div><div class=w><div class=k style=\"display:grid;height:33px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div></div></div></body></html>"
+
+val PAGE_REM: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}}</style></head><body><div class=w><div class=k style=\"display:grid;height:11px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div><div class=c style=\"height:5px\"></div></div><div class=w><div class=k style=\"display:grid;height:13px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div><div class=c style=\"height:5px\"></div></div><div class=w><div class=k style=\"display:grid;height:17px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div><div class=c style=\"height:5px\"></div></div><div class=w><div class=k style=\"display:grid;height:10px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div><div class=c style=\"height:5px\"></div></div><div class=w><div class=k style=\"display:grid;height:17px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div></div><div class=c style=\"height:5px\"></div></div><div class=w><div class=k style=\"display:grid;height:49px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div><div class=c></div><div class=a></div><div class=b></div></div><div class=c style=\"height:5px\"></div></div></body></html>"
+
+val PAGE_BTN: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .r{{height:50px}} .g{{display:grid;align-items:start;justify-items:start}} .g2{{display:grid}} .fl{{float:left}} .r{{clear:both}} .fx{{position:fixed}}</style></head><body><div class=\"r g\" style=\"grid-template-columns:99.25px auto\"><div></div><button>Alpha</button></div><div class=\"r g\" style=\"grid-template-columns:99.75px auto\"><div></div><button>Alpha</button></div><div class=\"r g\" style=\"grid-template-columns:100px auto\"><div></div><button>Alpha</button></div><div class=\"r g2\" style=\"grid-template-columns:99.25px 80px\"><div></div><button>Alpha</button></div><div class=\"r g2\" style=\"grid-template-columns:100px 80px\"><div></div><button>Alpha</button></div><div style=\"position:absolute;top:380px;left:5px;font:10px Arial\">x</div></body></html>"
+
+val PAGE_ROW: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}} .i{{width:30px}}</style></head><body><div class=w><div class=k style=\"display:flex;align-items:center\"><div class=\"a i\" style=\"height:21px\"></div><div class=\"b i\" style=\"height:10px\"></div><div class=\"c i\" style=\"height:14px\"></div></div></div><div class=w><div class=k style=\"display:flex;align-items:center;padding-top:0.25px\"><div class=\"a i\" style=\"height:21px\"></div><div class=\"b i\" style=\"height:10px\"></div></div></div><div class=w><div class=k style=\"display:flex;align-items:flex-end\"><div class=\"a i\" style=\"height:21.5px\"></div><div class=\"b i\" style=\"height:10px\"></div></div></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((CSS_W * k * css_h * k) as i64)
+    expect(_probe_text(px, CSS_W * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "Percent and fractional definite heights, flex-wrap fractions and the stretched-row share stay on the LayoutUnit grid (Chrome 159)":
+    it "AC-1: 1x, percent heights of a grid, a flex row, a flex column and a block":
+        _check(PAGE_PCT, 420, 1, [[0, 30], [199, 30], [0, 69], [199, 86], [0, 203], [399, 213], [0, 264], [399, 274], [0, 325], [399, 335], [0, 386], [199, 386]], [[37, 99, 235], [253, 230, 138], [220, 38, 38], [253, 230, 138], [253, 230, 138], [22, 163, 74], [37, 99, 235], [22, 163, 74], [253, 230, 138], [22, 163, 74], [253, 230, 138], [253, 230, 138]])
+
+    it "AC-2: 4x, the same percent heights":
+        _check(PAGE_PCT, 420, 4, [[0, 60], [799, 121], [0, 277], [799, 345], [0, 508], [1599, 548], [0, 732], [1599, 853], [0, 996], [1599, 1097], [0, 1300], [199, 1462], [0, 1506], [799, 1545]], [[220, 38, 38], [253, 230, 138], [220, 38, 38], [253, 230, 138], [220, 38, 38], [22, 163, 74], [253, 230, 138], [22, 163, 74], [220, 38, 38], [22, 163, 74], [253, 230, 138], [253, 230, 138], [37, 99, 235], [253, 230, 138]])
+
+    it "AC-3: 1x, authored 30.5px grid / flex / flex-wrap containers and a percent height with padding":
+        _check(PAGE_AUTH, 420, 1, [[0, 30], [399, 40], [0, 91], [399, 101], [0, 152], [399, 162], [0, 213], [399, 223], [0, 274], [399, 284], [0, 322], [399, 347], [0, 396], [399, 406]], [[37, 99, 235], [22, 163, 74], [253, 230, 138], [22, 163, 74], [37, 99, 235], [22, 163, 74], [253, 230, 138], [22, 163, 74], [253, 230, 138], [22, 163, 74], [220, 38, 38], [22, 163, 74], [37, 99, 235], [22, 163, 74]])
+
+    it "AC-4: 4x, the same containers":
+        _check(PAGE_AUTH, 420, 4, [[0, 60], [1599, 161], [0, 284], [1599, 405], [0, 548], [1599, 649], [0, 772], [1599, 893], [0, 1016], [1599, 1137], [0, 1289], [1599, 1390], [0, 1529], [1599, 1625]], [[220, 38, 38], [22, 163, 74], [253, 230, 138], [22, 163, 74], [220, 38, 38], [22, 163, 74], [253, 230, 138], [22, 163, 74], [253, 230, 138], [22, 163, 74], [220, 38, 38], [22, 163, 74], [220, 38, 38], [22, 163, 74]])
+
+    it "AC-5: 1x, stretch and flex-end in an exact cross size, grid row-gap, three flex:1 items, wrap space-between / center":
+        _check(PAGE_MIX, 430, 1, [[0, 30], [399, 40], [30, 76], [399, 101], [0, 147], [49, 147], [200, 213], [399, 223], [0, 266], [59, 298], [0, 335], [399, 345]], [[220, 38, 38], [22, 163, 74], [253, 230, 138], [22, 163, 74], [37, 99, 235], [37, 99, 235], [255, 255, 255], [22, 163, 74], [253, 230, 138], [22, 163, 74], [253, 230, 138], [22, 163, 74]])
+
+    it "AC-6: 4x, the same rows":
+        _check(PAGE_MIX, 430, 4, [[0, 120], [1599, 161], [120, 304], [1599, 405], [0, 587], [199, 689], [0, 772], [1599, 893], [0, 1064], [239, 1195], [0, 1260], [1599, 1381], [0, 1523], [119, 1607]], [[220, 38, 38], [22, 163, 74], [253, 230, 138], [22, 163, 74], [253, 230, 138], [22, 163, 74], [220, 38, 38], [22, 163, 74], [253, 230, 138], [22, 163, 74], [253, 230, 138], [22, 163, 74], [220, 38, 38], [253, 230, 138]])
+
+    it "AC-7: 1x, flex-wrap line centring and align-content fractions":
+        _check(PAGE_WRAP, 360, 1, [[60, 5], [89, 38], [0, 67], [59, 107], [0, 127], [59, 168], [0, 194], [59, 215], [0, 243], [59, 290], [60, 339], [89, 349]], [[253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235], [253, 230, 138], [22, 163, 74], [253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235], [253, 230, 138], [37, 99, 235]])
+
+    it "AC-8: 4x, the same lines":
+        _check(PAGE_WRAP, 360, 4, [[240, 20], [359, 153], [0, 268], [239, 429], [0, 508], [239, 673], [0, 776], [239, 861], [0, 972], [239, 1164], [240, 1356], [359, 1397]], [[253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235], [253, 230, 138], [22, 163, 74], [253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235], [253, 230, 138], [37, 99, 235]])
+
+    it "AC-9: 4x, the stretched-row share is truncated on a device LayoutUnit":
+        _check(PAGE_SHARE, 360, 4, [[0, 55], [199, 88], [0, 315], [199, 360], [0, 524], [199, 524], [0, 788], [199, 788], [0, 1055], [199, 1112], [0, 1256], [199, 1256]], [[37, 99, 235], [37, 99, 235], [37, 99, 235], [37, 99, 235], [22, 163, 74], [22, 163, 74], [22, 163, 74], [22, 163, 74], [37, 99, 235], [37, 99, 235], [22, 163, 74], [22, 163, 74]])
+
+    it "AC-10: 1x, the share's remainder goes to the last rows":
+        _check(PAGE_REM, 380, 1, [[0, 255], [49, 255], [0, 315], [49, 348]], [[37, 99, 235], [37, 99, 235], [220, 38, 38], [37, 99, 235]])
+
+    it "AC-11: 4x, the same remainder":
+        _check(PAGE_REM, 380, 4, [[0, 756], [199, 756], [0, 999], [199, 1027], [0, 1215], [199, 1395]], [[37, 99, 235], [37, 99, 235], [220, 38, 38], [22, 163, 74], [220, 38, 38], [37, 99, 235]])
+
+    it "AC-12: 1x, a grid-stretched button centres its label from its exact left":
+        _check(PAGE_BTN, 420, 1, [[131, 171], [133, 179]], [[231, 194, 134], [141, 201, 231]])
+
+    it "AC-13: 1x, a definite-height item centred or end-aligned in an auto-height flex row":
+        _check(PAGE_ROW, 190, 1, [[60, 3], [89, 17], [30, 65], [59, 75]], [[253, 230, 138], [22, 163, 74], [253, 230, 138], [37, 99, 235]])
+
+    it "AC-14: 4x, the same row":
+        _check(PAGE_ROW, 190, 4, [[240, 12], [359, 69], [120, 261], [239, 302], [120, 524], [239, 565]], [[253, 230, 138], [22, 163, 74], [253, 230, 138], [37, 99, 235], [253, 230, 138], [37, 99, 235]])

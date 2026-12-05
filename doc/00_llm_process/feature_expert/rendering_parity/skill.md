@@ -781,6 +781,77 @@ separators or `..` and equal comparisons are rejected without publishing.
   centring (`al_free / 2`, `sl_free / 2`) stays whole px; the row share is
   truncated on CSS 1/64, not device 1/(64k) (4x cells pass).
   Catalog 1x + 4x byte-identical to base.
+- Percent / fractional definite heights, flex-wrap fractions, device row
+  share, stretched button label (2026-12-05,
+  grid_flex_percent_wrap_share_layout_unit_chrome159_spec, red 0/14 ->
+  14/14). Closes the four residuals of the entry above:
+  - A percent height is exact: `style_with_percent_height` keeps the whole
+    px in `height_px` and the 1/64 rest in `Style.height_frac_milli` (a
+    used value, never authored, zeroed by `style_with_height`), and
+    `authored_height_frac_milli` reports it like an authored `30.5px`.
+    `height:50%` of 61 px paints 0..31 and the next sibling starts at 30.5
+    (the block cursor test reads the RESOLVED style, the stored one still
+    holds the negative percent sentinel).
+  - Grid, flex row, flex column and flex-wrap containers dropped the
+    fraction of ANY definite height (an authored `height:30.5px` grid was
+    800 px off per row at 1x). `container_height_frac_milli` /
+    `container_content_frac_milli` feed it to: the grid free space (minus
+    row-gap fractions and a border-box height's padding fractions), the
+    flex-row cross size (centre, flex-end, and a stretched item gets the
+    fraction as its own `height_frac_milli`), the `flex:1` column free
+    space (`g_col_target_milli`, now also without a row-gap fraction), and
+    each container's own height and `end_frac_milli`.
+  - Flex-wrap: `align-content` shares the exact free space in LayoutUnits
+    (two 20 px lines centred in 55 px start at 7.5 / 27.5; `space-around`
+    3.75 / 31.25); the rests ride `wrap_frac` and `line_frac[]`. A
+    definite-height item is centred / end-aligned on its exact offset in
+    the line and its subtree is moved with `box_device_top_shift` (no
+    re-layout). The auto-height single-line row does the same in its
+    `sl_free` pass, from the exact line size `flex_max_outer_milli` (a
+    10 px item beside a 21 px one starts 5.5 down). An auto-height ITEM
+    keeps whole px in both.
+  - Stretched-row share: truncated on a DEVICE LayoutUnit (free x 64k / n),
+    and the LayoutUnits the division leaves go one each to the LAST rows
+    (measured: 11 px / 6 rows puts edge 3 at 5.484 -> 5, so not exact and
+    not first-rows; 49 px / 50 rows ends on 49 with the last four rows 4
+    device px each at k = 4). This matches a per-track `free / tracks
+    left` loop. Row extras are differences of cumulative edges, each
+    converted to milli once.
+  - A `<button>` stretched by a grid track (auto width, 80 px track after
+    99.25) had its label pen = whole-px centre + the button's line-start
+    error (122.25), because layout records that error as the label's pen
+    origin for an auto-width button. Paint now drops that origin when the
+    aligned pen finds slack (`_html_draw_ir_stretched_button_label`), so
+    the sized-button path pens it at 99.25 + 8 + 14.953125.
+  - Review fixes for the entry above: the stretched item's device extra
+    height passes only the fraction through `box_device_top_px` (the whole
+    height in milli device px overflowed i32 past ~16,700 px); the column
+    free space is clamped at 0 (a negative share could hit the -1
+    sentinel).
+  - The GPU layout adapter fences a percent-height grid too.
+  Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
+  1x / 4x:
+
+  | probe | base | fix |
+  |---|---|---|
+  | percent heights (p1) | 3050 / 29640 | 0 / 0 |
+  | authored 30.5px containers (p2) | 5650 / 46720 | 0 / 0 |
+  | stretch / end / gap / column / wrap extras (p3) | 3350 / 30240 | 0 / 0 |
+  | flex-wrap centring + align-content (w2) | 960 / 10080 | 0 / 0 |
+  | auto-height row centring / end (sl) | 180 / 1920 | 0 / 0 |
+  | row share, device LayoutUnit (s3) | 0 / 3000 | 0 / 0 |
+  | row share remainder (r6, r5) | 400 + 700 / 12400 + 20800 | 0 / 0 |
+  | grid buttons (btnplace/bg) | 27 / 0 | 0 / 0 |
+  | #14449 probe (inlfrac/av) | 200 / 1800 | 0 / 0 |
+  | row-gap (fracrest/rg) | 200 / 1600 | 0 / 0 |
+
+  Residuals: a percent height of an ABSOLUTE box (`absolute_child_style`)
+  and of the root still resolve to whole px; a percent of a fractional
+  containing height uses the parent's whole px; a stretched flex-wrap item
+  and an auto-height centred item keep whole px; `align-content` shares on
+  CSS 1/64 (not device); a flex COLUMN's definite height does not add its
+  padding fractions; ac (centred auto-height buttons) is unchanged at
+  551 / 9528.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
