@@ -1,0 +1,66 @@
+# Diagnostics-only projection of the existing native-module witness frame.
+# It never supplies cache admission; the authoritative byte equality remains
+# in native_module_cache_shadow_mismatch_v1. Only fixed tokens leave this owner.
+
+enum NativeModuleWitnessMismatchDetailV1:
+    UnknownFrame
+    Unchanged
+    Module
+    Mir
+    Dependencies
+    Resolution
+    Layout
+    Configuration
+    Multiple
+
+fn native_witness_diagnostic_digest_v1(value: text) -> bool:
+    if value.byte_len() != 64: return false
+    for digit in value.chars():
+        if not "0123456789abcdef".contains(digit): return false
+    true
+
+fn native_witness_diagnostic_frame_v1(frame: text) -> [text]:
+    # Unexpected or oversized receipts are diagnostic unknowns, not
+    # permissive legacy parsing. Never log the contents.
+    if frame.byte_len() > 4096: return []
+    val fields = frame.split("|")
+    if fields.len() != 7: return []
+    if fields[0] != "native-module-cache-witness-v1" or fields[1] == "":
+        return []
+    for index in 2..7:
+        if not native_witness_diagnostic_digest_v1(fields[index]): return []
+    fields
+
+fn native_witness_mismatch_kind_v1(recorded: text, expected: text) -> NativeModuleWitnessMismatchDetailV1:
+    val recorded_fields = native_witness_diagnostic_frame_v1(recorded)
+    val expected_fields = native_witness_diagnostic_frame_v1(expected)
+    if recorded_fields.len() != 7 or expected_fields.len() != 7:
+        return NativeModuleWitnessMismatchDetailV1.UnknownFrame
+    val kinds = [
+        NativeModuleWitnessMismatchDetailV1.Module,
+        NativeModuleWitnessMismatchDetailV1.Mir,
+        NativeModuleWitnessMismatchDetailV1.Dependencies,
+        NativeModuleWitnessMismatchDetailV1.Resolution,
+        NativeModuleWitnessMismatchDetailV1.Layout,
+        NativeModuleWitnessMismatchDetailV1.Configuration]
+    var result = NativeModuleWitnessMismatchDetailV1.Unchanged
+    var count = 0
+    for index in 1..7:
+        if recorded_fields[index] != expected_fields[index]:
+            count = count + 1
+            if count > 1: return NativeModuleWitnessMismatchDetailV1.Multiple
+            result = kinds[index - 1]
+    result
+
+pub fn native_module_witness_mismatch_detail_v1(recorded: text, expected: text) -> text:
+    """Bounded mismatch category; never emits digests, paths, or config values."""
+    match native_witness_mismatch_kind_v1(recorded, expected):
+        case NativeModuleWitnessMismatchDetailV1.UnknownFrame: "unknown-frame"
+        case NativeModuleWitnessMismatchDetailV1.Unchanged: "none"
+        case NativeModuleWitnessMismatchDetailV1.Module: "module"
+        case NativeModuleWitnessMismatchDetailV1.Mir: "mir"
+        case NativeModuleWitnessMismatchDetailV1.Dependencies: "dependencies"
+        case NativeModuleWitnessMismatchDetailV1.Resolution: "resolution"
+        case NativeModuleWitnessMismatchDetailV1.Layout: "layout"
+        case NativeModuleWitnessMismatchDetailV1.Configuration: "configuration"
+        case NativeModuleWitnessMismatchDetailV1.Multiple: "multiple"
