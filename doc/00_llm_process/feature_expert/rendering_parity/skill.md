@@ -467,7 +467,15 @@ separators or `..` and equal comparisons are rejected without publishing.
   flow included (base too); at 1x after a 99.25 track it is 27 px, where a
   normal-flow `width:80px;margin-left:99.25px` button is 230 px off. A grid
   or flex item centred in an odd free space keeps whole px (Chrome puts a
-  21 px button in a 50 px row at 14.5, painted from 15).
+  21 px button in a 50 px row at 14.5, painted from 15). A fixed `<button>`
+  placed by `right` alone keeps UNSET (snapping trimmed the edge `right`
+  pins: +46 px each); abs has the same defect on base, owned by the
+  right-anchored controls work. A right-FLOATED button is still 51 px, and
+  what follows a left float button starts from its 51 px edge. A grid sized
+  by `min-height` or a percent height does not stretch its rows. Select,
+  input and textarea ignore `justify-*`. The GPU layout lane does not admit
+  a grid with `justify-items`, an item with `justify-self`, or a grid with
+  a definite height (adapter.spl), so the lanes cannot disagree.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
