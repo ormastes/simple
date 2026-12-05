@@ -128,7 +128,7 @@ pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, 
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
     let width = match annotation {
-        Some(_) => Env::narrow_signed_width_of(annotation),
+        Some(_) => Env::declared_binding_mark_of(annotation),
         None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
             _ => None,

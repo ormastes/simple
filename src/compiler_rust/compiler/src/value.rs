@@ -1328,7 +1328,8 @@ pub struct CowEnv {
     /// Boxed and `None` until the first narrow binding in the frame, so the
     /// common frame pays one pointer (an inline ahash `FrameMap` is 64 bytes,
     /// measured +1.5 MB max RSS across the retained captured envs of a
-    /// stdlib-loading run). i64 is never recorded.
+    /// stdlib-loading run). i64 is never recorded. A `T?` / `Option<T>`
+    /// binding records [`DECLARED_OPTIONAL`] here instead of a width.
     ///
     /// INVARIANT: an entry belongs to exactly one binding of the name. Every
     /// binder that introduces the name — `mark_local` (frame locals, function
@@ -1351,6 +1352,12 @@ pub struct CowEnv {
     /// Bug: private_call_gate_skips_import_bound_and_entry_calls_2026-11-14.
     closure_caller: Option<Arc<str>>,
 }
+
+/// Entry of [`CowEnv::declared_int_widths`] marking a binding declared
+/// `T?` / `Option<T>` rather than a narrow int (never a real width: those are
+/// 8/16/32). It shares the table so it gets the same one-entry-per-binding
+/// clear/shadow/restore discipline; [`CowEnv::declared_int_width`] hides it.
+pub const DECLARED_OPTIONAL: u8 = 0;
 
 /// Payload of [`CowEnv::declared_int_widths`]: the live `name -> width` map
 /// plus the LIFO of per-block markers (`name`, width the enclosing scope had)
@@ -1558,6 +1565,35 @@ impl CowEnv {
         }
     }
 
+    /// True for a declared `T?` / `Option<T>` type.
+    pub fn is_optional_type(ty: Option<&simple_parser::ast::Type>) -> bool {
+        match ty {
+            Some(simple_parser::ast::Type::Optional(_)) => true,
+            Some(simple_parser::ast::Type::Generic { name, .. }) => name == "Option",
+            _ => false,
+        }
+    }
+
+    /// The `declared_int_widths` entry a binding declared with `ty` records:
+    /// its narrow signed width, or [`DECLARED_OPTIONAL`] for `T?` /
+    /// `Option<T>`, else `None`.
+    pub fn declared_binding_mark_of(ty: Option<&simple_parser::ast::Type>) -> Option<u8> {
+        if Self::is_optional_type(ty) {
+            return Some(DECLARED_OPTIONAL);
+        }
+        Self::narrow_signed_width_of(ty)
+    }
+
+    /// True when the frame-local `name` was declared `T?` / `Option<T>`
+    /// (`val q: C? = ..`, `fn f(p: C?)`, `fn g<T>(x: T?)`): `q.is_some()` /
+    /// `q.is_none()` then test presence and never dispatch to a user method
+    /// of that name. Fable decision 2026-12-05 Q1.
+    pub fn is_declared_optional(&self, name: &str) -> bool {
+        self.declared_int_widths
+            .as_ref()
+            .is_some_and(|dw| dw.map.get(name) == Some(&DECLARED_OPTIONAL))
+    }
+
     /// Record (or, with `None`, forget) the declared narrow signed width of
     /// a frame-local binding. A re-declaration without a narrow type clears
     /// the entry so `val y: i32 = 1; val y = 2; y.m()` resolves as i64 again.
@@ -1592,7 +1628,12 @@ impl CowEnv {
 
     /// The declared narrow signed width of `name` in this frame, if any.
     pub fn declared_int_width(&self, name: &str) -> Option<u8> {
-        self.declared_int_widths.as_ref()?.map.get(name).copied()
+        self.declared_int_widths
+            .as_ref()?
+            .map
+            .get(name)
+            .copied()
+            .filter(|w| *w != DECLARED_OPTIONAL)
     }
 
     /// Block entry for `name`: stash the enclosing scope's width (if any) so

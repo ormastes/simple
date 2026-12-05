@@ -298,6 +298,18 @@ pub(super) fn eval_call_expr(
             if let Some(root_name) = receiver_root_identifier(receiver) {
                 refresh_stale_module_global_receiver(env, root_name);
             }
+            if let Some(presence) = crate::interpreter::interpreter_method::try_declared_optional_presence(
+                receiver,
+                method,
+                args,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )? {
+                return Ok(Some(presence));
+            }
             if let Expr::Identifier(var_name) = receiver.as_ref() {
                 // MECALL-OWNED (2026-08-22): expression-context twin of the
                 // statement fast path in interpreter_helpers::patterns. When the

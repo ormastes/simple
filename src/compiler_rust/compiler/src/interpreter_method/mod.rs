@@ -728,6 +728,78 @@ pub(crate) fn evaluate_negated_bdd_matcher(
     finish_bdd_matcher(Value::Bool(!matched))
 }
 
+/// `recv.is_some()` / `recv.is_none()` on a receiver statically declared
+/// `T?` / `Option<T>`: the presence test, never a user class method or
+/// top-level fn of that name (the seed JIT's `receiver_is_source_optional`
+/// rule; Fable decision 2026-12-05 Q1). `None` = not this case. Called
+/// first by every method-call route (`Expr::MethodCall` evaluation runs its
+/// field/identifier fast paths before `evaluate_method_call`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_declared_optional_presence(
+    receiver: &Expr,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    if !args.is_empty() || !matches!(method, "is_some" | "is_none") {
+        return Ok(None);
+    }
+    let receiver_base = match receiver {
+        Expr::GenericInst { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    if !receiver_declared_optional(receiver_base, env, classes) {
+        return Ok(None);
+    }
+    let recv_val = evaluate_expr(receiver, env, functions, classes, enums, impl_methods)?.deref_pointer();
+    let present = match &recv_val {
+        Value::Nil => false,
+        Value::Enum { enum_name, variant, .. } if enum_name == "Option" => variant == "Some",
+        _ => true,
+    };
+    Ok(Some(Value::Bool(if method == "is_some" { present } else { !present })))
+}
+
+/// True when `receiver` is statically declared `T?` / `Option<T>`: a frame
+/// local or parameter so declared, or a field (`self.m`, `w.m`, `a.b.m`)
+/// whose class declares it optional. Read without evaluating anything, so a
+/// receiver with side effects is never run twice; other shapes (calls,
+/// indexing, unannotated locals) have no declared type here and answer false.
+fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<String, Arc<ClassDef>>) -> bool {
+    match receiver {
+        Expr::Identifier(name) => env.is_declared_optional(name),
+        Expr::FieldAccess { receiver: owner, field } => {
+            let class_name = match static_field_path_value(owner, env) {
+                Some(Value::ClassInstance(inst)) => inst.class().to_string(),
+                Some(Value::Object { class, .. }) => class,
+                _ => return false,
+            };
+            classes
+                .get(&class_name)
+                .and_then(|class_def| class_def.fields.iter().find(|f| &f.name == field))
+                .is_some_and(|decl| Env::is_optional_type(Some(&decl.ty)))
+        }
+        _ => false,
+    }
+}
+
+/// Value of an `ident(.field)*` path read from `env` without evaluation.
+fn static_field_path_value(expr: &Expr, env: &Env) -> Option<Value> {
+    match expr {
+        Expr::Identifier(name) => env.get(name).cloned(),
+        Expr::FieldAccess { receiver, field } => match static_field_path_value(receiver, env)? {
+            Value::ClassInstance(inst) => inst.field(field),
+            Value::Object { fields, .. } => fields.get(field).cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn use_bare_module_fallback(receiver_in_env: bool, receiver_is_class: bool, receiver_is_enum: bool) -> bool {
     !receiver_in_env && !receiver_is_class && !receiver_is_enum
 }
@@ -862,6 +934,16 @@ pub(crate) fn evaluate_method_call(
             let ch = char::from_u32(code as u32).unwrap_or('\0');
             return Ok(Value::text(ch.to_string()));
         }
+    }
+
+    // On a receiver statically typed `T?` / `Option<T>`, `is_some()` /
+    // `is_none()` test presence and never reach a user class method or
+    // top-level fn of that name (the seed JIT's `receiver_is_source_optional`
+    // rule). Fable decision 2026-12-05 Q1.
+    if let Some(presence) =
+        try_declared_optional_presence(receiver, method, args, env, functions, classes, enums, impl_methods)?
+    {
+        return Ok(presence);
     }
 
     // Read declaration metadata BEFORE executing the receiver: a getter may
