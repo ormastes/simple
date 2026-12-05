@@ -124,13 +124,13 @@ Not fixed, recorded:
 
 - String interpolation (`"{x}"`) rendered the raw word, so an absent value
   printed as `3`. Fixed 2026-12-05; see the follow-up below.
-- `for v in x` over an optional does not lower, even for an `i64?` param.
+- `for v in x` over an optional: FIXED 2026-12-05 (see below).
 - A float payload whose bits equal 3 is not covered. Only integer words take
   these paths.
-- An argument to a generic-class method (`Bx<i64?>.put(hit)`) is still the raw
-  word, while an `i64?` local passes its handle. These arguments do not go
-  through `lower_method_call_arg`'s typed paths; `b.put(5)` is passed unboxed
-  too. Not traced further.
+- An argument to a generic-class method (`Bx<i64?>.put(hit)`): FIXED
+  2026-12-05 (see below). `b.put(5)` (a plain literal into a `T = i64?` slot)
+  is still passed raw; that is the class-erased raw-slot ABI, not a
+  presence word, and is not changed here.
 
 Spec: `test/01_unit/compiler/50.mir/presence_word_consumers_spec.spl` has 18
 cases. Most check both a `val` and a `var` binding.
@@ -237,3 +237,38 @@ inline `d.get(k)` case. On the previous head 13/17 pass: the four `d.get` bare
 cases fail. With this change 17/17 pass. `if_val_payload_interp_type_spec`
 is 4/4 and `string_temp_drop_spec` is 12/12. These are seed MIR-shape checks
 and are diagnostic only.
+
+## 2026-12-05 — `for v in opt` and generic-class `T` arguments
+
+Causes:
+- `for v in opt` had no Optional arm. `lower_for` sent every non-range
+  iterable to `lower_for_iterator`, which emits the #143 error for anything
+  that is not an array/text. An `i64?` param arrived as MIR `Tuple`, a
+  `d.get(k)` word as `I64`; both errored.
+- A generic-class method's bare `T` slot is masked to `Error` by
+  `mask_class_erased_raw_param_types_v1`, so `lower_method_call_arg` keeps
+  the argument raw, and `adapt_class_erased_raw_operands_v1` only boxed nil
+  and text. A presence word went through as its decoded payload.
+
+Fixes:
+- `lower_for` now detects a scalar Optional iterable
+  (`for_optional_scalar_payload_v1`: a local's own HIR type, the expression
+  type, or an inline `d.get(k)` on a declared `Dict<K, V>`) and lowers it as
+  the parser's `if val` desugar (`val v = opt.?` + `v != nil`) through
+  `lower_if`, inside a one-shot loop frame (`for_opt_exit` block) so
+  `break` / `continue` leave it. HIR `for` now types the binder by the
+  payload and stamps an untyped call iterable with its settled `T?` type.
+- `adapt_class_erased_raw_operands_v1` first calls
+  `presence_optional_value_handle`: a presence word typed `i64?` passes the
+  handle its bit describes; an `if val` binder and an `i64?` param are
+  unchanged.
+
+Spec: `test/01_unit/compiler/50.mir/optional_for_and_generic_class_arg_spec.spl`
+(10 cases). The for-loop cases (`i64?`, `f64?`, `bool?` params, a call, a
+`val`/`var` presence word, an inline `d.get(k)`) check that `for v in X` makes
+exactly the calls `if val v = X` makes and the same number of blocks plus
+`for_opt_exit`, with no lowering error. The presence-word loop makes no
+runtime classifier call. Red: 7 of 9 failed on base. The 2 that passed were
+the param/binder guard and a classifier count that passed vacuously on a
+lowering error (now hardened to -1 on error). Green: 10/10. 21 related 50.mir specs: verdicts identical before and after; the 3 pre-existing failures (`dotq_bool_slot_presence`, `for_in_runtime_tuple_decode`, `try_struct_payload_field_for_in`) fail on the same cases. MIR-shape checks on
+the seed only (DIAGNOSTIC). There is no native run of a stored-3 loop yet.

@@ -6179,8 +6179,77 @@ impl MirLowering:
             case _:
                 pass  # Fall through to iterator protocol
 
+        # `for v in opt` over a scalar Optional: zero or one iteration.
+        if val opt_payload = self.for_optional_scalar_payload_v1(iter):
+            return self.lower_for_optional_scalar_v1(var_, iter, opt_payload, body, source_span)
+
         # General case: iterator protocol lowering
         self.lower_for_iterator(var_, iter, body, source_span)
+
+    me for_optional_scalar_payload_v1(iter: HirExpr) -> HirType?:
+        """The payload type when `iter` is a SCALAR Optional (`i64?`, `f64?`,
+        `bool?`, `char?`): a parameter, a `d.get(k)` presence word, a call.
+        A local's own registered type wins over expression metadata. Any
+        other iterable (collections, `[T]?`, erased slots) answers None."""
+        var iter_ty: HirType? = None
+        if iter.has_type_ and iter.type_ != None:
+            iter_ty = Some(iter.type_)
+        match iter.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                val bound = self.find_local(symbol.id)
+                if bound.id >= 0:
+                    if val bound_ty = self.find_local_hir_type(bound.id):
+                        iter_ty = Some(bound_ty)
+            case HirExprKind.MethodCall(get_receiver, get_method, get_args, _):
+                # An inline `d.get(k)` is untyped before 30.types; its
+                # receiver's declared Dict<K, V> names the `V?` it yields.
+                if iter_ty == None and get_method == "get" and get_args.len() == 1:
+                    if val get_receiver_ty = self.receiver_declared_type(get_receiver):
+                        val dict_ty: HirType = get_receiver_ty
+                        match dict_ty.kind:
+                            case HirTypeKind.Dict(_, dict_value):
+                                iter_ty = Some(HirType(kind: HirTypeKind.Optional(dict_value), span: iter.span))
+                            case _: ()
+            case _: ()
+        if val found_ty = iter_ty:
+            val opt_ty: HirType = found_ty
+            match opt_ty.kind:
+                case HirTypeKind.Optional(inner):
+                    match inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            return Some(inner)
+                        case _: ()
+                case _: ()
+        None
+
+    me lower_for_optional_scalar_v1(var_: SymbolId, iter: HirExpr, payload: HirType, body: HirBlock, source_span: Span) -> LocalId:
+        """`for v in opt:` lowers exactly like `if val v = opt:` (the parser
+        desugar `val v = opt.?` + `v != nil`) inside a one-shot loop frame,
+        so `break` and `continue` leave it. A presence-bit word (`d.get(k)`)
+        is tested by its bit and binds its decoded payload; a boxed Option
+        is classified and unwrapped by the existing if-val paths.
+        doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
+        val opt_ty = HirType(kind: HirTypeKind.Optional(payload), span: source_span)
+        val exists = HirExpr(kind: HirExprKind.ExistsCheck(iter), has_type_: true, type_: opt_ty, span: iter.span)
+        self.lower_stmt(HirStmt(kind: HirStmtKind.Let(var_, payload, exists), span: source_span))
+        val binder_ref = HirExpr(kind: HirExprKind.Var(var_), has_type_: true, type_: payload, span: source_span)
+        val nil_ref = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: source_span), span: source_span)
+        val cond = HirExpr(kind: HirExprKind.Binary(HirBinOp.NotEq, binder_ref, nil_ref), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: source_span), span: source_span)
+        var b = self.builder
+        val exit_block = b.new_block(Some("for_opt_exit"))
+        self.builder = b
+        self.loop_stack = self.loop_stack.push((exit_block, exit_block))
+        self.lower_if(cond, body, None, None)
+        var b2 = self.builder
+        if not b2.current_block_has_explicit_terminator():
+            b2.terminate_goto(exit_block)
+        self.builder = b2
+        self.loop_stack = self.loop_stack[0:self.loop_stack.len() - 1]
+        var b3 = self.builder
+        b3.switch_to_block(exit_block)
+        val for_result = b3.new_temp(MirType.unit())
+        self.builder = b3
+        for_result
 
     fn range_bound_int_hir_type(expr: HirExpr) -> HirType?:
         """Recover a concrete integer HirType from a for-range bound even before 30.types

@@ -1,0 +1,158 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: `for v in opt` and generic-class `T` arguments of an Optional
+
+Two gaps left by the presence-bit consumer fix:
+
+- `for v in opt` (zero or one iteration) did not lower at all, not even for a
+  plain `i64?` parameter: it reached the #143 "for-in over non-array
+  iterables" error. It now lowers like `if val v = opt:` inside a one-shot
+  loop frame, so a present value (a stored 3 included) runs the body once
+  with the payload and an absent one runs it zero times. A presence-bit word
+  (`d.get(k)`, a `var` holding one) is tested by its bit, never by a runtime
+  classifier.
+- A generic-class method argument (`Bx<i64?>.put(hit)`, `hit = d.get(k)`)
+  passed the raw decoded word: a present 3 is the nil word. It now passes the
+  Option handle the bit describes, like an `i64?` local passes its handle.
+
+All checks are MIR shapes. See
+doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct OptShape:
+    callees: [text]
+    labels: [text]
+    errors: i64
+
+fn count_of(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+fn shape_of(src: text) -> OptShape:
+    val file = "testdata/optional_for_and_generic_class_arg_spec.spl"
+    val parsed = parse_full_frontend(src, file, "optional_for_and_generic_class_arg_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    for function in mir.functions.values():
+        if not (function.name == "f" or function.name.ends_with(".f")):
+            continue
+        for block in function.blocks:
+            if val label = block.label:
+                labels = labels.push(label)
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees = callees.push(name)
+                            case _: pass
+                    case _: pass
+    OptShape(callees: callees, labels: labels, errors: lowering.errors.len())
+
+val BX_PRE = "class Bx<T>:\n    v: T\n    me put(x: T):\n        self.v = x\n\n"
+val DICT = "    var tags: Dict<text, i64> = {}\n    tags[\"print\"] = 3\n    tags[\"println\"] = 4\n"
+
+fn word_src(binding: text, pre: text, ret: text, body: text) -> text:
+    pre + "fn f(a: text) -> " + ret + ":\n" + DICT + "    " + binding + " hit = tags.get(a)\n" + body
+
+fn classifier_calls(shape: OptShape) -> i64:
+    """Runtime presence classifiers in `f` (-1 on a lowering error)."""
+    if shape.errors != 0:
+        return -1
+    count_of(shape.callees, "rt_is_some") + count_of(shape.callees, "rt_is_none") + count_of(shape.callees, "rt_unwrap_or_self")
+
+fn without_label(labels: [text], drop: text) -> [text]:
+    var out: [text] = []
+    for l in labels:
+        if l != drop:
+            out = out.push(l)
+    out
+
+fn for_matches_if_val_body(head: text, source: text, line: text) -> bool:
+    """`for v in SOURCE: LINE` lowers without error and makes exactly the
+    calls and as many blocks as `if val v = SOURCE: LINE` makes, plus the one
+    `for_opt_exit` block of the loop frame. The statement `if val` lowers
+    through the if-chain path (then/next/merge), the loop through `lower_if`
+    (then/else/merge): same shape, different label names."""
+    val loop_shape = shape_of(head + "    var s = 0\n    for v in " + source + ":\n        " + line + "\n    s\n")
+    val if_shape = shape_of(head + "    var s = 0\n    if val v = " + source + ":\n        " + line + "\n    s\n")
+    val same_calls = loop_shape.callees == if_shape.callees
+    val same_blocks = without_label(loop_shape.labels, "for_opt_exit").len() == if_shape.labels.len()
+    loop_shape.errors == 0 and if_shape.errors == 0 and same_calls and same_blocks and count_of(loop_shape.labels, "for_opt_exit") == 1
+
+fn for_matches_if_val(head: text, source: text) -> bool:
+    for_matches_if_val_body(head, source, "s = s + v")
+
+describe "for v in an Optional runs the body zero or one time":
+    it "an i64? parameter":
+        expect(for_matches_if_val("fn f(x: i64?) -> i64:\n", "x")).to_equal(true)
+
+    it "f64? and bool? parameters":
+        expect(for_matches_if_val_body("fn f(x: f64?) -> i64:\n", "x", "if v > 1.5:\n            s = 1")).to_equal(true)
+        expect(for_matches_if_val_body("fn f(x: bool?) -> i64:\n", "x", "if v:\n            s = 1")).to_equal(true)
+
+    it "a boxed i64? returned by a call":
+        val head = "fn g(n: i64) -> i64?:\n    if n > 0:\n        return Some(n)\n    None\n\nfn f(a: i64) -> i64:\n"
+        expect(for_matches_if_val(head, "g(a)")).to_equal(true)
+
+    it "a dict-get presence word bound by val and by var":
+        expect(for_matches_if_val("fn f(a: text) -> i64:\n" + DICT + "    val hit = tags.get(a)\n", "hit")).to_equal(true)
+        expect(for_matches_if_val("fn f(a: text) -> i64:\n" + DICT + "    var hit = tags.get(a)\n", "hit")).to_equal(true)
+
+    it "an inline dict get is evaluated once":
+        expect(for_matches_if_val("fn f(a: text) -> i64:\n" + DICT, "tags.get(a)")).to_equal(true)
+        val shape = shape_of("fn f(a: text) -> i64:\n" + DICT + "    var s = 0\n    for v in tags.get(a):\n        s = s + v\n    s\n")
+        expect(count_of(shape.callees, "rt_dict_get")).to_equal(1)
+
+    it "a presence word is tested by its bit, with no runtime classifier":
+        val body = "    var s = 0\n    for v in hit:\n        s = s + v\n    s\n"
+        expect(classifier_calls(shape_of(word_src("val", "", "i64", body)))).to_equal(0)
+        expect(classifier_calls(shape_of(word_src("var", "", "i64", body)))).to_equal(0)
+
+    it "the binder is the plain payload (no Option handle is built)":
+        val body = "    var xs: [i64] = []\n    for v in hit:\n        xs.push(v)\n    xs\n"
+        val shape = shape_of(word_src("val", "", "[i64]", body))
+        expect(shape.errors).to_equal(0)
+        expect(count_of(shape.labels, "presence_handle_some")).to_equal(0)
+
+    it "break and continue target the one-shot loop, inside an outer while":
+        val body = "    var s = 0\n    var i = 0\n    while i < 2:\n        i = i + 1\n        for v in hit:\n            if v == 3:\n                continue\n            if v == 4:\n                break\n            s = s + v\n    s\n"
+        val shape = shape_of(word_src("val", "", "i64", body))
+        expect(shape.errors).to_equal(0)
+        expect(count_of(shape.labels, "for_opt_exit")).to_equal(1)
+
+describe "A generic-class T argument of a presence word passes its Option handle":
+
+
+    it "Bx<i64?>.put(hit) for a val and a var binding":
+        val body = "    var b: Bx<i64?> = Bx(v: nil)\n    b.put(hit)\n    0\n"
+        for binding in ["val", "var"]:
+            val shape = shape_of(word_src(binding, BX_PRE, "i64", body))
+            expect(shape.errors).to_equal(0)
+            expect(count_of(shape.labels, "presence_handle_some")).to_equal(1)
+
+    it "an if-val binder and an i64? parameter stay as they were":
+        val binder = shape_of(word_src("val", BX_PRE, "i64", "    var b: Bx<i64> = Bx(v: 0)\n    if val v = hit:\n        b.put(v)\n    0\n"))
+        expect(binder.errors).to_equal(0)
+        expect(count_of(binder.labels, "presence_handle_some")).to_equal(0)
+        val param = shape_of(BX_PRE + "fn f(hit: i64?) -> i64:\n    var b: Bx<i64?> = Bx(v: nil)\n    b.put(hit)\n    0\n")
+        expect(param.errors).to_equal(0)
+        expect(count_of(param.labels, "presence_handle_some")).to_equal(0)
