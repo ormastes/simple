@@ -1,0 +1,706 @@
+name: Platform-Wide Tools & MCP RC
+
+# Build and publish Simple tool & MCP native binaries across ALL GitHub-available
+# platforms using published `simple` RC compiler binaries from GitHub Releases
+# (zero Rust seed):
+#   - simple_mcp_server, simple_lsp_mcp_server (MCP / LSP-MCP servers)
+#   - simple_test_runner, simple_build_runner, simple_interpreter (core tools)
+#   - serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli (extended tools)
+#
+# Automatically triggered by `platform-wide-rc.yml` once a platform-wide `simple`
+# RC is published, and also manually dispatchable against any GitHub RC tag.
+on:
+  workflow_dispatch:
+    inputs:
+      simple_rc_tag:
+        description: "Published GitHub RC tag supplying simple binaries (empty = newest rc-1.0.0-rc.*)"
+        type: string
+        default: ""
+      commit:
+        description: "Exact commit SHA to build tools from (empty = simple_rc_tag target commit or ref HEAD)"
+        type: string
+        default: ""
+      platforms:
+        description: "all (11 GH-available platforms), cross (8 Linux/MinGW/FreeBSD), or comma-separated list"
+        type: string
+        default: all
+      tools:
+        description: "Tool set: all, core, mcp, or comma-separated tool names"
+        type: string
+        default: all
+      variant:
+        description: "Tool binary build variant: release or debug"
+        type: choice
+        options: ['release', 'debug']
+        default: 'release'
+      build_threads:
+        description: "Worker threads per lane"
+        type: choice
+        options: ['1', '2', '4']
+        default: '2'
+      publish:
+        description: "Publish qualified per-platform tool & MCP archives as an immutable GitHub prerelease"
+        type: boolean
+        default: true
+      tools_rc_tag:
+        description: "Optional immutable tools prerelease tag (default: tools-<simple_version>)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: platform-wide-tools-rc-${{ inputs.simple_rc_tag || 'latest' }}-${{ inputs.commit || github.sha }}-${{ inputs.variant || 'release' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Simple RC & tool matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      simple_rc_tag: ${{ steps.plan.outputs.simple_rc_tag }}
+      target_commit: ${{ steps.plan.outputs.target_commit }}
+      platforms_csv: ${{ steps.plan.outputs.platforms_csv }}
+      cross_platforms_json: ${{ steps.plan.outputs.cross_platforms_json }}
+      darwin_platforms_json: ${{ steps.plan.outputs.darwin_platforms_json }}
+      win_msvc_enabled: ${{ steps.plan.outputs.win_msvc_enabled }}
+      linux_producer_tag: ${{ steps.plan.outputs.linux_producer_tag }}
+      darwin_producer_tag: ${{ steps.plan.outputs.darwin_producer_tag }}
+      win_msvc_producer_tag: ${{ steps.plan.outputs.win_msvc_producer_tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve published Simple RC binaries and validate tool plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SIMPLE_RC_TAG: ${{ inputs.simple_rc_tag }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
+          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_VARIANT: ${{ inputs.variant || 'release' }}
+        run: |
+          set -euo pipefail
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+            --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
+            | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+
+          SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
+          if [ -z "$SIMPLE_RC_TAG" ]; then
+            SIMPLE_RC_TAG=$(printf '%s\n' "$tags" | head -n 1)
+          fi
+          [ -n "$SIMPLE_RC_TAG" ] || { echo "no published rc-1.0.0-rc.* release found on GitHub" >&2; exit 1; }
+
+          if [ -n "$INPUT_COMMIT" ]; then
+            TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
+          else
+            rc_target=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq '.targetCommitish' 2>/dev/null || true)
+            if [ -n "$rc_target" ] && git rev-parse --verify "${rc_target}^{commit}" >/dev/null 2>&1; then
+              TARGET_COMMIT=$(git rev-parse --verify "${rc_target}^{commit}")
+            else
+              TARGET_COMMIT=$(git rev-parse HEAD)
+            fi
+          fi
+          printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          git checkout --detach "$TARGET_COMMIT"
+          sh scripts/release/cross-compile-platform-tools.shs --selftest
+
+          find_producer_tag() {
+            _pat=$1
+            _first_tags="$SIMPLE_RC_TAG"
+            for _t in $tags; do
+              [ "$_t" = "$SIMPLE_RC_TAG" ] && continue
+              _first_tags="$_first_tags $_t"
+            done
+            for _t in $_first_tags; do
+              _hit=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq ".assets[].name | select(test(\"$_pat\"))" | head -n 1 || true)
+              if [ -n "$_hit" ]; then
+                echo "$_t"
+                return 0
+              fi
+            done
+            echo ""
+          }
+
+          LINUX_TAG=$(find_producer_tag '^simple-bootstrap-.*-linux-aarch64\\.spk$')
+          DARWIN_TAG=$(find_producer_tag '^simple-bootstrap-.*-darwin-arm64\\.spk$')
+          WIN_MSVC_TAG=$(find_producer_tag '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$')
+
+          CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
+          ALL_DEFAULT="$CROSS_DEFAULT,darwin-arm64,darwin-x86_64,windows-x86_64-msvc"
+          case "$INPUT_PLATFORMS" in
+            ""|all) PLATFORMS_CSV="$ALL_DEFAULT" ;;
+            cross) PLATFORMS_CSV="$CROSS_DEFAULT" ;;
+            *) PLATFORMS_CSV="$INPUT_PLATFORMS" ;;
+          esac
+
+          CROSS_LIST=""
+          DARWIN_LIST=""
+          WIN_MSVC="false"
+          for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            sh scripts/release/cross-compile-platform-tools.shs \
+              --platform "$p" --compiler /bin/true --out "/tmp/dry-tools-$p" \
+              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run >/dev/null
+            case "$p" in
+              darwin-arm64|darwin-x86_64) DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p" ;;
+              windows-x86_64-msvc) WIN_MSVC="true" ;;
+              *) CROSS_LIST="${CROSS_LIST:+$CROSS_LIST,}$p" ;;
+            esac
+          done
+
+          CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
+          DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
+
+          echo "simple_rc_tag=$SIMPLE_RC_TAG" >> "$GITHUB_OUTPUT"
+          echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "platforms_csv=$PLATFORMS_CSV" >> "$GITHUB_OUTPUT"
+          echo "cross_platforms_json=$CROSS_JSON" >> "$GITHUB_OUTPUT"
+          echo "darwin_platforms_json=$DARWIN_JSON" >> "$GITHUB_OUTPUT"
+          echo "win_msvc_enabled=$WIN_MSVC" >> "$GITHUB_OUTPUT"
+          echo "linux_producer_tag=$LINUX_TAG" >> "$GITHUB_OUTPUT"
+          echo "darwin_producer_tag=$DARWIN_TAG" >> "$GITHUB_OUTPUT"
+          echo "win_msvc_producer_tag=$WIN_MSVC_TAG" >> "$GITHUB_OUTPUT"
+          echo "Simple RC: $SIMPLE_RC_TAG | Commit: $TARGET_COMMIT"
+          echo "Producers: linux=$LINUX_TAG darwin=$DARWIN_TAG win_msvc=$WIN_MSVC_TAG"
+
+  tools-cross:
+    name: Tools & MCP ${{ matrix.platform }}
+    needs: resolve
+    if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.resolve.outputs.linux_producer_tag != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.cross_platforms_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Install clang/lld and target cross toolchain
+        id: tc
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
+          case "$PLATFORM" in
+            linux-x86_64) sudo apt-get install -y -qq libc6-dev-amd64-cross libgcc-13-dev-amd64-cross ;;
+            linux-riscv64) sudo apt-get install -y -qq libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross qemu-user-static ;;
+            windows-x86_64|windows-aarch64) echo "need_mingw=true" >> "$GITHUB_OUTPUT" ;;
+            freebsd-x86_64|freebsd-aarch64|freebsd-riscv64) echo "need_freebsd=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - name: Cache llvm-mingw UCRT
+        if: steps.tc.outputs.need_mingw == 'true'
+        id: mingw_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchains/llvm-mingw
+          key: llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64-v1
+      - name: Install llvm-mingw UCRT
+        if: steps.tc.outputs.need_mingw == 'true' && steps.mingw_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/toolchains/llvm-mingw /tmp/dl
+          curl -fL --retry 3 -o /tmp/dl/llvm-mingw.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64.tar.xz"
+          tar -xf /tmp/dl/llvm-mingw.tar.xz -C /tmp/toolchains/llvm-mingw --strip-components=1
+          rm -f /tmp/dl/llvm-mingw.tar.xz
+      - name: Cache FreeBSD 14.4 sysroot
+        if: steps.tc.outputs.need_freebsd == 'true'
+        id: fbsd_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchains/freebsd-${{ matrix.platform }}
+          key: freebsd-14.4-sysroot-${{ matrix.platform }}-v1
+      - name: Install FreeBSD 14.4 base.txz sysroot
+        if: steps.tc.outputs.need_freebsd == 'true' && steps.fbsd_cache.outputs.cache-hit != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            freebsd-x86_64) fb_dir="amd64/amd64" ;;
+            freebsd-aarch64) fb_dir="arm64/aarch64" ;;
+            freebsd-riscv64) fb_dir="riscv/riscv64" ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p "/tmp/toolchains/freebsd-$PLATFORM" /tmp/dl
+          fetched=0
+          for base_url in \
+            "https://download.freebsd.org/releases/${fb_dir}/14.4-RELEASE" \
+            "https://archive.freebsd.org/old-releases/${fb_dir}/14.2-RELEASE"; do
+            if curl -fL --retry 2 -o /tmp/dl/MANIFEST "$base_url/MANIFEST" && \
+               curl -fL --retry 2 -o /tmp/dl/base.txz "$base_url/base.txz"; then
+              fetched=1; break
+            fi
+          done
+          [ "$fetched" -eq 1 ] || exit 1
+          want=$(awk '$1 == "base.txz" {print $2}' /tmp/dl/MANIFEST)
+          got=$(sha256sum /tmp/dl/base.txz | awk '{print $1}')
+          [ -n "$want" ] && [ "$got" = "$want" ] || exit 1
+          tar -xf /tmp/dl/base.txz -C "/tmp/toolchains/freebsd-$PLATFORM" ./usr/include ./usr/lib ./lib 2>/dev/null || true
+          rm -rf "/tmp/toolchains/freebsd-$PLATFORM/usr/lib/debug" /tmp/dl/base.txz /tmp/dl/MANIFEST
+      - name: Configure swap
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          avail=$((root_avail_bytes / 1073741824))
+          size=$((avail - 20))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 16 ] || exit 1
+          sudo fallocate -l "${size}G" /ladder.swap
+          sudo chmod 600 /ladder.swap
+          sudo mkswap /ladder.swap
+          sudo swapon /ladder.swap
+      - name: Download published linux-aarch64 Simple RC binary
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.linux_producer_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/simple-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          asset=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name | select(test("^simple-bootstrap-.*-linux-aarch64\\.spk$"))' | head -n 1)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+          (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
+          tar -xzf "$rc_dir/dl/$asset" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          chmod +x "$bin"
+          "$bin" --version
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Restore tools incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.platform }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-
+      - name: Cross-compile tools & MCP binaries
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SIMPLE_RC_TAG: ${{ needs.resolve.outputs.linux_producer_tag }}
+          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_VARIANT: ${{ inputs.variant || 'release' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+        run: |
+          set -euo pipefail
+          set -- \
+            --platform "$PLATFORM" \
+            --compiler "${{ steps.producer.outputs.bin }}" \
+            --simple-rc-tag "$SIMPLE_RC_TAG" \
+            --out "build/platform-tools/out-$PLATFORM" \
+            --cache-dir "build/platform-tools/cache-$PLATFORM" \
+            --tools "$INPUT_TOOLS" \
+            --variant "$INPUT_VARIANT" \
+            --threads "$BUILD_THREADS" \
+            --file-workers 0 \
+            --stream-log \
+            --verify \
+            --smoke-host
+          case "$PLATFORM" in
+            windows-*) set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw ;;
+            freebsd-*) set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM" ;;
+          esac
+          sh scripts/release/cross-compile-platform-tools.shs "$@"
+      - name: Save tools incremental cache
+        if: always() && hashFiles(format('build/platform-tools/cache-{0}/**', matrix.platform)) != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.platform }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+      - name: Upload platform tools artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-tools-${{ matrix.platform }}
+          path: |
+            build/platform-tools/out-${{ matrix.platform }}/bin
+            build/platform-tools/out-${{ matrix.platform }}/receipt.sdn
+            build/platform-tools/out-${{ matrix.platform }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  tools-darwin:
+    name: Tools & MCP ${{ matrix.platform }}
+    needs: resolve
+    if: needs.resolve.outputs.darwin_platforms_json != '[]' && needs.resolve.outputs.darwin_producer_tag != ''
+    runs-on: macos-15
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.darwin_platforms_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Install Homebrew LLVM and bind Apple SDK
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+      - name: Download published darwin-arm64 Simple RC binary
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.darwin_producer_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/simple-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          asset=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name | select(test("^simple-bootstrap-.*-darwin-arm64\\.spk$"))' | head -n 1)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+          expected=$(awk '{print $1; exit}' "$rc_dir/dl/$asset.sha256")
+          actual=$(shasum -a 256 "$rc_dir/dl/$asset" | awk '{print $1}')
+          [ "$expected" = "$actual" ] || exit 1
+          tar -xzf "$rc_dir/dl/$asset" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple-bootstrap' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          chmod +x "$bin"
+          "$bin" --version
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Restore tools incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.platform }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-
+      - name: Build macOS tools & MCP binaries
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SIMPLE_RC_TAG: ${{ needs.resolve.outputs.darwin_producer_tag }}
+          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_VARIANT: ${{ inputs.variant || 'release' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+        run: |
+          set -euo pipefail
+          sh scripts/release/cross-compile-platform-tools.shs \
+            --platform "$PLATFORM" \
+            --compiler "${{ steps.producer.outputs.bin }}" \
+            --simple-rc-tag "$SIMPLE_RC_TAG" \
+            --out "build/platform-tools/out-$PLATFORM" \
+            --cache-dir "build/platform-tools/cache-$PLATFORM" \
+            --tools "$INPUT_TOOLS" \
+            --variant "$INPUT_VARIANT" \
+            --threads "$BUILD_THREADS" \
+            --file-workers 0 \
+            --stream-log \
+            --verify \
+            --smoke-host
+      - name: Save tools incremental cache
+        if: always() && hashFiles(format('build/platform-tools/cache-{0}/**', matrix.platform)) != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-tools/cache-${{ matrix.platform }}
+          key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+      - name: Upload macOS tools artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-tools-${{ matrix.platform }}
+          path: |
+            build/platform-tools/out-${{ matrix.platform }}/bin
+            build/platform-tools/out-${{ matrix.platform }}/receipt.sdn
+            build/platform-tools/out-${{ matrix.platform }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  tools-windows-msvc:
+    name: Tools & MCP windows-x86_64-msvc
+    needs: resolve
+    if: needs.resolve.outputs.win_msvc_enabled == 'true' && needs.resolve.outputs.win_msvc_producer_tag != ''
+    runs-on: windows-2025
+    timeout-minutes: 340
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc)
+        id: llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') { throw "SHA mismatch" }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Bind MSVC LLVM 23.1.1 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Hide Git link.exe
+        run: |
+          if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+      - name: Materialize Windows source aliases
+        run: |
+          if [ -f scripts/setup/materialize-symlinks-windows.shs ]; then
+            mkdir -p build/platform-tools/evidence
+            bash scripts/setup/materialize-symlinks-windows.shs \
+              --allow-receipt-root "$PWD/build/platform-tools" \
+              --receipt "$PWD/build/platform-tools/evidence/symlinks.sdn" "$PWD"
+          fi
+      - name: Download published windows-x86_64-msvc Simple RC binary
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.win_msvc_producer_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$(cygpath -u "$RUNNER_TEMP")/simple-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          asset=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name | select(test("^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$"))' | head -n 1)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+          (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
+          tar -xzf "$rc_dir/dl/$asset" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple.exe' | head -n 1)
+          chmod +x "$bin"
+          "$bin" --version
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Restore tools incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-tools/cache-windows-x86_64-msvc
+          key: platform-tools-v1-windows-x86_64-msvc-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-tools-v1-windows-x86_64-msvc-${{ inputs.variant || 'release' }}-
+      - name: Build Windows MSVC tools & MCP binaries
+        env:
+          SIMPLE_RC_TAG: ${{ needs.resolve.outputs.win_msvc_producer_tag }}
+          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_VARIANT: ${{ inputs.variant || 'release' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+        run: |
+          set -euo pipefail
+          sh scripts/release/cross-compile-platform-tools.shs \
+            --platform windows-x86_64-msvc \
+            --compiler "${{ steps.producer.outputs.bin }}" \
+            --simple-rc-tag "$SIMPLE_RC_TAG" \
+            --out build/platform-tools/out-windows-x86_64-msvc \
+            --cache-dir build/platform-tools/cache-windows-x86_64-msvc \
+            --tools "$INPUT_TOOLS" \
+            --variant "$INPUT_VARIANT" \
+            --threads "$BUILD_THREADS" \
+            --file-workers 0 \
+            --stream-log \
+            --verify \
+            --smoke-host
+      - name: Save tools incremental cache
+        if: always() && hashFiles('build/platform-tools/cache-windows-x86_64-msvc/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-tools/cache-windows-x86_64-msvc
+          key: platform-tools-v1-windows-x86_64-msvc-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
+      - name: Upload Windows MSVC tools artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-tools-windows-x86_64-msvc
+          path: |
+            build/platform-tools/out-windows-x86_64-msvc/bin
+            build/platform-tools/out-windows-x86_64-msvc/receipt.sdn
+            build/platform-tools/out-windows-x86_64-msvc/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  publish:
+    name: Package & publish platform-wide Tools & MCP RC
+    needs: [resolve, tools-cross, tools-darwin, tools-windows-msvc]
+    if: always() && needs.resolve.result == 'success' && inputs.publish != false
+    concurrency:
+      group: numbered-tools-prerelease-publish-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download platform tools artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: platform-tools-*
+          path: build/platform-tools/in
+      - name: Select immutable tools RC tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIMPLE_RC_TAG: ${{ needs.resolve.outputs.simple_rc_tag }}
+          REQUESTED_TAG: ${{ inputs.tools_rc_tag }}
+        run: |
+          set -euo pipefail
+          base_ver=$(printf '%s\n' "$SIMPLE_RC_TAG" | sed 's/^rc-//')
+          mkdir -p build/platform-tools
+          if [ -n "$REQUESTED_TAG" ]; then
+            TAG="$REQUESTED_TAG"
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              echo "tools RC tag already exists: $TAG" >&2
+              exit 1
+            fi
+          else
+            TAG="tools-$base_ver"
+            suffix=1
+            while gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; do
+              suffix=$((suffix + 1))
+              TAG="tools-${base_ver}.${suffix}"
+            done
+          fi
+          VERSION=$(printf '%s\n' "$TAG" | sed 's/^tools-//')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Package per-platform tools & MCP archives
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          VARIANT: ${{ inputs.variant || 'release' }}
+        run: |
+          set -euo pipefail
+          echo "| platform | tools ok | tools archive | mcp archive |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          var_sfx=""
+          [ "$VARIANT" = "debug" ] && var_sfx="-debug"
+          for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            dir="build/platform-tools/in/platform-tools-$platform"
+            [ -f "$dir/receipt.sdn" ] || { echo "| $platform | missing | - | - |" >> "$GITHUB_STEP_SUMMARY"; continue; }
+            ok=$(sed -n 's/^tool_ok_count: //p' "$dir/receipt.sdn" | tail -1)
+            tot=$(sed -n 's/^tool_total_count: //p' "$dir/receipt.sdn" | tail -1)
+            if [ "${ok:-0}" -lt 1 ]; then
+              echo "| $platform | 0/${tot:-0} | not packaged | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            tdir="simple-tools-${VERSION}-${platform}${var_sfx}"
+            rm -rf "$tdir" && mkdir -p "$tdir/bin"
+            cp LICENSE THIRD_PARTY_NOTICES.md "$tdir/"
+            cp "$dir/receipt.sdn" "$tdir/"
+            cp "$dir/bin/"* "$tdir/bin/" 2>/dev/null || true
+            bash scripts/check_release_payload.shs --dir "$tdir"
+            tar czf "${tdir}.tar.gz" "$tdir"
+            bash scripts/check_release_payload.shs --tar "${tdir}.tar.gz"
+            sha256sum "${tdir}.tar.gz" > "${tdir}.tar.gz.sha256"
+
+            exe=""
+            case "$platform" in windows-*) exe=".exe" ;; esac
+            mcp_cell="-"
+            if [ -f "$dir/bin/simple_mcp_server$exe" ] || [ -f "$dir/bin/simple_lsp_mcp_server$exe" ]; then
+              mdir="simple-mcp-${VERSION}-${platform}${var_sfx}"
+              rm -rf "$mdir" && mkdir -p "$mdir/bin"
+              cp LICENSE THIRD_PARTY_NOTICES.md "$mdir/"
+              cp "$dir/receipt.sdn" "$mdir/"
+              for mb in simple_mcp_server simple_lsp_mcp_server serial_mcp t32_mcp t32_lsp_mcp; do
+                [ -f "$dir/bin/${mb}${exe}" ] && cp "$dir/bin/${mb}${exe}" "$mdir/bin/"
+                [ -f "$dir/bin/${mb}${exe}.sha256" ] && cp "$dir/bin/${mb}${exe}.sha256" "$mdir/bin/"
+              done
+              bash scripts/check_release_payload.shs --dir "$mdir"
+              tar czf "${mdir}.tar.gz" "$mdir"
+              bash scripts/check_release_payload.shs --tar "${mdir}.tar.gz"
+              sha256sum "${mdir}.tar.gz" > "${mdir}.tar.gz.sha256"
+              mcp_cell="${mdir}.tar.gz"
+            fi
+            echo "| $platform | ${ok:-0}/${tot:-0} | ${tdir}.tar.gz | $mcp_cell |" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Qualify platform-wide tools RC manifest
+        id: policy
+        env:
+          TOOLS_TAG: ${{ steps.tag.outputs.tag }}
+          SIMPLE_RC_TAG: ${{ needs.resolve.outputs.simple_rc_tag }}
+          TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          VARIANT: ${{ inputs.variant || 'release' }}
+        run: |
+          sh scripts/release/platform-wide-tools-manifest.shs \
+            "$TOOLS_TAG" "$SIMPLE_RC_TAG" "$TARGET_COMMIT" "$PLATFORMS_CSV" \
+            build/platform-tools/in . build/platform-tools/platform-wide-tools-rc-manifest.sdn "$VARIANT"
+      - name: Retain tools RC manifest
+        if: always() && hashFiles('build/platform-tools/platform-wide-tools-rc-manifest.sdn') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-wide-tools-rc-manifest-${{ github.run_id }}
+          path: build/platform-tools/platform-wide-tools-rc-manifest.sdn
+          retention-days: 90
+      - name: Publish platform-wide Tools & MCP RC prerelease
+        if: steps.policy.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          SIMPLE_RC_TAG: ${{ needs.resolve.outputs.simple_rc_tag }}
+          TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+          VARIANT: ${{ inputs.variant || 'release' }}
+        run: |
+          set -euo pipefail
+          assets="build/platform-tools/platform-wide-tools-rc-manifest.sdn"
+          for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256; do
+            [ -f "$f" ] && assets="$assets $f"
+          done
+          # shellcheck disable=SC2086
+          gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
+            --title "$TAG (platform-wide tools & MCP RC from $SIMPLE_RC_TAG)" \
+            --notes "Platform-wide Simple tools & MCP binaries (variant: $VARIANT; built from published Simple RC $SIMPLE_RC_TAG) at commit $TARGET_COMMIT. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            $assets

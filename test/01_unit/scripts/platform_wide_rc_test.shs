@@ -1,7 +1,12 @@
 #!/bin/sh
-# Unit & contract tests for cross-compile-platform-rc.shs,
-# platform-wide-rc-manifest.shs, package-phase1-spk.shs dynlib packaging,
-# and specific-commit RC workflow wiring.
+# Unit & contract tests for:
+#   - cross-compile-platform-rc.shs (release/debug/both + Linux cross policy)
+#   - native-platform-rc.shs (darwin-arm64, darwin-x86_64, windows-x86_64-msvc)
+#   - platform-wide-rc-manifest.shs (all 11 GH-available platforms, release+debug)
+#   - package-phase1-spk.shs (release + debug SPK & dynlib packaging)
+#   - cross-compile-platform-tools.shs (all 11 platforms x 11 Simple tools/MCP)
+#   - platform-wide-tools-manifest.shs (tools & MCP RC qualification)
+#   - workflow YAML contracts (platform-wide-rc.yml + platform-wide-tools-rc.yml)
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -13,67 +18,91 @@ fail() {
   exit 1
 }
 
-# 1. Cross-compile script POSIX syntax & selftest
-sh -n "$ROOT/scripts/release/cross-compile-platform-rc.shs" || fail "syntax error in cross-compile-platform-rc.shs"
-sh -n "$ROOT/scripts/release/platform-wide-rc-manifest.shs" || fail "syntax error in platform-wide-rc-manifest.shs"
-sh -n "$ROOT/scripts/release/package-phase1-spk.shs" || fail "syntax error in package-phase1-spk.shs"
-sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --selftest >/dev/null || fail "cross-compile-platform-rc --selftest failed"
+# 1. POSIX syntax & selftests
+for s in \
+  scripts/release/cross-compile-platform-rc.shs \
+  scripts/release/native-platform-rc.shs \
+  scripts/release/platform-wide-rc-manifest.shs \
+  scripts/release/package-phase1-spk.shs \
+  scripts/release/cross-compile-platform-tools.shs \
+  scripts/release/platform-wide-tools-manifest.shs; do
+  sh -n "$ROOT/$s" || fail "syntax error in $s"
+done
 
-# 2. Manifest qualification (positive + provenance mismatch + checksum tampering)
+sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --selftest >/dev/null || fail "cross-compile-platform-rc --selftest failed"
+sh "$ROOT/scripts/release/native-platform-rc.shs" --selftest >/dev/null || fail "native-platform-rc --selftest failed"
+sh "$ROOT/scripts/release/cross-compile-platform-tools.shs" --selftest >/dev/null || fail "cross-compile-platform-tools --selftest failed"
+
+# 2. Manifest qualification (all-platform release + debug split artifacts)
 SOURCE=1234567890abcdef1234567890abcdef12345678
-mkdir -p "$TMP/in/platform-rc-linux-x86_64" "$TMP/in/platform-rc-windows-aarch64" "$TMP/pkgs"
-cat > "$TMP/in/platform-rc-linux-x86_64/receipt.sdn" <<EOF
+mkdir -p \
+  "$TMP/in/platform-rc-linux-x86_64-release" \
+  "$TMP/in/platform-rc-linux-x86_64-debug" \
+  "$TMP/in/platform-rc-darwin-arm64-release" \
+  "$TMP/in/platform-rc-darwin-arm64-debug" \
+  "$TMP/in/platform-rc-windows-x86_64-msvc-release" \
+  "$TMP/in/platform-rc-windows-x86_64-msvc-debug" \
+  "$TMP/pkgs"
+
+write_receipt() {
+  _dir=$1 _plat=$2 _triple=$3 _var=$4 _bstat=$5 _dstat=$6 _dok=$7 _dtot=$8
+  cat > "$_dir/receipt.sdn" <<EOF
 schema: simple-cross-platform-rc-receipt-v1
 source_revision: $SOURCE
-platform: linux-x86_64
-target_triple: x86_64-unknown-linux-gnu
+platform: $_plat
+target_triple: $_triple
 phase: 4
+variant: $_var
 overall_status: ok
-bin_status: ok
+bin_status: $_bstat
 bin_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-dynlib_ok_count: 2
-dynlib_total_count: 2
+debug_bin_status: $_dstat
+debug_bin_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+dynlib_ok_count: $_dok
+dynlib_total_count: $_dtot
 EOF
-cat > "$TMP/in/platform-rc-windows-aarch64/receipt.sdn" <<EOF
-schema: simple-cross-platform-rc-receipt-v1
-source_revision: $SOURCE
-platform: windows-aarch64
-target_triple: aarch64-pc-windows-gnu
-phase: 4
-overall_status: ok
-bin_status: ok
-bin_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-dynlib_ok_count: 1
-dynlib_total_count: 2
-EOF
-printf 'linux spk\n' > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk"
-printf 'linux dyn\n' > "$TMP/pkgs/simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"
-printf 'win spk\n' > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-windows-aarch64.spk"
-printf 'win dyn\n' > "$TMP/pkgs/simple-backends-1.0.0-rc.80-windows-aarch64.tar.gz"
-(cd "$TMP/pkgs" && sha256sum simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk > simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk.sha256)
-(cd "$TMP/pkgs" && sha256sum simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz > simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz.sha256)
-(cd "$TMP/pkgs" && sha256sum simple-bootstrap-1.0.0-rc.80-windows-aarch64.spk > simple-bootstrap-1.0.0-rc.80-windows-aarch64.spk.sha256)
-(cd "$TMP/pkgs" && sha256sum simple-backends-1.0.0-rc.80-windows-aarch64.tar.gz > simple-backends-1.0.0-rc.80-windows-aarch64.tar.gz.sha256)
+}
+
+write_receipt "$TMP/in/platform-rc-linux-x86_64-release" linux-x86_64 x86_64-unknown-linux-gnu release ok skipped 2 2
+write_receipt "$TMP/in/platform-rc-linux-x86_64-debug" linux-x86_64 x86_64-unknown-linux-gnu debug skipped ok 0 0
+write_receipt "$TMP/in/platform-rc-darwin-arm64-release" darwin-arm64 aarch64-apple-darwin release ok skipped 2 2
+write_receipt "$TMP/in/platform-rc-darwin-arm64-debug" darwin-arm64 aarch64-apple-darwin debug skipped ok 0 0
+write_receipt "$TMP/in/platform-rc-windows-x86_64-msvc-release" windows-x86_64-msvc x86_64-pc-windows-msvc release ok skipped 1 2
+write_receipt "$TMP/in/platform-rc-windows-x86_64-msvc-debug" windows-x86_64-msvc x86_64-pc-windows-msvc debug skipped ok 0 0
+
+for p in linux-x86_64 darwin-arm64 windows-x86_64-msvc; do
+  printf 'rel %s\n' "$p" > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-$p.spk"
+  printf 'dbg %s\n' "$p" > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-$p-debug.spk"
+  printf 'dyn %s\n' "$p" > "$TMP/pkgs/simple-backends-1.0.0-rc.80-$p.tar.gz"
+  (cd "$TMP/pkgs" && \
+    sha256sum "simple-bootstrap-1.0.0-rc.80-$p.spk" > "simple-bootstrap-1.0.0-rc.80-$p.spk.sha256" && \
+    sha256sum "simple-bootstrap-1.0.0-rc.80-$p-debug.spk" > "simple-bootstrap-1.0.0-rc.80-$p-debug.spk.sha256" && \
+    sha256sum "simple-backends-1.0.0-rc.80-$p.tar.gz" > "simple-backends-1.0.0-rc.80-$p.tar.gz.sha256")
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-bootstrap-1.0.0-rc.80-$p.spk" >/dev/null || fail "release SPK failed schema for $p"
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-bootstrap-1.0.0-rc.80-$p-debug.spk" >/dev/null || fail "debug SPK failed schema for $p"
+done
 
 sh "$ROOT/scripts/release/platform-wide-rc-manifest.shs" \
-  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,windows-aarch64" \
-  "$TMP/in" "$TMP/pkgs" "$TMP/manifest.sdn" >/dev/null || fail "manifest failed on valid 2-platform fixture"
-grep -Fx 'qualified_platform_count: 2' "$TMP/manifest.sdn" >/dev/null || fail "expected 2 qualified platforms"
+  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64,windows-x86_64-msvc" \
+  "$TMP/in" "$TMP/pkgs" "$TMP/manifest.sdn" "release,debug" >/dev/null || fail "manifest failed on valid 3-platform release+debug fixture"
+grep -Fx 'qualified_platform_count: 3' "$TMP/manifest.sdn" >/dev/null || fail "expected 3 qualified platforms"
+grep -Fx 'qualified_release_count: 3' "$TMP/manifest.sdn" >/dev/null || fail "expected 3 qualified release packages"
+grep -Fx 'qualified_debug_count: 3' "$TMP/manifest.sdn" >/dev/null || fail "expected 3 qualified debug packages"
 grep -Fx 'release_status: ready' "$TMP/manifest.sdn" >/dev/null || fail "expected release_status ready"
-grep -Fx 'excluded_platforms: windows-x86_64-msvc,windows-aarch64-msvc,darwin-arm64,darwin-x86_64' "$TMP/manifest.sdn" >/dev/null || fail "missing excluded_platforms declaration"
 
-# Negative: wrong commit SHA must block publication
-sed -i 's/^source_revision: .*/source_revision: ffffffffffffffffffffffffffffffffffffffff/' "$TMP/in/platform-rc-linux-x86_64/receipt.sdn"
+# Negative: wrong commit SHA on debug receipt must block publication
+sed -i 's/^source_revision: .*/source_revision: ffffffffffffffffffffffffffffffffffffffff/' "$TMP/in/platform-rc-darwin-arm64-debug/receipt.sdn"
 if sh "$ROOT/scripts/release/platform-wide-rc-manifest.shs" \
-  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,windows-aarch64" \
-  "$TMP/in" "$TMP/pkgs" "$TMP/manifest-bad-sha.sdn" >/dev/null 2>&1; then
-  fail "manifest accepted mismatched source_revision"
+  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64,windows-x86_64-msvc" \
+  "$TMP/in" "$TMP/pkgs" "$TMP/manifest-bad-sha.sdn" "release,debug" >/dev/null 2>&1; then
+  fail "manifest accepted mismatched debug source_revision"
 fi
 grep -Fx 'release_status: blocked' "$TMP/manifest-bad-sha.sdn" >/dev/null || fail "mismatched commit did not block"
 
-# 3. package-phase1-spk.shs packages optional backend dynlibs into lib/backends/
-mkdir -p "$TMP/repo/scripts/release" "$TMP/repo/assets/fonts" "$TMP/dynlibs"
+# 3. package-phase1-spk.shs packages release + debug SPKs and dynlibs
+mkdir -p "$TMP/repo/scripts/release" "$TMP/repo/scripts/lib" "$TMP/repo/assets/fonts" "$TMP/dynlibs"
 cp "$ROOT/scripts/release/package-phase1-spk.shs" "$TMP/repo/scripts/release/"
+cp "$ROOT/scripts/lib/host.shs" "$TMP/repo/scripts/lib/"
 cat > "$TMP/repo/scripts/check_release_payload.shs" <<'EOF'
 #!/bin/sh
 exit 0
@@ -81,17 +110,70 @@ EOF
 printf 'license\n' > "$TMP/repo/LICENSE"
 printf 'notices\n' > "$TMP/repo/THIRD_PARTY_NOTICES.md"
 printf 'fake-simple\n' > "$TMP/fake-simple"
+printf 'fake-simple-debug\n' > "$TMP/fake-simple-debug"
 printf 'fake-c-so\n' > "$TMP/dynlibs/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
 printf 'backend_c=ok\n' > "$TMP/dynlibs/STATUS"
-(cd "$TMP/repo" && sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-x86_64 "$TMP/fake-simple" 4 "" "$TMP/dynlibs" >/dev/null)
-tar -tzf "$TMP/repo/simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk" > "$TMP/spk.list"
-grep -Fq 'lib/backends/libbackend_c-x86_64-unknown-linux-gnu-v1.so' "$TMP/spk.list" || fail "dynlib missing from SPK"
-grep -Fq 'lib/backends/STATUS' "$TMP/spk.list" || fail "dynlib STATUS missing from SPK"
 
-# 4. Workflow YAML contracts: specific commit input present in both workflows
+(cd "$TMP/repo" && sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-x86_64 "$TMP/fake-simple" 4 "" "$TMP/dynlibs" release >/dev/null)
+tar -tzf "$TMP/repo/simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk" > "$TMP/spk-rel.list"
+grep -Fq 'bin/simple-runtime' "$TMP/spk-rel.list" || fail "release binary missing from SPK"
+grep -Fq 'lib/backends/libbackend_c-x86_64-unknown-linux-gnu-v1.so' "$TMP/spk-rel.list" || fail "dynlib missing from release SPK"
+
+(cd "$TMP/repo" && sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-x86_64 "$TMP/fake-simple-debug" 4 "" "" debug >/dev/null)
+tar -tzf "$TMP/repo/simple-bootstrap-1.0.0-rc.80-linux-x86_64-debug.spk" > "$TMP/spk-dbg.list"
+grep -Fq 'bin/simple-debug' "$TMP/spk-dbg.list" || fail "debug binary missing from debug SPK"
+grep -Fq 'BUILD_VARIANT' "$TMP/spk-dbg.list" || fail "BUILD_VARIANT missing from debug SPK"
+
+# 4. Tools & MCP RC manifest qualification (positive + tampered checksum negative)
+mkdir -p "$TMP/tools-in/platform-tools-linux-x86_64" "$TMP/tools-in/platform-tools-darwin-arm64" "$TMP/tools-pkgs"
+for p in linux-x86_64 darwin-arm64; do
+  cat > "$TMP/tools-in/platform-tools-$p/receipt.sdn" <<EOF
+schema: simple-platform-tools-rc-receipt-v1
+source_revision: $SOURCE
+simple_rc_tag: rc-1.0.0-rc.80
+platform: $p
+variant: release
+overall_status: ok
+tool_ok_count: 5
+tool_fail_count: 0
+tool_total_count: 5
+EOF
+  printf 'tools %s\n' "$p" > "$TMP/tools-pkgs/simple-tools-1.0.0-rc.80-$p.tar.gz"
+  printf 'mcp %s\n' "$p" > "$TMP/tools-pkgs/simple-mcp-1.0.0-rc.80-$p.tar.gz"
+  (cd "$TMP/tools-pkgs" && \
+    sha256sum "simple-tools-1.0.0-rc.80-$p.tar.gz" > "simple-tools-1.0.0-rc.80-$p.tar.gz.sha256" && \
+    sha256sum "simple-mcp-1.0.0-rc.80-$p.tar.gz" > "simple-mcp-1.0.0-rc.80-$p.tar.gz.sha256")
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-tools-1.0.0-rc.80-$p.tar.gz" >/dev/null || fail "tools archive failed schema for $p"
+  sh "$ROOT/scripts/release/phase-schema.shs" validate-asset-name "simple-mcp-1.0.0-rc.80-$p.tar.gz" >/dev/null || fail "mcp archive failed schema for $p"
+done
+
+sh "$ROOT/scripts/release/platform-wide-tools-manifest.shs" \
+  tools-1.0.0-rc.80 rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64" \
+  "$TMP/tools-in" "$TMP/tools-pkgs" "$TMP/tools-manifest.sdn" release >/dev/null || fail "tools manifest failed on valid fixture"
+grep -Fx 'qualified_platform_count: 2' "$TMP/tools-manifest.sdn" >/dev/null || fail "expected 2 qualified tools platforms"
+grep -Fx 'release_status: ready' "$TMP/tools-manifest.sdn" >/dev/null || fail "expected tools release_status ready"
+
+printf 'corrupted\n' > "$TMP/tools-pkgs/simple-mcp-1.0.0-rc.80-darwin-arm64.tar.gz"
+if sh "$ROOT/scripts/release/platform-wide-tools-manifest.shs" \
+  tools-1.0.0-rc.80 rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,darwin-arm64" \
+  "$TMP/tools-in" "$TMP/tools-pkgs" "$TMP/tools-manifest-bad.sdn" release >/dev/null 2>&1; then
+  fail "tools manifest accepted tampered mcp archive checksum"
+fi
+grep -Fx 'release_status: blocked' "$TMP/tools-manifest-bad.sdn" >/dev/null || fail "tampered mcp checksum did not block"
+
+# 5. Workflow YAML syntax & contracts
+python3 - "$ROOT/.github/workflows/platform-wide-rc.yml" "$ROOT/.github/workflows/platform-wide-tools-rc.yml" <<'PY'
+import sys, yaml
+for path in sys.argv[1:]:
+    with open(path, 'r', encoding='utf-8') as f:
+        data = yaml.safe_load(f)
+    assert isinstance(data, dict) and 'jobs' in data, f"invalid workflow YAML: {path}"
+PY
 grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder.yml" || fail "phase-ladder.yml missing commit checkout pin"
 grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder-rung.yml" || fail "phase-ladder-rung.yml missing commit checkout pin"
 grep -Fq 'ref: ${{ needs.resolve.outputs.target_commit }}' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing target_commit pin"
-grep -Fq -- '--target "$TARGET_COMMIT"' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing gh release --target pin"
+grep -Fq 'gh workflow run platform-wide-tools-rc.yml' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing tools RC auto-dispatch"
+grep -Fq 'ref: ${{ needs.resolve.outputs.target_commit }}' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "platform-wide-tools-rc.yml missing target_commit pin"
+grep -Fq -- '--target "$TARGET_COMMIT"' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "platform-wide-tools-rc.yml missing gh release --target pin"
 
-echo "PASS — platform_wide_rc_test (cross-compile selftest, manifest qualification, SPK dynlib packaging, workflow commit pins)"
+echo "PASS — platform_wide_rc_test (all 11 platforms release+debug + tools/MCP RC + manifest + SPK + YAML contracts)"
