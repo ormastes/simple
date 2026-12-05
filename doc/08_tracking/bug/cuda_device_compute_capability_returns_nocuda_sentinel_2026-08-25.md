@@ -149,3 +149,20 @@ Notes:
   `native_c_runtime_missing_cuda_provider_forwarders_2026-11-22.md`.
 - The seed's compiled `run` mode (no `SIMPLE_EXECUTION_MODE=interpret`) resolves CUDA externs to the
   runtime's no-`cuda`-feature stubs and honestly reports `init=3 count=0` (no fake capability).
+
+## 2026-12-05 (lane obh-cudacc) — VERIFICATION-PENDING (2026-12-05)
+
+The dlopen fallback was already on release/1.0.0 (negated CUresult on driver
+failure; no driver returned -1). This lane made the no-device value agree
+across layers: the seed now returns `0` when there is no driver or no
+`cuDeviceGetAttribute` symbol, matching the `rt_cuda_device_compute_capability`
+runtime stub and the C GPU loader's unavailable value (`runtime_dynload.c`).
+`0`/negative are never a capability; `-3` is unreachable.
+The query is factored into `packed_compute_capability` and covered by seed
+`cargo test -p simple-compiler compute_capability_tests` (fake driver: 86,
+-3, -101, no-symbol 0; plus the real dlopen path, whose host outcome is 0 here
+and a capability on a CUDA host). Specs: unit
+`test/01_unit/lib/gc_async_mut/cuda/cuda_compute_capability_no_device_spec.spl`,
+integration `test/02_integration/lib/gc_async_mut/cuda_compute_capability_query_spec.spl`,
+acceptance no-device step in `gpu_cuda_programming_acceptance_spec.spl`.
+Still needs a CUDA host run (expect 5/5) and a redeployed seed.
