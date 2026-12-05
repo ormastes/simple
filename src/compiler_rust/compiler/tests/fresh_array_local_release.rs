@@ -379,6 +379,35 @@ fn drop_one_field_callee(o: Outer) -> i64:
     val r = one_field_callee(o)
     r.len()
 
+fn wrap(x: Memo) -> [Memo]:
+    [x]
+
+fn drop_wrap(m: Memo) -> i64:
+    val r = wrap(m)
+    r.len()
+
+fn wrap_used_after(x: Memo) -> [Memo]:
+    val r = [x]
+    r.push(x)
+    r
+
+fn wrap_used_in_body(x: Memo) -> [Memo]:
+    if x.length > 0:
+        return [x]
+    [x]
+
+fn drop_wrap_used_after(m: Memo) -> i64:
+    val r = wrap_used_after(m)
+    r.len()
+
+fn wrap_mut(mut x: Memo) -> [Memo]:
+    [x]
+
+fn drop_wrap_mut(m: Memo) -> i64:
+    var c = m
+    val r = wrap_mut(c)
+    r.len()
+
 fn keep_inner_read_out(n: i64) -> i64:
     val r = [Outer(length: n, inner: Inner(v: 1))]
     val q = r[0].inner
@@ -572,4 +601,20 @@ fn repeated_field_place_element_is_snapshotted_and_owned() {
 fn inner_block_read_out_keeps_the_array() {
     assert_eq!(counts3_in("keep_inner_read_out"), (0, 0, 0));
     assert_eq!(counts3_in("keep_inner_stored"), (0, 0, 0));
+}
+
+// ---- moved by-value param element (array_literal_param_moves) ------------------------
+
+#[test]
+fn moved_param_element_makes_the_callee_fresh() {
+    // `[x]`: the last (only) mention MOVES the private entry copy into the array
+    assert_eq!(counts_in("drop_wrap"), (1, 1));
+}
+
+#[test]
+fn param_that_is_not_moved_keeps_the_callee_not_fresh() {
+    // param also used after / outside the literal, and a `mut` param aliasing the caller
+    for name in ["drop_wrap_used_after", "drop_wrap_mut"] {
+        assert_eq!(counts_in(name), (0, 0), "{name}");
+    }
 }

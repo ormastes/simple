@@ -2260,9 +2260,13 @@ impl ReleaseScan<'_, '_> {
                 let fresh_call = callee.is_some_and(|name| {
                     self.fresh.is_some() || self.a.borrow.and_then(|b| b.returns_fresh(name)) == elem
                 });
-                // The initializer must be exactly the slot's type: no union,
-                // optional or `Any` wrapping between the buffer and the slot.
-                let literal = elem.is_some() && fresh && value.ty == slot_ty;
+                // The initializer must be a plain array of the slot's element
+                // type: no union, optional or `Any` wrapping between the
+                // buffer and the slot. Compared by element, not `TypeId`:
+                // each `[T]` annotation registers its own id, distinct from
+                // the literal's (`size: Some(n)`), so `val a: [T] = [..]`
+                // was never released (todo 878).
+                let literal = elem.is_some() && fresh && self.scalar_array_elem(value.ty) == elem;
                 if literal || fresh_call || fresh_string {
                     self.init_ok.insert(*local_index);
                 }

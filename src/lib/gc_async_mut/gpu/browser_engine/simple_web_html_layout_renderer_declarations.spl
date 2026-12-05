@@ -235,6 +235,36 @@ fn _padding_integer_px_values(raw: text, maximum: i32, font_px: i32 = 16) -> [i3
         values.push(value)
     values
 
+# The sub-pixel rest (milli-px, 0..999) of the authored `padding-left` on
+# Chrome's LayoutUnit grid (`99.25px` -> 250; whole px or a percentage -> 0),
+# from the same declarations `_resolve_authored_padding` reads; `initial` when
+# none sets the left side.
+fn _resolve_authored_padding_left_milli(decl_tbl: [text], initial: i32, font_px: i32 = 16) -> i32:
+    var left = initial
+    var index = 0
+    while index < decl_tbl.len():
+        val name = decl_tbl[index]
+        val raw = decl_tbl[index + 1]
+        var tok = ""
+        if name == "padding":
+            val values = _padding_integer_px_values(raw, 4, font_px)
+            if values.len() > 0:
+                val tokens = css_value_tokens(raw)
+                tok = if tokens.len() == 4: tokens[3] elif tokens.len() >= 2: tokens[1] else: tokens[0]
+        elif name == "padding-left" or name == "padding-inline-start":
+            if _padding_integer_px_values(raw, 1, font_px).len() == 1:
+                tok = raw
+        elif name == "padding-inline":
+            if _padding_integer_px_values(raw, 2, font_px).len() > 0:
+                tok = css_value_tokens(raw)[0]
+        if tok != "":
+            val whole = _padding_length_px(tok, font_px)
+            val exact = _decl_gap_exact_milli(tok, font_px)
+            val frac = if whole >= 0 and exact >= 0: exact - (whole as i64) * 1000 else: 0
+            left = if frac > 0 and frac < 1000: frac as i32 else: 0
+        index = index + 2
+    left
+
 fn _resolve_authored_padding(
     decl_tbl: [text], initial_top: i32, initial_right: i32,
     initial_bottom: i32, initial_left: i32, font_px: i32 = 16
@@ -621,6 +651,7 @@ fn decl_tbl_get_last_valid_nonnegative_px(
             val value = decl_tbl[i + 1].trim().lower()
             if (
                 parse_supported_nonnegative_px(value) >= 0 or
+                _decl_gap_exact_milli(value, 16) >= 0 or
                 value == "initial" or value == "unset" or
                 value == "inherit"
             ):
@@ -842,8 +873,11 @@ fn _apply_decls_dispatch(
             st.gap_px = 0
             st.row_gap_px = 0
             st.column_gap_px = 0
+            st.column_gap_milli = 0
         else:
-            val gv = parse_supported_nonnegative_px(gap_value)
+            val gap_exact = _decl_gap_exact_milli(gap_value, st.font_size)
+            val gv = if gap_exact >= 0: (gap_exact / 1000) as i32 else: parse_supported_nonnegative_px(gap_value)
+            st.column_gap_milli = if gap_exact >= 0: (gap_exact % 1000) as i32 else: 0
             st.gap_px = gv
             st.row_gap_px = gv
             st.column_gap_px = gv
@@ -941,6 +975,7 @@ fn _apply_decls_dispatch(
         st.pad_r = padding_slot_px(resolved_pad_r)
         st.pad_b = padding_slot_px(resolved_pad_b)
         st.pad_l = padding_slot_px(resolved_pad_l)
+        st.pad_l_milli = _resolve_authored_padding_left_milli(decl_tbl, st.pad_l_milli, st.font_size)
         st.pad_t_pct = padding_slot_pct_milli(resolved_pad_t)
         st.pad_r_pct = padding_slot_pct_milli(resolved_pad_r)
         st.pad_b_pct = padding_slot_pct_milli(resolved_pad_b)
@@ -984,6 +1019,7 @@ fn _apply_decls_dispatch(
         st.width_px = 0
         st.height_px = 0
         st.pad_l = 0
+        st.pad_l_milli = 0
         st.pad_t = 0
         st.pad_r = 0
         st.pad_b = 0
@@ -1146,6 +1182,16 @@ fn grid_expand_track_functions(raw: text) -> text:
         guard = guard + 1
     out
 
+# A decimal px number (`99.25`) -> `99.250px`, its thousandths kept; "" when
+# it is malformed, whole (the caller reads those) or below 1 px.
+fn grid_fractional_px_track(digits: text) -> text:
+    val milli = _padding_decimal_milli(digits)
+    if milli < 1000 or milli % 1000 == 0 or milli > 1000000000:
+        return ""
+    val frac = milli % 1000
+    val pad = if frac < 10: "00" elif frac < 100: "0" else: ""
+    "{milli / 1000}.{pad}{frac}px"
+
 fn normalized_grid_track_list(raw_declaration: text) -> text:
     val raw = grid_expand_track_functions(raw_declaration)
     val parts = raw.trim().split(" ")
@@ -1190,11 +1236,16 @@ fn normalized_grid_track_list(raw_declaration: text) -> text:
         val size = normalized_grid_positive_int(
             token.substring(0, token.byte_len() - 2)
         )
-        if size <= 0:
+        # A fractional px track (`99.25px`) keeps its fraction as
+        # `<whole>.<3 digits>px`; whole-px readers (`parse_int`) see its floor
+        # and `grid_px_track_exact_milli` its LayoutUnit (Chrome 159). A track
+        # below 1 px stays rejected.
+        val track = if size > 0: size.to_string() + "px" else: grid_fractional_px_track(token.substring(0, token.byte_len() - 2))
+        if track == "":
             return ""
         if normalized != "":
             normalized = normalized + " "
-        normalized = normalized + size.to_string() + "px"
+        normalized = normalized + track
     # A `0+` mark is dropped from a token start (never from inside `10+1fr`).
     if has_auto: normalized else: (" " + normalized).replace(" 0+", " ").trim()
 

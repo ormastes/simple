@@ -418,19 +418,8 @@ separators or `..` and equal comparisons are rejected without publishing.
   - (a) Chrome paints a LATER fixed input or select, and a fixed `<textarea>`
     even alone, GRAYSCALE (compositing). Two fixed divs, or a fixed div then a
     fixed input, stay LCD. The rule is not derived. Simple draws LCD.
-  - (b) The whole fraction is dropped for plain divs too. The box lands at x
-    99, not 100, at 1x, and at device px 396, not 398, at 4x. Causes:
-    - `gap` / `column-gap` are parsed whole px (`parse_supported_nonnegative_px`
-      / `parse_int`, `column_gap_px` only).
-    - Padding has no milli field.
-    - `g_float_frac_err` carries only margin fractions; the float's own width
-      enters as whole `out_bw`.
-  - (c) `grid-template-columns: 99.25px auto` is rejected outright, because
-    `normalized_grid_track_list` takes whole-px tracks only. The grid then
-    falls back and the item sits at x 0. Grid tracks are i32 throughout.
-  - (d) At 4x, a flex item after a `99.12px` sibling pens from 99.12, not
-    Chrome's device LayoutUnit 99.1171875. Widths are not on the 1/(64 k)
-    grid; margins already are.
+  - (b), (c), (d): FIXED, see "Fractional gap / padding / grid track / float
+    width / 4x flex width" below.
   - (e) A grid `<button>` ignores `justify-items:start` and does not stretch
     to the row height. That is button sizing, the fenced button lane.
   - (f) A fixed select at `right:100.25px` is off by the whole box: 1917 px
@@ -443,6 +432,55 @@ separators or `..` and equal comparisons are rejected without publishing.
 
   The ppm driver gray-label trap on controls-only pages is fixed (control-label
   pages now take the Draw IR lane, control_only_page_lcd_label spec).
+- Fractional gap / padding / grid track / float width / 4x flex width
+  (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
+  9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
+  CSS px), snaps only the painted box, and pens control text from the exact
+  left. Fixes:
+  - grid: `normalized_grid_track_list` keeps a fractional px track as
+    `<whole>.<3 digits>px` (`parse_int` readers see the floor);
+    `grid_px_track_exact_milli` gives its LayoutUnit; the track layouts
+    (`_lay_grid_track_layout_inner`, `_grid_exact_track_layout` for `auto`
+    lists) carry exact edges and size tracks as snapped-edge differences;
+    the grid item records its control pen (`abs_control_pen_origin_record`).
+  - gap: `_decl_gap_exact_milli` (px / em) -> `column_gap_px` +
+    `column_gap_milli`; the nowrap flex row adds it to `frac_adj_milli`.
+    `parse_supported_nonnegative_px` rejected `0.25px`, so the gap was 0.
+  - padding: `Style.pad_l_milli` (`_resolve_authored_padding_left_milli`);
+    `content_edge_err_at` feeds block / inline / flex / grid / float content
+    edges, and a block child snaps from it.
+  - float: `g_float_frac_err` counts the float's own `width_milli`; a
+    control float records its pen.
+  - 4x width: `_decl_width_frac_milli` takes the device LayoutUnit
+    (99.12px -> 99.1171875 at k = 4), ROUNDED to the nearest milli
+    (`_css_length_layout_unit_milli(.., round_milli = true)`): truncation lost
+    up to 1 milli per width and three `33.3px` siblings summed 2.6 milli
+    short, which flipped a 1/64 device px glyph phase (one 99.890625 sibling,
+    or three 33.25, were fine). Margins keep the truncated milli:
+    fractional_horizontal_margin_chrome159_spec pins 0.4em -> 6390, and a
+    global rounding failed its AC-8/9.
+
+  Probes (fracfg), base 641bce43537 -> fix, px at 1x / 4x:
+
+  | probe | base | fix |
+  |---|---|---|
+  | grid tracks (gr, 8 rows) | 29281 / 449946 | 11037 / 175265, all in the 2 `<button>` rows (fenced) |
+  | flex gap (fl) | 2557 / 19315 | 0 / 142 |
+  | float width (ft) | 2557 / 19315 | 92 / 142 (92 = float `<button>` right column) |
+  | padding-left (pd) | 1038 / 7481 | 82 / 142 |
+  | float, plain boxes (ff) | 180 / 2062 | 0 / 142 |
+  | flex/grid plain boxes (fg) | 7260 / 116062 | 0 / 142 |
+  | 4x flex width (fq) | 0 / 508 | 0 / 0 |
+  | off-grid 0.13 / 0.37 / 99.13 (og) | 11351 / 172433 | 0 / 142 |
+
+  142 at 4x is the probes' 10px Arial `x` marker (residual (g) above).
+  Catalog 1x + 4x stays 0 px on all 8 pages (pixel_diff --pair).
+  Residuals, not fixed: an inline `<input>` after `padding-left:99.5px` at
+  1x keeps its box at 99 (Chrome 100; its value pens right): inline atomic
+  boxes do not snap from a fractional line start at k = 1. A fractional
+  track mixed with `fr` AND `auto` (`99.25px 1fr auto`) and grid
+  `column-gap` fractions keep whole px; row gaps and `padding-right` stay
+  whole px.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2

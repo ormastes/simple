@@ -2134,8 +2134,17 @@ impl MirLowering:
                                     self.static_scalar_locals[local.id] = true
                                 if self.exists_scalar_word_locals.contains(init_local.id):
                                     self.exists_scalar_word_locals[local.id] = true
-                                if self.presence_word_locals.contains(init_local.id) and not self.symbol_is_reassignable(symbol_value_id):
-                                    self.presence_word_locals[local.id] = self.presence_word_locals[init_local.id]
+                                # The binding gets its OWN bool slot holding a
+                                # copy of the bit: a `var`'s slot is rewritten
+                                # by every assignment (lower_assign_var), and a
+                                # `val y = x` must not alias `x`'s slot.
+                                val init_presence_bit = self.presence_word_bit(init_local.id)
+                                if init_presence_bit >= 0:
+                                    var b_slot = self.builder
+                                    val presence_slot = b_slot.new_local(None, MirType.bool(), LocalKind.Var)
+                                    b_slot.emit_copy(presence_slot, LocalId(id: init_presence_bit))
+                                    self.builder = b_slot
+                                    self.presence_word_locals[local.id] = presence_slot.id
                                 self.copy_optional_record_owner(init_local.id, local.id)
                                 self.copy_result_err_record_owner(init_local.id, local.id)
                                 val found_init_hir_type = self.find_local_hir_type(init_local.id)
@@ -2735,6 +2744,8 @@ impl MirLowering:
                 self.invalidate_optional_record_owner(local.id)
                 self.invalidate_result_err_record_owner(local.id)
                 self.forget_local_hir_type(local.id)
+            elif self.presence_word_bit(local.id) >= 0:
+                self.assign_presence_word_var(local, LocalId(id: self.presence_word_bit(local.id)), value_local)
             else:
                 var assigned_value = value_local
                 # any_slot_holds_untagged_scalar_2026-08-05: a var whose
@@ -2988,6 +2999,59 @@ impl MirLowering:
             self.mark_native_tuple_projection(field_local, element_type)
             self.lower_assign(target_element, None, field_local, target_element.kind)
             element_index = element_index + 1
+
+    me assign_presence_word_var(local: LocalId, slot: LocalId, value_local: LocalId):
+        """`x = v` where the `var x` holds a decoded payload-or-nil word plus
+        its presence bit slot (`var x = d.get(k)`). Every reader of `x` tests
+        the slot, so every write keeps the pair consistent: the word is the
+        decoded payload (3 when absent) and the slot says whether it is
+        present. Readers lowered before this write in a loop body run after
+        it too, so the representation never changes here.
+        doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
+        val value_bit = self.presence_word_bit(value_local.id)
+        if value_bit >= 0:
+            # Another presence word (`x = d.get(k2)`): copy word and bit.
+            var b_bit = self.builder
+            b_bit.emit_copy(local, value_local)
+            b_bit.emit_copy(slot, LocalId(id: value_bit))
+            self.builder = b_bit
+            return
+        if self.nil_locals.contains(value_local.id):
+            var b_nil = self.builder
+            b_nil.emit_copy(local, value_local)
+            b_nil.emit_const(slot, MirConstValue.Bool(false), MirType.bool())
+            self.builder = b_nil
+            return
+        if self.local_is_provably_scalar_payload(value_local):
+            # A non-optional payload (`x = 5`): present, whatever its bits.
+            var b_some = self.builder
+            b_some.emit_copy(local, value_local)
+            b_some.emit_const(slot, MirConstValue.Bool(true), MirType.bool())
+            self.builder = b_some
+            return
+        # Any other optional value: classify it at runtime through the
+        # canonical handle, then store its payload word and presence.
+        var handle = value_local
+        if val declared = self.find_local_hir_type(local.id):
+            if declared != None and declared != 0:
+                match declared.kind:
+                    case HirTypeKind.Optional(_):
+                        handle = self.ensure_option_handle(value_local, declared)
+                    case _: ()
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b_chk = self.builder
+        val is_some_res = b_chk.emit_call(is_some_op, [mir_operand_copy(handle)], MirType.bool())
+        self.builder = b_chk
+        val payload = self.enum_payload_value(self.option_payload_or_self(handle), MirType.i64())
+        var b_gen = self.builder
+        b_gen.emit_copy(local, payload)
+        b_gen.emit_copy(slot, is_some_res ?? LocalId(id: 0))
+        self.builder = b_gen
 
     me lower_assign(target: HirExpr, op: HirAssignOp?, value_local: LocalId, value_kind: HirExprKind):
         """Lower assignment."""

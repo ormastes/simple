@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-09
-- Status: OPEN (P2)
+- Status: VERIFICATION-PENDING (2026-12-05) — fixed in source 2026-11-05 (`classify_launch_outcome`); live-device diff pending
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Component:** `src/lib/gc_async_mut/gpu_lane/cuda_lane_session.spl`
 - **Found by:** P6 (DBG-1/PROF-1 CUDA wrapper), running the D3 debug
@@ -151,3 +151,12 @@ verbatim. Two non-redundant pieces from the parallel lane are added on top:
   cleanly. (The parallel lane's own `test/02_integration` budget-sentinel
   spec was dropped as redundant with the landed
   `test/01_unit/lib/gpu_lane/cuda_lane_budget_sentinel_spec.spl`.)
+
+## 2026-12-05 status reconciliation (lane Optional Backend Hardening)
+
+The header still read OPEN although the 2026-11-05 sections above record the
+source fix and unit spec (`test/01_unit/lib/gpu_lane/cuda_lane_budget_sentinel_spec.spl`).
+Re-checked on release/1.0.0 (`e92010afebf`): `cuda_lane_session.spl` carries the
+"A COMPLETED launch is never a device timeout" classification. Header moved to
+verification-pending; the live-device diff of `budget_expiry_while_debugging`
+still needs a host with a working CUDA lane, so this is not marked fixed.

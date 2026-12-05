@@ -110,6 +110,43 @@ default is decimal 6 GB (5,859,375 KiB); the compiler-scope ceiling is
 The ordinary compilation acceptance target remains **less than 1,000,000,000
 bytes** (at most 976,562 whole KiB), assessed separately from this emergency guard.
 
+## Deduplicated cap charge (shared/COW pages)
+
+Summed RSS counts a shared or copy-on-write page once per process that maps it.
+R9 run3 was killed at `peak_kib=45326808` while its cgroup peak was 34.5 GB;
+a parent with 256 MiB touched and three forked readers sums to 1,056,692 KiB
+for a real ~270 MiB. Summed RSS remains the per-sample trigger (no extra reads
+below the cap). When it reaches an enforced cap, `charge_over_cap` confirms
+with a deduplicated charge and kills only if that is also at or over the cap,
+so a confirmation can veto a kill but never add one. Sources, first usable wins:
+
+1. `cgroup` — the watchdog's own cgroup v2 `memory.stat` `anon + shmem + file_dirty + file_writeback`, only
+   when it is dedicated: every live member is charged there, and it holds
+   nothing else but the watchdog, its ancestor chain (launcher shells, outer
+   watchdogs — an overcount, never an undercount), zombies and children forked
+   by a member since the snapshot. Clean file pages are excluded on measurement: they
+   are reclaimable and charged to whichever cgroup first read them (a scoped
+   `bin/simple test` showed `file_mapped=0` with its binary text resident),
+   while `anon` matched the tree (638,740 KiB anon vs 688,820 KiB summed RSS
+   that includes shared text). `memory.current` was not used: it adds page cache.
+2. `pss` — the sum of `/proc/<pid>/smaps_rollup` `Pss` over live members
+   (cgroup not dedicated, e.g. a nested `--scope-group=1` build beside siblings).
+3. `summed-rss` — neither readable: today's behaviour (fail closed).
+
+Measured per confirmation on a 4 GiB COW tree (8 GiB summed RSS): cgroup
+<= 3.2 ms, Pss <= 97.7 ms. A confirmation runs once per sample only while summed
+RSS is over the cap, outside the observation budget, so a sustained over-cap
+Pss phase stretches the sampling interval by that cost (unbounded: it scales
+with tree size, ~12 ms per GiB of mapped RSS). Receipt fields:
+`charge_source`, `charge_metric`, `charge_last_kib`, `peak_charge_kib`,
+`charge_confirmations`, `charge_vetoes`, `charge_confirm_max_ms`, `charge_error`
+(last source that died, if any); `peak_rss_kib`
+stays summed RSS. The kill verdict line appends
+`charge_source=<s> charge_kib=<n>` after `peak_kib=`. Linux only; other hosts
+always use `summed-rss`. Test: `test/01_unit/scripts/process_tree_rss_charge_source_test.shs`
+(private `SIMPLE_RSS_WATCHDOG_TEST_CHARGE_SOURCES=pss|cgroup|none` needs
+`SIMPLE_RSS_WATCHDOG_TEST_MODE=1`).
+
 ## Job-scaled compiler ceiling (`--compiler-jobs`)
 
 A parallel compiler tree holds one in-flight module per worker, so its real

@@ -1,6 +1,6 @@
 # Raw `case nil:` and `== nil` in safe code are not diagnosed (S-11)
 
-**Status:** OPEN 2026-11-12 — design P2+ work; the acceptance spec is RED by design.
+**Status:** FIXED-VERIFICATION-PENDING 2026-12-05 (premise re-checked against current code, no code change in this lane). `nil_outside_unsafe_rule.spl:228-233` now emits `NIL-UNSAFE-001` for `== nil`, `!= nil` and `case nil` outside `unsafe:` with a typed-replacement hint (`is_none`/`is_some`/`case None`/`if val`), and `nil_outside_unsafe_rule_spec.spl` "flags presence tests with an Option-presence hint" already asserts the flipped behaviour. `nil_lint_is_presence_test` now selects the hint; it no longer skips. NOT executed: the deployed Windows seed (2026-11-19) ERRORs on the spec files (`unknown decorator @representation_boundary`, `outcome=ERROR executed=0`), so a native run of `robust_nil_pattern_spec.spl` and `nil_outside_unsafe_rule_spec.spl` is still needed before this moves past verification-pending.
 **Severity:** Warning-tier policy gap (no runtime defect).
 **Affected file:** `src/compiler/90.tools/lint/rules/nil_outside_unsafe_rule.spl:103-108` (`nil_lint_is_presence_test` skips `== nil`, `!= nil`, `case nil`, `| nil`).
 **Spec files:** `test/01_unit/compiler/semantics/robust_nil_pattern_spec.spl:28-37` (reproducing: pattern + comparison), `test/01_unit/compiler/lint/nil_outside_unsafe_rule_spec.spl:49-52` (generalization; currently asserts the opposite and must flip with the fix).

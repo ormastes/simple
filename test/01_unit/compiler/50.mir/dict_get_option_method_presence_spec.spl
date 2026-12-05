@@ -28,6 +28,15 @@ use compiler.driver.driver_mir_target.{driver_mir_target_context}
 struct OptShape:
     callees: [text]
     errors: i64
+    # Copies of a `raw != 3` presence bit, and how many distinct locals they
+    # write: a `var` keeps ONE mutable bit slot that every assignment writes.
+    bit_copies: i64
+    bit_slots: i64
+    # Constant writes into a bit slot (`x = 5` -> true, `x = nil` -> false).
+    slot_true_writes: i64
+    slot_false_writes: i64
+    # Copies OUT of a bit slot into another local (a `val y = x` snapshot).
+    slot_snapshots: i64
 
 fn count_of(lst: [text], item: text) -> i64:
     var n = 0
@@ -35,6 +44,12 @@ fn count_of(lst: [text], item: text) -> i64:
         if x == item:
             n = n + 1
     n
+
+fn has_id(lst: [i64], id: i64) -> bool:
+    for x in lst:
+        if x == id:
+            return true
+    false
 
 fn shape_of(src: text, target: text) -> OptShape:
     val file = "testdata/dict_get_option_method_presence_spec.spl"
@@ -44,6 +59,11 @@ fn shape_of(src: text, target: text) -> OptShape:
     var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
     val mir = lowering.lower_module(hir)
     var callees: [text] = []
+    var ne_defs: [i64] = []
+    var copy_dsts: [i64] = []
+    var copy_srcs: [i64] = []
+    var bool_const_dsts: [i64] = []
+    var bool_const_vals: [bool] = []
     for function in mir.functions.values():
         if not (function.name == target or function.name.ends_with("." + target)):
             continue
@@ -55,8 +75,47 @@ fn shape_of(src: text, target: text) -> OptShape:
                             case MirOperandKind.Const(MirConstValue.Str(name), _):
                                 callees = callees.push(name)
                             case _: pass
+                    case MirInstKind.BinOp(dest, op, _, _):
+                        match op:
+                            case MirBinOp.Ne:
+                                ne_defs = ne_defs.push(dest.id)
+                            case _: pass
+                    case MirInstKind.Copy(dest, src_local):
+                        copy_dsts = copy_dsts.push(dest.id)
+                        copy_srcs = copy_srcs.push(src_local.id)
+                    case MirInstKind.Const(dest, value, _):
+                        match value:
+                            case MirConstValue.Bool(flag):
+                                bool_const_dsts = bool_const_dsts.push(dest.id)
+                                bool_const_vals = bool_const_vals.push(flag)
+                            case _: pass
                     case _: pass
-    OptShape(callees: callees, errors: lowering.errors.len())
+    var slots: [i64] = []
+    var bit_copies = 0
+    var i = 0
+    while i < copy_dsts.len():
+        if has_id(ne_defs, copy_srcs[i]):
+            bit_copies = bit_copies + 1
+            if not has_id(slots, copy_dsts[i]):
+                slots = slots.push(copy_dsts[i])
+        i = i + 1
+    var snapshots = 0
+    i = 0
+    while i < copy_dsts.len():
+        if has_id(slots, copy_srcs[i]) and not has_id(slots, copy_dsts[i]):
+            snapshots = snapshots + 1
+        i = i + 1
+    var true_writes = 0
+    var false_writes = 0
+    i = 0
+    while i < bool_const_dsts.len():
+        if has_id(slots, bool_const_dsts[i]):
+            if bool_const_vals[i]:
+                true_writes = true_writes + 1
+            else:
+                false_writes = false_writes + 1
+        i = i + 1
+    OptShape(callees: callees, errors: lowering.errors.len(), bit_copies: bit_copies, bit_slots: slots.len(), slot_true_writes: true_writes, slot_false_writes: false_writes, slot_snapshots: snapshots)
 
 val IS_NONE_UNWRAP_SRC = "fn tag_of(name: text) -> i64:\n    var tags: Dict<text, i64> = {}\n    tags[\"print\"] = 3\n    val hit = tags.get(name)\n    if hit.is_none():\n        return -1\n    hit.unwrap()\n"
 
@@ -80,4 +139,155 @@ describe "Option methods on a dict-get int word":
         val shape = shape_of(IS_SOME_SRC, "has_tag")
         expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
         expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(shape.errors).to_equal(0)
+
+# --- `var` bindings: the bit lives in ONE mutable bool slot that every
+# assignment writes, so a test lowered before a reassignment (a loop body)
+# still reads the current value's presence.
+
+val HDR = "    var tags: Dict<text, i64> = {}\n    tags[\"print\"] = 3\n"
+
+val VAR_IS_NONE_UNWRAP_SRC = "fn f(name: text) -> i64:\n" + HDR + "    var hit = tags.get(name)\n    if hit.is_none():\n        return -1\n    hit.unwrap()\n"
+
+val VAR_IS_SOME_SRC = "fn f(name: text) -> bool:\n" + HDR + "    var hit = tags.get(name)\n    hit.is_some()\n"
+
+val VAR_EQ_NIL_SRC = "fn f(name: text) -> i64:\n" + HDR + "    var hit = tags.get(name)\n    if hit == nil:\n        return -1\n    0\n"
+
+val VAR_COALESCE_SRC = "fn f(name: text) -> i64:\n" + HDR + "    var hit = tags.get(name)\n    hit ?? 7\n"
+
+val VAR_REASSIGN_GET_SRC = "fn f(a: text, b: text) -> i64:\n" + HDR + "    var hit = tags.get(a)\n    hit = tags.get(b)\n    if hit.is_none():\n        return -1\n    hit.unwrap()\n"
+
+val VAR_REASSIGN_INT_SRC = "fn f(a: text) -> i64:\n" + HDR + "    var hit = tags.get(a)\n    hit = 5\n    hit.unwrap()\n"
+
+val VAR_REASSIGN_NIL_SRC = "fn f(a: text) -> bool:\n" + HDR + "    var hit = tags.get(a)\n    hit = nil\n    hit.is_some()\n"
+
+val VAR_LOOP_SRC = "fn f(a: text, b: text, n: i64) -> i64:\n" + HDR + "    var hit = tags.get(a)\n    var s = 0\n    var i = 0\n    while i < n:\n        if hit.is_some():\n            s = s + hit.unwrap()\n        hit = tags.get(b)\n        i = i + 1\n    s\n"
+
+val VAR_IF_ARM_SRC = "fn f(a: text, b: text, c: bool) -> bool:\n" + HDR + "    var hit = tags.get(a)\n    if c:\n        hit = tags.get(b)\n    hit.is_some()\n"
+
+val VAR_SNAPSHOT_SRC = "fn f(a: text, b: text) -> bool:\n" + HDR + "    var hit = tags.get(a)\n    val was = hit\n    hit = tags.get(b)\n    was.is_some()\n"
+
+describe "Option methods on a dict-get int word held in a var":
+    it "var: is_none and unwrap use the bit, one decode":
+        val shape = shape_of(VAR_IS_NONE_UNWRAP_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(0)
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(shape.bit_slots).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var: is_some uses the bit":
+        val shape = shape_of(VAR_IS_SOME_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(shape.errors).to_equal(0)
+
+    it "var: == nil uses the bit":
+        val shape = shape_of(VAR_EQ_NIL_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(shape.errors).to_equal(0)
+
+    it "var: ?? uses the bit and takes the word as the payload":
+        val shape = shape_of(VAR_COALESCE_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(0)
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var reassigned from d.get writes the same bit slot":
+        val shape = shape_of(VAR_REASSIGN_GET_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(0)
+        expect(count_of(shape.callees, "rt_enum_new")).to_equal(0)
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(2)
+        expect(shape.bit_copies).to_equal(2)
+        expect(shape.bit_slots).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var reassigned an int sets the bit true and stores the raw word":
+        val shape = shape_of(VAR_REASSIGN_INT_SRC, "f")
+        expect(count_of(shape.callees, "rt_enum_new")).to_equal(0)
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(0)
+        expect(shape.slot_true_writes).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var reassigned nil clears the bit":
+        val shape = shape_of(VAR_REASSIGN_NIL_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(count_of(shape.callees, "rt_enum_new")).to_equal(0)
+        expect(shape.slot_false_writes).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var reassigned in a loop body: the test before it reads the slot":
+        val shape = shape_of(VAR_LOOP_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(0)
+        expect(shape.bit_copies).to_equal(2)
+        expect(shape.bit_slots).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var reassigned in one if arm: the merge reads the slot":
+        val shape = shape_of(VAR_IF_ARM_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(shape.bit_copies).to_equal(2)
+        expect(shape.bit_slots).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "val copy of a var snapshots the bit before a reassignment":
+        val shape = shape_of(VAR_SNAPSHOT_SRC, "f")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(shape.bit_slots).to_equal(1)
+        expect(shape.slot_snapshots).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "var reassigned an unknown optional classifies it once, at the write":
+        val src = "fn g(k: i64) -> i64?:\n    if k > 0:\n        return k\n    nil\n\nfn f(a: text, k: i64) -> i64:\n" + HDR + "    var hit = tags.get(a)\n    hit = g(k)\n    if hit.is_none():\n        return -1\n    hit.unwrap()\n"
+        val shape = shape_of(src, "f")
+        # One runtime classification at the assignment; the readers use the slot.
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(1)
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(1)
+        expect(shape.bit_slots).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+describe "Consumers that do not read the bit get the handle it describes":
+    # Returning, matching or `unwrap_or` on the word used the runtime
+    # classifiers, which read a present 3 as nil and decoded the already
+    # decoded word again (rt_value_as_int_wide twice). The only decode left
+    # is the one rt_dict_get's raw word gets.
+    it "returning a var reassigned an int boxes the word, no second decode":
+        val shape = shape_of("fn f(a: text) -> i64?:\n" + HDR + "    var hit = tags.get(a)\n    hit = 5\n    hit\n", "f")
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(count_of(shape.callees, "rt_enum_id")).to_equal(0)
+        expect(shape.errors).to_equal(0)
+
+    it "returning a d.get word boxes it by the bit":
+        val shape = shape_of("fn f(a: text) -> i64?:\n" + HDR + "    val hit = tags.get(a)\n    hit\n", "f")
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(count_of(shape.callees, "rt_enum_id")).to_equal(0)
+        expect(shape.errors).to_equal(0)
+
+    it "match on a var reassigned an int matches the handle":
+        val shape = shape_of("fn f(a: text) -> i64:\n" + HDR + "    var hit = tags.get(a)\n    hit = 5\n    match hit:\n        case Some(v): v\n        case None: -1\n", "f")
+        expect(count_of(shape.callees, "rt_enum_new")).to_equal(1)
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "unwrap_or on a var reassigned an int does not decode the payload":
+        val shape = shape_of("fn f(a: text) -> i64:\n" + HDR + "    var hit = tags.get(a)\n    hit = 5\n    hit.unwrap_or(0)\n", "f")
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "a bit-less var assigned a d.get word stores the handle its bit describes":
+        val shape = shape_of("fn f(a: text) -> bool:\n" + HDR + "    var hit: i64? = nil\n    hit = tags.get(a)\n    hit.is_some()\n", "f")
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(count_of(shape.callees, "rt_enum_id")).to_equal(0)
+        expect(shape.errors).to_equal(0)
+
+    it "an annotated val binding boxes the word by its bit":
+        val shape = shape_of("fn f(a: text) -> bool:\n" + HDR + "    val hit: i64? = tags.get(a)\n    hit.is_some()\n", "f")
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(count_of(shape.callees, "rt_enum_id")).to_equal(0)
         expect(shape.errors).to_equal(0)

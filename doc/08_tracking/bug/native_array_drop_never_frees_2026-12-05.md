@@ -184,5 +184,32 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
   the seed: a callee's elements are admitted only as struct literals, fresh-struct calls or a parameter that
   keeps its entry copy (field / global / index place elements are not), and an Index place element is not
   snapshotted at all (`maybe_copy_struct_value` declines a decoded `i64` element). Spec:
-  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`. The twin does not yet cover the
-  `break` / `continue` and `for` edges or inner element blocks (#14325 seed only).
+  `test/01_unit/compiler/50.mir/array_literal_release_spec.spl`.
+  **Edges follow-up (twin of #14325, 2026-12-05):** `break` / `continue` release a fresh array whose frame sits
+  inside the innermost loop (`emit_pending_struct_releases_for_loop_exit_v1`, now also run under
+  `free_returned_structs` alone, restricted to array syms); `for e in r` with a scalar-only loop variable is an
+  exempt mention (`rsf_array_read_exempt_count_v1`); a literal local whose elements all list an inner block
+  (struct literal / ctor via `rsf_leaf_inner_indices_v1`, fresh-struct call via `fresh_inner_fields`; intersection
+  in `rsf_array_literal_inner_v1`) frees it under each element block (`array_release_inner_syms`). A literal
+  local of fresh-struct calls is now admitted (it was not before). Stage 2 still not run; inner blocks of a
+  fresh-array CALL result remain unfreed, as in the seed.
+
+## Moved param element is owned again (2026-12-05, `work/seed-param-move-fresh-array-20261205`)
+
+#14348 narrowed array-literal place snapshots to real duplicates, so
+`fn wrap(x: Memo) -> [Memo]: [x]` left `compute_fresh_array_returns` and its
+callers leaked the header and buffer (wrap x100k: 300,134 live blocks).
+`array_element_owned` now also accepts a bare by-value param element that
+`array_literal_param_moves` moves (non-mut, non-self, keeps its site-J entry
+copy, every mention a bare element of the returned literal, no lambda or
+hazard): the last mention hands the private entry copy to the array. The
+`keeps_entry_copy` predicate is threaded into `compute_fresh_array_returns`
+(both callers). Field, global and local places mentioned once stay unowned;
+a local `[x]` literal (not a return leaf) passes an empty move set.
+
+Evidence (shim from above, wrap x100k, `native-build`, 0 unknown frees):
+seed `2262a817c45bdaae` (base a8c4192307f) 300,134 live; seed
+`3011a7426017507e` (this change) 12 live. `t4.spl` prints `a=7 n=3` on both.
+Tests: `fresh_array_local_release` 17 -> 18 passing (red first:
+`moved_param_element_makes_the_callee_fresh` got (0,0), wanted (1,1)); negatives
+`wrap_used_after`, `wrap_mut`, `one_field_callee` stay unfreed.
