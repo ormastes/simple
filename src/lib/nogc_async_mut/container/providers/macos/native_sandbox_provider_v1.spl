@@ -45,6 +45,8 @@ pub struct MacOsSandboxSubmitV1:
     operation: RuntimeOperationV1
     frame: [u8]
 
+# reason: Signed App Sandbox execution request boundary carrying caller wall-clock timeout in milliseconds.
+@allow(primitive_api)
 pub struct MacOsSignedSandboxExecRequestV1:
     host_os: text
     execution_os: text
@@ -91,14 +93,14 @@ pub class MacOsNativeSandboxProviderV1:
     session: MacWorkerSessionV1?
     has_session: bool
     base_identity: RuntimeIdentityV1
-    last_worker_pid: i64
+    _last_worker_pid: i64
 
 impl MacOsNativeSandboxProviderV1:
     pub static fn prepare(identity: RuntimeIdentityV1) -> MacOsNativeSandboxProviderV1:
         MacOsNativeSandboxProviderV1(
             admission: MacOsNativeSandboxAdmissionV1.prepare(identity),
             session: None, has_session: false, base_identity: identity,
-            last_worker_pid: 0)
+            _last_worker_pid: 0)
 
     pub fn state_for(self) -> RuntimeStateV1:
         self.admission.state
@@ -159,6 +161,8 @@ impl MacOsNativeSandboxProviderV1:
 
     # Authenticate an incoming MacWorkerReceiptV1 frame against the provisioned
     # session and advance RuntimeStateV1 ONLY through runtime_transition.
+    # reason: Matches RuntimeOperationV1 / runtime_transition force flag contract for verified worker receipts.
+    @allow(primitive_api)
     pub me apply_worker_receipt_v1(receipt_frame: [u8], native_id: text,
             force: bool) -> RuntimeOperationV1:
         val state = self.admission.state
@@ -192,7 +196,7 @@ impl MacOsNativeSandboxProviderV1:
             state, op, effective_id, receipt.exit_code, force)
         if transitioned.status == RUNTIME_STATUS_OK:
             self.admission = MacOsNativeSandboxAdmissionV1(state: transitioned.state)
-            self.last_worker_pid = receipt.native_pid
+            self._last_worker_pid = receipt.native_pid
         transitioned
 
     # Stage, codesign, verify, and execute a Mach-O workload inside a fresh
@@ -354,23 +358,23 @@ impl MacOsNativeSandboxProviderV1:
         for raw_line in out_text.split("\n"):
             val line = raw_line.trim()
             if line.starts_with("HOST_ERR:"):
-                host_err = line.substring(9, line.len())
+                host_err = line.substring(9, line.byte_len())
             elif line.starts_with("WORKER_ERR:"):
-                host_err = line.substring(11, line.len())
+                host_err = line.substring(11, line.byte_len())
             elif line.starts_with("TIMED_OUT=1") or line.starts_with("HOST_TIMED_OUT=1"):
                 timed_out = true
             elif line.starts_with("WORKLOAD_OUT_HEX:"):
-                val hex = line.substring(17, line.len())
+                val hex = line.substring(17, line.byte_len())
                 val decoded = mac_worker_hex_to_bytes(hex)
                 if decoded.is_ok():
                     wl_stdout = bytes_to_text_checked(decoded.unwrap()).unwrap_or("")
             elif line.starts_with("WORKLOAD_ERR_HEX:"):
-                val hex = line.substring(17, line.len())
+                val hex = line.substring(17, line.byte_len())
                 val decoded = mac_worker_hex_to_bytes(hex)
                 if decoded.is_ok():
                     wl_stderr = bytes_to_text_checked(decoded.unwrap()).unwrap_or("")
             elif line.starts_with("RECEIPT_HEX:"):
-                val hex = line.substring(12, line.len())
+                val hex = line.substring(12, line.byte_len())
                 val decoded = mac_worker_hex_to_bytes(hex)
                 if decoded.is_ok():
                     receipt_frames.push(decoded.unwrap())
@@ -405,7 +409,7 @@ impl MacOsNativeSandboxProviderV1:
         if (self.admission.state.phase == RUNTIME_PHASE_EXITED or
                 self.admission.state.phase == RUNTIME_PHASE_STOPPED) and self.session.is_some():
             val next_seq = self.session.unwrap().next_receipt_sequence
-            val destroy_pid = if self.last_worker_pid > 0: self.last_worker_pid else: 1
+            val destroy_pid = if self._last_worker_pid > 0: self._last_worker_pid else: 1
             val destroy_receipt = MacWorkerReceiptV1(
                 phase: "destroyed",
                 exit_code: self.admission.state.exit_code,
