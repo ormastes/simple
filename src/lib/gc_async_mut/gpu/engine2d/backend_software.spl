@@ -1885,7 +1885,6 @@ impl SoftwareBackend:
     me sw_fill_rect_rows(start_x: i32, start_y: i32, end_y: i32, count: i32, color: u32):
         if count <= 0 or end_y <= start_y:
             return
-        var span: [u32] = []
         if self.native_simd_spans and native_pixel_rows_enabled():
             # The kernel's span is [colour; count] whichever provider ran, so
             # the last one is reused for the same (colour, count): dash runs
@@ -1925,31 +1924,37 @@ impl SoftwareBackend:
                 record_simd_fill_hit()
                 self.simd_batch_hits = self.simd_batch_hits + batch.non_scalar_lookups
                 hit_row = hit_row + 1
-            span = work_buf
             self._fill_memo_span = work_buf
             self._fill_memo_lookups = batch.non_scalar_lookups
-        else:
-            span = [color; count]
+            self._sw_write_rect_rows(work_buf, start_x, start_y, end_y, count)
+            return
+        # A fresh local the borrowing `me` call only lends: released at the
+        # list end (todo 878). A `var span: [u32] = []` later aliased to
+        # `work_buf` could not be, and kept its 128 B default buffer per call.
+        val span = [color; count]
         self._sw_write_rect_rows(span, start_x, start_y, end_y, count)
 
     # Writes `span[0, count)` to rows [start_y, end_y) at start_x of the taken
     # surface and marks the touched tiles dirty.
     me _sw_write_rect_rows(span: [u32], start_x: i32, start_y: i32, end_y: i32, count: i32):
-        val is_interp = heap_arrays_owned_by_value()
-        var surface: [u32] = []
-        if is_interp:
-            surface = self.buf
-            self.buf = []
         var row = start_y
-        # cpu-lane-loop-ok: one bulk span write per row into the taken surface
-        while row < end_y:
-            if is_interp:
+        if heap_arrays_owned_by_value():
+            # Interpreter: take the surface so each write_span mutates one
+            # owned buffer, then put it back.
+            var surface = self.buf
+            self.buf = []
+            # cpu-lane-loop-ok: one bulk span write per row into the taken surface
+            while row < end_y:
                 surface.write_span(span, (row * self.w + start_x) as i64, 0, count as i64)
-            else:
-                self.buf.write_span(span, (row * self.w + start_x) as i64, 0, count as i64)
-            row = row + 1
-        if is_interp:
+                row = row + 1
             self.buf = surface
+        else:
+            # JIT: write in place. No placeholder `[]` local here: it kept
+            # its 128 B default buffer on every call (todo 878).
+            # cpu-lane-loop-ok: one bulk span write per row into the surface
+            while row < end_y:
+                self.buf.write_span(span, (row * self.w + start_x) as i64, 0, count as i64)
+                row = row + 1
         self._sw_mark_rect_dirty(start_x, start_y, end_y, count)
 
     # The tiles mark_span_dirty(start_x, tile_row * TILE_SIZE, count) marks
