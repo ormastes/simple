@@ -694,7 +694,15 @@ fn col_flex_base_h(nodes: [HNode], child_index: HtmlChildIndex, item: i32, st: S
 fn legacy_panel_fill(nodes: [HNode], i: i32) -> bool:
     nodes[i].has_widget_panel_class and nodes[0].legacy_widget_chrome
 
+# Exact grown main sizes (milli px, -1 = none) of the last
+# `col_flex_target_heights` call, set only when its row gap has a fraction:
+# Chrome grows items into the LayoutUnit free space, the gap fraction taken
+# out (`height:36px;row-gap:0.5px`, two `flex:1`: 17.75 each, the second
+# starting at 18.25). Read right after the call; a nested column clobbers it.
+var g_col_target_milli: [i32] = []
+
 fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, st: Style, iw: i32, content_height_limit: i32, legacy_widget_box: bool, min_h: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32]) -> [i32]:
+    g_col_target_milli = []
     if st.height_px <= 0 and st.max_height_px <= 0 and min_h <= 0:
         return []
     val frame_y = st.pad_t + st.pad_b + st.border_t + st.border_b
@@ -810,6 +818,20 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                 used = used + grow[k]
                 assigned = after
             k = k + 1
+        if st.row_gap_milli > 0 and items > 1:
+            val free_milli = (free as i64) * 1000 - (st.row_gap_milli as i64) * ((items - 1) as i64)
+            var exact: [i32] = [-1; n]
+            var used_m: i64 = 0
+            var assigned_m: i64 = 0
+            k = 0
+            while k < n:
+                if base[k] >= 0 and grow[k] > 0:
+                    val after_m = free_milli * (used_m + (grow[k] as i64)) / (grow_total as i64)
+                    exact[k] = base[k] * 1000 + (after_m - assigned_m) as i32
+                    used_m = used_m + (grow[k] as i64)
+                    assigned_m = after_m
+                k = k + 1
+            g_col_target_milli = exact
         return target
     var frozen: [bool] = [false; n]
     var changed = true
@@ -2109,6 +2131,17 @@ fn _grid_exact_track_layout(sizes: [i32], exact_w: [i64], gap: i32, gap_milli: i
         out_sizes.push(_grid_snap_milli_i64(cursor) - start_px)
         col = col + 1
     GridTrackLayout(sizes: out_sizes, start_milli: start_milli, end_milli: end_milli)
+
+# Sum of the stretched-row fractions (milli px) of rows [from, to).
+# reason: grid row indices and milli-px fractions are layout scalars.
+# @allow(primitive_api)
+fn grid_row_extra_sum(extra: [i32], from: i32, to: i32) -> i32:
+    var s = 0
+    var r = from
+    while r < to and r < extra.len() as i32:  # cpu-lane-loop-ok: one pass over a grid's rows; bound is the row count
+        s = s + extra[r]
+        r = r + 1
+    s
 
 fn _grid_snap_milli_i64(milli: i64) -> i32:
     val shifted = milli + 500
@@ -3833,7 +3866,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # `grid-auto-rows` floor, and `fr` implicit rows are equalized below.
         var grid_row_fixed: [bool] = [false; grid_row_capacity]
         var grid_row_fr: [i64] = [0; grid_row_capacity]
-        val grid_auto_tracks = if st.grid_auto_rows == "": [] else: st.grid_auto_rows.split(" ")
+        # Milli px (0..999) a stretched auto row holds past its whole px.
+        var grid_row_extra: [i32] = [0; grid_row_capacity]
+        val grid_auto_tracks =if st.grid_auto_rows == "": [] else: st.grid_auto_rows.split(" ")
         var explicit_row_index = 0
         while explicit_row_index < grid_row_capacity:
             if explicit_row_index < explicit_rows.len() as i32:
@@ -3865,6 +3900,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # re-recorded after each of its layouts (a `<button>` in a grid
         # records 0 for itself); GRID_NO_FIT_EXTRA for any other item.
         var grid_item_fit_extra_w: [i32] = []
+        var grid_item_origins: [i32] = []
         var max_grid_row = explicit_rows.len() as i32
         var grid_child = child_index.first_child[i]
         while grid_child >= 0:
@@ -4093,6 +4129,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             grid_item_aligns.push(if grid_stretches: "stretch" else: grid_item_align)
             grid_item_styles.push(resolved_grid_child_style)
             grid_item_fit_extra_w.push(grid_fit_extra_w)
+            grid_item_origins.push(grid_item_origin)
             grid_child = child_index.next_sibling[grid_child]
         # A row-spanning item shares what its rows still lack equally among
         # the content sized rows it spans (CSS Grid 12.5 step 3; Chrome 159).
@@ -4143,7 +4180,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # equally among its content sized rows (Chrome 159: the one auto row
         # of a `height:50px` grid is 50 px, and a stretched `<button>` fills
         # it). An `fr` row takes that space itself, so none is shared then.
-        if st.height_px > 0 and (st.align_content == "" or st.align_content == "normal" or st.align_content == "stretch"):
+        # With no definite height a definite `min-height` sizes the free space
+        # (CSS Grid 12.8: a `min-height:51px` grid's two auto rows are 25.5 px).
+        # Each row gets its LayoutUnit share (free / n, truncated onto 1/64);
+        # the fraction rides `grid_row_extra` so the rows snap from their
+        # exact edges (Chrome 159: rows of 25.5 paint 0..26 and 26..51).
+        val grid_definite_h = if st.height_px > 0 and st.min_height_px > st.height_px: st.min_height_px elif st.height_px > 0: st.height_px else: st.min_height_px
+        if grid_definite_h > 0 and (st.align_content == "" or st.align_content == "normal" or st.align_content == "stretch"):
             var grid_auto_rows_n = 0
             var grid_rows_used = 0
             var grid_any_fr = false
@@ -4157,15 +4200,15 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 elif not grid_row_fixed[grid_sr]:
                     grid_auto_rows_n = grid_auto_rows_n + 1
                 grid_sr = grid_sr + 1
-            val grid_box_h = css_outer_height(node, st, st.height_px) - st.pad_t - st.pad_b - border_y
+            val grid_box_h = css_outer_height(node, st, grid_definite_h) - st.pad_t - st.pad_b - border_y
             val grid_free_h = grid_box_h - grid_rows_used
             if grid_free_h > 0 and grid_auto_rows_n > 0 and not grid_any_fr:
-                var grid_given = 0
+                val grid_share_milli = (((grid_free_h as i64) * 64 / (grid_auto_rows_n as i64)) * 1000 / 64) as i32
                 grid_sr = 0
                 while grid_sr < max_grid_row:
                     if grid_row_fr[grid_sr] == 0 and not grid_row_fixed[grid_sr]:
-                        grid_given = grid_given + 1
-                        grid_rows[grid_sr] = grid_rows[grid_sr] + grid_free_h * grid_given / grid_auto_rows_n - grid_free_h * (grid_given - 1) / grid_auto_rows_n
+                        grid_rows[grid_sr] = grid_rows[grid_sr] + grid_share_milli / 1000
+                        grid_row_extra[grid_sr] = grid_share_milli % 1000
                     grid_sr = grid_sr + 1
         # Second pass: the rows are final. Re-lay an item whose row offset
         # moved, that stretches to a content sized row, or that `align-self`
@@ -4180,25 +4223,41 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             )
             val final_align = grid_item_aligns[grid_final_item]
             var final_style = grid_item_styles[grid_final_item]
-            val final_restretch = grid_item_stretch[grid_final_item] and final_free != grid_item_heights[grid_final_item]
+            # The stretched rows' fractions before and inside the item's span.
+            val final_span = grid_item_row_spans[grid_final_item]
+            val final_row_frac = st.pad_t_milli + st.row_gap_milli * final_row + grid_row_extra_sum(grid_row_extra, 0, final_row)
+            val final_span_extra = grid_row_extra_sum(grid_row_extra, final_row, final_row + final_span)
+            val final_span_frac = final_span_extra + (if final_span > 1 and final_span_extra > 0: st.row_gap_milli * (final_span - 1) else: 0)
+            # A stretched item spans its rows' exact edges: its painted height
+            # is the snapped bottom minus the snapped top.
+            val final_free_snap = final_free + cursor_advance_px(origin_frac, final_row_frac + final_span_frac) - cursor_advance_px(origin_frac, final_row_frac)
+            val final_restretch = grid_item_stretch[grid_final_item] and (final_free_snap != grid_item_heights[grid_final_item] or final_span_frac != 0)
             if final_restretch:
                 final_style = grid_stretched_item_style(
-                    nodes[final_node], styles[final_node], final_style, final_free
+                    nodes[final_node], styles[final_node], final_style, final_free_snap
                 )
-            val final_row_frac = st.pad_t_milli + st.row_gap_milli * final_row
-            var final_y = (
-                y + st.border_t + st.pad_t +
-                grid_track_offset(grid_rows, st.row_gap_px, final_row) +
-                grid_item_margin_ts[grid_final_item] +
-                cursor_advance_px(origin_frac, final_row_frac)
-            )
+            # A centred item sits half its free space down in LayoutUnits
+            # (Chrome 159: a 21 px item in a 50 px row starts at 14.5 and
+            # paints from 15); an end-aligned one ends on the span's exact end.
+            var final_place_frac = final_row_frac
+            var final_whole_off = 0
             if final_free > grid_item_heights[grid_final_item]:
                 if final_align == "center":
-                    final_y = final_y + (final_free - grid_item_heights[grid_final_item]) / 2
+                    val final_free64 = ((final_free - grid_item_heights[grid_final_item]) as i64) * 64 + (final_span_frac as i64) * 64 / 1000
+                    final_place_frac = final_place_frac + ((final_free64 / 2) * 1000 / 64) as i32
                 elif final_align == "end" or final_align == "flex-end":
-                    final_y = final_y + final_free - grid_item_heights[grid_final_item]
-            if final_restretch or final_y != grid_item_ys[grid_final_item]:
-                g_origin_frac_milli = cursor_advance_frac(origin_frac, final_row_frac)
+                    final_whole_off = final_free - grid_item_heights[grid_final_item]
+                    final_place_frac = final_place_frac + final_span_frac
+            val final_y = (
+                y + st.border_t + st.pad_t +
+                grid_track_offset(grid_rows, st.row_gap_px, final_row) +
+                grid_item_margin_ts[grid_final_item] + final_whole_off +
+                cursor_advance_px(origin_frac, final_place_frac)
+            )
+            val final_origin = cursor_advance_frac(origin_frac, final_place_frac)
+            if final_restretch or final_y != grid_item_ys[grid_final_item] or final_origin != grid_item_origins[grid_final_item]:
+                g_origin_frac_milli = final_origin
+                box_device_top_record(nodes.len() as i32, final_node, final_origin)
                 val final_result = layout_with_style(
                     nodes, styles, child_index, final_node,
                     grid_item_xs[grid_final_item], final_y, grid_item_ws[grid_final_item],
@@ -4209,6 +4268,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 )
                 if grid_item_fit_extra_w[grid_final_item] != GRID_NO_FIT_EXTRA:
                     box_device_extra_w_record(nodes.len() as i32, final_node, grid_item_fit_extra_w[grid_final_item])
+                # At k > 1 the stretched box ends on its exact device edge.
+                if final_restretch and final_span_frac != 0 and layout_device_scale() > 1:
+                    val final_k = layout_device_scale()
+                    val final_exact_h = final_free * 1000 + final_span_frac
+                    box_device_extra_h_record(nodes.len() as i32, final_node, box_device_top_px((final_origin + final_exact_h) * final_k) - box_device_top_px(final_origin * final_k) - final_free_snap * final_k)
             grid_final_item = grid_final_item + 1
         var grid_content_height = 0
         var grid_height_index = 0
@@ -4221,14 +4285,18 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             grid_height_index = grid_height_index + 1
         # The padding and row-gap fractions end the auto height on its
         # LayoutUnit as well.
-        val grid_frac_total = st.pad_t_milli + st.pad_b_milli + (if max_grid_row > 1: st.row_gap_milli * (max_grid_row - 1) else: 0)
+        val grid_frac_total = st.pad_t_milli + st.pad_b_milli + (if max_grid_row > 1: st.row_gap_milli * (max_grid_row - 1) else: 0) + grid_row_extra_sum(grid_row_extra, 0, max_grid_row)
         var grid_height = (
             grid_content_height + st.pad_t + st.pad_b + border_y +
             cursor_advance_px(origin_frac, grid_frac_total)
         )
         val grid_auto_h = st.height_px <= 0
+        # A definite height is clamped by `min-height`, and a content-box
+        # height ends past its padding fractions (Chrome 159: `height:41px;
+        # padding-top:10.5px` ends at 51.5, painted to 52).
+        val grid_def_frac = if st.height_px > 0 and not st.border_box: st.pad_t_milli + st.pad_b_milli else: 0
         if st.height_px > 0:
-            grid_height = css_outer_height(node, st, st.height_px)
+            grid_height = css_outer_height(node, st, grid_definite_h) + cursor_advance_px(origin_frac, grid_def_frac)
         lay_set_bh(i, grid_height)
         val grid_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, grid_height, [], [])
         val grid_placed = relative_layout_result(
@@ -4236,7 +4304,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             [], [], [],
             grid_height
         )
-        val grid_end_frac = if grid_auto_h: cursor_advance_frac(origin_frac, grid_frac_total) else: origin_frac
+        val grid_end_frac = if grid_auto_h: cursor_advance_frac(origin_frac, grid_frac_total) else: cursor_advance_frac(origin_frac, grid_def_frac)
         if layout_device_scale() > 1:
             box_device_extra_h_record(nodes.len() as i32, i, box_device_top_px(grid_end_frac * layout_device_scale()) - box_device_top_px(origin_frac * layout_device_scale()))
         return LayoutResult(bx: grid_placed.bx, by: grid_placed.by, bw: grid_placed.bw, bh: grid_placed.bh, wrap_starts: grid_placed.wrap_starts, wrap_ends: grid_placed.wrap_ends, intrinsic_widths: grid_placed.intrinsic_widths, height: grid_placed.height, end_frac_milli: grid_end_frac, end_frac_valid: true)
@@ -5237,6 +5305,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if grown_outer_w > 0:
                     resolved_cst = style_with_width(resolved_cst, if nodes[fc].has_widget_class or nodes[fc].has_icon_image_class or resolved_cst.border_box: remaining_w else: remaining_w - resolved_cst.pad_l - resolved_cst.pad_r - resolved_cst.border_l - resolved_cst.border_r)
                 val item_align = effective_item_align(st, resolved_cst)
+                # A centred item sits half its free cross space down in
+                # LayoutUnits (Chrome 159: a 21 px item in a 50 px row starts at
+                # 14.5, painted from 15); -1 when the item is not centred.
+                var centre_top_milli = -1
                 var child_y = y + st.border_t + st.pad_t + resolved_cst.margin_t
                 val container_cross_auto = if st.height_px > 0:
                     if legacy_widget_box or st.border_box: st.height_px - st.pad_t - st.pad_b - border_y else: st.height_px
@@ -5262,6 +5334,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val child_margin_h = resolved_cst.margin_t + child_outer_h + resolved_cst.margin_b
                     if container_cross > child_margin_h:
                         child_y = y + st.border_t + st.pad_t + resolved_cst.margin_t + (container_cross - child_margin_h) / 2
+                        centre_top_milli = (container_cross - child_margin_h) * 500
                 elif item_align == "flex-end" or item_align == "end":
                     val container_cross_end = if st.height_px > 0:
                         if legacy_widget_box or st.border_box: st.height_px - st.pad_t - st.pad_b - border_y else: st.height_px
@@ -5350,6 +5423,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if item_frac_ok:
                     child_y = y + st.border_t + st.pad_t + cursor_advance_px(origin_frac, item_top_milli)
                     item_origin = cursor_advance_frac(origin_frac, item_top_milli)
+                elif centre_top_milli >= 0 and cst.margin_t_milli == 0 and not cst.margin_t_auto and not cst.margin_b_auto:
+                    val centre_milli = centre_top_milli + st.pad_t_milli
+                    child_y = y + st.border_t + st.pad_t + resolved_cst.margin_t + cursor_advance_px(origin_frac, centre_milli)
+                    item_origin = cursor_advance_frac(origin_frac, centre_milli)
                 g_origin_frac_milli = item_origin
                 box_device_top_record(nodes.len() as i32, fc, item_origin)
                 if frac_snapped:
@@ -5495,6 +5572,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         if col_nonabs_count > 1:
             col_run_h = col_run_h + st.row_gap_px * (col_nonabs_count - 1)
         val col_targets = col_flex_target_heights(nodes, styles, child_index, i, st, iw, content_height_limit, legacy_widget_box, if st.min_height_px > 0: st.min_height_px elif st.min_height_vh: viewport_h else: 0, viewport_w, viewport_h, [], [], [], [], [], [], [])
+        val col_targets_milli = g_col_target_milli
         var col_k = 0
         val col_container_main = if st.height_px > 0:
             if legacy_widget_box or st.border_box: st.height_px - st.pad_t - st.pad_b - border_y else: st.height_px
@@ -5563,7 +5641,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if flex_child_count_col > 0:
                     # Flexed (grown / shrunk) items get whole-px targets that do
                     # not give the gap fraction back, so it stays whole there.
-                    val col_gap_frac = if col_targets.len() == 0: st.row_gap_milli else: 0
+                    val col_gap_frac = if col_targets.len() == 0 or col_targets_milli.len() > 0: st.row_gap_milli else: 0
                     cy_flex = cy_flex + st.row_gap_px + col_justify_gap_extra + cursor_advance_px(col_frac, col_gap_frac)
                     col_frac = cursor_advance_frac(col_frac, col_gap_frac)
                 cy_flex = cy_flex + (if resolved_cst.margin_t_auto: col_auto_main_margin_px else: resolved_cst.margin_t)
@@ -5635,7 +5713,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             box_device_extra_w_record(nodes.len() as i32, flex_c, box_device_top_px(col_right * col_k_scale) - box_device_top_px(col_left * col_k_scale) - col_k_scale * child_w)
                 # A definite main size grows or shrinks the item (Flexbox 9.7). An
                 # auto-height item with content never ends below its content.
-                val col_t = if col_k < col_targets.len(): col_targets[col_k] else: -1
+                val col_item_frac = if resolved_cst.margin_t_auto: 0 else: col_frac
+                # An exact grown size (fractional row gap) snaps from the item's
+                # exact top: its whole height is the snapped bottom minus top.
+                val col_tm = if col_k < col_targets_milli.len(): col_targets_milli[col_k] else: -1
+                val col_t = if col_tm >= 0: cursor_advance_px(col_item_frac, col_tm) elif col_k < col_targets.len(): col_targets[col_k] else: -1
                 var item_cst = resolved_cst
                 var natural_first = false
                 if col_t >= 0:
@@ -5648,7 +5730,6 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     natural_first = resolved_cst.height_px == 0 and child_index.first_child[flex_c] >= 0 and not clips_or_scrolls_y
                 val col_float_n = float_ctx_count()
                 val col_float_max = g_float_max_y1
-                val col_item_frac = if resolved_cst.margin_t_auto: 0 else: col_frac
                 g_origin_frac_milli = col_item_frac
                 box_device_top_record(nodes.len() as i32, flex_c, col_item_frac)
                 var child = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], if natural_first: resolved_cst else: item_cst)
@@ -5660,6 +5741,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     child = layout_with_style(nodes, styles, child_index, flex_c, child_x, cy_flex, child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], item_cst)
                 cy_flex = cy_flex + child.height + (if resolved_cst.margin_b_auto: col_auto_main_margin_px else: resolved_cst.margin_b)
                 col_frac = if child.end_frac_valid and child.end_frac_milli >= -500 and child.end_frac_milli < 500 and not resolved_cst.margin_b_auto: child.end_frac_milli else: 0
+                if col_tm >= 0 and child.height == col_t and not resolved_cst.margin_b_auto:
+                    col_frac = cursor_advance_frac(col_item_frac, col_tm)
+                    val col_tk = layout_device_scale()
+                    if col_tk > 1:
+                        box_device_extra_h_record(nodes.len() as i32, flex_c, box_device_top_px((col_item_frac + col_tm) * col_tk) - box_device_top_px(col_item_frac * col_tk) - col_t * col_tk)
                 flex_child_count_col = flex_child_count_col + 1
             col_k = col_k + 1
             flex_c = child_index.next_sibling[flex_c]

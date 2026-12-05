@@ -1,0 +1,87 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 paints grid rows and flex items whose
+block-axis size or offset is a fraction of a px: auto rows stretched by
+`align-content: normal|stretch` into a definite height or, with no height,
+a definite `min-height` (CSS Grid 12.8 "Stretch auto tracks"), a
+`min-height` larger than `height`, a content-box grid height after a
+fractional `padding-top`, an item centred in an odd free space (grid
+`align-items:center` and flex row `align-items:center`), and `flex:1`
+column items around a fractional `row-gap`. Chrome shares the free space
+in LayoutUnits (free / n, truncated onto 1/64 px), keeps every edge
+exact and pixel-snaps only the painted box. The engine shared whole px
+(a 51 px grid's two rows were 25 + 26, Chrome 26 + 25), ignored
+`min-height`, centred on whole px and kept the flexed column whole.
+Audience: web renderer layout (grid, flex).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, window 400 x 600, k = 1 and 4). Probes are
+the first and last pixel of each 60 px row where base 181030facd3 differed
+from Chrome; the expected (r,g,b) is Chrome's at that device pixel.
+Tolerance 8 per channel (the catalog's mismatch threshold). Not pinned:
+row 6, a grid whose `height:50%` of a 61 px parent is 30.5 px (the percent
+height resolves to whole px before layout; 200 / 1800 px at 1x / 4x).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | stretch / min-height / centre / flex:1 gap (10 rows) | 17760 / 281080 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-003 — stretched grid rows, a min-height sized grid, odd-free-space centring and flexed column items around a fractional row gap stay on Chrome's 1/(64 k) LayoutUnit grid; boxes snap from the exact edge.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+
+val PAGE_AV: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} .w{{height:60px;overflow:hidden}} .k{{background:#fde68a;width:200px}} .a{{background:#dc2626}} .b{{background:#2563eb}} .c{{background:#16a34a}}</style></head><body><div class=w><div class=k style=\"display:grid;height:51px;align-content:stretch;grid-template-columns:50px 50px\"><div class=a></div><div class=b></div><div class=c></div></div></div><div class=w><div class=k style=\"display:grid;min-height:51px;grid-template-columns:50px 50px\"><div class=a></div><div class=b></div><div class=c></div></div></div><div class=w><div class=k style=\"display:grid;padding-top:10.5px;height:41px;grid-template-columns:50px\"><div class=a></div><div class=b></div></div></div><div class=w><div class=k style=\"display:grid;min-height:50px;grid-template-columns:50px\"><div class=a></div><div class=b></div><div class=c></div><div class=a style=\"height:30px\"></div></div></div><div class=w><div class=k style=\"display:grid;height:41px;min-height:51px;grid-template-columns:50px\"><div class=a></div><div class=b></div></div></div><div class=w style=\"height:61px\"><div class=k style=\"display:grid;height:50%;grid-template-columns:50px\"><div class=a></div><div class=b></div></div></div><div class=w><div class=k style=\"display:grid;height:50px;grid-template-columns:50px 50px 50px\"><div class=a></div><div class=b></div><div class=c></div><div class=b></div><div class=c></div><div class=a></div><div class=c></div></div></div><div class=w><div class=k style=\"display:flex;height:50px;align-items:center\"><div class=a style=\"width:30px;height:21px\"></div><div class=b style=\"width:30px;height:20px\"></div></div></div><div class=w><div class=k style=\"display:grid;height:50px;align-items:center;grid-template-columns:50px 50px\"><div class=b style=\"height:21px\"></div><div class=c style=\"height:22px\"></div></div></div><div class=w><div class=k style=\"display:flex;flex-direction:column;row-gap:0.5px;height:36px\"><div class=a style=\"flex:1\"></div><div class=b style=\"flex:1\"></div></div></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((CSS_W * k * css_h * k) as i64)
+    expect(_probe_text(px, CSS_W * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "Stretched grid rows, min-height grids and centred items stay on the LayoutUnit grid (Chrome 159)":
+    it "AC-1: 1x, stretch / min-height / padding-top / centre / flex:1 column with a fractional row gap":
+        _check(PAGE_AV, 600, 1, [[0, 25], [99, 25], [0, 60], [199, 110], [50, 171], [199, 171], [0, 185], [199, 229], [0, 260], [199, 290], [0, 377], [149, 377], [0, 435], [29, 456], [0, 495], [49, 516]], [[220, 38, 38], [37, 99, 235], [220, 38, 38], [253, 230, 138], [253, 230, 138], [253, 230, 138], [37, 99, 235], [253, 230, 138], [220, 38, 38], [253, 230, 138], [220, 38, 38], [22, 163, 74], [253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235]])
+
+    it "AC-2: 4x, the same boxes on the 1/256 grid":
+        _check(PAGE_AV, 600, 4, [[0, 100], [399, 101], [0, 240], [799, 443], [0, 602], [799, 685], [0, 740], [799, 919], [0, 1040], [799, 1163], [0, 1508], [599, 1576], [0, 1740], [119, 1825], [0, 1980], [199, 2065], [0, 2235], [799, 2236]], [[220, 38, 38], [37, 99, 235], [220, 38, 38], [253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235], [253, 230, 138], [220, 38, 38], [253, 230, 138], [220, 38, 38], [220, 38, 38], [253, 230, 138], [220, 38, 38], [253, 230, 138], [37, 99, 235], [253, 230, 138], [253, 230, 138]])
