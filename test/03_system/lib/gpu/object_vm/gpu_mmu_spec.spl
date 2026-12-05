@@ -16,7 +16,6 @@ use std.common.compute.placement_contracts.schema.{
     RESIDENCY_TIER_MAX
 }
 use std.common.compute.placement_contracts.planner.{PlacementBudget, PlacementRequest}
-use std.common.compute.placement_contracts.handles.{ObjectRef}
 use std.common.compute.placement_contracts.backend.{PlacementError}
 use std.common.compute.placement_contracts.storage.{artifact_id}
 use std.common.compute.placement_contracts.semantic.{
@@ -59,13 +58,13 @@ use std.nogc_async_mut.gpu.object_vm.descriptor_table.{
 # from the descriptor_table path left every planner scenario failing with
 # "function not found" under the run engine.
 use std.nogc_async_mut.gpu.object_vm.residency_model.{
+    OBJECT_VM_TIER_DEVICE_LOCAL,
     ObjectVmDecisionKind,
     object_vm_plan_residency,
     object_vm_plan_receipt,
     object_vm_residency_request
 }
 
-val TIER_DEVICE_LOCAL: i64 = 0
 val TIER_HOST_COLD: i64 = 4
 val TIER_SSD_CAS: i64 = 5
 
@@ -198,7 +197,7 @@ describe "GPU MMU contract surface (system-level)":
         expect(residency_tier_to_u8(residency_tier_from_u8(3))).to_equal(3)
         expect(residency_tier_name(5)).to_equal("SsdCas")
         expect(residency_tier_name(7)).to_equal("InvalidTier")
-        expect(residency_tier_is_device(TIER_DEVICE_LOCAL)).to_equal(true)
+        expect(residency_tier_is_device(OBJECT_VM_TIER_DEVICE_LOCAL)).to_equal(true)
         expect(residency_tier_is_device(TIER_SSD_CAS)).to_equal(false)
 
     it "keeps object-vm fault enums stable":
@@ -210,9 +209,9 @@ describe "GPU MMU contract surface (system-level)":
 
 describe "GPU MMU explicit residency and placement":
     # @req REQ-001 REQ-002
-    it "should resolve an arena and expose bytes only through an active lease":
+    it "resolves an arena to its address and length through an active lease":
         step("Create arena handles and acquire a lease")
-        val d = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 3, 5)
+        val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 3, 5)
         expect(d.ok).to_equal(true)
         val lease = object_vm_acquire_lease(d.table, d.slot, d.generation)
         expect(lease.resolve.ok).to_equal(true)
@@ -223,7 +222,7 @@ describe "GPU MMU explicit residency and placement":
 
 describe "GPU MMU handles and leases":
     it "resolves a live device arena and rejects stale lease reads":
-        val d = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 5)
+        val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 5)
         expect(d.ok).to_equal(true)
 
         val linker_input = LinkerInputPort(
@@ -291,7 +290,7 @@ describe "GPU MMU handles and leases":
             case None: fail("WebScene result dropped arena residency")
 
     it "distinguishes missing and stale-generation handles":
-        val d = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 256, 1)
+        val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 256, 1)
         val missing_slot = object_vm_resolve(d.table, 999, 1, 0)
         expect(missing_slot.ok).to_equal(false)
         expect(missing_slot.fault).to_equal(ObjectVmFault.UnknownSlot)
@@ -343,7 +342,7 @@ describe "GPU MMU planner":
         expect(plan.reason).to_equal(object_vm_plan_receipt(plan))
 
     it "keeps pinned or leased device tables from eviction candidates":
-        val a = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 1)
+        val a = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 1)
         val pinned = object_vm_set_pinned(a.table, a.slot, true)
         expect(pinned.resolve.ok).to_equal(true)
         val b = object_vm_define(pinned.table, TIER_HOST_COLD, TIER_HOST_COLD, 1024, 1)
@@ -351,9 +350,9 @@ describe "GPU MMU planner":
         expect(with_pinned.ok).to_equal(false)
         expect(with_pinned.reject_count).to_equal(1)
         expect(with_pinned.decisions[0].reason.contains("blocked_pinned=1")).to_be(true)
-        expect(with_pinned.table.tier[a.slot]).to_equal(TIER_DEVICE_LOCAL)
+        expect(with_pinned.table.tier[a.slot]).to_equal(OBJECT_VM_TIER_DEVICE_LOCAL)
 
-        val c = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 1)
+        val c = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 1)
         val leased = object_vm_acquire_lease(c.table, c.slot, c.generation)
         expect(leased.resolve.ok).to_equal(true)
         val d = object_vm_define(leased.table, TIER_HOST_COLD, TIER_HOST_COLD, 1024, 1)
@@ -370,7 +369,7 @@ describe "GPU MMU planner":
 
 describe "GPU MMU typed handle bridge (system-level)":
     it "mints a typed resident view from a live lease through the frozen handle contracts":
-        val d = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 5)
+        val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 5)
         expect(d.ok).to_equal(true)
         val lease = object_vm_acquire_lease(d.table, d.slot, d.generation)
         expect(lease.resolve.ok).to_equal(true)
@@ -383,7 +382,7 @@ describe "GPU MMU typed handle bridge (system-level)":
         expect(view_epoch).to_equal(lease.resolve.lease_epoch)
 
     it "rejects stale typed handles and refuses retire of pinned or in-flight arenas":
-        val d = object_vm_define(object_vm_table_empty(), TIER_DEVICE_LOCAL, TIER_HOST_COLD, 128, 5)
+        val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 128, 5)
         val pinned = object_vm_pin(d.table, d.slot, d.generation, 1)
         expect(pinned.resolve.ok).to_equal(true)
         val retire_refused = object_vm_retire(pinned.table, d.slot, d.generation)

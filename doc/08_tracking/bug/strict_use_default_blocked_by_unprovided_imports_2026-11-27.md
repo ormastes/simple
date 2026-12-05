@@ -1,6 +1,6 @@
 # Strict braced-`use` default is blocked by unprovided imports (2026-11-27)
 
-**Status:** open (7 rows left after batch 4)
+**Status:** open (6 rows left after batch 4)
 **Area:** stdlib and specs; seed loader `SIMPLE_STRICT_USE`
 
 ## Symptom
@@ -56,9 +56,9 @@ For each site, import from the defining module, or add an explicit `export` when
 
 **Batch 4 follow-up:** unmasked pre-existing failures are filed in `strict_census_batch4_unmasked_failures_2026-11-27.md`.
 
-## Batch 5 triage (2026-11-28): all 7 rows stay open
+## Batch 5 triage (2026-11-28): all 6 rows stay open
 Re-checked at `origin/release/1.0.0` (`32285585673`); no strict-use fix landed since batch 4. The only importers of each missing name are specs, and each spec asserts a feature that does not exist, so neither a minimal provider nor an import removal is honest:
-- `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class (it stays unparseable for a pre-existing unterminated docstring and other stale names, e.g. `GpuCasStore`).
+- `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class; the old spec's entity-handle, read_byte, metadata-size, no-pending-miss and eviction_count claims went with the class, since the fn API has no such surface (it stays unparseable for a pre-existing unterminated docstring and other stale names, e.g. `GpuCasStore`).
 - `GpuCasStore`: `gpu_mmu_store_recovery_spec` (11 uses) and `gpu_mmu_spec` target an API that differs from `CasStore`; needs the spec rewritten against `CasStore` (owner decision on the intended surface).
 - `NVFS_STREAM_INGEST_PROVIDER_V1`: three specs (`nvfs_streaming_ingest_adapter_{source_,}spec`, `nvfs_staged_tree_materializer_v1_contract_spec`) need the whole streaming-ingest adapter.
 - `PropertyTrees`: `std.cc.entity.property_tree` provides only the Transform/Clip/Effect trees; `PropertyTrees`, `property_trees_new` and `ScrollNode` are missing. Sole importer is `test/01_unit/lib/cc/property_tree_spec.spl`; see `doc/08_tracking/todo/cc_compositor_backend_incomplete_2026-08-09.md`.
