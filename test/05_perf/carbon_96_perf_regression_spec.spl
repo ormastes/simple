@@ -68,7 +68,7 @@ consolidated performance optimization plan and in the wave audit report.
 ### Axis 4 — Stdlib / Libs Carbon DOD (`CMP-LIB-01..24`)
 - Flat single-buffer JSON serialization & O(K) `Dict`-indexed `json_value_object_from`.
 - 1D rolling-row O(min(N,M))-space `levenshtein_distance` with ASCII byte fast path,
-  single-pass `escape_json`, and `index_of`+`slice` `cut` / `split_n`.
+  single-pass `escape_json`, and `index_of`+`substring` `cut` / `split_n`.
 - O(N log N) in-place quicksort statistics `median` and O(N) `Dict` `mode_single`.
 - O(N) `remove_duplicates`, O(N log N) stable merge-sort `sorted<T>`, in-place
   `sort_desc<T>`, and short-circuit `find_sublist`.
@@ -142,6 +142,7 @@ describe "Carbon DOD 96-Item Performance & Correctness Matrix":
             expect(encoded).to_start_with("{{\"k_0\":999,\"k_1\":1")
             expect(json_value_escape_string("plain_ascii")).to_equal("plain_ascii")
             expect(json_value_escape_string("a\"b\\c\nd")).to_equal("a\\\"b\\\\c\\nd")
+            expect(json_value_escape_string("café\n\"日本語\"😀")).to_equal("café\\n\\\"日本語\\\"😀")
 
         it "computes Levenshtein distance, cut, split_n, and escape_json accurately":
             expect(levenshtein_distance("kitten", "sitting")).to_equal(3)
@@ -152,12 +153,25 @@ describe "Carbon DOD 96-Item Performance & Correctness Matrix":
             expect(b1).to_equal("alpha")
             expect(a1).to_equal("beta=gamma")
             expect(f1).to_equal(true)
+            val (b2, a2, f2) = cut("café=latte", "=")
+            expect(b2).to_equal("café")
+            expect(a2).to_equal("latte")
+            expect(f2).to_equal(true)
+            val (b3, a3, f3) = cut("a—b", "—")
+            expect(b3).to_equal("a")
+            expect(a3).to_equal("b")
+            expect(f3).to_equal(true)
             val parts = split_n("a,b,c,d", ",", 2)
             expect(parts.len()).to_equal(2)
             expect(parts[0]).to_equal("a")
             expect(parts[1]).to_equal("b,c,d")
+            val mb_parts = split_n("café,latte,tea", ",", 2)
+            expect(mb_parts.len()).to_equal(2)
+            expect(mb_parts[0]).to_equal("café")
+            expect(mb_parts[1]).to_equal("latte,tea")
             expect(escape_json("clean_text")).to_equal("clean_text")
             expect(escape_json("line1\n\"q\"")).to_equal("line1\\n\\\"q\\\"")
+            expect(escape_json("café\n\"日本語\"😀")).to_equal("café\\n\\\"日本語\\\"😀")
 
         it "computes statistics median and mode_single in O(n log n) / O(n)":
             var vals: [f64] = []
@@ -219,6 +233,10 @@ describe "Carbon DOD 96-Item Performance & Correctness Matrix":
             val cps = utf8_decode_all([72, 105, 0xEA, 0xB0, 0x80])
             expect(cps.len()).to_equal(3)
             expect(cps[2]).to_equal(0xAC00)
+            val neg_cps = utf8_decode_all([-1, 65])
+            expect(neg_cps.len()).to_equal(2)
+            expect(neg_cps[0]).to_equal(0xFFFD)
+            expect(neg_cps[1]).to_equal(65)
             val re_enc = utf8_encode_all(cps)
             expect(re_enc.len()).to_equal(5)
             expect(text_from_codepoints([65, 66, 67])).to_equal("ABC")
@@ -229,8 +247,9 @@ describe "Carbon DOD 96-Item Performance & Correctness Matrix":
             expect(b64).to_equal("SGVsbG8=")
             expect(base64_decode(b64)).to_equal("Hello")
 
-            val toml_out = toml_encode([["name", "string", "a\"b\nc"], ["port", "int", "8080"]])
+            val toml_out = toml_encode([["name", "string", "a\"b\nc"], ["utf8", "string", "café\n\"日本語\""], ["port", "int", "8080"]])
             expect(toml_out).to_contain("name = \"a\\\"b\\nc\"")
+            expect(toml_out).to_contain("utf8 = \"café\\n\\\"日本語\\\"\"")
             expect(toml_out).to_contain("port = 8080")
 
             val ini_entries = [["", "root", "1"], ["sec", "k1", "v1"], ["sec", "k2", "v2"]]
