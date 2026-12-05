@@ -48,3 +48,25 @@ Windows: clang, clang-cl, llvm-readobj and x86_64-w64-mingw32-clang are visible.
 WSL ubuntu-p2 is installed but was stopped at inspection. No WSL startup or cross-build was requested by this lane while the admitted host compiler owner reserves resources. The historical WSL environment had restarted during earlier component work; all new receipts must be saved on persistent storage. Current GNU target sysroots, qemu-user binaries, actual runtime archives, host producer and native execution remain unverified. Do not trigger a broad cross build until the host gate and actual resources are established.
 
 This is a finite test plan, not a claim of current target support. Run the independent lowest-cost successful hosted target first, record construction and execution separately, then widen only within available resources.
+## Retained Linux P1 diagnostic, 2026-12-05
+
+A retained x86-64 Linux P1 from CI run 47112955590 independently built the four Simple fixtures using its ordinary LLVM native-build entry, one-binary mode and core-c-bootstrap runtime bundle. The runtime sources, backend plugin ABI headers and counterpart SDK headers came from 0420ce10. The hosted entry initialized the actual runtime. C and Rust controls implemented the same fixture contract, including failed writes and argument errors. All three languages passed all 19 cases for exit code and exact stdout/stderr. The Go toolchain was unavailable in this WSL environment.
+
+Each timing measures one direct process launch through exit with captured stdout/stderr, following two warmups with 30 observations per executable. The language order rotated within each fixture. M20 and M30 received World. The p95 is the nearest-rank observation. C used Ubuntu clang 18.1.3 with -O2, section GC and stripping. Rust used rustc 1.100.0 with optimization level 2 and symbol stripping. The Simple sizes describe ordinary emitted files, which retain symbol tables. Sizes are exact artifact bytes with those settings.
+
+| Fixture | Language | ELF bytes | .text | .rodata | .data | .bss | Median ms | p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| M00 | Simple | 23,080 | 4,640 | 1,448 | 896 | 49,467 | 1.380 | 1.539 |
+| M00 | C | 14,360 | 243 | 0 | 8 | 8 | 1.253 | 1.454 |
+| M00 | Rust | 332,432 | 238,579 | 21,644 | 2,632 | 194 | 1.582 | 2.067 |
+| M10 | Simple | 84,032 | 25,232 | 216 | 912 | 533,505 | 1.537 | 1.886 |
+| M10 | C | 14,520 | 338 | 13 | 8 | 8 | 1.219 | 1.478 |
+| M10 | Rust | 336,352 | 240,915 | 21,860 | 2,632 | 194 | 1.513 | 1.694 |
+| M20 | Simple | 90,016 | 29,456 | 216 | 912 | 533,521 | 1.455 | 1.723 |
+| M20 | C | 14,528 | 441 | 83 | 8 | 8 | 1.302 | 1.707 |
+| M20 | Rust | 336,384 | 241,235 | 21,844 | 2,632 | 218 | 1.561 | 1.860 |
+| M30 | Simple | 90,888 | 29,904 | 216 | 912 | 533,521 | 1.483 | 1.760 |
+| M30 | C | 14,528 | 579 | 57 | 8 | 8 | 1.302 | 1.550 |
+| M30 | Rust | 338,728 | 242,739 | 21,908 | 2,632 | 218 | 1.621 | 1.986 |
+
+All C executables list libc.so.6 in DT_NEEDED. The Rust controls also list libgcc_s.so.1 and ld-linux-x86-64.so.2. Simple M00 lists libc.so.6 and ld-linux-x86-64.so.2, with libm.so.6 added for M10–M30. The .bss column measures zero-initialized virtual section size. Lifecycle peak RSS and current-release qualification remain open. The WSL process timings do not measure compile latency.
