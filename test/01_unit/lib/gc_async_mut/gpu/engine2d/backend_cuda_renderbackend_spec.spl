@@ -51,7 +51,9 @@ describe "CudaBackend RenderBackend facade":
 
     it "routes draw_text_bg through the shared text image path without CUDA hardware":
         var backend = CudaBackend.create()
-        expect(backend.mirror.init(4, 4)).to_equal(true)
+        backend.w = 4
+        backend.h = 4
+        expect(backend._ensure_mirror_allocated()).to_equal(true)
 
         backend.draw_text_bg(0, 0, "I", 0xff111111u32, 0xff222222u32, 7)
         val text_bg = backend.read_pixels()
@@ -66,7 +68,9 @@ describe "CudaBackend RenderBackend facade":
     it "routes foreground draw_text through transparent text image semantics without CUDA hardware":
         var backend = CudaBackend.create()
         val bg = 0xff333333u32
-        expect(backend.mirror.init(4, 4)).to_equal(true)
+        backend.w = 4
+        backend.h = 4
+        expect(backend._ensure_mirror_allocated()).to_equal(true)
         backend.mirror.clear(bg)
 
         backend.draw_text(0, 0, "I", 0xff111111u32, 7)
@@ -309,10 +313,10 @@ describe "CudaBackend RenderBackend facade":
         # @req REQ-SSPEC-UNIT
         step("routes both CUDA image blend interfaces through the native kernel")
         val backend = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl")
-        val extended = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_cuda_ext.spl")
         assert_contains(backend, "self._draw_image_kernel(\"kernel_draw_image_blend\"")
+        assert_contains(backend, "self._draw_image_blend_ext_kernel(x, y, w, h, pixels)")
+        assert_contains(backend, "me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):")
         assert_contains(backend, "self._draw_image_blend_or_fallback(x, y, w, h, pixels)")
-        assert_contains(extended, "self._draw_image_blend_or_fallback(x, y, w, h, pixels)")
 
     it "exports generated fill and image blend entries in CUDA PTX module source":
         # @req REQ-SSPEC-UNIT
@@ -343,7 +347,7 @@ describe "CudaBackend RenderBackend facade":
         )
         expect(engine).to_contain(
             "elif self.selected_backend_name == \"cuda\":\n" +
-            "            val cuda = self.cuda_backend.?\n" +
+            "            val cuda = self.cuda_backend.unwrap()\n" +
             "            val readback = cuda.read_pixels_with_source()\n" +
             "            self.cuda_backend = cuda\n" +
             "            self.backend = cuda"
@@ -355,6 +359,7 @@ describe "CudaBackend RenderBackend facade":
         val source = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl")
         expect(source).to_contain(
             "cuda_backend_free(host_pixels, image_bytes)\n" +
+            "                    self.session.free(d_pixels)\n" +
             "                    self._quarantine_completion_unknown()\n" +
             "                    return false"
         )
@@ -482,4 +487,5 @@ describe "CudaBackend RenderBackend facade":
         val source = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl")
         assert_contains(source, "font_atlas_composite_cache_identity(")
         assert_contains(source, "font_render_batch_atlas_owner_identity(batch), \"cuda\", device_features")
-        assert_contains(source, "self.session.font_module_identity, dependency_identity")
+        assert_contains(source, "artifact_identity, dependency_identity")
+        assert_contains(source, "self._upload_font_atlas_for(batch, self.session.font_module_identity)")

@@ -91,10 +91,19 @@ limitation, not a regression.
 """
 
 use std.spec
-use std.io_runtime.{shell_output}
+use std.io_runtime.{file_read}
+use std.gc_async_mut.env.platform.{is_windows}
 use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend, DxPlatformProbe, dx_platform_probe, probe_directx}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus}
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
+
+fn _count_lines_containing(path: text, needle: text) -> i64:
+    val content = file_read(path).replace("\r\n", "\n")
+    var count: i64 = 0
+    for line in content.split("\n"):
+        if line.contains(needle):
+            count = count + 1
+    count
 
 describe "DirectX 2D backend — platform probe":
     # @manual scenario evidence
@@ -112,7 +121,7 @@ describe "DirectX 2D backend — platform probe":
         # @capture(statistics): leaf evidence reported by dx_platform_probe
         step("Run the DirectX platform probe and read its leaf field")
         val probe = dx_platform_probe()
-        val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured"
+        val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured" or probe.leaf == "leaf=native-d3d11"
         expect(leaf_ok).to_equal(true)
 
     it "probe evidence string contains platform and leaf":
@@ -181,7 +190,7 @@ describe "DirectX 2D backend — init and name":
         # @capture(statistics): backend name versus the host-routed expectation
         step("Create the DirectX backend and read its reported name")
         val b = DirectXBackend.create()
-        val expected = if get_host_os() == "windows": "directx" else: "directx-software-emulation"
+        val expected = if is_windows(): "directx" else: "directx-software-emulation"
         expect(b.name()).to_equal(expected)
 
     # NOTE (2026-09-05, pre-existing RED on macOS): same platform limitation
@@ -193,7 +202,7 @@ describe "DirectX 2D backend — init and name":
         val b = DirectXBackend.create()
         val reported = b.name()
         expect(reported).to_start_with("directx")
-        val expected = if get_host_os() == "windows": "directx" else: "directx-software-emulation"
+        val expected = if is_windows(): "directx" else: "directx-software-emulation"
         expect(reported).to_equal(expected)
 
     it "native queue uses the frozen header and fixed CLEAR/FILL records":
@@ -282,12 +291,17 @@ describe "DirectX 2D backend — init and name":
         # @req REQ-HOST-GPU-LANE-001
         # @capture(statistics): extern ownership contract across backend, facade, and runtime source
         step("Read the backend, facade, and runtime sources and check the extern contract")
-        val backend = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl")
-        val facade = file_read("src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl")
-        val runtime = file_read("src/runtime/runtime_directx_core.c")
-        expect(backend.contains("rt_directx_")).to_equal(false)
+        val backend = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl").replace("\r\n", "\n")
+        val facade = file_read("src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl").replace("\r\n", "\n")
+        val runtime = file_read("src/runtime/runtime_directx_core.c").replace("\r\n", "\n")
+        var has_direct_extern = false
+        for line in backend.split("\n"):
+            val trimmed = line.trim()
+            if not trimmed.starts_with("#") and trimmed.contains("rt_directx_"):
+                has_direct_extern = true
+        expect(has_direct_extern).to_equal(false)
         expect(backend).to_contain("directx_execute_readback_checked")
-        expect(backend).to_contain("fn _native_execute_once")
+        expect(backend).to_contain("me _native_execute_once")
         expect(backend).to_contain("self.native_attempted = true")
         expect(backend).to_contain("native.device_identity == self.native_device_identity")
         expect(backend).to_contain("engine2d_readback_with_identity")
@@ -422,7 +436,7 @@ describe "DirectX 2D backend — init and name":
         else:
             # init failed (no DXVK/Vulkan): assert leaf evidence from probe
             val probe = dx_platform_probe()
-            val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured"
+            val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured" or probe.leaf == "leaf=native-d3d11"
             expect(leaf_ok).to_equal(true)
 
     it "draw_rect_filled then read_pixels returns non-empty buffer":
@@ -438,7 +452,8 @@ describe "DirectX 2D backend — init and name":
             expect(pixels.len()).to_be_greater_than(0)
         else:
             val probe = dx_platform_probe()
-            expect(probe.platform).to_equal("linux-dxvk")
+            val plat_ok = probe.platform == "linux-dxvk" or probe.platform == "windows-native"
+            expect(plat_ok).to_equal(true)
 
     it "draw_line does not panic":
         # @req REQ-HOST-GPU-LANE-001
@@ -453,7 +468,7 @@ describe "DirectX 2D backend — init and name":
             expect(pixels.len()).to_equal(1024)  # oracle: a 32x32 surface reads back 1024 pixels
         else:
             val probe = dx_platform_probe()
-            val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured"
+            val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured" or probe.leaf == "leaf=native-d3d11"
             expect(leaf_ok).to_equal(true)
 
     it "present does not panic after init":
@@ -481,7 +496,7 @@ describe "DirectX 2D backend — init and name":
             expect(p0).to_equal(0xFFFF0000)
         else:
             val probe = dx_platform_probe()
-            val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured"
+            val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured" or probe.leaf == "leaf=native-d3d11"
             expect(leaf_ok).to_equal(true)
 
 
@@ -501,28 +516,24 @@ describe "DirectX 2D backend — emulated-ICD provenance is not device provenanc
         # @capture(statistics): provenance stamp on the non-native readback return
         step("Grep the backend source for the provenance stamp on the emulated readback return")
         val src = "src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl"
-        val cmd = '/usr/bin/grep -c -F \'engine2d_readback_with_handle(readback.pixels, "emulated_icd_readback"\' ' + src
-        expect(shell_output(cmd).trim()).to_equal("1")  # oracle: exactly one non-native readback return exists and it must carry the emulated stamp
+        val count = _count_lines_containing(src, "engine2d_readback_with_handle(readback.pixels, \"emulated_icd_readback\"")
+        expect(count).to_equal(1)  # oracle: exactly one non-native readback return exists and it must carry the emulated stamp
 
     it "no readback.pixels return in the backend claims device_readback":
         # @req REQ-HOST-GPU-LANE-001
         # @capture(statistics): count of device_readback stamps on the emulated return
         step("Grep the backend source for a device_readback stamp on the emulated readback return")
         val src = "src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl"
-        # `grep -c` exits 1 on zero matches and shell_output returns "" for a
-        # non-zero exit; piping through `head -1` makes the pipeline's status
-        # head's (0) so the genuine count "0" survives, instead of collapsing
-        # to the same empty string a broken command would produce.
-        val cmd = '/usr/bin/grep -c -F \'engine2d_readback_with_handle(readback.pixels, "device_readback"\' ' + src + ' | /usr/bin/head -1'
-        expect(shell_output(cmd).trim()).to_equal("0")  # oracle: the emulated ICD never touches a device, so this stamp must not exist
+        val count = _count_lines_containing(src, "engine2d_readback_with_handle(readback.pixels, \"device_readback\"")
+        expect(count).to_equal(0)  # oracle: the emulated ICD never touches a device, so this stamp must not exist
 
     it "the native path keeps its genuine device_readback identity stamp":
         # @req REQ-HOST-GPU-LANE-001
         # @capture(statistics): count of identity-carrying device_readback stamps
         step("Grep the backend source for the native identity-checked device readback return")
         val src = "src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl"
-        val cmd = '/usr/bin/grep -c -F \'engine2d_readback_with_identity(self.native_cached_pixels, "device_readback"\' ' + src
-        expect(shell_output(cmd).trim()).to_equal("1")  # oracle: the native Windows path is genuine and must not be collateral damage of this fix
+        val count = _count_lines_containing(src, "engine2d_readback_with_identity(self.native_cached_pixels, \"device_readback\"")
+        expect(count).to_equal(1)  # oracle: the native Windows path is genuine and must not be collateral damage of this fix
 
 
 describe "DirectX 2D backend — dispatch chain evidence":
@@ -532,7 +543,7 @@ describe "DirectX 2D backend — dispatch chain evidence":
         # @capture(statistics): dispatch-chain leaf evidence on this host
         step("Run the platform probe and classify its leaf evidence")
         val probe = dx_platform_probe()
-        val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured"
+        val leaf_ok = probe.leaf == "leaf=dlopen" or probe.leaf == "leaf=structured" or probe.leaf == "leaf=native-d3d11"
         expect(leaf_ok).to_equal(true)
 
     it "on Linux without prefix, leaf is structured (DXVK dispatch chain still routes)":
@@ -550,5 +561,5 @@ describe "DirectX 2D backend — dispatch chain evidence":
         # @capture(statistics): probe_directx reason naming the routed backend
         step("Run the full DirectX probe and check the reason names the dispatch chain")
         val result = probe_directx()
-        val has_dxvk = result.reason.contains("dxvk-d3d11")
-        expect(has_dxvk).to_equal(true)
+        val expected_tag = if is_windows(): "native-d3d11" else: "dxvk-d3d11"
+        expect(result.reason.contains(expected_tag)).to_equal(true)

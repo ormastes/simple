@@ -20,18 +20,61 @@
 # in the sibling detection spec `export_use_targets_exist_spec.spl`.
 
 use std.spec.*
-use std.io_runtime.{process_run}
+use std.io_runtime.{read_file, file_exists, dir_list_or_empty, is_dir}
+
+fn std_path_to_fs(dotted: text) -> text:
+    var rest = dotted
+    if rest.starts_with("std."):
+        rest = rest.substring(4, rest.len())
+    "src/lib/" + rest.replace(".", "/")
+
+fn module_resolves(dotted: text) -> bool:
+    val base = std_path_to_fs(dotted)
+    file_exists(base + ".spl") or is_dir(base)
+
+fn export_use_target(line: text, wildcard_only: bool) -> text:
+    val trimmed = line.trim()
+    if not trimmed.starts_with("export use std."):
+        return ""
+    if wildcard_only and not trimmed.ends_with(".*"):
+        return ""
+    var rest = trimmed.substring(11, trimmed.len())
+    var i = 0
+    var out = ""
+    while i < rest.len():
+        val ch = rest.substring(i, i + 1)
+        if ch == " " or ch == "{" or ch == "\t":
+            i = rest.len()
+        else:
+            out = out + ch
+            i = i + 1
+    if out.ends_with(".*"):
+        out = out.substring(0, out.len() - 2)
+    if out.ends_with("."):
+        out = out.substring(0, out.len() - 1)
+    out
 
 fn missing_targets(dir: text) -> text:
-    # Emit one line per `export use std.X.*` in `dir` whose module path X has no
-    # corresponding .spl file and no corresponding directory under src/lib/.
-    val cmd = "/usr/bin/grep -rhoE '^export use std[.][a-zA-Z0-9_.]+[.][*]' " +
-        dir + " --include=*.spl 2>/dev/null " +
-        "| sed 's/^export use std[.]//; s/[.][*]$//' | sort -u " +
-        "| while read m; do p=\"src/lib/$(echo \"$m\" | tr '.' '/')\"; " +
-        "if [ ! -f \"$p.spl\" ] && [ ! -d \"$p\" ]; then echo \"$m\"; fi; done"
-    val (res_out, _res_err, _res_code) = process_run("sh", ["-c", cmd])
-    res_out.trim()
+    var missing: [text] = []
+    for name in dir_list_or_empty(dir):
+        if name.ends_with(".spl"):
+            val content = read_file(dir + "/" + name)
+            for line in content.split("\n"):
+                val target = export_use_target(line, true)
+                if target != "" and not module_resolves(target):
+                    if not missing.contains(target):
+                        missing.push(target)
+    missing.join("\n")
+
+fn count_export_use_std(dir: text) -> i64:
+    var total: i64 = 0
+    for name in dir_list_or_empty(dir):
+        if name.ends_with(".spl"):
+            val content = read_file(dir + "/" + name)
+            for line in content.split("\n"):
+                if export_use_target(line, false) != "":
+                    total = total + 1
+    total
 
 describe "gc_async_mut GPU ffi_* facades resolve to a real module":
     """The engine2d/engine3d ffi_* compatibility facades must name a module that
@@ -48,9 +91,5 @@ describe "gc_async_mut GPU ffi_* facades resolve to a real module":
     it "the scan itself is not vacuous - it finds real export-use lines":
         # Guards against the scan silently matching zero lines and passing for
         # the wrong reason (the exact silent-green shape this batch hunts).
-        val cmd = "/usr/bin/grep -rhcE '^export use std[.]' " +
-            "src/lib/gc_async_mut/gpu/engine2d src/lib/gc_async_mut/gpu/engine3d " +
-            "--include=*.spl 2>/dev/null | paste -sd+ - | bc"
-        val (res_out, _res_err, _res_code) = process_run("sh", ["-c", cmd])
-        val n = res_out.trim().to_i64()
+        val n = count_export_use_std("src/lib/gc_async_mut/gpu/engine2d") + count_export_use_std("src/lib/gc_async_mut/gpu/engine3d")
         expect(n > 0).to_be_true()
