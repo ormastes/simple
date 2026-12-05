@@ -1,7 +1,6 @@
 #include "src/runtime/platform/runtime_windows_private_atomic.h"
 #if defined(_WIN32)
 #include <aclapi.h>
-#include <sddl.h>
 #include <assert.h>
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "private atomic check failed at line %d: %s (winerr=%lu)\n", __LINE__, #test, (unsigned long)GetLastError()); return 1; } } while (0)
@@ -14,16 +13,32 @@ static int private_acl(const wchar_t *path) {
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
     int ok = GetSecurityDescriptorControl(descriptor, &control, &revision) &&
-        (control & SE_DACL_PROTECTED) != 0 && dacl->AceCount > 0;
-    for (DWORD i = 0; ok && i < dacl->AceCount; i++) {
-        ACCESS_ALLOWED_ACE *ace = NULL;
-        LPWSTR sid = NULL;
-        ok = GetAce(dacl, i, (LPVOID *)&ace) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
-            !(ace->Header.AceFlags & INHERITED_ACE) &&
-            ConvertSidToStringSidW((PSID)&ace->SidStart, &sid);
-        if (ok) ok = wcscmp(sid, L"S-1-3-4") == 0 || wcscmp(sid, L"S-1-5-18") == 0;
-        if (sid) LocalFree(sid);
+        (control & SE_DACL_PROTECTED) != 0 && dacl->AceCount == 1;
+    HANDLE token = NULL;
+    DWORD user_len = 0;
+    BYTE *user_buf = NULL;
+    if (ok) {
+        ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
     }
+    if (ok) {
+        GetTokenInformation(token, TokenUser, NULL, 0, &user_len);
+        ok = user_len >= sizeof(TOKEN_USER);
+        if (ok) {
+            user_buf = (BYTE *)malloc(user_len);
+            ok = user_buf != NULL &&
+                GetTokenInformation(token, TokenUser, user_buf, user_len, &user_len);
+        }
+    }
+    if (ok) {
+        ACCESS_ALLOWED_ACE *ace = NULL;
+        TOKEN_USER *user = (TOKEN_USER *)user_buf;
+        ok = GetAce(dacl, 0, (LPVOID *)&ace) &&
+            ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+            !(ace->Header.AceFlags & INHERITED_ACE) &&
+            EqualSid((PSID)&ace->SidStart, user->User.Sid);
+    }
+    free(user_buf);
+    if (token) CloseHandle(token);
     LocalFree(descriptor);
     return ok;
 }

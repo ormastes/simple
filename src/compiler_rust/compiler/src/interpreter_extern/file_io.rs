@@ -1463,7 +1463,37 @@ fn atomic_write_file_mode(path: &Path, content: &[u8], mode: u32) -> bool {
             Err(error) => atomic_write_fail(ATOMIC_WRITE_STEP_RENAME, &error.error),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Owner-only request: the runtime provider creates the staging file with a
+        // protected current-user DACL BEFORE any byte is written, then renames.
+        if mode & 0o077 == 0 {
+            extern "C" {
+                fn rt_hosted_fs_private_atomic_write_utf8(
+                    path: *const u8,
+                    path_len: u64,
+                    content: *const u8,
+                    content_len: u64,
+                    mode: i32,
+                ) -> i32;
+            }
+            let Some(path_str) = path.to_str() else { return false };
+            if fs::create_dir_all(atomic_write_parent(path)).is_err() {
+                return false;
+            }
+            return unsafe {
+                rt_hosted_fs_private_atomic_write_utf8(
+                    path_str.as_ptr(),
+                    path_str.len() as u64,
+                    content.as_ptr(),
+                    content.len() as u64,
+                    mode as i32,
+                ) != 0
+            };
+        }
+        atomic_write_file(path, content)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = mode;
         atomic_write_file(path, content)
